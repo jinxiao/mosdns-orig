@@ -1,15 +1,44 @@
 name: Release mosdns
 
 on:
+  pull_request:
+    paths:
+      - ".goreleaser.yml"
+      - ".github/workflows/release.yml"
   push:
     tags:
       - "v*"
 
+permissions:
+  contents: read
+
+env:
+  GORELEASER_VERSION: v2.20.6
+
 jobs:
-  build-release:
+  check:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+      - uses: goreleaser/goreleaser-action@v7
+        with:
+          version: ${{ env.GORELEASER_VERSION }}
+          args: check
+
+  build-release:
+    if: github.event_name == 'push'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify the tagged commit is on main
+        run: git merge-base --is-ancestor HEAD origin/main
 
       - name: Set up Go
         uses: actions/setup-go@v6
@@ -18,20 +47,10 @@ jobs:
           check-latest: true
           cache: true
 
-      - name: Set up Python
-        uses: actions/setup-python@v6
+      - name: Build and publish with GoReleaser
+        uses: goreleaser/goreleaser-action@v7
         with:
-          python-version: "3.13"
-
-      - name: Build
-        run: python ./release.py
-        env:
-          CGO_ENABLED: "0"
-
-      - name: Publish
-        uses: softprops/action-gh-release@v2
-        with:
-          files: "./release/mosdns*.zip"
-          prerelease: true
+          version: ${{ env.GORELEASER_VERSION }}
+          args: release --clean
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
