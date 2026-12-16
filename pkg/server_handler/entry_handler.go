@@ -113,6 +113,9 @@ func (h *EntryHandler) Handle(ctx context.Context, q *dns.Msg, serverMeta server
 		resp.SetReply(q)
 		resp.Rcode = dns.RcodeRefused
 	}
+	if l := qCtx.TraceLogger(); l != nil {
+		l.Info("trace result", zap.Int("rcode", resp.Rcode), zap.Duration("elapsed", time.Since(qCtx.StartTime())))
+	}
 	// We assume that our server is a forwarder.
 	resp.RecursionAvailable = true
 

@@ -39,6 +39,16 @@ func setupAccept(_ BQ, _ string) (any, error) {
 	return ActionAccept{}, nil
 }
 
+func setupQueryTrace(bq BQ, args string) (any, error) {
+	if args != "" {
+		return nil, fmt.Errorf("query_trace takes no arguments, use matches to filter queries")
+	}
+	return ExecutableFunc(func(_ context.Context, qCtx *query_context.Context) error {
+		qCtx.EnableTrace(bq.L())
+		return nil
+	}), nil
+}
+
 var _ RecursiveExecutable = (*ActionReject)(nil)
 
 type ActionReject struct {
