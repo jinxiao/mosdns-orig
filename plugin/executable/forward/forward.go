@@ -114,6 +114,16 @@ type Opts struct {
 // NewForward inits a Forward from given args.
 // args must contain at least one upstream.
 func NewForward(args *Args, opt Opts) (*Forward, error) {
+	return newForward(args, opt, false)
+}
+
+// CheckForward validates the addresses and builds the tag index used by
+// QuickConfigureExec. The resulting object has no active transports.
+func CheckForward(args *Args) (*Forward, error) {
+	return newForward(args, Opts{}, true)
+}
+
+func newForward(args *Args, opt Opts, checkOnly bool) (*Forward, error) {
 	if len(args.Upstreams) == 0 {
 		return nil, errors.New("no upstream is configured")
 	}
@@ -160,13 +170,19 @@ func NewForward(args *Args, opt Opts) (*Forward, error) {
 			EventObserver: uw,
 		}
 
-		u, err := upstream.NewUpstream(c.Addr, uOpt)
-		if err != nil {
-			_ = f.Close()
-			return nil, fmt.Errorf("failed to init upstream #%d: %w", i, err)
+		if checkOnly {
+			if err := upstream.CheckAddress(c.Addr, uOpt); err != nil {
+				return nil, fmt.Errorf("invalid upstream #%d: %w", i, err)
+			}
+		} else {
+			u, err := upstream.NewUpstream(c.Addr, uOpt)
+			if err != nil {
+				_ = f.Close()
+				return nil, fmt.Errorf("failed to init upstream #%d: %w", i, err)
+			}
+			uw.u = u
+			f.us = append(f.us, uw)
 		}
-		uw.u = u
-		f.us = append(f.us, uw)
 
 		if len(c.Tag) > 0 {
 			if _, dup := f.tag2Upstream[c.Tag]; dup {
@@ -320,10 +336,15 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 }
 
 func quickSetup(bq sequence.BQ, s string) (any, error) {
+	return NewForward(ParseArgs(s), Opts{Logger: bq.L()})
+}
+
+// ParseArgs parses an inline forward action.
+func ParseArgs(s string) *Args {
 	args := new(Args)
 	args.Concurrent = maxConcurrentQueries
 	for _, u := range strings.Fields(s) {
 		args.Upstreams = append(args.Upstreams, UpstreamConfig{Addr: u})
 	}
-	return NewForward(args, Opts{Logger: bq.L()})
+	return args
 }

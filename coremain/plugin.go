@@ -87,7 +87,7 @@ func GetPluginType(typ string) (PluginTypeInfo, bool) {
 }
 
 // newPlugin initializes a Plugin from c and adds it to mosdns.
-func (m *Mosdns) newPlugin(c PluginConfig) error {
+func (m *Mosdns) newPlugin(c PluginConfig, check NewPluginFunc) error {
 	if len(c.Tag) == 0 {
 		c.Tag = fmt.Sprintf("anonymouse_%s_%d", c.Type, len(m.plugins))
 	}
@@ -111,7 +111,11 @@ func (m *Mosdns) newPlugin(c PluginConfig) error {
 	}
 
 	m.logger.Info("loading plugin", zap.String("tag", c.Tag), zap.String("type", c.Type))
-	p, err := typeInfo.NewPlugin(NewBP(c.Tag, m), args)
+	initPlugin := typeInfo.NewPlugin
+	if check != nil {
+		initPlugin = check
+	}
+	p, err := initPlugin(NewBP(c.Tag, m), args)
 	if err != nil {
 		return fmt.Errorf("failed to init plugin: %w", err)
 	}

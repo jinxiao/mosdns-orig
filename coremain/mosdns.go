@@ -30,6 +30,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 	"io"
 	"net/http"
 	"net/http/pprof"
@@ -112,7 +113,7 @@ func NewMosdns(cfg *Config) (*Mosdns, error) {
 		return nil, err
 	}
 	// Plugins from config.
-	if err := m.loadPluginsFromCfg(cfg, 0); err != nil {
+	if err := m.loadPluginsFromCfg(cfg, 0, nil); err != nil {
 		m.sc.SendCloseSignal(err)
 		_ = m.sc.WaitClosed()
 		return nil, err
@@ -215,8 +216,34 @@ func (m *Mosdns) loadPresetPlugins() error {
 	return nil
 }
 
+// CheckConfig uses startup's decoder and plugin order, with a caller-provided
+// offline checker in place of plugin initialization. No services are started.
+func CheckConfig(filePath string, check NewPluginFunc) error {
+	if check == nil {
+		return errors.New("missing plugin checker")
+	}
+	cfg, path, err := loadConfig(filePath)
+	if err != nil {
+		if path == "" {
+			return err
+		}
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	if _, err := zapcore.ParseLevel(cfg.Log.Level); err != nil {
+		return fmt.Errorf("%s: invalid log level: %w", path, err)
+	}
+	m := &Mosdns{logger: mlog.Nop(), plugins: make(map[string]any), metricsReg: newMetricsReg()}
+	if err := m.loadPresetPlugins(); err != nil {
+		return err
+	}
+	if err := m.loadPluginsFromCfg(cfg, 0, check); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
+	}
+	return nil
+}
+
 // loadPluginsFromCfg loads plugins from this config. It follows include first.
-func (m *Mosdns) loadPluginsFromCfg(cfg *Config, includeDepth int) error {
+func (m *Mosdns) loadPluginsFromCfg(cfg *Config, includeDepth int, check NewPluginFunc) error {
 	const maxIncludeDepth = 8
 	if includeDepth > maxIncludeDepth {
 		return errors.New("maximum include depth reached")
@@ -230,13 +257,13 @@ func (m *Mosdns) loadPluginsFromCfg(cfg *Config, includeDepth int) error {
 			return fmt.Errorf("failed to read config from %s, %w", s, err)
 		}
 		m.logger.Info("load config", zap.String("file", path))
-		if err := m.loadPluginsFromCfg(subCfg, includeDepth); err != nil {
+		if err := m.loadPluginsFromCfg(subCfg, includeDepth, check); err != nil {
 			return fmt.Errorf("failed to load config from %s, %w", s, err)
 		}
 	}
 
 	for i, pc := range cfg.Plugins {
-		if err := m.newPlugin(pc); err != nil {
+		if err := m.newPlugin(pc, check); err != nil {
 			return fmt.Errorf("failed to init plugin #%d %s, %w", i, pc.Tag, err)
 		}
 	}
