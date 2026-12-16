@@ -29,8 +29,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
 	"github.com/IrineSistiana/mosdns/v5/pkg/utils"
 	"github.com/miekg/dns"
+	"github.com/stretchr/testify/require"
 )
 
 func newUDPTestServer(t testing.TB, handler dns.Handler) (addr string, shutdownFunc func()) {
@@ -90,6 +92,65 @@ func newDoTTestServer(t testing.TB, handler dns.Handler) (addr string, shutdownF
 	return doTAddr, func() {
 		doTServer.Shutdown()
 	}
+}
+
+type closeObserver chan struct{}
+
+func (o closeObserver) OnEvent(event Event) {
+	if event == EventConnClose {
+		select {
+		case o <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func TestDoTReuseIdleTimeout(t *testing.T) {
+	peers := make(chan string, 1)
+	addr, shutdown := newDoTTestServer(t, dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+		peers <- w.RemoteAddr().String()
+		w.WriteMsg(new(dns.Msg).SetReply(q))
+	}))
+	defer shutdown()
+
+	newClient := func(timeout time.Duration, observer EventObserver) Upstream {
+		t.Helper()
+		u, err := NewUpstream("tls://"+addr, Opt{
+			TLSConfig:     &tls.Config{InsecureSkipVerify: true},
+			IdleTimeout:   timeout,
+			EventObserver: observer,
+		})
+		require.NoError(t, err)
+		return u
+	}
+	q, err := new(dns.Msg).SetQuestion("example.com.", dns.TypeA).Pack()
+	require.NoError(t, err)
+	query := func(u Upstream) string {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+		defer cancel()
+		resp, err := u.ExchangeContext(ctx, q)
+		require.NoError(t, err)
+		pool.ReleaseBuf(resp)
+		return <-peers
+	}
+
+	// Keep a default client idle alongside the one with a short timeout.
+	defaultClient := newClient(0, nil)
+	defer defaultClient.Close()
+	closed := make(closeObserver, 1)
+	short := newClient(250*time.Millisecond, closed)
+	defer short.Close()
+	defaultPeer := query(defaultClient)
+	shortPeer := query(short)
+	require.Equal(t, shortPeer, query(short), "reuse before the idle timeout")
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("DoT client did not retire the idle connection")
+	}
+	require.NotEqual(t, shortPeer, query(short), "reconnect after the idle timeout")
+	require.Equal(t, defaultPeer, query(defaultClient), "default connection should still be reusable")
 }
 
 type newTestServerFunc func(t testing.TB, handler dns.Handler) (addr string, shutdownFunc func())
