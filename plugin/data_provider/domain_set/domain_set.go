@@ -25,6 +25,7 @@ import (
 	"github.com/IrineSistiana/mosdns/v5/coremain"
 	"github.com/IrineSistiana/mosdns/v5/pkg/matcher/domain"
 	"github.com/IrineSistiana/mosdns/v5/plugin/data_provider"
+	"github.com/IrineSistiana/mosdns/v5/plugin/data_provider/internal/reload"
 	"os"
 )
 
@@ -35,50 +36,62 @@ func init() {
 }
 
 func Init(bp *coremain.BP, args any) (any, error) {
-	m, err := NewDomainSet(bp, args.(*Args))
+	set, err := NewDomainSet(bp, args.(*Args))
 	if err != nil {
 		return nil, err
 	}
-	return m, nil
+	set.rules.Start(bp)
+	return set, nil
 }
 
 type Args struct {
-	Exps  []string `yaml:"exps"`
-	Sets  []string `yaml:"sets"`
-	Files []string `yaml:"files"`
+	Exps           []string `yaml:"exps"`
+	Sets           []string `yaml:"sets"`
+	Files          []string `yaml:"files"`
+	AutoReload     bool     `yaml:"auto_reload"`
+	ManualReload   bool     `yaml:"manual_reload"`
+	ReloadInterval int      `yaml:"reload_interval"`
 }
 
 var _ data_provider.DomainMatcherProvider = (*DomainSet)(nil)
 
 type DomainSet struct {
-	mg []domain.Matcher[struct{}]
+	rules *reload.Set[domain.MixMatcher[struct{}]]
+	sets  MatcherGroup
 }
 
-func (d *DomainSet) GetDomainMatcher() domain.Matcher[struct{}] {
-	return MatcherGroup(d.mg)
+func (s *DomainSet) Close() error { return s.rules.Close() }
+
+// Return the provider itself so previously resolved references follow reloads.
+func (s *DomainSet) GetDomainMatcher() domain.Matcher[struct{}] { return s }
+
+func (s *DomainSet) Match(name string) (struct{}, bool) {
+	if _, ok := s.rules.Current().Match(name); ok {
+		return struct{}{}, true
+	}
+	return s.sets.Match(name)
 }
 
-// NewDomainSet inits a DomainSet from given args.
 func NewDomainSet(bp *coremain.BP, args *Args) (*DomainSet, error) {
-	ds := &DomainSet{}
-
-	m := domain.NewDomainMixMatcher()
-	if err := LoadExpsAndFiles(args.Exps, args.Files, m); err != nil {
+	rules, err := reload.New(args.Files, args.AutoReload, args.ManualReload, args.ReloadInterval, func() (*domain.MixMatcher[struct{}], error) {
+		m := domain.NewDomainMixMatcher()
+		if err := LoadExpsAndFiles(args.Exps, args.Files, m); err != nil {
+			return nil, err
+		}
+		return m, nil
+	})
+	if err != nil {
 		return nil, err
 	}
-	if m.Len() > 0 {
-		ds.mg = append(ds.mg, m)
-	}
-
+	set := &DomainSet{rules: rules}
 	for _, tag := range args.Sets {
 		provider, _ := bp.M().GetPlugin(tag).(data_provider.DomainMatcherProvider)
 		if provider == nil {
 			return nil, fmt.Errorf("%s is not a DomainMatcherProvider", tag)
 		}
-		m := provider.GetDomainMatcher()
-		ds.mg = append(ds.mg, m)
+		set.sets = append(set.sets, provider.GetDomainMatcher())
 	}
-	return ds, nil
+	return set, nil
 }
 
 func LoadExpsAndFiles(exps []string, fs []string, m *domain.MixMatcher[struct{}]) error {
