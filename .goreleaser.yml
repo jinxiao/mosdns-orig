@@ -1,0 +1,45 @@
+version: 2
+project_name: mosdns
+
+before:
+  hooks:
+    - mkdir -p release
+    - go run . config gen release/config.yaml
+
+builds:
+  - binary: mosdns
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w -X main.version={{ if .IsSnapshot }}{{ .Version }}{{ else }}{{ .Tag }}{{ end }}
+    targets:
+      - darwin_amd64_v1
+      - darwin_arm64_v8.0
+      - linux_amd64_v1
+      - linux_arm_5
+      - linux_arm_6
+      - linux_arm_7
+      - linux_arm64_v8.0
+      - linux_mipsle_softfloat
+      - linux_mips64le_hardfloat
+      - linux_ppc64le_power8
+      - freebsd_amd64_v1
+      - windows_amd64_v1
+
+archives:
+  - formats: [zip]
+    name_template: 'mosdns-{{ .Os }}-{{ .Arch }}{{ with .Arm }}-{{ . }}{{ end }}{{ with .Mips }}-{{ . }}{{ end }}'
+    files:
+      - README.md
+      - LICENSE
+      - src: release/config.yaml
+        strip_parent: true
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+release:
+  prerelease: true
