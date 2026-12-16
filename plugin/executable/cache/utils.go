@@ -161,21 +161,32 @@ func getRespFromCache(msgKey string, backend *cache.Cache[key, *item], lazyCache
 	return nil, false
 }
 
-// saveRespToCache saves r to cache backend. It returns false if r
-// should not be cached and was skipped.
-func saveRespToCache(msgKey string, r *dns.Msg, backend *cache.Cache[key, *item], lazyCacheTtl int) bool {
-	if r.Truncated != false {
-		return false
+func (a *Args) negativeTTL(rcode int) *int {
+	switch rcode {
+	case dns.RcodeNameError:
+		return a.NXDomainTTL
+	case dns.RcodeServerFailure:
+		return a.ServfailTTL
+	}
+	return nil
+}
+
+func (c *Cache) saveResponse(msgKey string, r *dns.Msg) {
+	if r.Truncated {
+		return
 	}
 
 	var msgTtl time.Duration
 	var cacheTtl time.Duration
 	switch r.Rcode {
-	case dns.RcodeNameError:
-		msgTtl = time.Second * 30
-		cacheTtl = msgTtl
-	case dns.RcodeServerFailure:
-		msgTtl = time.Second * 5
+	case dns.RcodeNameError, dns.RcodeServerFailure:
+		if ttl := c.args.negativeTTL(r.Rcode); ttl != nil {
+			msgTtl = time.Duration(*ttl) * time.Second
+		} else if r.Rcode == dns.RcodeNameError {
+			msgTtl = 30 * time.Second
+		} else {
+			msgTtl = 5 * time.Second
+		}
 		cacheTtl = msgTtl
 	case dns.RcodeSuccess:
 		minTTL := dnsutils.GetMinimalTTL(r)
@@ -185,15 +196,15 @@ func saveRespToCache(msgKey string, r *dns.Msg, backend *cache.Cache[key, *item]
 			cacheTtl = msgTtl
 		} else {
 			msgTtl = time.Duration(minTTL) * time.Second
-			if lazyCacheTtl > 0 {
-				cacheTtl = time.Duration(lazyCacheTtl) * time.Second
+			if c.args.LazyCacheTTL > 0 {
+				cacheTtl = time.Duration(c.args.LazyCacheTTL) * time.Second
 			} else {
 				cacheTtl = msgTtl
 			}
 		}
 	}
 	if msgTtl <= 0 || cacheTtl <= 0 {
-		return false
+		return
 	}
 
 	now := time.Now()
@@ -202,6 +213,6 @@ func saveRespToCache(msgKey string, r *dns.Msg, backend *cache.Cache[key, *item]
 		storedTime:     now,
 		expirationTime: now.Add(msgTtl),
 	}
-	backend.Store(key(msgKey), v, now.Add(cacheTtl))
-	return true
+	c.backend.Store(key(msgKey), v, now.Add(cacheTtl))
+	c.updatedKey.Add(1)
 }
