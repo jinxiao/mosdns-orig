@@ -71,19 +71,42 @@ func Init(bp *coremain.BP, args any) (any, error) {
 	return StartServer(bp, args.(*Args))
 }
 
-func StartServer(bp *coremain.BP, args *Args) (*HttpServer, error) {
+// ServeMux panics for malformed or conflicting patterns. Limit recovery to
+// registration so that configuration errors can be reported to the caller.
+func registerRoute(mux *http.ServeMux, pattern string, h http.Handler) (err error) {
+	defer func() {
+		if v := recover(); v != nil {
+			err = fmt.Errorf("invalid HTTP pattern %q: %v", pattern, v)
+		}
+	}()
+	mux.Handle(pattern, h)
+	return nil
+}
+
+// NewMux validates routes and resolves handlers without opening a listener.
+func NewMux(bp *coremain.BP, args *Args) (*http.ServeMux, error) {
 	mux := http.NewServeMux()
-	for _, entry := range args.Entries {
+	for i, entry := range args.Entries {
 		dh, err := server_utils.NewHandler(bp, entry.Exec)
 		if err != nil {
-			return nil, fmt.Errorf("failed to init dns handler, %w", err)
+			return nil, fmt.Errorf("entry #%d: failed to init dns handler, %w", i, err)
 		}
 		hhOpts := server.HttpHandlerOpts{
 			GetSrcIPFromHeader: args.SrcIPHeader,
 			Logger:             bp.L(),
 		}
 		hh := server.NewHttpHandler(dh, hhOpts)
-		mux.Handle(entry.Path, hh)
+		if err := registerRoute(mux, entry.Path, hh); err != nil {
+			return nil, fmt.Errorf("entry #%d: %w", i, err)
+		}
+	}
+	return mux, nil
+}
+
+func StartServer(bp *coremain.BP, args *Args) (*HttpServer, error) {
+	mux, err := NewMux(bp, args)
+	if err != nil {
+		return nil, err
 	}
 
 	socketOpt := server_utils.ListenerSocketOpts{

@@ -38,8 +38,8 @@ func init() {
 
 	configCmd := &cobra.Command{
 		Use:   "config",
-		Short: "Tools that can generate/convert mosdns config file.",
+		Short: "Generate, convert or check a mosdns configuration.",
 	}
-	configCmd.AddCommand(newGenCmd(), newConvCmd())
+	configCmd.AddCommand(newGenCmd(), newConvCmd(), newCheckCmd())
 	coremain.AddSubCmd(configCmd)
 }

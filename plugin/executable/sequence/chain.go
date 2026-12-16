@@ -214,7 +214,11 @@ func (s *Sequence) newExec(bq BQ, rc RuleConfig, ri int) (Executable, RecursiveE
 		}
 
 	case len(rc.Type) > 0:
-		f := GetExecQuickSetup(rc.Type)
+		lookup := GetExecQuickSetup
+		if custom, ok := bq.(customSetup); ok {
+			lookup = custom.lookup
+		}
+		f := lookup(rc.Type)
 		if f == nil {
 			return nil, nil, fmt.Errorf("invalid executable type %s", rc.Type)
 		}

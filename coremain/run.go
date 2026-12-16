@@ -22,8 +22,8 @@ package coremain
 import (
 	"fmt"
 	"github.com/IrineSistiana/mosdns/v5/mlog"
-	"github.com/kardianos/service"
 	"github.com/go-viper/mapstructure/v2"
+	"github.com/kardianos/service"
 	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 	"go.uber.org/zap"
@@ -142,7 +142,7 @@ func loadConfig(filePath string) (*Config, string, error) {
 	}
 
 	if err := v.ReadInConfig(); err != nil {
-		return nil, "", fmt.Errorf("failed to read config: %w", err)
+		return nil, v.ConfigFileUsed(), fmt.Errorf("failed to read config: %w", err)
 	}
 
 	decoderOpt := func(cfg *mapstructure.DecoderConfig) {
@@ -153,7 +153,7 @@ func loadConfig(filePath string) (*Config, string, error) {
 
 	cfg := new(Config)
 	if err := v.Unmarshal(cfg, decoderOpt); err != nil {
-		return nil, "", fmt.Errorf("failed to unmarshal config: %w", err)
+		return nil, v.ConfigFileUsed(), fmt.Errorf("failed to unmarshal config: %w", err)
 	}
 	return cfg, v.ConfigFileUsed(), nil
 }

@@ -46,7 +46,7 @@ type Args struct {
 	Mask6 int     `yaml:"mask6"`
 }
 
-func (args *Args) init() error {
+func (args *Args) Validate() error {
 	utils.SetDefaultUnsignNum(&args.Qps, 20)
 	utils.SetDefaultUnsignNum(&args.Burst, 40)
 	utils.SetDefaultUnsignNum(&args.Mask4, 32)
@@ -74,7 +74,7 @@ func Init(_ *coremain.BP, args any) (any, error) {
 }
 
 func New(args Args) (*RateLimiter, error) {
-	err := args.init()
+	err := args.Validate()
 	if err != nil {
 		return nil, fmt.Errorf("invalid args, %w", err)
 	}

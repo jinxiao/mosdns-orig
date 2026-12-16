@@ -58,6 +58,17 @@ func Init(bp *coremain.BP, args any) (any, error) {
 	return NewSequence(bp, *args.(*Args))
 }
 
+type customSetup struct {
+	BQ
+	lookup func(string) ExecQuickSetupFunc
+}
+
+// NewSequenceWithSetup resolves inline actions through lookup. This allows
+// offline checks to use the same rules and references without starting I/O.
+func NewSequenceWithSetup(bq BQ, ra []RuleArgs, lookup func(string) ExecQuickSetupFunc) (*Sequence, error) {
+	return NewSequence(customSetup{BQ: bq, lookup: lookup}, ra)
+}
+
 func NewSequence(bq BQ, ra []RuleArgs) (*Sequence, error) {
 	s := &Sequence{}
 

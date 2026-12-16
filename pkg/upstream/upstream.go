@@ -121,21 +121,7 @@ type Opt struct {
 	EventObserver EventObserver
 }
 
-// NewUpstream creates a upstream.
-// addr has the format of: [protocol://]host[:port][/path].
-// Supported protocol: udp/tcp/tls/https/quic. Default protocol is udp.
-//
-// Helper protocol:
-//   - tcp+pipeline/tls+pipeline: Automatically set opt.EnablePipeline to true.
-//   - h3: Automatically set opt.EnableHTTP3 to true.
-func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
-	if opt.Logger == nil {
-		opt.Logger = mlog.Nop()
-	}
-	if opt.EventObserver == nil {
-		opt.EventObserver = nopEO{}
-	}
-
+func parseServerURL(addr string, opt *Opt) (*url.URL, error) {
 	// parse protocol and server addr
 	if !strings.Contains(addr, "://") {
 		addr = "udp://" + addr
@@ -153,6 +139,62 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 	case "h3":
 		addrURL.Scheme = "https"
 		opt.EnableHTTP3 = true
+	}
+
+	return addrURL, nil
+}
+
+// CheckAddress validates an upstream without constructing a transport,
+// opening sockets, or resolving any host names.
+func CheckAddress(addr string, opt Opt) error {
+	u, err := parseServerURL(addr, &opt)
+	if err != nil {
+		return err
+	}
+	if u.Hostname() == "" {
+		return errors.New("missing upstream host")
+	}
+	if opt.Bootstrap != "" {
+		if _, err := parseBootstrapAp(opt.Bootstrap); err != nil {
+			return fmt.Errorf("invalid bootstrap, %w", err)
+		}
+	}
+	host, _, err := parseDialAddr(tryTrimIpv6Brackets(u.Host), opt.DialAddr, 0)
+	if err != nil {
+		return err
+	}
+	switch u.Scheme {
+	case "udp", "tcp":
+		if u.Scheme == "udp" || opt.Socks5 == "" {
+			if _, err := netip.ParseAddr(host); err != nil {
+				return fmt.Errorf("addr must be an ip address, %w", err)
+			}
+		}
+	case "tls", "https", "quic", "doq":
+	default:
+		return fmt.Errorf("unsupported upstream protocol %q", u.Scheme)
+	}
+	return nil
+}
+
+// NewUpstream creates a upstream.
+// addr has the format of: [protocol://]host[:port][/path].
+// Supported protocol: udp/tcp/tls/https/quic. Default protocol is udp.
+//
+// Helper protocol:
+//   - tcp+pipeline/tls+pipeline: Automatically set opt.EnablePipeline to true.
+//   - h3: Automatically set opt.EnableHTTP3 to true.
+func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
+	if opt.Logger == nil {
+		opt.Logger = mlog.Nop()
+	}
+	if opt.EventObserver == nil {
+		opt.EventObserver = nopEO{}
+	}
+
+	addrURL, err := parseServerURL(addr, &opt)
+	if err != nil {
+		return nil, err
 	}
 
 	// If host is a ipv6 without port, it will be in []. This will cause err when
