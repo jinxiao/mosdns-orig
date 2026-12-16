@@ -22,6 +22,7 @@ package transport
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"errors"
 	"math/rand"
 	"net"
@@ -35,6 +36,50 @@ import (
 	"github.com/miekg/dns"
 	"github.com/stretchr/testify/require"
 )
+
+type fastReplyConn struct {
+	net.Conn
+	peer net.Conn
+}
+
+func (c fastReplyConn) Write(q []byte) (int, error) {
+	reply := bytes.Clone(q)
+	reply[2] |= 0x80 // QR
+	if _, err := c.peer.Write(reply); err != nil {
+		return 0, err
+	}
+	// Each net.Pipe write waits for a read. A duplicate and an unrelated
+	// packet force readLoop to dispatch both replies before Write returns.
+	reply[3] |= dns.RcodeServerFailure
+	if _, err := c.peer.Write(reply); err != nil {
+		return 0, err
+	}
+	binary.BigEndian.PutUint16(reply, binary.BigEndian.Uint16(q)+1)
+	return c.peer.Write(reply)
+}
+
+func TestUDPReplyBeforeWriteReturns(t *testing.T) {
+	conn, peer := net.Pipe()
+	defer peer.Close()
+	require.NoError(t, peer.SetWriteDeadline(time.Now().Add(2*time.Second)))
+	dc := NewDnsConn(TraditionalDnsConnOpts{}, fastReplyConn{conn, peer})
+	defer dc.Close()
+
+	q := new(dns.Msg).SetQuestion("example.test.", dns.TypeA)
+	q.Id = 0x1234
+	payload, err := q.Pack()
+	require.NoError(t, err)
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
+	defer cancel()
+	resp, err := dc.exchange(ctx, payload)
+	require.NoError(t, err)
+	defer pool.ReleaseBuf(resp)
+	var msg dns.Msg
+	require.NoError(t, msg.Unpack(*resp))
+	require.True(t, msg.Response)
+	require.Equal(t, q.Id, msg.Id)
+	require.Equal(t, dns.RcodeSuccess, msg.Rcode)
+}
 
 type dummyEchoNetConn struct {
 	net.Conn
