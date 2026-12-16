@@ -133,6 +133,15 @@ func (ctx *Context) SetResponse(m *dns.Msg) {
 	}
 }
 
+// AdoptResponse takes ownership of the response from a finished branch of
+// this query. R() alone excludes both the upstream and client-facing OPT.
+// Keep query changes, marks and stored values local to the branch.
+func (ctx *Context) AdoptResponse(branch *Context) {
+	ctx.resp = branch.resp
+	ctx.respOpt = branch.respOpt
+	ctx.upstreamOpt = branch.upstreamOpt
+}
+
 // R returns the response that will be sent to client. It might be nil.
 // Note: R does not have EDNS0. Caller MUST NOT add a dns.OPT into R.
 // Use RespOpt() instead.
