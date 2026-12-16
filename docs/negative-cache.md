@@ -1,0 +1,31 @@
+# 分别设置 NXDOMAIN 和 SERVFAIL 的缓存时间
+
+在 `cache` 插件的 `args` 中按秒设置。以下配置把不存在的域名缓存 60 秒，临时服务器故障缓存 10 秒。
+
+```yaml
+plugins:
+  - tag: local_cache
+    type: cache
+    args:
+      size: 1024
+      nxdomain_ttl: 60
+      servfail_ttl: 10
+  - tag: resolve
+    type: sequence
+    args:
+      - exec: $local_cache
+      - matches: has_resp
+        exec: accept
+      - exec: forward 192.0.2.53
+```
+
+把示例上游替换为实际 DNS 地址，并将监听插件的 `entry` 指向 `resolve`。缓存命中后用 `has_resp` 和 `accept` 结束处理，避免再次转发。
+
+| 选项 | 未设置 | 取值范围 |
+| --- | --- | --- |
+| `nxdomain_ttl` | 30 秒 | 0 至 2147483647 秒 |
+| `servfail_ttl` | 5 秒 | 0 至 300 秒 |
+
+设为 0 仅关闭对应类型的缓存。这些值控制本地保留时间，不会改写发给客户端的 SOA。负缓存过期后重新查询，不受 `lazy_cache_ttl` 延长。上游未应答时产生的超时错误不会作为 DNS 应答写入缓存。
+
+恢复缓存文件时，新配置可以缩短保留期限，不能延长已有记录。删除自定义设置后，带写入时间的记录也会按默认 TTL 限制有效期。旧文件缺少写入时间时，显式配置了对应 TTL 的负缓存会被跳过。

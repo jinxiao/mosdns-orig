@@ -71,8 +71,22 @@ var _ sequence.RecursiveExecutable = (*Cache)(nil)
 type Args struct {
 	Size         int    `yaml:"size"`
 	LazyCacheTTL int    `yaml:"lazy_cache_ttl"`
+	NXDomainTTL  *int   `yaml:"nxdomain_ttl"`
+	ServfailTTL  *int   `yaml:"servfail_ttl"`
 	DumpFile     string `yaml:"dump_file"`
 	DumpInterval int    `yaml:"dump_interval"`
+}
+
+// Validate checks TTLs in seconds. RFC 2308 section 7.1 limits cached
+// server failures to five minutes.
+func (a *Args) Validate() error {
+	if v := a.NXDomainTTL; v != nil && (*v < 0 || *v > 1<<31-1) {
+		return errors.New("nxdomain_ttl must be between 0 and 2147483647 seconds")
+	}
+	if v := a.ServfailTTL; v != nil && (*v < 0 || *v > 300) {
+		return errors.New("servfail_ttl must be between 0 and 300 seconds")
+	}
+	return nil
 }
 
 func (a *Args) init() {
@@ -97,6 +111,9 @@ type Cache struct {
 }
 
 func Init(bp *coremain.BP, args any) (any, error) {
+	if err := args.(*Args).Validate(); err != nil {
+		return nil, err
+	}
 	c := NewCache(args.(*Args), Opts{
 		Logger:     bp.L(),
 		MetricsTag: bp.Tag(),
@@ -221,8 +238,7 @@ func (c *Cache) Exec(ctx context.Context, qCtx *query_context.Context, next sequ
 	err := next.ExecNext(ctx, qCtx)
 
 	if r := qCtx.R(); r != nil && cachedResp != r { // pointer compare. r is not cachedResp
-		saveRespToCache(msgKey, r, c.backend, c.args.LazyCacheTTL)
-		c.updatedKey.Add(1)
+		c.saveResponse(msgKey, r)
 	}
 	return err
 }
@@ -246,8 +262,7 @@ func (c *Cache) doLazyUpdate(msgKey string, qCtx *query_context.Context, next se
 
 		r := qCtx.R()
 		if r != nil {
-			saveRespToCache(msgKey, r, c.backend, c.args.LazyCacheTTL)
-			c.updatedKey.Add(1)
+			c.saveResponse(msgKey, r)
 		}
 		c.logger.Debug("lazy cache updated", qCtx.InfoField())
 		return nil, nil
@@ -394,6 +409,7 @@ func (c *Cache) writeDump(w io.Writer) (int, error) {
 			Key:                 []byte(k),
 			CacheExpirationTime: cacheExpirationTime.Unix(),
 			MsgExpirationTime:   v.expirationTime.Unix(),
+			MsgStoredTime:       v.storedTime.Unix(),
 			Msg:                 msg,
 		}
 		block.Entries = append(block.Entries, e)
@@ -464,6 +480,22 @@ func (c *Cache) readDump(r io.Reader) (int, error) {
 			resp := new(dns.Msg)
 			if err := resp.Unpack(entry.GetMsg()); err != nil {
 				return fmt.Errorf("failed to decode dns msg, %w", err)
+			}
+
+			// A restored negative answer must not outlive a shorter policy.
+			// Older dumps lack a store time, so discard those answers when
+			// the user has explicitly changed the corresponding TTL.
+			if resp.Rcode == dns.RcodeNameError || resp.Rcode == dns.RcodeServerFailure {
+				ttl, explicit := c.args.negativeTTL(resp.Rcode)
+				if ttl == 0 || (explicit && entry.GetMsgStoredTime() == 0) {
+					continue
+				}
+				if limit := storedTime.Add(ttl); entry.GetMsgStoredTime() != 0 && limit.Before(msgExpTime) {
+					msgExpTime = limit
+				}
+				if msgExpTime.Before(cacheExpTime) {
+					cacheExpTime = msgExpTime
+				}
 			}
 
 			i := &item{

@@ -161,21 +161,35 @@ func getRespFromCache(msgKey string, backend *cache.Cache[key, *item], lazyCache
 	return nil, false
 }
 
-// saveRespToCache saves r to cache backend. It returns false if r
-// should not be cached and was skipped.
-func saveRespToCache(msgKey string, r *dns.Msg, backend *cache.Cache[key, *item], lazyCacheTtl int) bool {
-	if r.Truncated != false {
-		return false
+// negativeTTL returns the effective lifetime and whether it was configured.
+// The second result matters for legacy dumps without a storage timestamp.
+func (a *Args) negativeTTL(rcode int) (time.Duration, bool) {
+	switch rcode {
+	case dns.RcodeNameError:
+		if a.NXDomainTTL == nil {
+			return 30 * time.Second, false
+		}
+		return time.Duration(*a.NXDomainTTL) * time.Second, true
+	case dns.RcodeServerFailure:
+		if a.ServfailTTL == nil {
+			return 5 * time.Second, false
+		}
+		return time.Duration(*a.ServfailTTL) * time.Second, true
+	default:
+		return 0, false
+	}
+}
+
+func (c *Cache) saveResponse(msgKey string, r *dns.Msg) {
+	if r.Truncated {
+		return
 	}
 
 	var msgTtl time.Duration
 	var cacheTtl time.Duration
 	switch r.Rcode {
-	case dns.RcodeNameError:
-		msgTtl = time.Second * 30
-		cacheTtl = msgTtl
-	case dns.RcodeServerFailure:
-		msgTtl = time.Second * 5
+	case dns.RcodeNameError, dns.RcodeServerFailure:
+		msgTtl, _ = c.args.negativeTTL(r.Rcode)
 		cacheTtl = msgTtl
 	case dns.RcodeSuccess:
 		minTTL := dnsutils.GetMinimalTTL(r)
@@ -185,15 +199,15 @@ func saveRespToCache(msgKey string, r *dns.Msg, backend *cache.Cache[key, *item]
 			cacheTtl = msgTtl
 		} else {
 			msgTtl = time.Duration(minTTL) * time.Second
-			if lazyCacheTtl > 0 {
-				cacheTtl = time.Duration(lazyCacheTtl) * time.Second
+			if c.args.LazyCacheTTL > 0 {
+				cacheTtl = time.Duration(c.args.LazyCacheTTL) * time.Second
 			} else {
 				cacheTtl = msgTtl
 			}
 		}
 	}
 	if msgTtl <= 0 || cacheTtl <= 0 {
-		return false
+		return
 	}
 
 	now := time.Now()
@@ -202,6 +216,6 @@ func saveRespToCache(msgKey string, r *dns.Msg, backend *cache.Cache[key, *item]
 		storedTime:     now,
 		expirationTime: now.Add(msgTtl),
 	}
-	backend.Store(key(msgKey), v, now.Add(cacheTtl))
-	return true
+	c.backend.Store(key(msgKey), v, now.Add(cacheTtl))
+	c.updatedKey.Add(1)
 }
