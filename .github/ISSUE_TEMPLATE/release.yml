@@ -1,0 +1,39 @@
+name: "版本发布"
+description: "跟踪发布范围、发布 PR、部署验证与回滚方案。"
+title: "[Release] "
+body:
+  - type: input
+    id: version
+    attributes:
+      label: "目标版本"
+      description: "填写计划发布的版本标签，例如 v5.4.0。"
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: "发布范围"
+      description: "列出相关 Issue 和 PR，概述用户可见的变化、兼容性和迁移要求。"
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: "验证计划"
+      description: "列出目标平台、需要核对的产物、启动配置和 DNS 查询预期结果。"
+    validations:
+      required: true
+  - type: textarea
+    id: rollback
+    attributes:
+      label: "回滚方案"
+      description: "填写上一个可部署版本，以及恢复程序和配置的方法。"
+    validations:
+      required: true
+  - type: textarea
+    id: tracking
+    attributes:
+      label: "发布记录"
+      description: "创建后持续更新，补充发布 PR、main 上的提交 SHA、发布链接和验证结果。"
+    validations:
+      required: false

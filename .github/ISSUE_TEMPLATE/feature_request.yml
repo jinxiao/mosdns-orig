@@ -1,16 +1,32 @@
-name: "Feature request"
-description: "希望添加新功能"
-title: "[Feature request] "
+name: "功能建议"
+description: "描述使用场景、期望行为和功能验收标准。"
+title: "[Feature] "
 body:
-  - type: markdown
+  - type: textarea
+    id: scenario
     attributes:
-      value: "感谢提出建议。提交的 issue 不一定会马上得到开发者的回复。开发者会根据社区的反应以及功能的重要性选择是否实现这个新功能。"
-
+      label: "使用场景与现有问题"
+      description: "你想完成什么？目前的行为或配置有哪些限制？"
+    validations:
+      required: true
   - type: textarea
     id: new-feature
     attributes:
-      label: 希望添加的功能
-      description: "请详细描述一下该功能作用，使用场景，是否有类似实现，文档等。"
-      placeholder: "希望支持 ... 可以更快的 ..."
+      label: "期望的功能"
+      description: "描述期望行为。涉及 DNS 处理时，可以提供脱敏的配置和查询示例。"
     validations:
       required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: "验收标准"
+      description: "列出可以验证的条件，例如给定配置和查询时，应返回什么结果。"
+    validations:
+      required: true
+  - type: textarea
+    id: compatibility
+    attributes:
+      label: "兼容性与替代方案"
+      description: "说明对现有配置、插件或部署的影响，以及试过的替代方案。"
+    validations:
+      required: false
