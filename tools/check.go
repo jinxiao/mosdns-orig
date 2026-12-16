@@ -91,15 +91,8 @@ func checkPlugin(bp *coremain.BP, args any) (any, error) {
 	case *quic_server.Args:
 		return checkServer(bp, a.Entry, a.Listen, a.Cert, a.Key, true)
 	case *http_server.Args:
-		paths := make(map[string]bool)
-		for i, entry := range a.Entries {
-			if _, err := server_utils.NewHandler(bp, entry.Exec); err != nil {
-				return nil, fmt.Errorf("entry #%d: %w", i, err)
-			}
-			if entry.Path == "" || paths[entry.Path] {
-				return nil, fmt.Errorf("entry #%d: empty or duplicate HTTP path %q", i, entry.Path)
-			}
-			paths[entry.Path] = true
+		if _, err := http_server.NewMux(bp, a); err != nil {
+			return nil, err
 		}
 		return struct{}{}, checkListener(a.Listen, a.Cert, a.Key)
 	default:

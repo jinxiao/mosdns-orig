@@ -108,6 +108,9 @@ func TestCheckErrors(t *testing.T) {
 		{"bad UDP entry", "type: udp_server, args: {entry: absent}", "tag absent"},
 		{"bad TCP address", "type: tcp_server, args: {entry: prior, listen: ':99999'}", "listen port"},
 		{"bad HTTP entry", "type: http_server, args: {entries: [{path: /, exec: absent}]}", "tag absent"},
+		{"invalid HTTP pattern", "type: http_server, args: {entries: [{path: dns-query, exec: prior}]}", "entry #0"},
+		{"duplicate HTTP pattern", "type: http_server, args: {entries: [{path: /dns, exec: prior}, {path: /dns, exec: prior}]}", "entry #1"},
+		{"conflicting HTTP patterns", "type: http_server, args: {entries: [{path: '/{x}/dns', exec: prior}, {path: '/dns/{x}', exec: prior}]}", "entry #1"},
 		{"bad QUIC cert", "type: quic_server, args: {entry: prior}", "certificate"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
