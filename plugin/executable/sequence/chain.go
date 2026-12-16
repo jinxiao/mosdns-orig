@@ -23,8 +23,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
 	"io"
+
+	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
+	"go.uber.org/zap"
 )
 
 type ChainNode struct {
@@ -34,6 +36,21 @@ type ChainNode struct {
 	// In case both are set. E is preferred.
 	E  Executable
 	RE RecursiveExecutable
+
+	// Trace labels never contain matcher or executable arguments.
+	sequence string
+	action   string
+}
+
+func (n *ChainNode) traceRule(qCtx *query_context.Context, rule int, result string, matcher int) {
+	if l := qCtx.TraceLogger(); l != nil {
+		fields := []zap.Field{zap.String("sequence", n.sequence), zap.Int("rule", rule),
+			zap.String("exec", n.action), zap.String("result", result)}
+		if matcher >= 0 {
+			fields = append(fields, zap.Int("matcher", matcher))
+		}
+		l.Info("trace rule", fields...)
+	}
 }
 
 type ChainWalker struct {
@@ -56,18 +73,21 @@ checkMatchesLoop:
 	for p < len(w.chain) {
 		n := w.chain[p]
 
-		for _, match := range n.Matches {
+		for mi, match := range n.Matches {
 			ok, err := match.Match(ctx, qCtx)
 			if err != nil {
+				n.traceRule(qCtx, p, "error", mi)
 				return err
 			}
 			if !ok {
+				n.traceRule(qCtx, p, "skip", mi)
 				// Skip this node if condition was not matched.
 				p++
 				continue checkMatchesLoop
 			}
 		}
 
+		n.traceRule(qCtx, p, "match", -1)
 		// Exec rules' executables in loop, or in stack if it is a recursive executable.
 		switch {
 		case n.E != nil:
@@ -114,7 +134,10 @@ func (s *Sequence) buildChain(bq BQ, rs []RuleConfig) error {
 }
 
 func (s *Sequence) newNode(bq BQ, r RuleConfig, ri int) (*ChainNode, error) {
-	n := new(ChainNode)
+	n := &ChainNode{sequence: bq.L().Name(), action: r.Type}
+	if r.Tag != "" {
+		n.action = "$" + r.Tag
+	}
 
 	// init matches
 	for mi, mc := range r.Matches {

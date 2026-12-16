@@ -192,10 +192,22 @@ func (c *Cache) Exec(ctx context.Context, qCtx *query_context.Context, next sequ
 
 	msgKey := getMsgKey(q)
 	if len(msgKey) == 0 { // skip cache
+		if l := qCtx.TraceLogger(); l != nil {
+			l.Info("trace cache", zap.String("cache", c.logger.Name()), zap.String("result", "skip"))
+		}
 		return next.ExecNext(ctx, qCtx)
 	}
 
 	cachedResp, lazyHit := getRespFromCache(msgKey, c.backend, c.args.LazyCacheTTL > 0, expiredMsgTtl)
+	if l := qCtx.TraceLogger(); l != nil {
+		result := "miss"
+		if lazyHit {
+			result = "lazy_hit"
+		} else if cachedResp != nil {
+			result = "hit"
+		}
+		l.Info("trace cache", zap.String("cache", c.logger.Name()), zap.String("result", result))
+	}
 	if lazyHit {
 		c.lazyHitTotal.Inc()
 		c.doLazyUpdate(msgKey, qCtx, next)
