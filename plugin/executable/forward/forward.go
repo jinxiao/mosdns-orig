@@ -256,6 +256,7 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 	type res struct {
 		r   *dns.Msg
 		err error
+		u   *upstreamWrapper
 	}
 
 	resChan := make(chan res)
@@ -263,8 +264,14 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 	defer close(done)
 
 	r := rand.IntN(len(us))
+	trace := qCtx.TraceLogger()
 	for i := 0; i < concurrent; i++ {
 		u := us[(r+i)%len(us)]
+		if trace != nil {
+			// An untagged upstream's name may be a URL containing credentials.
+			trace.Info("trace upstream", zap.String("forward", f.logger.Name()),
+				zap.Int("index", u.idx), zap.String("tag", u.cfg.Tag))
+		}
 		qc := copyPayload(queryPayload)
 		go func(uqid uint32, question dns.Question) {
 			defer pool.ReleaseBuf(qc)
@@ -293,7 +300,7 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 				}
 			}
 			select {
-			case resChan <- res{r: r, err: err}:
+			case resChan <- res{r: r, err: err, u: u}:
 			case <-done:
 			}
 		}(qCtx.Id(), qCtx.QQuestion())
@@ -310,6 +317,10 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 			// Retry until the last
 			if i < concurrent-1 && r.Rcode != dns.RcodeSuccess && r.Rcode != dns.RcodeNameError {
 				continue
+			}
+			if trace != nil {
+				trace.Info("trace selected", zap.String("forward", f.logger.Name()),
+					zap.Int("index", res.u.idx), zap.String("tag", res.u.cfg.Tag), zap.Int("rcode", r.Rcode))
 			}
 			return r, nil
 		case <-ctx.Done():

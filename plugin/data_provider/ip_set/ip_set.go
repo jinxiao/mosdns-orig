@@ -25,6 +25,7 @@ import (
 	"github.com/IrineSistiana/mosdns/v5/coremain"
 	"github.com/IrineSistiana/mosdns/v5/pkg/matcher/netlist"
 	"github.com/IrineSistiana/mosdns/v5/plugin/data_provider"
+	"github.com/IrineSistiana/mosdns/v5/plugin/data_provider/internal/reload"
 	"net/netip"
 	"os"
 	"strings"
@@ -37,44 +38,60 @@ func init() {
 }
 
 func Init(bp *coremain.BP, args any) (any, error) {
-	return NewIPSet(bp, args.(*Args))
+	set, err := NewIPSet(bp, args.(*Args))
+	if err != nil {
+		return nil, err
+	}
+	set.rules.Start(bp)
+	return set, nil
 }
 
 type Args struct {
-	IPs   []string `yaml:"ips"`
-	Sets  []string `yaml:"sets"`
-	Files []string `yaml:"files"`
+	IPs            []string `yaml:"ips"`
+	Sets           []string `yaml:"sets"`
+	Files          []string `yaml:"files"`
+	AutoReload     bool     `yaml:"auto_reload"`
+	ManualReload   bool     `yaml:"manual_reload"`
+	ReloadInterval int      `yaml:"reload_interval"`
 }
 
 var _ data_provider.IPMatcherProvider = (*IPSet)(nil)
 
 type IPSet struct {
-	mg []netlist.Matcher
+	rules *reload.Set[netlist.List]
+	sets  MatcherGroup
 }
 
-func (d *IPSet) GetIPMatcher() netlist.Matcher {
-	return MatcherGroup(d.mg)
+func (s *IPSet) Close() error { return s.rules.Close() }
+
+// Return the provider itself so previously resolved references follow reloads.
+func (s *IPSet) GetIPMatcher() netlist.Matcher { return s }
+
+func (s *IPSet) Match(addr netip.Addr) bool {
+	return s.rules.Current().Match(addr) || s.sets.Match(addr)
 }
 
 func NewIPSet(bp *coremain.BP, args *Args) (*IPSet, error) {
-	p := &IPSet{}
-
-	l := netlist.NewList()
-	if err := LoadFromIPsAndFiles(args.IPs, args.Files, l); err != nil {
+	rules, err := reload.New(args.Files, args.AutoReload, args.ManualReload, args.ReloadInterval, func() (*netlist.List, error) {
+		m := netlist.NewList()
+		if err := LoadFromIPsAndFiles(args.IPs, args.Files, m); err != nil {
+			return nil, err
+		}
+		m.Sort()
+		return m, nil
+	})
+	if err != nil {
 		return nil, err
 	}
-	l.Sort()
-	if l.Len() > 0 {
-		p.mg = append(p.mg, l)
-	}
+	set := &IPSet{rules: rules}
 	for _, tag := range args.Sets {
 		provider, _ := bp.M().GetPlugin(tag).(data_provider.IPMatcherProvider)
 		if provider == nil {
 			return nil, fmt.Errorf("%s is not an IPMatcherProvider", tag)
 		}
-		p.mg = append(p.mg, provider.GetIPMatcher())
+		set.sets = append(set.sets, provider.GetIPMatcher())
 	}
-	return p, nil
+	return set, nil
 }
 
 func parseNetipPrefix(s string) (netip.Prefix, error) {

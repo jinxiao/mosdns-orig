@@ -209,10 +209,22 @@ func (c *Cache) Exec(ctx context.Context, qCtx *query_context.Context, next sequ
 
 	msgKey := getMsgKey(q)
 	if len(msgKey) == 0 { // skip cache
+		if l := qCtx.TraceLogger(); l != nil {
+			l.Info("trace cache", zap.String("cache", c.logger.Name()), zap.String("result", "skip"))
+		}
 		return next.ExecNext(ctx, qCtx)
 	}
 
 	cachedResp, lazyHit := getRespFromCache(msgKey, c.backend, c.args.LazyCacheTTL > 0, expiredMsgTtl)
+	if l := qCtx.TraceLogger(); l != nil {
+		result := "miss"
+		if lazyHit {
+			result = "lazy_hit"
+		} else if cachedResp != nil {
+			result = "hit"
+		}
+		l.Info("trace cache", zap.String("cache", c.logger.Name()), zap.String("result", result))
+	}
 	if lazyHit {
 		c.lazyHitTotal.Inc()
 		c.doLazyUpdate(msgKey, qCtx, next)
@@ -489,7 +501,13 @@ func (c *Cache) readDump(r io.Reader) (int, error) {
 				storedTime:     storedTime,
 				expirationTime: msgExpTime,
 			}
-			c.backend.Store(key(entry.GetKey()), i, cacheExpTime)
+			// Older dumps lost the high byte of QTYPE. A CAA response
+			// stored under an A key must never be reused for an A query.
+			k := entry.GetKey()
+			if len(k) >= 4 && (len(resp.Question) != 1 || binary.BigEndian.Uint16(k[1:3]) != resp.Question[0].Qtype) {
+				continue
+			}
+			c.backend.Store(key(k), i, cacheExpTime)
 		}
 		return nil
 	}
