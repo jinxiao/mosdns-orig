@@ -121,3 +121,24 @@ func TestNegativeTTLRestore(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, 15*time.Second, expiry.Sub(e.storedTime))
 }
+
+func TestNegativeTTLRestoreDefaults(t *testing.T) {
+	c := NewCache(&Args{NXDomainTTL: new(3600), ServfailTTL: new(300)}, Opts{})
+	defer c.Close()
+	q := new(dns.Msg).SetQuestion("test.", dns.TypeA)
+	for name, rcode := range map[string]int{"nx": dns.RcodeNameError, "sf": dns.RcodeServerFailure} {
+		c.saveResponse(name, new(dns.Msg).SetRcode(q, rcode))
+	}
+	var buf bytes.Buffer
+	_, err := c.writeDump(&buf)
+	require.NoError(t, err)
+	restored := NewCache(&Args{}, Opts{})
+	defer restored.Close()
+	_, err = restored.readDump(&buf)
+	require.NoError(t, err)
+	for k, ttl := range map[key]time.Duration{"nx": 30 * time.Second, "sf": 5 * time.Second} {
+		e, expires, ok := restored.backend.Get(k)
+		require.True(t, ok)
+		require.Equal(t, ttl, expires.Sub(e.storedTime))
+	}
+}

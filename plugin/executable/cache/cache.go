@@ -485,15 +485,17 @@ func (c *Cache) readDump(r io.Reader) (int, error) {
 			// A restored negative answer must not outlive a shorter policy.
 			// Older dumps lack a store time, so discard those answers when
 			// the user has explicitly changed the corresponding TTL.
-			if ttl := c.args.negativeTTL(resp.Rcode); ttl != nil {
-				if *ttl == 0 || entry.GetMsgStoredTime() == 0 {
+			if resp.Rcode == dns.RcodeNameError || resp.Rcode == dns.RcodeServerFailure {
+				ttl, explicit := c.args.negativeTTL(resp.Rcode)
+				if ttl == 0 || (explicit && entry.GetMsgStoredTime() == 0) {
 					continue
 				}
-				limit := storedTime.Add(time.Duration(*ttl) * time.Second)
-				if limit.Before(msgExpTime) {
+				if limit := storedTime.Add(ttl); entry.GetMsgStoredTime() != 0 && limit.Before(msgExpTime) {
 					msgExpTime = limit
 				}
-				cacheExpTime = msgExpTime
+				if msgExpTime.Before(cacheExpTime) {
+					cacheExpTime = msgExpTime
+				}
 			}
 
 			i := &item{

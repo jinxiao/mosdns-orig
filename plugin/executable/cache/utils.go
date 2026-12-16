@@ -161,14 +161,23 @@ func getRespFromCache(msgKey string, backend *cache.Cache[key, *item], lazyCache
 	return nil, false
 }
 
-func (a *Args) negativeTTL(rcode int) *int {
+// negativeTTL returns the effective lifetime and whether it was configured.
+// The second result matters for legacy dumps without a storage timestamp.
+func (a *Args) negativeTTL(rcode int) (time.Duration, bool) {
 	switch rcode {
 	case dns.RcodeNameError:
-		return a.NXDomainTTL
+		if a.NXDomainTTL == nil {
+			return 30 * time.Second, false
+		}
+		return time.Duration(*a.NXDomainTTL) * time.Second, true
 	case dns.RcodeServerFailure:
-		return a.ServfailTTL
+		if a.ServfailTTL == nil {
+			return 5 * time.Second, false
+		}
+		return time.Duration(*a.ServfailTTL) * time.Second, true
+	default:
+		return 0, false
 	}
-	return nil
 }
 
 func (c *Cache) saveResponse(msgKey string, r *dns.Msg) {
@@ -180,13 +189,7 @@ func (c *Cache) saveResponse(msgKey string, r *dns.Msg) {
 	var cacheTtl time.Duration
 	switch r.Rcode {
 	case dns.RcodeNameError, dns.RcodeServerFailure:
-		if ttl := c.args.negativeTTL(r.Rcode); ttl != nil {
-			msgTtl = time.Duration(*ttl) * time.Second
-		} else if r.Rcode == dns.RcodeNameError {
-			msgTtl = 30 * time.Second
-		} else {
-			msgTtl = 5 * time.Second
-		}
+		msgTtl, _ = c.args.negativeTTL(r.Rcode)
 		cacheTtl = msgTtl
 	case dns.RcodeSuccess:
 		minTTL := dnsutils.GetMinimalTTL(r)
