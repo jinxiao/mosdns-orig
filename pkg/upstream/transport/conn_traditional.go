@@ -188,17 +188,16 @@ func (dc *TraditionalDnsConn) readLoop() {
 		}
 		dc.waitingResp.Store(false)
 
+		// Keep the lookup and delivery under one lock so cleanup cannot
+		// remove and drain the channel between them.
 		rid := binary.BigEndian.Uint16(*r)
-		resChan := dc.getQueueC(rid)
-		if resChan != nil {
-			select {
-			case resChan <- r: // resChan has buffer
-			default:
-				pool.ReleaseBuf(r)
-			}
-		} else {
+		dc.queueMu.RLock()
+		select {
+		case dc.queue[uint32(rid)] <- r:
+		default: // Unmatched or duplicate response.
 			pool.ReleaseBuf(r)
 		}
+		dc.queueMu.RUnlock()
 	}
 }
 
@@ -228,12 +227,6 @@ func (dc *TraditionalDnsConn) CloseWithErr(err error) {
 	})
 }
 
-func (dc *TraditionalDnsConn) getQueueC(qid uint16) chan<- *[]byte {
-	dc.queueMu.RLock()
-	defer dc.queueMu.RUnlock()
-	return dc.queue[uint32(qid)]
-}
-
 func (dc *TraditionalDnsConn) queueLen() int {
 	dc.queueMu.RLock()
 	defer dc.queueMu.RUnlock()
@@ -244,7 +237,8 @@ func (dc *TraditionalDnsConn) queueLen() int {
 // It returns a nil c if queue has too many queries.
 // Caller must call deleteQueueC to release the qid in queue.
 func (dc *TraditionalDnsConn) addQueueC() (qid uint16, c chan *[]byte) {
-	c = make(chan *[]byte)
+	// A reply can arrive before writeQuery returns and exchange starts waiting.
+	c = make(chan *[]byte, 1)
 	dc.queueMu.Lock()
 	for i := 0; i < 100; i++ {
 		qid = dc.nextQid
@@ -264,8 +258,17 @@ func (dc *TraditionalDnsConn) addQueueC() (qid uint16, c chan *[]byte) {
 
 func (dc *TraditionalDnsConn) deleteQueueC(qid uint16) {
 	dc.queueMu.Lock()
+	c := dc.queue[uint32(qid)]
 	delete(dc.queue, uint32(qid))
 	dc.queueMu.Unlock()
+
+	// Cancellation, connection close or a late duplicate can leave a reply
+	// unconsumed. No sender can reach this channel after removal.
+	select {
+	case r := <-c:
+		pool.ReleaseBuf(r)
+	default:
+	}
 }
 
 func (dc *TraditionalDnsConn) ReserveNewQuery() (_ ReservedExchanger, closed bool) {
