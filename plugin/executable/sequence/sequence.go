@@ -21,8 +21,11 @@ package sequence
 
 import (
 	"context"
+	"strings"
+
 	"github.com/IrineSistiana/mosdns/v5/coremain"
 	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
+	"github.com/IrineSistiana/mosdns/v5/pkg/status"
 )
 
 const PluginType = "sequence"
@@ -58,6 +61,26 @@ func Init(bp *coremain.BP, args any) (any, error) {
 	return NewSequence(bp, *args.(*Args))
 }
 
+func registerRules(svc *status.Service, tag string, rules []RuleConfig) {
+	var p status.Plugin
+	for _, cfg := range rules {
+		r := status.Rule{Action: cfg.Type, Target: cfg.Tag}
+		if cfg.Type == "jump" || cfg.Type == "goto" {
+			r.Target = cfg.Args
+		}
+		if cfg.Type == "forward" {
+			r.Upstreams = make([]string, len(strings.Fields(cfg.Args)))
+		} else if cfg.Tag != "" && svc.PluginType(cfg.Tag) == "forward" {
+			r.Upstreams = strings.Fields(cfg.Args)
+		}
+		for _, m := range cfg.Matches {
+			r.Matches = append(r.Matches, m.label())
+		}
+		p.Rules = append(p.Rules, r)
+	}
+	svc.Register(tag, p)
+}
+
 type customSetup struct {
 	BQ
 	lookup func(string) ExecQuickSetupFunc
@@ -79,6 +102,9 @@ func NewSequence(bq BQ, ra []RuleArgs) (*Sequence, error) {
 	if err := s.buildChain(bq, rc); err != nil {
 		_ = s.Close()
 		return nil, err
+	}
+	if bp, ok := bq.(*coremain.BP); ok && bp.M().Status() != nil {
+		registerRules(bp.M().Status(), bp.Tag(), rc)
 	}
 	return s, nil
 }

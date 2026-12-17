@@ -87,3 +87,28 @@ func trimPrefixField(s, p string) (string, bool) {
 	}
 	return s, false
 }
+
+// Only display matcher names, provider references and numeric DNS types.
+// Raw expressions can contain paths, regular expressions or environment data.
+func (m MatchConfig) label() string {
+	name := m.Type
+	if m.Tag != "" {
+		name = "$" + m.Tag
+	}
+	if m.Reverse {
+		name = "!" + name
+	}
+	for _, arg := range strings.Fields(m.Args) {
+		switch m.Type {
+		case "qname", "cname", "resp_ip", "client_ip", "ptr_ip":
+			if strings.HasPrefix(arg, "$") {
+				name += " " + arg
+			}
+		case "qtype", "rcode", "qclass":
+			if strings.Trim(arg, "0123456789") == "" {
+				name += " " + arg
+			}
+		}
+	}
+	return name
+}

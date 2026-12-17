@@ -28,6 +28,7 @@ import (
 	"github.com/IrineSistiana/mosdns/v5/coremain"
 	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
 	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
+	"github.com/IrineSistiana/mosdns/v5/pkg/status"
 	"github.com/IrineSistiana/mosdns/v5/plugin/executable/sequence"
 	"go.uber.org/zap"
 )
@@ -65,7 +66,11 @@ type Args struct {
 }
 
 func Init(bp *coremain.BP, args any) (any, error) {
-	return newFallbackPlugin(bp, args.(*Args))
+	a := args.(*Args)
+	if svc := bp.M().Status(); svc != nil {
+		svc.Register(bp.Tag(), status.Plugin{Primary: a.Primary, Secondary: a.Secondary})
+	}
+	return newFallbackPlugin(bp, a)
 }
 
 func newFallbackPlugin(bp *coremain.BP, args *Args) (*fallback, error) {
@@ -117,6 +122,7 @@ func (f *fallback) doFallback(ctx context.Context, qCtx *query_context.Context) 
 		qCtx := qCtxP
 		ctx, cancel := makeDdlCtx(ctx, defaultParallelTimeout)
 		defer cancel()
+		f.trace(qCtx, "primary", "start")
 		err := f.primary.Exec(ctx, qCtx)
 		if err != nil {
 			f.logger.Warn("primary error", qCtx.InfoField(), zap.Error(err))
@@ -148,6 +154,7 @@ func (f *fallback) doFallback(ctx context.Context, qCtx *query_context.Context) 
 		qCtx := qCtxS
 		ctx, cancel := makeDdlCtx(ctx, defaultParallelTimeout)
 		defer cancel()
+		f.trace(qCtx, "secondary", "start")
 		err := f.secondary.Exec(ctx, qCtx)
 		if err != nil {
 			f.logger.Warn("secondary error", qCtx.InfoField(), zap.Error(err))
@@ -178,6 +185,11 @@ func (f *fallback) doFallback(ctx context.Context, qCtx *query_context.Context) 
 			if winner == nil { // One of goroutines finished but failed.
 				continue
 			}
+			branch := "primary"
+			if winner == qCtxS {
+				branch = "secondary"
+			}
+			f.trace(qCtx, branch, "selected")
 			qCtx.AdoptResponse(winner)
 			return nil
 		}
@@ -185,6 +197,12 @@ func (f *fallback) doFallback(ctx context.Context, qCtx *query_context.Context) 
 
 	// All goroutines finished but failed.
 	return ErrFailed
+}
+
+func (f *fallback) trace(q *query_context.Context, branch, result string) {
+	if l := q.TraceLogger(); l != nil {
+		l.Info("trace fallback", zap.String("fallback", f.logger.Name()), zap.String("branch", branch), zap.String("result", result))
+	}
 }
 
 func makeDdlCtx(ctx context.Context, timeout time.Duration) (context.Context, func()) {

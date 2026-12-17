@@ -1,0 +1,151 @@
+package status
+
+import (
+	"embed"
+	"encoding/json"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"net/netip"
+	"strings"
+	"time"
+
+	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
+	"github.com/go-chi/chi/v5"
+	"github.com/miekg/dns"
+	"go.uber.org/zap"
+	"golang.org/x/net/idna"
+)
+
+//go:embed web/*
+var assets embed.FS
+
+func (s *Service) Mount(mux *chi.Mux) {
+	graph, _ := json.Marshal(s.graph())
+	mux.Group(func(r chi.Router) {
+		r.Use(http.NewCrossOriginProtection().Handler)
+		r.Use(func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				h := w.Header()
+				h.Set("Content-Security-Policy", "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'")
+				h.Set("X-Content-Type-Options", "nosniff")
+				h.Set("Cache-Control", "no-store")
+				h.Set("Referrer-Policy", "no-referrer")
+				next.ServeHTTP(w, req)
+			})
+		})
+		for path, file := range map[string]string{
+			"/status":           "index.html",
+			"/status/":          "index.html",
+			"/status/app.js":    "app.js",
+			"/status/style.css": "style.css",
+		} {
+			r.Get(path, func(w http.ResponseWriter, r *http.Request) { http.ServeFileFS(w, r, assets, "web/"+file) })
+		}
+		r.Get("/status/graph", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Write(graph)
+		})
+		r.Post("/status/trace", s.trace)
+	})
+}
+
+type query struct {
+	Entry int    `json:"entry"`
+	Name  string `json:"name"`
+	Type  string `json:"type"`
+}
+
+type result struct {
+	Name      string   `json:"name"`
+	Rcode     string   `json:"rcode"`
+	Elapsed   float64  `json:"elapsedMs"`
+	Answers   []string `json:"answers"`
+	Events    []event  `json:"events"`
+	Truncated bool     `json:"truncated"`
+}
+
+func domainName(input string) string {
+	name, err := idna.Lookup.ToASCII(strings.TrimSpace(input))
+	if err != nil {
+		return ""
+	}
+	name = strings.TrimSuffix(name, ".")
+	if len(name) == 0 || len(name) > 253 {
+		return ""
+	}
+	if _, err := netip.ParseAddr(name); err == nil {
+		return ""
+	}
+	for _, label := range strings.Split(name, ".") {
+		if len(label) == 0 || len(label) > 63 {
+			return ""
+		}
+	}
+	return name + "."
+}
+
+func (s *Service) trace(w http.ResponseWriter, r *http.Request) {
+	if typ, _, _ := mime.ParseMediaType(r.Header.Get("Content-Type")); typ != "application/json" {
+		http.Error(w, "请使用 JSON 请求", http.StatusUnsupportedMediaType)
+		return
+	}
+	q := query{Entry: -1}
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 2048))
+	dec.DisallowUnknownFields()
+	if dec.Decode(&q) != nil || dec.Decode(new(any)) != io.EOF || q.Entry < 0 || q.Entry >= len(s.entries) {
+		http.Error(w, "无效的请求或解析入口，请刷新页面", http.StatusBadRequest)
+		return
+	}
+	name := domainName(q.Name)
+	if name == "" || (q.Type != "A" && q.Type != "AAAA") {
+		http.Error(w, "请输入有效的域名，并选择 A 或 AAAA", http.StatusBadRequest)
+		return
+	}
+	select {
+	case s.slots <- struct{}{}:
+		defer func() { <-s.slots }()
+	default:
+		http.Error(w, "当前追踪请求过多，请稍后重试", http.StatusTooManyRequests)
+		return
+	}
+	e := s.entries[q.Entry]
+	remote, _ := netip.ParseAddrPort(r.RemoteAddr)
+	meta := query_context.ServerMeta{ClientAddr: remote.Addr().Unmap(), FromUDP: s.plugins[e.Server].Type == "udp_server"}
+	log := new(recorder)
+	msg := new(dns.Msg).SetQuestion(name, dns.StringToType[q.Type])
+	qCtx := query_context.NewContext(msg)
+	qCtx.ServerMeta = meta
+	qCtx.EnableTrace(zap.New(log))
+	start := time.Now()
+	resp := e.resolve(r.Context(), qCtx)
+	out := result{
+		Name:      name,
+		Elapsed:   float64(time.Since(start)) / float64(time.Millisecond),
+		Rcode:     dns.RcodeToString[resp.Rcode],
+		Truncated: resp.Truncated,
+	}
+	if out.Rcode == "" {
+		out.Rcode = fmt.Sprint(resp.Rcode)
+	}
+	events, overflow := log.finish()
+	out.Events = events
+	out.Truncated = out.Truncated || overflow
+	for _, rr := range resp.Answer {
+		if len(out.Answers) >= 32 {
+			out.Truncated = true
+			break
+		}
+		switch a := rr.(type) {
+		case *dns.A:
+			out.Answers = append(out.Answers, a.A.String())
+		case *dns.AAAA:
+			out.Answers = append(out.Answers, a.AAAA.String())
+		case *dns.CNAME:
+			out.Answers = append(out.Answers, a.Target)
+		}
+	}
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(out)
+}

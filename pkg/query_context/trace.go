@@ -18,7 +18,7 @@ func (ctx *Context) EnableTrace(l *zap.Logger) {
 	ctx.StoreValue(traceKey, l)
 }
 
-// TraceLogger returns nil unless a query_trace rule matched this query.
+// TraceLogger returns nil unless a diagnostic query or query_trace enabled tracing.
 func (ctx *Context) TraceLogger() *zap.Logger {
 	v, _ := ctx.GetValue(traceKey)
 	l, _ := v.(*zap.Logger)

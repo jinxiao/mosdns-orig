@@ -87,7 +87,7 @@ func registerRoute(mux *http.ServeMux, pattern string, h http.Handler) (err erro
 func NewMux(bp *coremain.BP, args *Args) (*http.ServeMux, error) {
 	mux := http.NewServeMux()
 	for i, entry := range args.Entries {
-		dh, err := server_utils.NewHandler(bp, entry.Exec)
+		dh, err := server_utils.NewHandlerForPath(bp, entry.Exec, entry.Path)
 		if err != nil {
 			return nil, fmt.Errorf("entry #%d: failed to init dns handler, %w", i, err)
 		}

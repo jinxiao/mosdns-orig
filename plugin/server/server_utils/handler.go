@@ -20,15 +20,22 @@
 package server_utils
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/IrineSistiana/mosdns/v5/coremain"
+	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
 	"github.com/IrineSistiana/mosdns/v5/pkg/server"
 	"github.com/IrineSistiana/mosdns/v5/pkg/server_handler"
 	"github.com/IrineSistiana/mosdns/v5/plugin/executable/sequence"
+	"github.com/miekg/dns"
 )
 
 func NewHandler(bp *coremain.BP, entry string) (server.Handler, error) {
+	return NewHandlerForPath(bp, entry, "")
+}
+
+func NewHandlerForPath(bp *coremain.BP, entry, path string) (server.Handler, error) {
 	p := bp.M().GetPlugin(entry)
 	exec := sequence.ToExecutable(p)
 	if exec == nil {
@@ -39,5 +46,12 @@ func NewHandler(bp *coremain.BP, entry string) (server.Handler, error) {
 		Logger: bp.L(),
 		Entry:  exec,
 	}
-	return server_handler.NewEntryHandler(handlerOpts), nil
+	h := server_handler.NewEntryHandler(handlerOpts)
+	if svc := bp.M().Status(); svc != nil {
+		svc.AddEntry(bp.Tag(), entry, func(ctx context.Context, q *query_context.Context) *dns.Msg {
+			q.ServerMeta.UrlPath = path
+			return h.Resolve(ctx, q)
+		})
+	}
+	return h, nil
 }
