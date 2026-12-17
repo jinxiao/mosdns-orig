@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>解析路径 · mosdns</title>
   <link rel="stylesheet" href="/status/style.css">
   <script type="module" src="/status/app.js"></script>
@@ -34,7 +35,7 @@
       <select id="entry" aria-label="解析入口" required></select>
     </label>
     <div class="field domain"><svg><use href="#globe"/></svg>
-      <input id="domain" type="text" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="输入域名，如 www.example.com" maxlength="254" aria-label="查询域名" required>
+      <input id="domain" type="text" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="输入域名，如 example.com" maxlength="254" aria-label="查询域名" required>
       <select id="type" aria-label="记录类型"><option>A</option><option>AAAA</option></select>
     </div>
     <button id="run" type="submit" disabled><svg><use href="#play"/></svg><span>开始追踪</span></button>

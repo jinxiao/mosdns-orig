@@ -1,6 +1,6 @@
 *{box-sizing:border-box}
 [hidden],.symbols{display:none!important}
-:root{--ink:#192b42;--muted:#576d84;--line:#dce4eb;--teal:#007b70;--hot:#059c88}
+:root{color-scheme:light dark;--ink:#192b42;--muted:#576d84;--line:#dce4eb;--teal:#007b70;--hot:#059c88}
 body{color:var(--ink);background:#f5f8fa;font:14px/1.5 system-ui,"PingFang SC","Microsoft YaHei",sans-serif;margin:0}
 :where(svg:not(#graph svg)){width:18px;height:18px;flex:none;stroke:currentColor;fill:none;stroke-width:1.8;stroke-linejoin:round;stroke-linecap:round}
 h1,h2,p{margin:0}
@@ -25,6 +25,7 @@ button:disabled{cursor:default;opacity:.65}
 .field:focus-within,button:focus-visible{outline:3px solid #03a88d22;border-color:var(--hot)}
 .field svg,.notice,.zoom button,#reset{color:var(--muted)}
 select,input{outline:0}
+input::placeholder{color:var(--muted);opacity:1}
 select,.domain input{flex:1;height:100%;width:100%}
 #type{flex:none;width:82px;height:22px;border-left:1px solid var(--line);padding-left:12px}
 #run{background:var(--teal);color:white;border-color:transparent;padding:0 20px}
@@ -73,27 +74,63 @@ h2{font-size:16px}
 .node.sequence,.node.fallback{--bg:#f4f2ff;--border:#b1a7e9;color:#554694;--icon:currentColor}
 .node.accept,.node.end{color:#1c6a73;--bg:#eef9fb;--border:#85c5c9;--icon:currentColor}
 .node.reject,.node.failed{color:#af3f47;--bg:#fff1f1;--border:#eea5ac;--icon:currentColor}
-.traced .node:not(.active){color:#7a8998;--bg:#f7f9fb;--border:#d2dce4;--icon:currentColor}
+.traced .node:not(.active){color:#50647a;--bg:#f7f9fb;--border:#d2dce4;--icon:currentColor}
 .node.active:not(.failed){color:#00685d;--border:#06a38d;--bg:#e6fbf5;--icon:#008270}
 .node.active .shape{stroke-width:2}
 .node.entry.active,.node.accept.active,.node.end.active{color:white;--bg:#007f70;--border:#007f70;--icon:white}
-#graph .note{font-size:13px;font-weight:500}
-.edge{color:#5c7187;--line-color:#90a4b8}
+#graph .note,#graph .edge text{font-size:14px}
+.edge{color:#455b74;--line-color:#90a4b8}
 .edge path{stroke:var(--line-color);stroke-width:1.8}
 .edge rect{fill:#eef2f7}
-#graph .edge text{font-size:12px}
-.traced .edge:not(.active){--line-color:#cbd5df;color:#78899b}
-.edge.active{--line-color:var(--hot);color:#007661}
+.traced .edge:not(.active){--line-color:#cbd5df;color:#50647a}
+.edge.active{--line-color:var(--hot);color:#006655}
 .edge.active path{stroke-width:2.8}
 .edge.active rect{fill:#caf6ea}
 #normal{fill:#90a4b8}
 #hot{fill:var(--hot)}
+
+@media (prefers-color-scheme: dark){
+  :root{--ink:#edf4fc;--muted:#b6c6d9;--line:#35475c;--teal:#5eead4;--hot:#39e0c1}
+  body{background:#0b1320}
+  header,section,button,.field,option{background:#152132}
+  button,.field{border-color:#465c75}
+  button:hover:enabled{background:#20344a}
+  #run{background:#55dec5;color:#042e2a}
+  #run:hover:enabled{background:#81efdc}
+  #connection.online:before{background:var(--hot);box-shadow:0 0 0 4px #153d3c}
+  #error,.bad,#connection.offline,.step.error span:last-child{color:#ffacb5}
+  .ribbon{background:#102e32}
+  #code{background:#502732}
+  #code.good{background:#16453f;color:#a2ffe8}
+  .answer{color:#8ff5dc}
+
+  #graph{background:radial-gradient(#263446 .85px,transparent 1px) center/18px 18px,#0e1826}
+  .node{color:#f0f6ff;--bg:#1d2e43;--border:#728ba8;--icon:#bbd6f7}
+  .node.entry{color:#f2f8ff;--bg:#23435c;--border:#80aecf;--icon:#84f9e5}
+  .node.condition{color:#ffe4a7;--bg:#382d1d;--border:#dba44d}
+  .node.sequence,.node.fallback{color:#e2daff;--bg:#302950;--border:#ab99f5}
+  .node.accept,.node.end{color:#b9f6ff;--bg:#103840;--border:#51b3c3}
+  .node.reject,.node.failed{color:#ffd4da;--bg:#47232d;--border:#fc889b}
+  .traced .node:not(.active){color:#b8c9dc;--bg:#182536;--border:#526782}
+  .node.active:not(.failed){color:#dafff6;--bg:#103c39;--border:var(--hot);--icon:#72f8dc}
+  .node.entry.active,.node.accept.active,.node.end.active{color:#052c28;--bg:#68ebcf;--border:#68ebcf;--icon:currentColor}
+  .edge{color:#e0ecfa;--line-color:#93aaca}
+  .edge rect{fill:#263951}
+  .traced .edge:not(.active){color:#c6d6e9;--line-color:#60758f}
+  .edge.active{color:#adffed}
+  .edge.active rect{fill:#115348}
+  #normal{fill:#93aaca}
+  .traced #normal{fill:#60758f}
+}
+
 @media(max-width:680px){
 .bar{height:52px}
 .bar strong{font-size:19px}
 h1{font-size:14px;margin-left:2px;padding-left:10px}
 #query{grid-template-columns:minmax(0,1fr) auto 42px;gap:8px;margin-top:12px}
 .domain{grid-column:1/-1;grid-row:1}
+.entry{padding-inline:8px;gap:4px}
+.entry svg{display:none}
 #domain{font-size:16px}
 #run{padding:0 11px;gap:3px}
 .notice{margin:7px 0 11px;font-size:11px}
