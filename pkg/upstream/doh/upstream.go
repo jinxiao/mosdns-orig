@@ -70,11 +70,32 @@ func NewUpstream(endPoint string, rt http.RoundTripper, logger *zap.Logger) (*Up
 	}, nil
 }
 
+// Close releases the connection pool owned by this DoH target.
+func (u *Upstream) Close() error {
+	if c, ok := u.rt.(io.Closer); ok {
+		return c.Close()
+	}
+	if c, ok := u.rt.(interface{ CloseIdleConnections() }); ok {
+		c.CloseIdleConnections()
+	}
+	return nil
+}
+
 var (
 	bufPool4k = pool.NewBytesBufPool(4096)
 )
 
 func (u *Upstream) ExchangeContext(ctx context.Context, q []byte) (*[]byte, error) {
+	return u.exchangeQuery(ctx, q, false)
+}
+
+// ExchangeAttempt cancels the HTTP request when this address's time slice
+// expires. Do not keep a stale request running during failover.
+func (u *Upstream) ExchangeAttempt(ctx context.Context, q []byte) (*[]byte, error) {
+	return u.exchangeQuery(ctx, q, true)
+}
+
+func (u *Upstream) exchangeQuery(ctx context.Context, q []byte, bounded bool) (*[]byte, error) {
 	bp := pool.GetBuf(len(q))
 	defer pool.ReleaseBuf(bp)
 	wire := *bp
@@ -97,6 +118,14 @@ func (u *Upstream) ExchangeContext(ctx context.Context, q []byte) (*[]byte, erro
 	// Padding characters for base64url MUST NOT be included.
 	// See: https://tools.ietf.org/html/rfc8484#section-6.
 	base64.RawURLEncoding.Encode(queryBuf[p:], wire)
+
+	if bounded {
+		r, err := u.exchange(ctx, utils.BytesToStringUnsafe(queryBuf))
+		if r != nil {
+			binary.BigEndian.PutUint16(*r, binary.BigEndian.Uint16(q))
+		}
+		return r, err
+	}
 
 	type res struct {
 		r   *[]byte
