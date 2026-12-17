@@ -44,4 +44,5 @@ checksum:
   algorithm: sha256
 
 release:
-  prerelease: true
+  name_template: 'mosdns-orig {{ .Tag }}'
+  prerelease: auto

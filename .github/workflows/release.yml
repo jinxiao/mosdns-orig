@@ -48,10 +48,17 @@ jobs:
           check-latest: true
           cache: true
 
+      - name: Use release notes for this tag when available
+        id: notes
+        run: |
+          if [[ "$GITHUB_REF_NAME" =~ ^v[0-9a-zA-Z.+-]+$ && -f "docs/releases/$GITHUB_REF_NAME.md" ]]; then
+            echo "args=--release-notes docs/releases/$GITHUB_REF_NAME.md" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Build and publish with GoReleaser
         uses: goreleaser/goreleaser-action@v7
         with:
           version: ${{ env.GORELEASER_VERSION }}
-          args: release --clean
+          args: release --clean ${{ steps.notes.outputs.args }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
