@@ -13,6 +13,7 @@ permissions:
   contents: read
 
 env:
+  CGO_ENABLED: "0"
   GORELEASER_VERSION: v2.20.6
 
 jobs:
