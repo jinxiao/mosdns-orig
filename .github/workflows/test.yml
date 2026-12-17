@@ -4,6 +4,9 @@ on:
   push:
   pull_request:
 
+env:
+  CGO_ENABLED: "0"
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -17,7 +20,21 @@ jobs:
           cache: true
 
       - name: Build
-        run: go build -v ./...
+        run: |
+          go build ./...
+          go build -o "$RUNNER_TEMP/mosdns" .
+          go version -m "$RUNNER_TEMP/mosdns" | grep -F 'CGO_ENABLED=0'
 
       - name: Test
-        run: go test -race -v ./...
+        run: go test ./...
+
+  # Go supports -race without cgo on Darwin.
+  race:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "stable"
+          check-latest: true
+      - run: go test -race ./...

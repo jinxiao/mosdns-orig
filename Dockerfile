@@ -1,5 +1,5 @@
 FROM golang:latest as builder
-ARG CGO_ENABLED=0
+ENV CGO_ENABLED=0
 
 COPY ./ /root/src/
 WORKDIR /root/src/
