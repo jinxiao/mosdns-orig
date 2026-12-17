@@ -1,0 +1,384 @@
+import { flow } from './flow.js';
+
+const $ = (id) => document.getElementById(id);
+const domain = $('domain'),
+  entry = $('entry'),
+  type = $('type'),
+  run = $('run');
+const only = $('only'),
+  graph = $('graph'),
+  summary = $('summary'),
+  timeline = $('timeline');
+let config,
+  result,
+  busy = false;
+const labels = {
+  match: '已执行',
+  skip: '条件不符',
+  error: '出错',
+  hit: '命中缓存',
+  lazy_hit: '命中过期缓存',
+  miss: '未命中缓存',
+};
+const icons = {
+  entry: 'server',
+  end: 'check',
+  sequence: 'route',
+  fallback: 'branch',
+  cache: 'cache',
+  forward: 'globe',
+  accept: 'check',
+  reject: 'block',
+  return: 'back',
+  black_hole: 'server',
+  hosts: 'server',
+};
+const el = (tag, cls = '', text = '') => {
+  const node = document.createElement(tag);
+  node.className = cls;
+  node.textContent = text;
+  return node;
+};
+function protocol(e) {
+  return e.type.replace(/_server$/, '').toUpperCase();
+}
+function ruleName(rule) {
+  return [rule.action, rule.target && (rule.action ? '' : '$') + rule.target].filter(Boolean).join(' ');
+}
+function svg(tag, attrs, text) {
+  const n = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+  if (text) n.textContent = text;
+  return n;
+}
+
+const fontFamily = getComputedStyle(graph).fontFamily;
+const measure = document.createElement('canvas').getContext('2d');
+function width(text, size = 15) {
+  measure.font = '600 ' + size + 'px ' + fontFamily;
+  return measure.measureText(text).width;
+}
+function shorten(text, max, size) {
+  if (width(text, size) <= max) return text;
+  let s = Array.from(text).slice(0, 50);
+  while (s.length && width(s.join('') + '…', size) > max) s.pop();
+  return s.join('') + '…';
+}
+
+function drawNode(n) {
+  const { x, y, w, h, kind, on, failed } = n;
+  const group = svg('g', {
+    class: 'node ' + kind + (on ? ' active' : '') + (failed ? ' failed' : ''),
+    transform: 'translate(' + x + ' ' + y + ')',
+  });
+  group.append(svg('title', {}, [n.hint, n.title, ...(n.notes || [])].filter(Boolean).join(' · ')));
+  const conditional = kind === 'condition';
+  const half = w / 2,
+    top = h / 2;
+  if (conditional) {
+    const flat = half - 16;
+    const d = `M${-half} 0 L${-flat} ${-top} H${flat} L${half} 0 L${flat} ${top} H${-flat}Z`;
+    group.append(svg('path', { class: 'shape', d }));
+  } else {
+    const terminal = ['entry', 'end', 'accept', 'reject'].includes(kind);
+    group.append(
+      svg('rect', { class: 'shape', x: -half, y: -top, width: w, height: h, rx: terminal ? top : 11 }),
+    );
+  }
+  const ty = -top + 23;
+  const start = -(width(n.text) + (conditional ? 0 : 26)) / 2;
+  if (!conditional)
+    group.append(
+      svg('use', { href: '#' + (icons[kind] || 'branch'), x: start, y: ty - 9, width: 18, height: 18 }),
+    );
+  group.append(svg('text', { x: conditional ? 0 : 13, y: ty + 5 }, n.text));
+  n.lines.forEach((line, i) =>
+    group.append(
+      svg(
+        'text',
+        { class: line.startsWith('✓') ? 'note selected' : 'note', x: 0, y: ty + 24 + i * 18 },
+        line,
+      ),
+    ),
+  );
+  return group;
+}
+
+function drawEdge({ from: a, to: b, on, label, via }, captions) {
+  const group = svg('g', { class: 'edge' + (on ? ' active' : '') });
+  const bottom = a.y + a.h / 2,
+    top = b.y - b.h / 2;
+  let d,
+    x = a.x,
+    y = bottom + 22;
+  const r = 12;
+  if (a.row === b.row) {
+    const left = a.x + a.w / 2,
+      right = b.x - b.w / 2;
+    d = 'M' + left + ' ' + a.y + 'H' + right;
+    x = (left + right) / 2;
+    y = a.y;
+  } else if (via) {
+    // Early returns must pass around later rules in the same column.
+    d = `M${a.x + a.w / 2} ${a.y} H${via - r} q${r} 0 ${r} ${r}
+         V${top - 22 - r} q0 ${r} ${-r} ${r} H${b.x + r} q${-r} 0 ${-r} ${r} V${top}`;
+  } else {
+    d = 'M' + a.x + ' ' + bottom;
+    if (a.x !== b.x) {
+      const split = b.x > a.x;
+      const bend = split ? bottom + 22 : top - 22;
+      const dx = split ? r : -r;
+      d += `V${bend - r} q0 ${r} ${dx} ${r} H${b.x - dx} q${dx} 0 ${dx} ${r}`;
+      if (split) x = (a.x + b.x) / 2;
+    }
+    d += 'V' + top;
+  }
+  group.append(svg('path', { d, 'marker-end': 'url(#' + (on ? 'hot' : 'normal') + ')' }));
+  if (label) {
+    const w = width(label, 12) + 14;
+    const caption = svg('g', { class: 'edge' + (on ? ' active' : '') });
+    captions.append(caption);
+    caption.append(
+      svg('rect', { x: x - w / 2, y: y - 10, width: w, height: 20, rx: 6 }),
+      svg('text', { x, y: y + 4 }, label),
+    );
+  }
+  return group;
+}
+
+let drawing,
+  box,
+  zoom = 1;
+function resize(value) {
+  if (!drawing) return;
+  zoom = Math.max(0.05, Math.min(2, value));
+  drawing.setAttribute('width', box.w * zoom);
+  drawing.setAttribute('height', box.h * zoom);
+  $('scale').textContent = Math.round(zoom * 100) + '%';
+}
+function fit(auto = false) {
+  if (!drawing) return;
+  const ratio = Math.min(graph.clientWidth / box.w, graph.clientHeight / box.h);
+  resize(auto ? Math.max(0.76, Math.min(1, ratio)) : Math.min(1.4, ratio));
+  graph.scrollTo(0, 0);
+}
+$('fitView').onclick = () => fit();
+$('less').onclick = () => resize(zoom / 1.18);
+$('more').onclick = () => resize(zoom * 1.18);
+$('scale').onclick = () => resize(1);
+window.addEventListener('resize', () => fit(true));
+
+function render() {
+  const source = config.entries[Number(entry.value)];
+  if (!source) return;
+  const { nodes, edges } = flow(config.plugins, source, result, only.checked);
+  const columns = [],
+    rows = [];
+  for (const n of nodes) {
+    n.text = shorten(n.title, 204);
+    const notes = n.notes || [];
+    n.lines = notes.slice(0, 4).map((s) => shorten(s, 206, 13));
+    if (notes.length > 4) {
+      const selected = notes.find((s) => s.startsWith('✓'));
+      if (selected && !notes.slice(0, 4).includes(selected)) n.lines[3] = shorten(selected, 206, 13);
+      n.lines.push('另有 ' + (notes.length - 4) + ' 个上游');
+    }
+    n.w = Math.ceil(
+      Math.max(
+        n.kind === 'condition' ? 190 : 162,
+        width(n.text) + 60,
+        ...n.lines.map((s) => width(s, 13) + 32),
+      ),
+    );
+    n.h = 46 + n.lines.length * 18;
+    columns[n.col] = Math.max(columns[n.col] || 0, n.w);
+    rows[n.row] = Math.max(rows[n.row] || 0, n.h);
+  }
+  function centers(sizes, gap) {
+    let pos = 24;
+    const coords = sizes.map((s) => {
+      pos += s + gap;
+      return pos - gap - s / 2;
+    });
+    return { coords, size: pos - gap + 24 };
+  }
+  const xs = centers(columns, graph.clientWidth < 540 ? 64 : 92),
+    ys = centers(rows, 44);
+  box = { w: xs.size, h: ys.size };
+  drawing = svg('svg', {
+    viewBox: '0 0 ' + box.w + ' ' + box.h,
+    class: result ? 'traced' : '',
+    role: 'img',
+    'aria-label': source.server + ' 解析流程',
+  });
+  const defs = svg('defs', {});
+  for (const id of ['normal', 'hot']) {
+    const marker = svg('marker', {
+      id,
+      markerWidth: 9,
+      markerHeight: 9,
+      refX: 8,
+      refY: 4.5,
+      orient: 'auto',
+      markerUnits: 'userSpaceOnUse',
+    });
+    marker.append(svg('path', { d: 'M0 0 9 4.5 0 9Z' }));
+    defs.append(marker);
+  }
+  drawing.append(defs);
+  for (const n of nodes) {
+    n.x = xs.coords[n.col];
+    n.y = ys.coords[n.row];
+  }
+  const captions = svg('g', {});
+  edges.sort((a, b) => Number(a.on) - Number(b.on));
+  for (const edge of edges) {
+    if (edge.detour !== undefined) {
+      const c = edge.detour;
+      edge.via = xs.coords[c] + columns[c] / 2 + 24;
+    }
+    drawing.append(drawEdge(edge, captions));
+  }
+  drawing.append(captions);
+  for (const n of nodes) drawing.append(drawNode(n));
+  graph.replaceChildren(drawing);
+  fit(true);
+}
+
+$('details').onclick = () => {
+  timeline.hidden = !timeline.hidden;
+  $('details').setAttribute('aria-expanded', String(!timeline.hidden));
+};
+function showResult() {
+  timeline.hidden = true;
+  $('details').setAttribute('aria-expanded', 'false');
+  $('result').hidden = only.parentElement.hidden = !result;
+  summary.replaceChildren();
+  timeline.replaceChildren();
+  $('code').textContent = result?.rcode || '';
+  $('code').className = result?.rcode === 'NOERROR' ? 'good' : 'bad';
+  if (!result) return;
+  summary.append(el('strong', '', result.name.replace(/\.$/, '')), el('span', '', '→'));
+  for (const answer of result.answers || []) summary.append(el('span', 'answer', answer));
+  if (!result.answers?.length) summary.append(el('span', '', '无地址或别名记录'));
+  summary.append(el('span', 'time', result.elapsedMs.toFixed(3) + ' ms'));
+  if (result.truncated) summary.append(el('span', 'bad', '应答或追踪事件已截断'));
+  $('details').hidden = !result.events?.length;
+  if (!result.events?.length) return;
+  for (const [i, e] of result.events.entries()) {
+    let text = e.plugin,
+      state = 'match',
+      label = '';
+    switch (e.kind) {
+      case 'rule': {
+        const rule = config.plugins[e.plugin]?.rules?.[e.index];
+        text += ' #' + e.index + ' · ' + (rule ? ruleName(rule) : '规则');
+        label = labels[e.result];
+        state = e.result;
+        break;
+      }
+      case 'cache':
+        label = e.result === 'skip' ? '跳过缓存' : labels[e.result];
+        break;
+      case 'upstream':
+      case 'selected':
+        text += ' → ' + (e.tag || '上游 #' + e.index);
+        label = e.kind === 'selected' ? '采用应答' : '发起转发';
+        break;
+      case 'fallback':
+        text += e.branch === 'primary' ? ' · 主分支' : ' · 备用分支';
+        label = e.result === 'selected' ? '已采用' : '已尝试';
+        break;
+    }
+    const step = el('div', 'step ' + state);
+    step.append(
+      el('small', '', String(i + 1).padStart(2, '0')),
+      el('span', '', text),
+      el('span', '', label),
+    );
+    timeline.append(step);
+  }
+  timeline.scrollTop = 0;
+}
+function error(message = '') {
+  $('error').hidden = !message;
+  $('error').textContent = message;
+}
+function clearResult() {
+  result = null;
+  error();
+  only.checked = false;
+  only.disabled = true;
+  showResult();
+  if (config) render();
+}
+function loading(on) {
+  busy = on;
+  for (const control of [entry, type, domain, run, $('reset')])
+    control.disabled = on || !config?.entries.length;
+  run.querySelector('span').textContent = on ? '追踪中…' : '开始追踪';
+}
+$('query').onsubmit = async (ev) => {
+  ev.preventDefault();
+  if (busy || !config?.entries.length) return;
+  const body = JSON.stringify({ entry: Number(entry.value), type: type.value, name: domain.value.trim() });
+  loading(true);
+  clearResult();
+  try {
+    const response = await fetch('/status/trace', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body,
+      signal: AbortSignal.timeout(12000),
+    });
+    if (!response.ok) {
+      error([400, 429].includes(response.status) ? await response.text() : '无法完成追踪，请检查服务状态');
+      return;
+    }
+    result = await response.json();
+    only.disabled = false;
+    showResult();
+    render();
+  } catch {
+    error('追踪超时或服务不可用，请重试');
+  } finally {
+    loading(false);
+  }
+};
+$('reset').onclick = () => {
+  domain.value = '';
+  clearResult();
+  domain.focus();
+};
+entry.onchange = type.onchange = clearResult;
+domain.oninput = () => {
+  if (result || !$('error').hidden) clearResult();
+};
+only.onchange = render;
+async function init() {
+  showResult();
+  loading(false);
+  try {
+    const response = await fetch('/status/graph');
+    if (!response.ok) throw Error();
+    config = await response.json();
+    const seen = new Set();
+    for (const [i, e] of config.entries.entries()) {
+      const label = protocol(e) + ' · ' + e.server + ' → ' + e.target;
+
+      entry.add(new Option(seen.has(label) ? label + ' #' + i : label, String(i)));
+      seen.add(label);
+    }
+    $('connection').className = 'online';
+    $('connection').textContent = '配置已加载';
+    if (!config.entries.length) {
+      graph.append(el('p', 'empty', '未找到 DNS 服务入口，请在配置中添加服务器插件。'));
+    } else render();
+    loading(false);
+  } catch {
+    $('connection').className = 'offline';
+    $('connection').textContent = '连接失败';
+    error('无法读取解析路径，请确认管理 API 可用并刷新页面。');
+  }
+}
+init();

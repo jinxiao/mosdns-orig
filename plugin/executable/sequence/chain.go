@@ -92,6 +92,7 @@ checkMatchesLoop:
 		switch {
 		case n.E != nil:
 			if err := n.E.Exec(ctx, qCtx); err != nil {
+				n.traceRule(qCtx, p, "error", -1)
 				return err
 			}
 			p++

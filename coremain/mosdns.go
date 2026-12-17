@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"github.com/IrineSistiana/mosdns/v5/mlog"
 	"github.com/IrineSistiana/mosdns/v5/pkg/safe_close"
+	"github.com/IrineSistiana/mosdns/v5/pkg/status"
 	"github.com/go-chi/chi/v5"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
@@ -41,6 +42,7 @@ type Mosdns struct {
 
 	// Plugins
 	plugins map[string]any
+	status  *status.Service
 
 	httpMux    *chi.Mux
 	metricsReg *prometheus.Registry
@@ -65,26 +67,8 @@ func NewMosdns(cfg *Config) (*Mosdns, error) {
 	// This must be called after m.httpMux and m.metricsReg been set.
 	m.initHttpMux()
 
-	// Start http api server
-	if httpAddr := cfg.API.HTTP; len(httpAddr) > 0 {
-		httpServer := &http.Server{
-			Addr:    httpAddr,
-			Handler: m.httpMux,
-		}
-		m.sc.Attach(func(done func(), closeSignal <-chan struct{}) {
-			defer done()
-			errChan := make(chan error, 1)
-			go func() {
-				m.logger.Info("starting api http server", zap.String("addr", httpAddr))
-				errChan <- httpServer.ListenAndServe()
-			}()
-			select {
-			case err := <-errChan:
-				m.sc.SendCloseSignal(err)
-			case <-closeSignal:
-				_ = httpServer.Close()
-			}
-		})
+	if cfg.API.statusEnabled() {
+		m.status = status.New()
 	}
 
 	// Load plugins.
@@ -119,6 +103,31 @@ func NewMosdns(cfg *Config) (*Mosdns, error) {
 		return nil, err
 	}
 	m.logger.Info("all plugins are loaded")
+	// Finish registering plugin routes and diagnostic entries before serving.
+	if m.status != nil {
+		m.status.Mount(m.httpMux)
+	}
+	// Start http api server
+	if httpAddr := cfg.API.HTTP; len(httpAddr) > 0 {
+		httpServer := &http.Server{
+			Addr:    httpAddr,
+			Handler: m.httpMux,
+		}
+		m.sc.Attach(func(done func(), closeSignal <-chan struct{}) {
+			defer done()
+			errChan := make(chan error, 1)
+			go func() {
+				m.logger.Info("starting api http server", zap.String("addr", httpAddr))
+				errChan <- httpServer.ListenAndServe()
+			}()
+			select {
+			case err := <-errChan:
+				m.sc.SendCloseSignal(err)
+			case <-closeSignal:
+				_ = httpServer.Close()
+			}
+		})
+	}
 
 	return m, nil
 }
@@ -147,6 +156,9 @@ func (m *Mosdns) CloseWithErr(err error) {
 func (m *Mosdns) Logger() *zap.Logger {
 	return m.logger
 }
+
+// Status is nil when the status page is disabled or during offline checks.
+func (m *Mosdns) Status() *status.Service { return m.status }
 
 // GetPlugin returns a plugin.
 func (m *Mosdns) GetPlugin(tag string) any {

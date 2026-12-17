@@ -120,6 +120,9 @@ func (m *Mosdns) newPlugin(c PluginConfig, check NewPluginFunc) error {
 		return fmt.Errorf("failed to init plugin: %w", err)
 	}
 	m.plugins[c.Tag] = p
+	if m.status != nil {
+		m.status.SetType(c.Tag, c.Type)
+	}
 	return nil
 }
 

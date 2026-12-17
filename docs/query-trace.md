@@ -35,10 +35,11 @@ plugins:
 
 | 日志消息 | 含义 |
 | --- | --- |
-| `trace rule` | `sequence` 中第 `rule` 条规则的动作及结果。结果为 `match`、`skip` 或 `error`，后两者带首个未通过或出错的匹配器编号 `matcher`。 |
+| `trace rule` | `sequence` 中第 `rule` 条规则的动作及结果。结果为 `match`、`skip` 或 `error`，条件未通过或匹配器出错时带 `matcher` 编号，普通动作返回错误时会在 `match` 之后记录 `error`。 |
 | `trace cache` | `miss` 未命中，`hit` 命中，`lazy_hit` 命中过期缓存，`skip` 跳过查询。缓存命中后是否结束取决于后续规则。 |
 | `trace upstream` | 每次发起转发的插件名、上游编号 `index` 和可选标签 `tag`。 |
 | `trace selected` | 本次 forward 采用的上游和返回码。 |
+| `trace fallback` | 主分支或备用分支开始执行时记录 `start`，采用该分支的应答时记录 `selected`。 |
 | `trace result` | 入口处理器生成的最终 DNS 响应码 `rcode` 和从查询开始计算的 `elapsed`。 |
 
 编号均从 0 开始。并行分支和缓存后台刷新继承开启追踪时的查询 ID，可能在入口返回后继续记录。一个查询可能产生多条 `trace selected`，最终结果以 `trace result` 为准。只在子分支中开启追踪时，不会为外层入口添加结果日志。

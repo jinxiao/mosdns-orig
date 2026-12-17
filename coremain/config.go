@@ -20,6 +20,9 @@
 package coremain
 
 import (
+	"net"
+	"net/netip"
+
 	"github.com/IrineSistiana/mosdns/v5/mlog"
 )
 
@@ -46,5 +49,19 @@ type PluginConfig struct {
 }
 
 type APIConfig struct {
-	HTTP string `yaml:"http"`
+	HTTP   string `yaml:"http"`
+	Status *bool  `yaml:"status"`
+}
+
+// Do not expose a new diagnostic query endpoint on existing public listeners.
+func (a APIConfig) statusEnabled() bool {
+	if a.HTTP == "" {
+		return false
+	}
+	if a.Status != nil {
+		return *a.Status
+	}
+	host, _, err := net.SplitHostPort(a.HTTP)
+	ip, _ := netip.ParseAddr(host)
+	return err == nil && (host == "localhost" || ip.IsLoopback())
 }

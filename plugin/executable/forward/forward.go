@@ -31,6 +31,7 @@ import (
 	"github.com/IrineSistiana/mosdns/v5/coremain"
 	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
 	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
+	"github.com/IrineSistiana/mosdns/v5/pkg/status"
 	"github.com/IrineSistiana/mosdns/v5/pkg/upstream"
 	"github.com/IrineSistiana/mosdns/v5/pkg/utils"
 	"github.com/IrineSistiana/mosdns/v5/plugin/executable/sequence"
@@ -92,6 +93,13 @@ func Init(bp *coremain.BP, args any) (any, error) {
 	if err := f.RegisterMetricsTo(prometheus.WrapRegistererWithPrefix(PluginType+"_", bp.M().GetMetricsReg())); err != nil {
 		_ = f.Close()
 		return nil, err
+	}
+	if svc := bp.M().Status(); svc != nil {
+		var p status.Plugin
+		for _, up := range f.us {
+			p.Upstreams = append(p.Upstreams, up.cfg.Tag)
+		}
+		svc.Register(bp.Tag(), p)
 	}
 	return f, nil
 }

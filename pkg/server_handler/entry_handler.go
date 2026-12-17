@@ -89,12 +89,25 @@ func (h *EntryHandler) Handle(ctx context.Context, q *dns.Msg, serverMeta server
 		return nil
 	}
 
+	qCtx := query_context.NewContext(q)
+	qCtx.ServerMeta = serverMeta
+	resp := h.Resolve(ctx, qCtx)
+	payload, err := packMsgPayload(resp)
+	if err != nil {
+		h.opts.Logger.Error("internal err: failed to pack resp msg", qCtx.InfoField(), zap.Error(err))
+		return nil
+	}
+	return payload
+}
+
+// Resolve runs one validated query through the live entry.
+func (h *EntryHandler) Resolve(ctx context.Context, qCtx *query_context.Context) *dns.Msg {
 	ddl := time.Now().Add(h.opts.QueryTimeout)
 	ctx, cancel := context.WithDeadline(ctx, ddl)
 	defer cancel()
 
-	qCtx := query_context.NewContext(q)
-	qCtx.ServerMeta = serverMeta
+	q := qCtx.Q()
+	serverMeta := qCtx.ServerMeta
 
 	// exec entry
 	err := h.opts.Entry.Exec(ctx, qCtx)
@@ -129,12 +142,7 @@ func (h *EntryHandler) Handle(ctx context.Context, q *dns.Msg, serverMeta server
 		resp.Truncate(udpSize)
 	}
 
-	payload, err := packMsgPayload(resp)
-	if err != nil {
-		h.opts.Logger.Error("internal err: failed to pack resp msg", qCtx.InfoField(), zap.Error(err))
-		return nil
-	}
-	return payload
+	return resp
 }
 
 // opt can be nil.
