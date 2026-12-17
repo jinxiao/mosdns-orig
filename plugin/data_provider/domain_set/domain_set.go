@@ -25,6 +25,7 @@ import (
 	"github.com/IrineSistiana/mosdns/v5/coremain"
 	"github.com/IrineSistiana/mosdns/v5/pkg/matcher/domain"
 	"github.com/IrineSistiana/mosdns/v5/plugin/data_provider"
+	"github.com/IrineSistiana/mosdns/v5/plugin/data_provider/geodata"
 	"github.com/IrineSistiana/mosdns/v5/plugin/data_provider/internal/reload"
 	"os"
 )
@@ -45,12 +46,13 @@ func Init(bp *coremain.BP, args any) (any, error) {
 }
 
 type Args struct {
-	Exps           []string `yaml:"exps"`
-	Sets           []string `yaml:"sets"`
-	Files          []string `yaml:"files"`
-	AutoReload     bool     `yaml:"auto_reload"`
-	ManualReload   bool     `yaml:"manual_reload"`
-	ReloadInterval int      `yaml:"reload_interval"`
+	GeoSite        []geodata.Source `yaml:"geosite"`
+	Exps           []string         `yaml:"exps"`
+	Sets           []string         `yaml:"sets"`
+	Files          []string         `yaml:"files"`
+	AutoReload     bool             `yaml:"auto_reload"`
+	ManualReload   bool             `yaml:"manual_reload"`
+	ReloadInterval int              `yaml:"reload_interval"`
 }
 
 var _ data_provider.DomainMatcherProvider = (*DomainSet)(nil)
@@ -73,9 +75,13 @@ func (s *DomainSet) Match(name string) (struct{}, bool) {
 }
 
 func NewDomainSet(bp *coremain.BP, args *Args) (*DomainSet, error) {
-	rules, err := reload.New(args.Files, args.AutoReload, args.ManualReload, args.ReloadInterval, func() (*domain.MixMatcher[struct{}], error) {
+	files := geodata.Files(args.Files, args.GeoSite)
+	rules, err := reload.New(files, args.AutoReload, args.ManualReload, args.ReloadInterval, func() (*domain.MixMatcher[struct{}], error) {
 		m := domain.NewDomainMixMatcher()
 		if err := LoadExpsAndFiles(args.Exps, args.Files, m); err != nil {
+			return nil, err
+		}
+		if err := geodata.LoadSites(args.GeoSite, m); err != nil {
 			return nil, err
 		}
 		return m, nil

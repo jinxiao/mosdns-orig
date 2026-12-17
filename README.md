@@ -6,6 +6,8 @@
 
 docker 镜像: [docker hub](https://hub.docker.com/r/irinesistiana/mosdns)
 
+本仓库支持[原生加载 GeoSite 和 GeoIP](docs/geodata.md)、[规则热重载](docs/rule-reload.md)和[部署前检查配置](docs/config-check.md)。
+
 ## 本地验证发布包
 
 使用最新稳定版 Go 和工作流指定的 GoReleaser v2，在仓库根目录运行以下命令。快照会清空 `dist/`，重新生成 `release/config.yaml`，不会上传产物。
