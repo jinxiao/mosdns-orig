@@ -52,6 +52,9 @@ function svg(tag, attrs, text) {
   return n;
 }
 
+// Keep text measurements in sync with the SVG labels in style.css.
+const labelSize = 14;
+const compact = window.matchMedia('(max-width: 680px)');
 const fontFamily = getComputedStyle(graph).fontFamily;
 const measure = document.createElement('canvas').getContext('2d');
 function width(text, size = 15) {
@@ -135,7 +138,7 @@ function drawEdge({ from: a, to: b, on, label, via }, captions) {
   }
   group.append(svg('path', { d, 'marker-end': 'url(#' + (on ? 'hot' : 'normal') + ')' }));
   if (label) {
-    const w = width(label, 12) + 14;
+    const w = width(label, labelSize) + 14;
     const caption = svg('g', { class: 'edge' + (on ? ' active' : '') });
     captions.append(caption);
     caption.append(
@@ -159,7 +162,9 @@ function resize(value) {
 function fit(auto = false) {
   if (!drawing) return;
   const ratio = Math.min(graph.clientWidth / box.w, graph.clientHeight / box.h);
-  resize(auto ? Math.max(0.76, Math.min(1, ratio)) : Math.min(1.4, ratio));
+  // Keep the smallest SVG labels readable on phones. The fit button still shows the whole graph.
+  const minZoom = compact.matches ? Math.max(12 / labelSize, Math.min(0.9, graph.clientWidth / box.w)) : 0.76;
+  resize(auto ? Math.max(minZoom, Math.min(1, ratio)) : Math.min(1.4, ratio));
   graph.scrollTo(0, 0);
 }
 $('fitView').onclick = () => fit();
@@ -167,6 +172,9 @@ $('less').onclick = () => resize(zoom / 1.18);
 $('more').onclick = () => resize(zoom * 1.18);
 $('scale').onclick = () => resize(1);
 window.addEventListener('resize', () => fit(true));
+compact.addEventListener('change', () => {
+  if (config) render();
+});
 
 function render() {
   const source = config.entries[Number(entry.value)];
@@ -177,33 +185,33 @@ function render() {
   for (const n of nodes) {
     n.text = shorten(n.title, 204);
     const notes = n.notes || [];
-    n.lines = notes.slice(0, 4).map((s) => shorten(s, 206, 13));
+    n.lines = notes.slice(0, 4).map((s) => shorten(s, 206, labelSize));
     if (notes.length > 4) {
       const selected = notes.find((s) => s.startsWith('✓'));
-      if (selected && !notes.slice(0, 4).includes(selected)) n.lines[3] = shorten(selected, 206, 13);
+      if (selected && !notes.slice(0, 4).includes(selected)) n.lines[3] = shorten(selected, 206, labelSize);
       n.lines.push('另有 ' + (notes.length - 4) + ' 个上游');
     }
     n.w = Math.ceil(
       Math.max(
-        n.kind === 'condition' ? 190 : 162,
-        width(n.text) + 60,
-        ...n.lines.map((s) => width(s, 13) + 32),
+        compact.matches ? 126 : n.kind === 'condition' ? 190 : 162,
+        width(n.text) + (compact.matches ? 46 : 60),
+        ...n.lines.map((s) => width(s, labelSize) + 32),
       ),
     );
     n.h = 46 + n.lines.length * 18;
     columns[n.col] = Math.max(columns[n.col] || 0, n.w);
     rows[n.row] = Math.max(rows[n.row] || 0, n.h);
   }
-  function centers(sizes, gap) {
-    let pos = 24;
+  function centers(sizes, gap, padding) {
+    let pos = padding;
     const coords = sizes.map((s) => {
       pos += s + gap;
       return pos - gap - s / 2;
     });
-    return { coords, size: pos - gap + 24 };
+    return { coords, size: pos - gap + padding };
   }
-  const xs = centers(columns, graph.clientWidth < 540 ? 64 : 92),
-    ys = centers(rows, 44);
+  const xs = centers(columns, compact.matches ? 48 : 92, compact.matches ? 8 : 24),
+    ys = centers(rows, 44, 24);
   box = { w: xs.size, h: ys.size };
   drawing = svg('svg', {
     viewBox: '0 0 ' + box.w + ' ' + box.h,
