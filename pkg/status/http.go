@@ -39,6 +39,7 @@ func (s *Service) Mount(mux *chi.Mux) {
 			"/status":           "index.html",
 			"/status/":          "index.html",
 			"/status/app.js":    "app.js",
+			"/status/flow.js":   "flow.js",
 			"/status/style.css": "style.css",
 		} {
 			r.Get(path, func(w http.ResponseWriter, r *http.Request) { http.ServeFileFS(w, r, assets, "web/"+file) })

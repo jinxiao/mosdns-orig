@@ -1,4 +1,4 @@
-'use strict';
+import { flow } from './flow.js';
 
 const $ = (id) => document.getElementById(id);
 const domain = $('domain'),
@@ -21,11 +21,15 @@ const labels = {
   miss: '未命中缓存',
 };
 const icons = {
+  entry: 'server',
+  end: 'check',
+  sequence: 'route',
+  fallback: 'branch',
   cache: 'cache',
   forward: 'globe',
   accept: 'check',
   reject: 'block',
-  return: 'arrow',
+  return: 'back',
   black_hole: 'server',
   hosts: 'server',
 };
@@ -35,203 +39,232 @@ const el = (tag, cls = '', text = '') => {
   node.textContent = text;
   return node;
 };
-function icon(id) {
-  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  const use = document.createElementNS(svg.namespaceURI, 'use');
-  use.setAttribute('href', '#' + id);
-  svg.setAttribute('aria-hidden', 'true');
-  svg.append(use);
-  return svg;
-}
 function protocol(e) {
   return e.type.replace(/_server$/, '').toUpperCase();
 }
 function ruleName(rule) {
   return [rule.action, rule.target && (rule.action ? '' : '$') + rule.target].filter(Boolean).join(' ');
 }
-function cap(parent, text, end = false) {
-  const bar = el('div', 'cap' + (end ? ' end' : ''));
-  bar.append(icon(end ? 'arrow' : 'server'), el('span', '', text));
-  parent.append(bar);
+function svg(tag, attrs, text) {
+  const n = document.createElementNS('http://www.w3.org/2000/svg', tag);
+  for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
+  if (text) n.textContent = text;
+  return n;
 }
+
+const fontFamily = getComputedStyle(graph).fontFamily;
+const measure = document.createElement('canvas').getContext('2d');
+function width(text, size = 15) {
+  measure.font = '600 ' + size + 'px ' + fontFamily;
+  return measure.measureText(text).width;
+}
+function shorten(text, max, size) {
+  if (width(text, size) <= max) return text;
+  let s = Array.from(text).slice(0, 50);
+  while (s.length && width(s.join('') + '…', size) > max) s.pop();
+  return s.join('') + '…';
+}
+
+function drawNode(n) {
+  const { x, y, w, h, kind, on, failed } = n;
+  const group = svg('g', {
+    class: 'node ' + kind + (on ? ' active' : '') + (failed ? ' failed' : ''),
+    transform: 'translate(' + x + ' ' + y + ')',
+  });
+  group.append(svg('title', {}, [n.hint, n.title, ...(n.notes || [])].filter(Boolean).join(' · ')));
+  const conditional = kind === 'condition';
+  const half = w / 2,
+    top = h / 2;
+  if (conditional) {
+    const flat = half - 16;
+    const d = `M${-half} 0 L${-flat} ${-top} H${flat} L${half} 0 L${flat} ${top} H${-flat}Z`;
+    group.append(svg('path', { class: 'shape', d }));
+  } else {
+    const terminal = ['entry', 'end', 'accept', 'reject'].includes(kind);
+    group.append(
+      svg('rect', { class: 'shape', x: -half, y: -top, width: w, height: h, rx: terminal ? top : 11 }),
+    );
+  }
+  const ty = -top + 23;
+  const start = -(width(n.text) + (conditional ? 0 : 26)) / 2;
+  if (!conditional)
+    group.append(
+      svg('use', { href: '#' + (icons[kind] || 'branch'), x: start, y: ty - 9, width: 18, height: 18 }),
+    );
+  group.append(svg('text', { x: conditional ? 0 : 13, y: ty + 5 }, n.text));
+  n.lines.forEach((line, i) =>
+    group.append(
+      svg(
+        'text',
+        { class: line.startsWith('✓') ? 'note selected' : 'note', x: 0, y: ty + 24 + i * 18 },
+        line,
+      ),
+    ),
+  );
+  return group;
+}
+
+function drawEdge({ from: a, to: b, on, label, via }, captions) {
+  const group = svg('g', { class: 'edge' + (on ? ' active' : '') });
+  const bottom = a.y + a.h / 2,
+    top = b.y - b.h / 2;
+  let d,
+    x = a.x,
+    y = bottom + 22;
+  const r = 12;
+  if (a.row === b.row) {
+    const left = a.x + a.w / 2,
+      right = b.x - b.w / 2;
+    d = 'M' + left + ' ' + a.y + 'H' + right;
+    x = (left + right) / 2;
+    y = a.y;
+  } else if (via) {
+    // Early returns must pass around later rules in the same column.
+    d = `M${a.x + a.w / 2} ${a.y} H${via - r} q${r} 0 ${r} ${r}
+         V${top - 22 - r} q0 ${r} ${-r} ${r} H${b.x + r} q${-r} 0 ${-r} ${r} V${top}`;
+  } else {
+    d = 'M' + a.x + ' ' + bottom;
+    if (a.x !== b.x) {
+      const split = b.x > a.x;
+      const bend = split ? bottom + 22 : top - 22;
+      const dx = split ? r : -r;
+      d += `V${bend - r} q0 ${r} ${dx} ${r} H${b.x - dx} q${dx} 0 ${dx} ${r}`;
+      if (split) x = (a.x + b.x) / 2;
+    }
+    d += 'V' + top;
+  }
+  group.append(svg('path', { d, 'marker-end': 'url(#' + (on ? 'hot' : 'normal') + ')' }));
+  if (label) {
+    const w = width(label, 12) + 14;
+    const caption = svg('g', { class: 'edge' + (on ? ' active' : '') });
+    captions.append(caption);
+    caption.append(
+      svg('rect', { x: x - w / 2, y: y - 10, width: w, height: 20, rx: 6 }),
+      svg('text', { x, y: y + 4 }, label),
+    );
+  }
+  return group;
+}
+
+let drawing,
+  box,
+  zoom = 1;
+function resize(value) {
+  if (!drawing) return;
+  zoom = Math.max(0.05, Math.min(2, value));
+  drawing.setAttribute('width', box.w * zoom);
+  drawing.setAttribute('height', box.h * zoom);
+  $('scale').textContent = Math.round(zoom * 100) + '%';
+}
+function fit(auto = false) {
+  if (!drawing) return;
+  const ratio = Math.min(graph.clientWidth / box.w, graph.clientHeight / box.h);
+  resize(auto ? Math.max(0.76, Math.min(1, ratio)) : Math.min(1.4, ratio));
+  graph.scrollTo(0, 0);
+}
+$('fitView').onclick = () => fit();
+$('less').onclick = () => resize(zoom / 1.18);
+$('more').onclick = () => resize(zoom * 1.18);
+$('scale').onclick = () => resize(1);
+window.addEventListener('resize', () => fit(true));
+
 function render() {
   const source = config.entries[Number(entry.value)];
   if (!source) return;
-  graph.replaceChildren();
-  const events = result?.events || [];
-  const upstreams = new Map(),
-    caches = new Map();
-  const states = new Map(),
-    attempted = new Set(),
-    winners = new Set();
-  const visited = new Map();
-  const key = (name, i) => JSON.stringify([name, i]);
-  for (const e of events) {
-    if (e.kind === 'rule') {
-      const k = key(e.plugin, e.index);
-      const old = states.get(k);
-      if (!old || e.result === 'error' || (old === 'skip' && e.result === 'match')) states.set(k, e.result);
-    } else if (e.kind === 'upstream' || e.kind === 'selected') {
-      const k = key(e.plugin, e.tag || e.index);
-      if (!upstreams.has(k) || e.kind === 'selected') upstreams.set(k, e.kind);
-    } else if (e.kind === 'cache') {
-      caches.set(e.plugin, e.result === 'skip' ? '跳过缓存' : labels[e.result]);
-    } else if (e.kind === 'fallback') {
-      (e.result === 'selected' ? winners : attempted).add(key(e.plugin, e.branch));
+  const { nodes, edges } = flow(config.plugins, source, result, only.checked);
+  const columns = [],
+    rows = [];
+  for (const n of nodes) {
+    n.text = shorten(n.title, 204);
+    const notes = n.notes || [];
+    n.lines = notes.slice(0, 4).map((s) => shorten(s, 206, 13));
+    if (notes.length > 4) {
+      const selected = notes.find((s) => s.startsWith('✓'));
+      if (selected && !notes.slice(0, 4).includes(selected)) n.lines[3] = shorten(selected, 206, 13);
+      n.lines.push('另有 ' + (notes.length - 4) + ' 个上游');
     }
-  }
-  const filtered = only.checked && result;
-  let total = 0,
-    matched = 0;
-  const root = el('div', result ? 'match' : '');
-  cap(root, protocol(source) + '  ·  ' + source.server + '  →  ' + source.target);
-  graph.append(root);
-
-  function row(parent, title, detail, kind, state, badge, num) {
-    const box = el('div', 'flow ' + state + (state === 'match' || state === 'error' ? ' active' : ''));
-    const node = el('div', 'node');
-    const glyph = el('div', 'icon');
-    glyph.append(icon(icons[kind] || 'branch'));
-    const text = el('div', 'text');
-    text.append(el('div', 'title', title));
-    if (detail) text.append(el('div', 'sub', detail));
-    node.append(glyph, text);
-    if (num !== undefined) node.append(el('small', '', '#' + num));
-    if (badge) node.append(el('span', 'pill', badge));
-    box.append(node);
-    parent.append(box);
-    return node;
-  }
-  function showUpstreams(node, plugin, tags, active) {
-    if (!tags?.length) return;
-    const list = el('div', 'upstreams');
-    tags.forEach((tag, i) => {
-      const state = active && upstreams.get(key(plugin, tag || i));
-      if (filtered && !state) return;
-      const title = tag || '上游 #' + i;
-      const label = state === 'selected' ? '✓ ' + title : state ? title + ' · 已尝试' : title;
-      list.append(el('span', state || '', label));
-    });
-    node.querySelector('.text').append(list);
-  }
-  // Expand each configured sequence once. Shared targets link to the same
-  // rule nodes, whose state is aggregated by sequence tag and rule index.
-  function expand(tag, parent, active, depth) {
-    const p = config.plugins[tag];
-    if (!p || !['sequence', 'fallback'].includes(p.type)) return;
-    if (visited.has(tag)) {
-      const link = el('button', 'link', '查看 ' + tag + ' ↗');
-      link.type = 'button';
-      link.onclick = () => {
-        const target = visited.get(tag);
-        target.scrollIntoView({ block: 'center' });
-        target.classList.add('flash');
-        setTimeout(() => target.classList.remove('flash'), 1200);
-      };
-      parent.append(link);
-      return;
-    }
-    // A shared target may have been called through a different reference.
-    active ||=
-      (p.rules || []).some((_, i) => states.has(key(tag, i))) || attempted.has(key(tag, 'primary'));
-    const group = el('div', 'flow groupRow' + (active ? ' active match' : ''));
-    const heading = el('div', 'group');
-    heading.append(icon('branch'), el('span', '', tag + ' · ' + p.type));
-    visited.set(tag, heading);
-    group.append(heading);
-    parent.append(group);
-    const children = el('div', 'nested');
-    parent.append(children);
-
-    function branch(target, on) {
-      if (!['sequence', 'fallback'].includes(config.plugins[target]?.type)) return;
-      const sub = el('div');
-      children.append(sub);
-      expand(target, sub, on, depth + 1);
-      if (sub.childElementCount && depth < 3) sub.classList.add('indent');
-    }
-    if (p.type === 'fallback') {
-      for (const side of ['primary', 'secondary']) {
-        const id = key(tag, side),
-          on = attempted.has(id) || winners.has(id);
-        if (filtered && !on) continue;
-        const target = p[side],
-          kind = config.plugins[target]?.type;
-        const node = row(
-          children,
-          target,
-          (side === 'primary' ? '主分支' : '备用分支') + ' · ' + kind,
-          kind,
-          on ? 'match' : '',
-          winners.has(id) ? '已采用' : on ? '已尝试' : result ? '未执行' : '',
-        );
-        showUpstreams(node, target, config.plugins[target]?.upstreams, on);
-        branch(target, on);
-      }
-      return;
-    }
-    for (const [i, rule] of (p.rules || []).entries()) {
-      const state = states.get(key(tag, i)) || '';
-      const on = state === 'match' || state === 'error';
-      total++;
-      if (filtered && !on) continue;
-      if (state === 'match') matched++;
-      const kind = rule.target ? config.plugins[rule.target]?.type : rule.action;
-      const detail = [...(rule.matches || []), rule.target && kind].filter(Boolean).join('  ·  ');
-      const plugin = rule.target || tag + '.r' + i;
-      const badge =
-        (on && kind === 'cache' && caches.get(plugin)) || labels[state] || (result ? '未执行' : '');
-      const node = row(children, ruleName(rule), detail, kind, state, badge, i);
-      showUpstreams(node, plugin, rule.upstreams || config.plugins[rule.target]?.upstreams, on);
-      if (rule.target) branch(rule.target, on);
-    }
-  }
-
-  const target = config.plugins[source.target];
-  if (['sequence', 'fallback'].includes(target?.type)) expand(source.target, graph, !!result, 0);
-  else {
-    const node = row(
-      graph,
-      source.target,
-      target?.type || '插件',
-      target?.type,
-      result ? 'match' : '',
-      result ? '已执行' : '',
+    n.w = Math.ceil(
+      Math.max(
+        n.kind === 'condition' ? 190 : 162,
+        width(n.text) + 60,
+        ...n.lines.map((s) => width(s, 13) + 32),
+      ),
     );
-    showUpstreams(node, source.target, target?.upstreams, !!result);
+    n.h = 46 + n.lines.length * 18;
+    columns[n.col] = Math.max(columns[n.col] || 0, n.w);
+    rows[n.row] = Math.max(rows[n.row] || 0, n.h);
   }
-  graph.append(el('div', 'endRow' + (result ? ' active' : '')));
-  const bottom = el('div', result ? 'match' : '');
-  cap(bottom, result ? 'DNS 应答 · ' + result.rcode : 'DNS 应答', true);
-  graph.append(bottom);
-  $('count').textContent = filtered
-    ? '已执行 ' + matched + ' 条'
-    : total
-      ? result
-        ? matched + ' / ' + total + ' 条'
-        : '共 ' + total + ' 条'
-      : '';
+  function centers(sizes, gap) {
+    let pos = 24;
+    const coords = sizes.map((s) => {
+      pos += s + gap;
+      return pos - gap - s / 2;
+    });
+    return { coords, size: pos - gap + 24 };
+  }
+  const xs = centers(columns, graph.clientWidth < 540 ? 64 : 92),
+    ys = centers(rows, 44);
+  box = { w: xs.size, h: ys.size };
+  drawing = svg('svg', {
+    viewBox: '0 0 ' + box.w + ' ' + box.h,
+    class: result ? 'traced' : '',
+    role: 'img',
+    'aria-label': source.server + ' 解析流程',
+  });
+  const defs = svg('defs', {});
+  for (const id of ['normal', 'hot']) {
+    const marker = svg('marker', {
+      id,
+      markerWidth: 9,
+      markerHeight: 9,
+      refX: 8,
+      refY: 4.5,
+      orient: 'auto',
+      markerUnits: 'userSpaceOnUse',
+    });
+    marker.append(svg('path', { d: 'M0 0 9 4.5 0 9Z' }));
+    defs.append(marker);
+  }
+  drawing.append(defs);
+  for (const n of nodes) {
+    n.x = xs.coords[n.col];
+    n.y = ys.coords[n.row];
+  }
+  const captions = svg('g', {});
+  edges.sort((a, b) => Number(a.on) - Number(b.on));
+  for (const edge of edges) {
+    if (edge.detour !== undefined) {
+      const c = edge.detour;
+      edge.via = xs.coords[c] + columns[c] / 2 + 24;
+    }
+    drawing.append(drawEdge(edge, captions));
+  }
+  drawing.append(captions);
+  for (const n of nodes) drawing.append(drawNode(n));
+  graph.replaceChildren(drawing);
+  fit(true);
 }
 
+$('details').onclick = () => {
+  timeline.hidden = !timeline.hidden;
+  $('details').setAttribute('aria-expanded', String(!timeline.hidden));
+};
 function showResult() {
+  timeline.hidden = true;
+  $('details').setAttribute('aria-expanded', 'false');
+  $('result').hidden = only.parentElement.hidden = !result;
   summary.replaceChildren();
   timeline.replaceChildren();
   $('code').textContent = result?.rcode || '';
   $('code').className = result?.rcode === 'NOERROR' ? 'good' : 'bad';
-  if (!result) {
-    summary.append($('empty').content.cloneNode(true));
-    if (busy) summary.querySelector('h3').textContent = '正在追踪…';
-    return;
-  }
-  summary.append(el('h3', '', result.name));
-  const line = el('div', 'line');
-  line.append(el('span', '', type.value + ' 记录'), el('span', '', result.elapsedMs.toFixed(3) + ' ms'));
-  summary.append(line);
-  for (const answer of result.answers || []) summary.append(el('div', 'answer', answer));
-  if (!result.answers?.length) summary.append(el('p', 'sub', '没有地址或别名记录'));
-  if (result.truncated) summary.append(el('p', 'sub', '应答或追踪事件已截断'));
+  if (!result) return;
+  summary.append(el('strong', '', result.name.replace(/\.$/, '')), el('span', '', '→'));
+  for (const answer of result.answers || []) summary.append(el('span', 'answer', answer));
+  if (!result.answers?.length) summary.append(el('span', '', '无地址或别名记录'));
+  summary.append(el('span', 'time', result.elapsedMs.toFixed(3) + ' ms'));
+  if (result.truncated) summary.append(el('span', 'bad', '应答或追踪事件已截断'));
+  $('details').hidden = !result.events?.length;
   if (!result.events?.length) return;
-  timeline.append(el('h3', '', '执行记录'));
   for (const [i, e] of result.events.entries()) {
     let text = e.plugin,
       state = 'match',
@@ -304,12 +337,12 @@ $('query').onsubmit = async (ev) => {
     }
     result = await response.json();
     only.disabled = false;
+    showResult();
     render();
   } catch {
     error('追踪超时或服务不可用，请重试');
   } finally {
     loading(false);
-    showResult();
   }
 };
 $('reset').onclick = () => {
@@ -329,10 +362,12 @@ async function init() {
     const response = await fetch('/status/graph');
     if (!response.ok) throw Error();
     config = await response.json();
+    const seen = new Set();
     for (const [i, e] of config.entries.entries()) {
-      entry.add(
-        new Option(i + 1 + ' · ' + protocol(e) + ' / ' + e.target + ' (' + e.server + ')', String(i)),
-      );
+      const label = protocol(e) + ' · ' + e.server + ' → ' + e.target;
+
+      entry.add(new Option(seen.has(label) ? label + ' #' + i : label, String(i)));
+      seen.add(label);
     }
     $('connection').className = 'online';
     $('connection').textContent = '配置已加载';

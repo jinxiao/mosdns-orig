@@ -70,7 +70,7 @@ plugins:
 		{Tag: "tcp", Type: "tcp_server", Args: map[string]any{"entry": "domestic", "listen": "127.0.0.1:0"}},
 	}}
 	router := statusRouter(t, cfg)
-	for _, path := range []string{"/status", "/status/", "/status/app.js", "/status/style.css"} {
+	for _, path := range []string{"/status", "/status/", "/status/app.js", "/status/flow.js", "/status/style.css"} {
 		w := statusRequest(router, path, "")
 		require.Equal(t, 200, w.Code)
 		require.Contains(t, w.Header().Get("Content-Security-Policy"), "default-src 'self'")
