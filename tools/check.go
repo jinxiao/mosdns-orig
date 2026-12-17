@@ -61,9 +61,9 @@ func checkPlugin(bp *coremain.BP, args any) (any, error) {
 	}
 	switch a := args.(type) {
 	case *domain_set.Args:
-		return domain_set.NewDomainSet(bp, a)
+		return domain_set.Check(bp, a)
 	case *ip_set.Args:
-		return ip_set.NewIPSet(bp, a)
+		return ip_set.Check(bp, a)
 	case *hosts.Args:
 		return hosts.NewHosts(a)
 	case *arbitrary.Args:

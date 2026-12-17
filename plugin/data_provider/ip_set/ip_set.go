@@ -25,6 +25,7 @@ import (
 	"github.com/IrineSistiana/mosdns/v5/coremain"
 	"github.com/IrineSistiana/mosdns/v5/pkg/matcher/netlist"
 	"github.com/IrineSistiana/mosdns/v5/plugin/data_provider"
+	"github.com/IrineSistiana/mosdns/v5/plugin/data_provider/geodata"
 	"github.com/IrineSistiana/mosdns/v5/plugin/data_provider/internal/reload"
 	"net/netip"
 	"os"
@@ -47,18 +48,25 @@ func Init(bp *coremain.BP, args any) (any, error) {
 }
 
 type Args struct {
-	IPs            []string `yaml:"ips"`
-	Sets           []string `yaml:"sets"`
-	Files          []string `yaml:"files"`
-	AutoReload     bool     `yaml:"auto_reload"`
-	ManualReload   bool     `yaml:"manual_reload"`
-	ReloadInterval int      `yaml:"reload_interval"`
+	GeoIP          []geodata.Source `yaml:"geoip"`
+	IPs            []string         `yaml:"ips"`
+	Sets           []string         `yaml:"sets"`
+	Files          []string         `yaml:"files"`
+	AutoReload     bool             `yaml:"auto_reload"`
+	ManualReload   bool             `yaml:"manual_reload"`
+	ReloadInterval int              `yaml:"reload_interval"`
 }
 
 var _ data_provider.IPMatcherProvider = (*IPSet)(nil)
 
+// Publish both indexes together so failed reloads retain the entire set.
+type ipRules struct {
+	text *netlist.List
+	geo  *netlist.List
+}
+
 type IPSet struct {
-	rules *reload.Set[netlist.List]
+	rules *reload.Set[ipRules]
 	sets  MatcherGroup
 }
 
@@ -68,17 +76,32 @@ func (s *IPSet) Close() error { return s.rules.Close() }
 func (s *IPSet) GetIPMatcher() netlist.Matcher { return s }
 
 func (s *IPSet) Match(addr netip.Addr) bool {
-	return s.rules.Current().Match(addr) || s.sets.Match(addr)
+	rules := s.rules.Current()
+	return rules.text.Match(addr) || (rules.geo != nil && rules.geo.Contains(addr.Unmap())) || s.sets.Match(addr)
 }
 
 func NewIPSet(bp *coremain.BP, args *Args) (*IPSet, error) {
-	rules, err := reload.New(args.Files, args.AutoReload, args.ManualReload, args.ReloadInterval, func() (*netlist.List, error) {
+	return newSet(bp, args, false)
+}
+
+// Check validates all rules for offline configuration checks without building Geo indexes.
+func Check(bp *coremain.BP, args *Args) (*IPSet, error) {
+	return newSet(bp, args, true)
+}
+
+func newSet(bp *coremain.BP, args *Args, checkOnly bool) (*IPSet, error) {
+	files := geodata.Files(args.Files, args.GeoIP)
+	rules, err := reload.New(files, args.AutoReload, args.ManualReload, args.ReloadInterval, func() (*ipRules, error) {
 		m := netlist.NewList()
 		if err := LoadFromIPsAndFiles(args.IPs, args.Files, m); err != nil {
 			return nil, err
 		}
+		geo, err := geodata.LoadIPs(args.GeoIP, checkOnly)
+		if err != nil {
+			return nil, err
+		}
 		m.Sort()
-		return m, nil
+		return &ipRules{text: m, geo: geo}, nil
 	})
 	if err != nil {
 		return nil, err
