@@ -1,8 +1,10 @@
-"""Run with Python Playwright and Chromium. No DNS service or upstream is needed."""
+"""Run with Python Playwright, Chromium and Pillow. No DNS service or upstream is needed."""
 
 import os
+from io import BytesIO
 from pathlib import Path
 
+from PIL import Image
 from playwright.sync_api import sync_playwright
 
 WEB = Path(__file__).resolve().parents[1] / "pkg/status/web"
@@ -13,7 +15,7 @@ GRAPH = {
             "type": "sequence",
             "rules": [
                 {"action": "cache"},
-                {"action": "accept", "matches": ["has_resp"]},
+                {"action": "accept", "matches": ["qname $connectivity"]},
                 {"action": "forward", "upstreams": ["local_dns"]},
             ],
         }
@@ -45,21 +47,28 @@ def serve(route):
     route.abort()
 
 
-# Use actual SVG fills after the CSS cascade, and account for the viewBox scale.
-MEASURE = r"""texts => {
-    function luminance(color) {
-        const rgb = color.match(/[0-9.]+/g).map(v => v / 255)
-            .map(v => v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4);
-        return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
-    }
-    return texts.map(text => {
-        const shape = text.parentNode.querySelector('.shape, rect');
-        const fg = luminance(getComputedStyle(text).fill) + 0.05;
-        const bg = luminance(getComputedStyle(shape).fill) + 0.05;
-        const size = parseFloat(getComputedStyle(text).fontSize) * text.getScreenCTM().a;
-        return [text.textContent, Math.max(fg / bg, bg / fg), size];
-    });
-}"""
+# Some mobile browsers lighten SVG backgrounds independently of the text.
+# Simulate that failure and check painted pixels, including any browser overrides.
+PALE_FILLS = "#graph svg rect, #graph svg .shape { fill: #adc6db !important }"
+
+
+def luminance(rgb):
+    def linear(channel):
+        value = channel / 255
+        return value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
+
+    r, g, b = map(linear, rgb)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def contrast(label):
+    # Capture the text box alone, excluding node borders and icons. The most
+    # common color is the background. Ignore isolated antialiased pixels.
+    image = Image.open(BytesIO(label.screenshot())).convert("RGB")
+    colors = image.getcolors(maxcolors=image.width * image.height)
+    background = luminance(max(colors)[1]) + 0.05
+    ratios = [(luminance(rgb) + 0.05) / background for count, rgb in colors if count >= 3]
+    return max(max(ratios), 1 / min(ratios))
 
 
 def check(page):
@@ -67,21 +76,31 @@ def check(page):
     for theme in ("light", "dark"):
         page.emulate_media(color_scheme=theme)
         backgrounds.add(page.locator("#graph").evaluate("el => getComputedStyle(el).backgroundColor"))
-        labels = page.locator("#graph text").evaluate_all(MEASURE)
+        scale = page.locator(".drawing").evaluate("el => new DOMMatrix(getComputedStyle(el).transform).a")
+        labels = page.locator("#graph :is(.node-title span, .note, .caption)").all()
         assert labels
-        for text, contrast, size in labels:
-            assert contrast >= 4.5, (theme, text, contrast)
+        ratios = []
+        for label in labels:
+            text = label.text_content()
+            size = label.evaluate("el => parseFloat(getComputedStyle(el).fontSize)") * scale
             assert size >= 11.99, (theme, text, size)
+            ratio = contrast(label)
+            assert ratio >= 4.5, (theme, text, ratio)
+            ratios.append(ratio)
+        print(f"{theme}: {len(labels)} labels, minimum contrast {min(ratios):.2f}:1")
     assert len(backgrounds) == 2
 
 
 if __name__ == "__main__":
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=os.getenv("CHROMIUM"))
-        page = browser.new_page(viewport={"width": 360, "height": 800}, is_mobile=True, has_touch=True)
+        page = browser.new_page(viewport={"width": 360, "height": 800}, is_mobile=True, has_touch=True, device_scale_factor=3)
         page.route("**/*", serve)
         page.goto("http://status.test/status/")
         page.locator("#graph .node").first.wait_for()
+        page.add_style_tag(content=PALE_FILLS)
+        assert page.locator(".condition .node-title").inner_text() == "域名匹配\n$connectivity？"
+        assert set(page.locator(".caption").all_text_contents()) == {"是", "否"}
         check(page)
         page.fill("#domain", "example.test")
         page.click("#run")

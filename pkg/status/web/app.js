@@ -45,14 +45,13 @@ function protocol(e) {
 function ruleName(rule) {
   return [rule.action, rule.target && (rule.action ? '' : '$') + rule.target].filter(Boolean).join(' ');
 }
-function svg(tag, attrs, text) {
+function svg(tag, attrs) {
   const n = document.createElementNS('http://www.w3.org/2000/svg', tag);
   for (const [k, v] of Object.entries(attrs)) n.setAttribute(k, v);
-  if (text) n.textContent = text;
   return n;
 }
 
-// Keep text measurements in sync with the SVG labels in style.css.
+// Keep text measurements in sync with the labels in style.css.
 const labelSize = 14;
 const compact = window.matchMedia('(max-width: 680px)');
 const fontFamily = getComputedStyle(graph).fontFamily;
@@ -68,43 +67,32 @@ function shorten(text, max, size) {
   return s.join('') + '…';
 }
 
+// Mobile auto-darkening can recolor SVG fills independently of the text.
+// Keep each label and its background together in the HTML layer.
+function place(element, x, y) {
+  element.style.left = x + 'px';
+  element.style.top = y + 'px';
+  return element;
+}
+
 function drawNode(n) {
   const { x, y, w, h, kind, on, failed } = n;
-  const group = svg('g', {
-    class: 'node ' + kind + (on ? ' active' : '') + (failed ? ' failed' : ''),
-    transform: 'translate(' + x + ' ' + y + ')',
-  });
-  group.append(svg('title', {}, [n.hint, n.title, ...(n.notes || [])].filter(Boolean).join(' · ')));
-  const conditional = kind === 'condition';
-  const half = w / 2,
-    top = h / 2;
-  if (conditional) {
-    const flat = half - 16;
-    const d = `M${-half} 0 L${-flat} ${-top} H${flat} L${half} 0 L${flat} ${top} H${-flat}Z`;
-    group.append(svg('path', { class: 'shape', d }));
-  } else {
-    const terminal = ['entry', 'end', 'accept', 'reject'].includes(kind);
-    group.append(
-      svg('rect', { class: 'shape', x: -half, y: -top, width: w, height: h, rx: terminal ? top : 11 }),
-    );
+  const node = place(el('div', 'node ' + kind + (on ? ' active' : '') + (failed ? ' failed' : '')), x, y);
+  node.title = [n.hint, n.title, ...(n.notes || [])].filter(Boolean).join(' · ');
+  node.style.width = w + 'px';
+  node.style.height = h + 'px';
+  const title = el('div', 'node-title');
+  if (kind !== 'condition') {
+    const icon = svg('svg', { width: 18, height: 18, 'aria-hidden': true });
+    icon.append(svg('use', { href: '#' + (icons[kind] || 'branch') }));
+    title.append(icon);
   }
-  const ty = -top + 23;
-  const start = -(width(n.text) + (conditional ? 0 : 26)) / 2;
-  if (!conditional)
-    group.append(
-      svg('use', { href: '#' + (icons[kind] || 'branch'), x: start, y: ty - 9, width: 18, height: 18 }),
-    );
-  group.append(svg('text', { x: conditional ? 0 : 13, y: ty + 5 }, n.text));
-  n.lines.forEach((line, i) =>
-    group.append(
-      svg(
-        'text',
-        { class: line.startsWith('✓') ? 'note selected' : 'note', x: 0, y: ty + 24 + i * 18 },
-        line,
-      ),
-    ),
-  );
-  return group;
+  title.append(el('span', '', n.text));
+  node.append(title);
+  for (const line of n.lines) {
+    node.append(el('span', line.startsWith('✓') ? 'note selected' : 'note', line));
+  }
+  return node;
 }
 
 function drawEdge({ from: a, to: b, on, label, via }, captions) {
@@ -137,15 +125,7 @@ function drawEdge({ from: a, to: b, on, label, via }, captions) {
     d += 'V' + top;
   }
   group.append(svg('path', { d, 'marker-end': 'url(#' + (on ? 'hot' : 'normal') + ')' }));
-  if (label) {
-    const w = width(label, labelSize) + 14;
-    const caption = svg('g', { class: 'edge' + (on ? ' active' : '') });
-    captions.append(caption);
-    caption.append(
-      svg('rect', { x: x - w / 2, y: y - 10, width: w, height: 20, rx: 6 }),
-      svg('text', { x, y: y + 4 }, label),
-    );
-  }
+  if (label) captions.append(place(el('span', 'edge caption' + (on ? ' active' : ''), label), x, y));
   return group;
 }
 
@@ -155,14 +135,15 @@ let drawing,
 function resize(value) {
   if (!drawing) return;
   zoom = Math.max(0.05, Math.min(2, value));
-  drawing.setAttribute('width', box.w * zoom);
-  drawing.setAttribute('height', box.h * zoom);
+  drawing.style.transform = 'scale(' + zoom + ')';
+  drawing.parentElement.style.width = box.w * zoom + 'px';
+  drawing.parentElement.style.height = box.h * zoom + 'px';
   $('scale').textContent = Math.round(zoom * 100) + '%';
 }
 function fit(auto = false) {
   if (!drawing) return;
   const ratio = Math.min(graph.clientWidth / box.w, graph.clientHeight / box.h);
-  // Keep the smallest SVG labels readable on phones. The fit button still shows the whole graph.
+  // Keep the smallest labels readable on phones. The fit button still shows the whole graph.
   const minZoom = compact.matches ? Math.max(12 / labelSize, Math.min(0.9, graph.clientWidth / box.w)) : 0.76;
   resize(auto ? Math.max(minZoom, Math.min(1, ratio)) : Math.min(1.4, ratio));
   graph.scrollTo(0, 0);
@@ -183,7 +164,12 @@ function render() {
   const columns = [],
     rows = [];
   for (const n of nodes) {
-    n.text = shorten(n.title, 204);
+    // Split long names at the action/tag boundary on small screens.
+    const split = compact.matches && width(n.title) > 125 ? n.title.indexOf(' ') : -1;
+    const title = split < 0
+      ? [shorten(n.title, 204)]
+      : [shorten(n.title.slice(0, split), 150), shorten(n.title.slice(split + 1), 150)];
+    n.text = title.join('\n');
     const notes = n.notes || [];
     n.lines = notes.slice(0, 4).map((s) => shorten(s, 206, labelSize));
     if (notes.length > 4) {
@@ -194,11 +180,11 @@ function render() {
     n.w = Math.ceil(
       Math.max(
         compact.matches ? 126 : n.kind === 'condition' ? 190 : 162,
-        width(n.text) + (compact.matches ? 46 : 60),
+        ...title.map((s) => width(s) + (compact.matches ? 46 : 60)),
         ...n.lines.map((s) => width(s, labelSize) + 32),
       ),
     );
-    n.h = 46 + n.lines.length * 18;
+    n.h = 26 + title.length * 20 + n.lines.length * 18;
     columns[n.col] = Math.max(columns[n.col] || 0, n.w);
     rows[n.row] = Math.max(rows[n.row] || 0, n.h);
   }
@@ -213,12 +199,16 @@ function render() {
   const xs = centers(columns, compact.matches ? 48 : 92, compact.matches ? 8 : 24),
     ys = centers(rows, 44, 24);
   box = { w: xs.size, h: ys.size };
-  drawing = svg('svg', {
-    viewBox: '0 0 ' + box.w + ' ' + box.h,
-    class: result ? 'traced' : '',
-    role: 'img',
-    'aria-label': source.server + ' 解析流程',
-  });
+  if (edges.some((edge) => edge.detour === columns.length - 1)) box.w += 24;
+  const frame = el('div', 'frame');
+  drawing = el('div', result ? 'drawing traced' : 'drawing');
+  drawing.style.width = box.w + 'px';
+  drawing.style.height = box.h + 'px';
+  drawing.setAttribute('role', 'group');
+  drawing.setAttribute('aria-label', source.server + ' 解析流程');
+  const links = svg('svg', { class: 'links', width: box.w, height: box.h, 'aria-hidden': true });
+  drawing.append(links);
+  frame.append(drawing);
   const defs = svg('defs', {});
   for (const id of ['normal', 'hot']) {
     const marker = svg('marker', {
@@ -233,23 +223,23 @@ function render() {
     marker.append(svg('path', { d: 'M0 0 9 4.5 0 9Z' }));
     defs.append(marker);
   }
-  drawing.append(defs);
+  links.append(defs);
   for (const n of nodes) {
     n.x = xs.coords[n.col];
     n.y = ys.coords[n.row];
   }
-  const captions = svg('g', {});
+  const captions = document.createDocumentFragment();
   edges.sort((a, b) => Number(a.on) - Number(b.on));
   for (const edge of edges) {
     if (edge.detour !== undefined) {
       const c = edge.detour;
       edge.via = xs.coords[c] + columns[c] / 2 + 24;
     }
-    drawing.append(drawEdge(edge, captions));
+    links.append(drawEdge(edge, captions));
   }
   drawing.append(captions);
   for (const n of nodes) drawing.append(drawNode(n));
-  graph.replaceChildren(drawing);
+  graph.replaceChildren(frame);
   fit(true);
 }
 
