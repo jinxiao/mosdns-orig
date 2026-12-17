@@ -32,6 +32,7 @@ type List struct {
 	// stores valid and masked netip.Prefix(s)
 	e      []netip.Prefix
 	sorted bool
+	native bool
 }
 
 // NewList returns a *List.
@@ -39,6 +40,12 @@ func NewList() *List {
 	return &List{
 		e: make([]netip.Prefix, 0),
 	}
+}
+
+// NewNativeList keeps IPv4 and IPv6 separate, so ::/0 only matches IPv6.
+// NewList retains its original IPv4-mapped IPv6 behavior for text rules.
+func NewNativeList() *List {
+	return &List{native: true}
 }
 
 func mustValid(l []netip.Prefix) {
@@ -53,12 +60,10 @@ func mustValid(l []netip.Prefix) {
 // This modified the list. Caller must call List.Sort() before calling List.Contains()
 func (list *List) Append(newNet ...netip.Prefix) {
 	for i, n := range newNet {
-		addr := to6(n.Addr())
-		bits := n.Bits()
-		if n.Addr().Is4() {
-			bits += 96
+		if !list.native && n.Addr().Is4() {
+			n = netip.PrefixFrom(to6(n.Addr()), n.Bits()+96)
 		}
-		newNet[i] = netip.PrefixFrom(addr, bits).Masked()
+		newNet[i] = n.Masked()
 	}
 	mustValid(newNet)
 	list.e = append(list.e, newNet...)
@@ -73,7 +78,7 @@ func (list *List) Sort() {
 	}
 
 	sort.Sort(list)
-	out := make([]netip.Prefix, 0)
+	out := list.e[:0] // Write only at or before the current read position.
 	for i, n := range list.e {
 		if i == 0 {
 			out = append(out, n)
@@ -123,7 +128,9 @@ func (list *List) Contains(addr netip.Addr) bool {
 		return false
 	}
 
-	addr = to6(addr)
+	if !list.native {
+		addr = to6(addr)
+	}
 
 	i, j := 0, len(list.e)
 	for i < j {

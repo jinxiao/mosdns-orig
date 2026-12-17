@@ -1,10 +1,12 @@
 package data_provider_test
 
 import (
+	"fmt"
 	"net/http"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -199,4 +201,125 @@ func TestGeoIPFamilies(t *testing.T) {
 	require.True(t, set.Match(netip.MustParseAddr("2001:db8::1")))
 	require.True(t, set.Match(netip.MustParseAddr("::ffff:192.0.2.1")))
 	require.False(t, set.Match(netip.MustParseAddr("203.0.113.1")))
+}
+
+// Typical databases put the code before the rules, allowing an unselected
+// group to be skipped without reading its payload.
+func codeFirst(code string, rules ...[]byte) []byte {
+	data := message(1, []byte(code))
+	for _, r := range rules {
+		data = append(data, message(2, r)...)
+	}
+	return message(1, data)
+}
+
+func TestLargeGeoSite(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sites.dat")
+	var rules [][]byte
+	for i := 0; i < 2000; i++ {
+		rules = append(rules, site(2, fmt.Sprintf("s%d.test", i)))
+	}
+	long := strings.Repeat("ab.", 55) + "test"
+	rules = append(rules, site(2, "MiXeD.test."), site(2, long), site(2, "attr.test", "cn"), site(3, "full.test"), site(1, "^rx[0-9]+[.]test$"))
+	data := codeFirst("skip", site(2, strings.Repeat("unused.", 3000)))
+	data = append(data, codeFirst("one", rules...)...)
+	data = append(data, group("two", site(2, "second.test"))...)
+	data = append(data, codeFirst("skip2", site(2, "unrelated.test"))...)
+	require.NoError(t, os.WriteFile(path, data, 0600))
+
+	args := &domain_set.Args{GeoSite: []geodata.Source{{File: path, Tags: []string{"ONE", "two"}}}, ManualReload: true}
+	m := coremain.NewTestMosdnsWithPlugins(nil)
+	plugin, err := domain_set.Init(coremain.NewBP("sites", m), args)
+	require.NoError(t, err)
+	set := plugin.(*domain_set.DomainSet)
+	defer set.Close()
+	matcher := set.GetDomainMatcher()
+	check := func(name string, want bool) {
+		t.Helper()
+		_, ok := matcher.Match(name)
+		require.Equal(t, want, ok, name)
+	}
+	for i := 0; i < 2000; i++ {
+		check(fmt.Sprintf("a.S%d.Test.", i), true)
+		check(fmt.Sprintf("xs%d.test", i), false)
+	}
+	for _, name := range []string{"mixed.test", "attr.test", "rx12.test", "full.test", "second.test", long} {
+		check(name, true)
+	}
+	check("a.full.test", false)
+	check("unrelated.test", false)
+	valid, err := domain_set.Check(nil, args)
+	require.NoError(t, err)
+	valid.Close()
+	// Invalid regex, UTF-8, malformed rule, and truncated skipped tail must
+	// fail both offline validation and reload without mutating the old buffer.
+	for _, bad := range [][]byte{
+		append(data, codeFirst("one", site(1, "["))...),
+		append(data, codeFirst("one", append(site(2, "invalid"), 0x80))...),
+		append(codeFirst("one", append(rules, site(2, "bad\xff"))...), group("two", site(2, "second.test"))...),
+		data[:len(data)-1],
+	} {
+		require.NoError(t, os.WriteFile(path, bad, 0600))
+		_, err := domain_set.Check(nil, args)
+		require.Error(t, err)
+		reload(t, m, "sites", http.StatusInternalServerError)
+		check("s123.test", true)
+	}
+	require.NoError(t, os.WriteFile(path, append(codeFirst("one", site(2, "new.test")), group("two", site(2, "second.test"))...), 0600))
+	reload(t, m, "sites", http.StatusNoContent)
+	check("s123.test", false)
+	check("new.test", true)
+}
+
+func TestLargeFilteredSite(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sites.dat")
+	var rules [][]byte
+	for i := 0; i < 500; i++ {
+		rules = append(rules, site(2, fmt.Sprintf("skip%d.test", i)))
+	}
+	rules = append(rules, site(2, "included.test", "cn"))
+	require.NoError(t, os.WriteFile(path, codeFirst("group", rules...), 0600))
+	args := &domain_set.Args{GeoSite: []geodata.Source{{File: path, Tags: []string{"group@cn"}}}}
+	set, err := domain_set.NewDomainSet(nil, args)
+	require.NoError(t, err)
+	defer set.Close()
+	_, ok := set.Match("skip0.test")
+	require.False(t, ok)
+	_, ok = set.Match("included.test")
+	require.True(t, ok)
+	args.GeoSite[0].Tags = []string{"group@!cn"}
+	other, err := domain_set.NewDomainSet(nil, args)
+	require.NoError(t, err)
+	defer other.Close()
+	_, ok = other.Match("skip0.test")
+	require.True(t, ok)
+	_, ok = other.Match("included.test")
+	require.False(t, ok)
+	args.GeoSite[0].Tags = []string{"group", "group@missing"}
+	_, err = domain_set.Check(nil, args)
+	require.ErrorContains(t, err, "group@missing")
+}
+
+func TestGeoIPCodeFirst(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "ip.dat")
+	args := &ip_set.Args{GeoIP: []geodata.Source{{File: path, Tags: []string{"private", "cn"}}}}
+	data := append(codeFirst("cn", network("2001:db8::1", 128), network("192.0.2.1", 32)), codeFirst("private", network("192.0.2.0", 24), network("2001:db8::", 32))...)
+	require.NoError(t, os.WriteFile(path, data, 0600))
+	set, err := ip_set.NewIPSet(nil, args)
+	require.NoError(t, err)
+	defer set.Close()
+	for _, addr := range []string{"192.0.2.2", "2001:db8:1::2"} {
+		require.True(t, set.Match(netip.MustParseAddr(addr)))
+	}
+	for _, bad := range [][]byte{
+		codeFirst("cn", network("192.0.2.1", 33)),
+		message(1, append(message(1, []byte("cn")), number(3, 1)...)),
+		message(1, append(message(1, []byte("cn")), 0x12, 0x20)),
+	} {
+		require.NoError(t, os.WriteFile(path, append(data, bad...), 0600))
+		_, err = ip_set.Check(nil, args)
+		require.Error(t, err)
+		_, err = ip_set.NewIPSet(nil, args)
+		require.Error(t, err)
+	}
 }

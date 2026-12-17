@@ -3,9 +3,6 @@
 package geodata
 
 import (
-	"bufio"
-	"bytes"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -59,40 +56,92 @@ func (s Source) selectors(site bool) (map[string][]*selector, error) {
 	return groups, nil
 }
 
-// Both lists use repeated length-delimited entry = 1. Reuse the buffer for
-// each entry so the raw file and unselected rule objects are never retained.
-func readGroups(path string, visit func([]byte) error) error {
+// Most writers put country_code first. Read only a small window for
+// unselected groups. If fields are reordered, read the group to find its code.
+func readGroups(path string, groups map[string][]*selector, visit addGroup) error {
 	f, err := os.Open(path)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	r := bufio.NewReader(f)
-	var buf bytes.Buffer
-	for i := 0; ; i++ {
-		key, err := binary.ReadUvarint(r)
-		if err == io.EOF {
-			return nil
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	var buf [4096]byte
+	var window []byte
+	for off, index := int64(0), 0; off < info.Size(); index++ {
+		// Keep enough bytes for the tag, length and a typical country code.
+		if len(window) < 128 {
+			n, err := f.ReadAt(buf[:min(int64(len(buf)), info.Size()-off)], off)
+			if err != nil {
+				return fmt.Errorf("reading entry #%d: %w", index, err)
+			}
+			window = buf[:n]
 		}
-		if err != nil {
-			return fmt.Errorf("entry #%d: %w", i, err)
+		key, n := protowire.ConsumeVarint(window)
+		if n < 0 || key != protowire.EncodeTag(1, protowire.BytesType) {
+			return fmt.Errorf("invalid list entry #%d", index)
 		}
-		if key != protowire.EncodeTag(1, protowire.BytesType) {
-			return fmt.Errorf("invalid list entry #%d", i)
+		size, k := protowire.ConsumeVarint(window[n:])
+		if k < 0 || size > 1<<31-1 {
+			return fmt.Errorf("invalid length of entry #%d", index)
 		}
-		size, err := binary.ReadUvarint(r)
-		if err != nil || size > 1<<31-1 {
-			return fmt.Errorf("invalid length of entry #%d", i)
+		start := off + int64(n+k)
+		if int64(size) > info.Size()-start {
+			return fmt.Errorf("reading entry #%d: %w", index, io.ErrUnexpectedEOF)
 		}
-		buf.Reset()
-		// Grow only with bytes actually read, even for a corrupt length.
-		if _, err := io.CopyN(&buf, r, int64(size)); err != nil {
-			return fmt.Errorf("reading entry #%d: %w", i, err)
+		off = start + int64(size)
+		window = window[n+k:]
+		head := window[:min(int(size), len(window))]
+		window = window[len(head):]
+		code := leadingCode(head)
+		if code != "" && len(groups[code]) == 0 {
+			continue
 		}
-		if err := visit(buf.Bytes()); err != nil {
-			return fmt.Errorf("entry #%d: %w", i, err)
+
+		entry := make([]byte, int(size))
+		copy(entry, head)
+		if len(head) < len(entry) {
+			if _, err := f.ReadAt(entry[len(head):], start+int64(len(head))); err != nil {
+				return fmt.Errorf("reading entry #%d: %w", index, err)
+			}
+		}
+		if code == "" {
+			err := fields(entry, func(f field) error {
+				if f.num == 1 {
+					name, err := f.nonEmptyString()
+					if err != nil {
+						return err
+					}
+					code = strings.ToLower(name)
+				}
+				return nil
+			})
+			if err != nil {
+				return fmt.Errorf("entry #%d: %w", index, err)
+			}
+			if code == "" {
+				return fmt.Errorf("entry #%d: missing country_code", index)
+			}
+		}
+		if selected := groups[code]; len(selected) > 0 {
+			if err := visit(entry, selected); err != nil {
+				return fmt.Errorf("group %q: %w", code, err)
+			}
 		}
 	}
+	return nil
+}
+
+func leadingCode(head []byte) string {
+	if len(head) > 0 && head[0] == 0x0a {
+		code, n := protowire.ConsumeBytes(head[1:])
+		if n > 0 && len(code) > 0 && utf8.Valid(code) {
+			return strings.ToLower(string(code))
+		}
+	}
+	return ""
 }
 
 type field struct {
@@ -137,65 +186,14 @@ func (f field) nonEmptyString() (string, error) {
 	return string(f.data), nil
 }
 
-type addRule func([]byte, []*selector) error
+type addGroup func([]byte, []*selector) error
 
-func (s Source) load(site bool, add addRule) error {
+func (s Source) load(site bool, add addGroup) error {
 	groups, err := s.selectors(site)
 	if err != nil {
 		return err
 	}
-	err = readGroups(s.File, func(entry []byte) error {
-		// Protobuf fields may arrive in any order. Resolve country_code
-		// and inverse_match before decoding any rules.
-		var code string
-		var inverse bool
-		err := fields(entry, func(f field) error {
-			switch f.num {
-			case 1:
-				name, err := f.nonEmptyString()
-				if err != nil {
-					return err
-				}
-				code = strings.ToLower(name)
-			case 2:
-				if f.typ != protowire.BytesType {
-					return errors.New("invalid rule encoding")
-				}
-			case 3:
-				if !site {
-					if f.typ != protowire.VarintType {
-						return errors.New("invalid inverse_match")
-					}
-					inverse = f.value != 0
-				}
-			}
-			return nil
-		})
-		if err != nil {
-			return err
-		}
-		if code == "" {
-			return errors.New("missing country_code")
-		}
-		selectors := groups[code]
-		if len(selectors) == 0 {
-			return nil
-		}
-		if inverse {
-			return fmt.Errorf("GeoIP group %q uses unsupported inverse_match", code)
-		}
-		index := 0
-		return fields(entry, func(f field) error {
-			if f.num != 2 {
-				return nil
-			}
-			if err := add(f.data, selectors); err != nil {
-				return fmt.Errorf("group %q rule #%d: %w", code, index, err)
-			}
-			index++
-			return nil
-		})
-	})
+	err = readGroups(s.File, groups, add)
 	if err != nil {
 		return err
 	}
@@ -205,6 +203,59 @@ func (s Source) load(site bool, add addRule) error {
 				return fmt.Errorf("tag %q not found or matched no rules", sel.tag)
 			}
 		}
+	}
+	return nil
+}
+
+// readRules validates group metadata and passes each rule's offset to the
+// index. Only the common one-byte tag and length bypass the varint decoder.
+func readRules(entry []byte, site bool, add func([]byte, int) error) error {
+	for pos, index := 0, 0; pos < len(entry); {
+		var size int
+		if len(entry)-pos >= 2 && entry[pos] == 0x12 && entry[pos+1] < 128 {
+			size = int(entry[pos+1])
+			pos += 2
+			if size > len(entry)-pos {
+				return io.ErrUnexpectedEOF
+			}
+		} else {
+			num, typ, n := protowire.ConsumeTag(entry[pos:])
+			if n < 0 {
+				return protowire.ParseError(n)
+			}
+			pos += n
+			if num != 2 {
+				k := protowire.ConsumeFieldValue(num, typ, entry[pos:])
+				if k < 0 {
+					return protowire.ParseError(k)
+				}
+				if !site && num == 3 {
+					if typ != protowire.VarintType {
+						return errors.New("invalid inverse_match")
+					}
+					inverse, _ := protowire.ConsumeVarint(entry[pos:])
+					if inverse != 0 {
+						return errors.New("unsupported inverse_match")
+					}
+				}
+				pos += k
+				continue
+			}
+			if typ != protowire.BytesType {
+				return errors.New("invalid rule encoding")
+			}
+			rule, k := protowire.ConsumeBytes(entry[pos:])
+			if k < 0 {
+				return protowire.ParseError(k)
+			}
+			size = len(rule)
+			pos += k - size
+		}
+		if err := add(entry[pos:pos+size], pos); err != nil {
+			return fmt.Errorf("rule #%d: %w", index, err)
+		}
+		pos += size
+		index++
 	}
 	return nil
 }

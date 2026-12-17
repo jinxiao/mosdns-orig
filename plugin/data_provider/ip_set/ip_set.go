@@ -27,7 +27,6 @@ import (
 	"github.com/IrineSistiana/mosdns/v5/plugin/data_provider"
 	"github.com/IrineSistiana/mosdns/v5/plugin/data_provider/geodata"
 	"github.com/IrineSistiana/mosdns/v5/plugin/data_provider/internal/reload"
-	"go4.org/netipx"
 	"net/netip"
 	"os"
 	"strings"
@@ -60,11 +59,10 @@ type Args struct {
 
 var _ data_provider.IPMatcherProvider = (*IPSet)(nil)
 
-// Keep GeoIP families separate. netlist maps IPv4 to IPv6, so a GeoIP
-// entry such as ::/0 would otherwise also match every IPv4 address.
+// Publish both indexes together so failed reloads retain the entire set.
 type ipRules struct {
 	text *netlist.List
-	geo  *netipx.IPSet
+	geo  *netlist.List
 }
 
 type IPSet struct {
@@ -83,13 +81,22 @@ func (s *IPSet) Match(addr netip.Addr) bool {
 }
 
 func NewIPSet(bp *coremain.BP, args *Args) (*IPSet, error) {
+	return newSet(bp, args, false)
+}
+
+// Check validates all rules for offline configuration checks without building Geo indexes.
+func Check(bp *coremain.BP, args *Args) (*IPSet, error) {
+	return newSet(bp, args, true)
+}
+
+func newSet(bp *coremain.BP, args *Args, checkOnly bool) (*IPSet, error) {
 	files := geodata.Files(args.Files, args.GeoIP)
 	rules, err := reload.New(files, args.AutoReload, args.ManualReload, args.ReloadInterval, func() (*ipRules, error) {
 		m := netlist.NewList()
 		if err := LoadFromIPsAndFiles(args.IPs, args.Files, m); err != nil {
 			return nil, err
 		}
-		geo, err := geodata.LoadIPs(args.GeoIP)
+		geo, err := geodata.LoadIPs(args.GeoIP, checkOnly)
 		if err != nil {
 			return nil, err
 		}

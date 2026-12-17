@@ -6,9 +6,10 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/IrineSistiana/mosdns/v5/pkg/matcher/domain"
-	"go4.org/netipx"
+	"github.com/IrineSistiana/mosdns/v5/pkg/matcher/netlist"
 	"google.golang.org/protobuf/encoding/protowire"
 )
 
@@ -43,7 +44,8 @@ func (s *selector) matches(attrs []string) bool {
 	return true
 }
 
-func LoadSites(sources []Source, m *domain.MixMatcher[struct{}]) error {
+func LoadSites(sources []Source, m *domain.MixMatcher[struct{}], checkOnly bool) (*Sites, error) {
+	result := &Sites{other: m}
 	// Domain.Type: Plain, Regex, RootDomain, Full.
 	kinds := [...]string{domain.MatcherKeyword, domain.MatcherRegexp, domain.MatcherDomain, domain.MatcherFull}
 	add := func(b []byte, selectors []*selector) error {
@@ -85,24 +87,61 @@ func LoadSites(sources []Source, m *domain.MixMatcher[struct{}]) error {
 				include = true
 			}
 		}
-		if !include {
+		if !include || (checkOnly && kinds[kind] != domain.MatcherRegexp) {
 			return nil
 		}
 		return m.GetSubMatcher(kinds[kind]).Add(value, struct{}{})
 	}
+	load := func(entry []byte, selectors []*selector) error {
+		// A canonical RootDomain record has no attributes. Evaluate the
+		// filters for that case once, even for large negative selections.
+		var plain []*selector
+		for _, sel := range selectors {
+			if sel.matches(nil) {
+				plain = append(plain, sel)
+			}
+		}
+		// Small groups share the general matcher to avoid probing many
+		// separate tables on each DNS query.
+		fast := len(entry) >= 4096
+		validGroup := fast && checkOnly && utf8.Valid(entry)
+		seenPlain := false
+		var table suffixTable
+		err := readRules(entry, true, func(b []byte, offset int) error {
+			if fast {
+				if name := rootName(b, validGroup); name != nil {
+					seenPlain = true
+					if !checkOnly && len(plain) > 0 {
+						table.insert(entry, name, offset+3)
+					}
+					return nil
+				}
+			}
+			return add(b, selectors)
+		})
+		if seenPlain {
+			for _, sel := range plain {
+				sel.matched = true
+			}
+		}
+		if table.buckets != nil {
+			result.suffixes = append(result.suffixes, table)
+		}
+		return err
+	}
 	for _, s := range sources {
-		if err := s.load(true, add); err != nil {
-			return fmt.Errorf("geosite %q: %w", s.File, err)
+		if err := s.load(true, load); err != nil {
+			return nil, fmt.Errorf("geosite %q: %w", s.File, err)
 		}
 	}
-	return nil
+	return result, nil
 }
 
-func LoadIPs(sources []Source) (*netipx.IPSet, error) {
+func LoadIPs(sources []Source, checkOnly bool) (*netlist.List, error) {
 	if len(sources) == 0 {
 		return nil, nil
 	}
-	var m netipx.IPSetBuilder
+	m := netlist.NewNativeList()
 	add := func(b []byte, selectors []*selector) error {
 		var addr netip.Addr
 		var prefix uint64
@@ -128,16 +167,21 @@ func LoadIPs(sources []Source) (*netipx.IPSet, error) {
 		if !addr.IsValid() || prefix > uint64(addr.BitLen()) {
 			return fmt.Errorf("invalid CIDR %s/%d", addr, prefix)
 		}
-		m.AddPrefix(netip.PrefixFrom(addr, int(prefix)))
+		if !checkOnly {
+			m.Append(netip.PrefixFrom(addr, int(prefix)))
+		}
 		for _, sel := range selectors {
 			sel.matched = true
 		}
 		return nil
 	}
 	for _, s := range sources {
-		if err := s.load(false, add); err != nil {
+		if err := s.load(false, func(entry []byte, selectors []*selector) error {
+			return readRules(entry, false, func(b []byte, _ int) error { return add(b, selectors) })
+		}); err != nil {
 			return nil, fmt.Errorf("geoip %q: %w", s.File, err)
 		}
 	}
-	return m.IPSet()
+	m.Sort()
+	return m, nil
 }

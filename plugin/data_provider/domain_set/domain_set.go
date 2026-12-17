@@ -58,7 +58,7 @@ type Args struct {
 var _ data_provider.DomainMatcherProvider = (*DomainSet)(nil)
 
 type DomainSet struct {
-	rules *reload.Set[domain.MixMatcher[struct{}]]
+	rules *reload.Set[geodata.Sites]
 	sets  MatcherGroup
 }
 
@@ -75,16 +75,22 @@ func (s *DomainSet) Match(name string) (struct{}, bool) {
 }
 
 func NewDomainSet(bp *coremain.BP, args *Args) (*DomainSet, error) {
+	return newSet(bp, args, false)
+}
+
+// Check validates all rules for offline configuration checks without building Geo indexes.
+func Check(bp *coremain.BP, args *Args) (*DomainSet, error) {
+	return newSet(bp, args, true)
+}
+
+func newSet(bp *coremain.BP, args *Args, checkOnly bool) (*DomainSet, error) {
 	files := geodata.Files(args.Files, args.GeoSite)
-	rules, err := reload.New(files, args.AutoReload, args.ManualReload, args.ReloadInterval, func() (*domain.MixMatcher[struct{}], error) {
+	rules, err := reload.New(files, args.AutoReload, args.ManualReload, args.ReloadInterval, func() (*geodata.Sites, error) {
 		m := domain.NewDomainMixMatcher()
 		if err := LoadExpsAndFiles(args.Exps, args.Files, m); err != nil {
 			return nil, err
 		}
-		if err := geodata.LoadSites(args.GeoSite, m); err != nil {
-			return nil, err
-		}
-		return m, nil
+		return geodata.LoadSites(args.GeoSite, m, checkOnly)
 	})
 	if err != nil {
 		return nil, err
