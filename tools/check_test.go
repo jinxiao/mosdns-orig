@@ -146,3 +146,36 @@ func TestCheckConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckDialAddresses(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, tc := range []struct {
+		value string
+		valid bool
+	}{
+		{"192.0.2.1", true},
+		{"resolver.test", true},
+		{"'192.0.2.1, 2001:db8::1'", true},
+		{"['192.0.2.1:443','[2001:db8::1]:443']", true},
+		{"[]", false},
+		{"['192.0.2.1','bad']", false},
+		{"'192.0.2.1,'", false},
+	} {
+		writeConfigFile(t, "config.yaml", fmt.Sprintf(`plugins:
+  - tag: upstream
+    type: forward
+    args:
+      upstreams:
+        - tag: dns
+          addr: https://resolver.test/dns-query
+          dial_addr: %s
+  - type: sequence
+    args:
+      - exec: $upstream dns
+`, tc.value))
+		err := coremain.CheckConfig("config.yaml", checkPlugin)
+		if tc.valid && err != nil || !tc.valid && (err == nil || !strings.Contains(err.Error(), "dial_addr")) {
+			t.Errorf("dial_addr %s: got %v", tc.value, err)
+		}
+	}
+}

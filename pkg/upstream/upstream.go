@@ -31,6 +31,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/IrineSistiana/mosdns/v5/mlog"
@@ -75,6 +76,10 @@ type Opt struct {
 	// Tips: If the upstream url host is a domain, specific an IP address
 	// here can skip resolving ip of this domain.
 	DialAddr string
+
+	// DialAddrs specifies alternate IP addresses for the same upstream.
+	// Mutually exclusive with DialAddr. A single value keeps legacy behavior.
+	DialAddrs []string
 
 	// Socks5 specifies the socks5 proxy server that the upstream
 	// will connect though.
@@ -159,7 +164,20 @@ func CheckAddress(addr string, opt Opt) error {
 			return fmt.Errorf("invalid bootstrap, %w", err)
 		}
 	}
-	host, _, err := parseDialAddr(tryTrimIpv6Brackets(u.Host), opt.DialAddr, 0)
+	targets, err := dialTargets(u, opt)
+	if err != nil {
+		return err
+	}
+	for _, target := range targets {
+		if err := checkTarget(u, opt, target); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkTarget(u *url.URL, opt Opt, target string) error {
+	host, _, err := parseDialAddr(tryTrimIpv6Brackets(u.Host), target, 0)
 	if err != nil {
 		return err
 	}
@@ -184,7 +202,7 @@ func CheckAddress(addr string, opt Opt) error {
 // Helper protocol:
 //   - tcp+pipeline/tls+pipeline: Automatically set opt.EnablePipeline to true.
 //   - h3: Automatically set opt.EnableHTTP3 to true.
-func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
+func NewUpstream(addr string, opt Opt) (Upstream, error) {
 	if opt.Logger == nil {
 		opt.Logger = mlog.Nop()
 	}
@@ -197,6 +215,28 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 		return nil, err
 	}
 
+	targets, err := dialTargets(addrURL, opt)
+	if err != nil {
+		return nil, err
+	}
+	if len(targets) == 1 {
+		opt.DialAddr = targets[0]
+		return newTarget(addrURL, opt, false)
+	}
+	m := new(multiUpstream)
+	for i, target := range targets {
+		opt.DialAddr = target
+		u, err := newTarget(addrURL, opt, true)
+		if err != nil {
+			_ = m.Close()
+			return nil, fmt.Errorf("dial_addr[%d]: %w", i, err)
+		}
+		m.targets = append(m.targets, u)
+	}
+	return m, nil
+}
+
+func newTarget(addrURL *url.URL, opt Opt, multi bool) (_ Upstream, err error) {
 	// If host is a ipv6 without port, it will be in []. This will cause err when
 	// split and join address and port. Try to remove brackets now.
 	addrUrlHost := tryTrimIpv6Brackets(addrURL.Host)
@@ -468,8 +508,8 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 			quicConfig := newDefaultClientQuicConfig()
 			quicConfig.MaxIdleTimeout = idleConnTimeout
 
-			defer closeIfFuncErr(quicTransport)
-			addonCloser = quicTransport
+			addonCloser = &quicCloser{t: quicTransport}
+			defer closeIfFuncErr(addonCloser)
 			t = &http3.Transport{
 				TLSClientConfig: opt.TLSConfig,
 				QUICConfig:      quicConfig,
@@ -521,6 +561,7 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 		return &dohWithClose{
 			u:      u,
 			closer: addonCloser,
+			multi:  multi,
 		}, nil
 	case "quic", "doq":
 		const defaultPort = 853
@@ -584,12 +625,13 @@ func NewUpstream(addr string, opt Opt) (_ Upstream, err error) {
 			return transport.NewQuicDnsConn(c), nil
 		}
 
-		return transport.NewPipelineTransport(transport.PipelineOpts{
+		pipeline := transport.NewPipelineTransport(transport.PipelineOpts{
 			DialContext: dialDnsConn,
 			// Quic rfc recommendation is 100. Some implications use 65535.
 			MaxConcurrentQueryWhileDialing: 90,
 			Logger:                         opt.Logger,
-		}), nil
+		})
+		return &doqWithClose{PipelineTransport: pipeline, closer: quicCloser{t: t}}, nil
 	default:
 		return nil, fmt.Errorf("unsupported protocol [%s]", addrURL.Scheme)
 	}
@@ -618,20 +660,48 @@ func (u *udpWithFallback) Close() error {
 	return nil
 }
 
+// quic.Transport does not own a caller-provided UDP socket. Each dial
+// target has its own socket, including on partial initialization failures.
+type quicCloser struct {
+	t    *quic.Transport
+	once sync.Once
+	err  error
+}
+
+func (c *quicCloser) Close() error {
+	c.once.Do(func() {
+		c.err = errors.Join(c.t.Close(), c.t.Conn.Close())
+	})
+	return c.err
+}
+
+type doqWithClose struct {
+	*transport.PipelineTransport
+	closer quicCloser
+}
+
+func (u *doqWithClose) Close() error {
+	return errors.Join(u.PipelineTransport.Close(), u.closer.Close())
+}
+
 type dohWithClose struct {
 	u      *doh.Upstream
 	closer io.Closer // maybe nil
+	multi  bool
 }
 
 func (u *dohWithClose) ExchangeContext(ctx context.Context, m []byte) (*[]byte, error) {
+	if u.multi {
+		return u.u.ExchangeAttempt(ctx, m)
+	}
 	return u.u.ExchangeContext(ctx, m)
 }
 
 func (u *dohWithClose) Close() error {
 	if u.closer != nil {
-		return u.closer.Close()
+		return errors.Join(u.u.Close(), u.closer.Close())
 	}
-	return nil
+	return u.u.Close()
 }
 
 func newDefaultClientQuicConfig() *quic.Config {

@@ -64,10 +64,11 @@ type Args struct {
 }
 
 type UpstreamConfig struct {
-	Tag         string `yaml:"tag"`
-	Addr        string `yaml:"addr"` // Required.
-	DialAddr    string `yaml:"dial_addr"`
-	IdleTimeout int    `yaml:"idle_timeout"`
+	Tag         string   `yaml:"tag"`
+	Addr        string   `yaml:"addr"` // Required.
+	DialAddr    string   `yaml:"-"`    // Legacy Go callers. YAML scalars decode as one-element lists.
+	DialAddrs   []string `yaml:"dial_addr"`
+	IdleTimeout int      `yaml:"idle_timeout"`
 
 	// Deprecated: This option has no affect.
 	// TODO: (v6) Remove this option.
@@ -154,6 +155,7 @@ func newForward(args *Args, opt Opts, checkOnly bool) (*Forward, error) {
 		uw := newWrapper(i, c, opt.MetricsTag)
 		uOpt := upstream.Opt{
 			DialAddr:       c.DialAddr,
+			DialAddrs:      c.DialAddrs,
 			Socks5:         c.Socks5,
 			SoMark:         c.SoMark,
 			BindToDevice:   c.BindToDevice,
