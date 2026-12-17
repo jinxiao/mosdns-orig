@@ -55,6 +55,22 @@ func TestDialTargets(t *testing.T) {
 	require.NoError(t, CheckAddress("udp://[2001:db8::1]", Opt{}))
 }
 
+func TestDialTargetsDefaultPort(t *testing.T) {
+	for _, tc := range []struct{ scheme, port string }{
+		{"https", "443"}, {"h3", "443"}, {"tls", "853"}, {"tls+pipeline", "853"},
+		{"doq", "853"}, {"quic", "853"}, {"udp", "53"}, {"tcp", "53"},
+	} {
+		t.Run(tc.scheme, func(t *testing.T) {
+			opt := Opt{DialAddrs: []string{"192.0.2.1", "192.0.2.1:" + tc.port, "2001:db8::1", "[2001:db8::1]:" + tc.port, "192.0.2.1:8443"}}
+			u, err := parseServerURL(tc.scheme+"://resolver.test", &opt)
+			require.NoError(t, err)
+			targets, err := dialTargets(u, opt)
+			require.NoError(t, err)
+			require.Equal(t, []string{"192.0.2.1:" + tc.port, "[2001:db8::1]:" + tc.port, "192.0.2.1:8443"}, targets)
+		})
+	}
+}
+
 type testTarget struct {
 	exchange func(context.Context) (*[]byte, error)
 	closed   atomic.Int32
@@ -161,7 +177,7 @@ func testExchange(t *testing.T, u Upstream) *dns.Msg {
 
 func TestMultiDoH(t *testing.T) {
 	cert, client := testTLSConfig(t)
-	var calls [2]atomic.Int32
+	var calls, connections [2]atomic.Int32
 	var addrs []string
 	for i := range calls {
 		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -184,6 +200,11 @@ func TestMultiDoH(t *testing.T) {
 			w.Write(wire)
 		}))
 		srv.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
+		srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+			if state == http.StateNew {
+				connections[i].Add(1)
+			}
+		}
 		srv.StartTLS()
 		defer srv.Close()
 		addrs = append(addrs, srv.Listener.Addr().String())
@@ -195,6 +216,15 @@ func TestMultiDoH(t *testing.T) {
 	for _, want := range [][2]int32{{1, 1}, {1, 2}, {2, 2}} {
 		require.Equal(t, dns.RcodeNameError, testExchange(t, u).Rcode)
 		require.Equal(t, want, [2]int32{calls[0].Load(), calls[1].Load()})
+	}
+	// Even with two healthy, reusable connections, alternate per query.
+	for i := range 100 {
+		require.Equal(t, dns.RcodeNameError, testExchange(t, u).Rcode)
+		require.EqualValues(t, 3+i/2, calls[(i+1)%2].Load())
+	}
+	for i := range calls {
+		require.EqualValues(t, 52, calls[i].Load())
+		require.EqualValues(t, 1, connections[i].Load())
 	}
 	bad, err := NewUpstream("https://wrong.test/dns-query", opt)
 	require.NoError(t, err)

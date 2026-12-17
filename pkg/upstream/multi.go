@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"net/netip"
 	"net/url"
 	"strings"
@@ -36,28 +35,25 @@ func dialTargets(u *url.URL, opt Opt) ([]string, error) {
 	if u.Hostname() == "" {
 		return nil, errors.New("missing upstream host")
 	}
-	if u.Port() != "" {
-		if _, _, err := trySplitHostPort(u.Host); err != nil {
-			return nil, err
-		}
+	_, port, err := parseDialAddr(tryTrimIpv6Brackets(u.Host), "", protocolPort(u.Scheme))
+	if err != nil {
+		return nil, err
 	}
 	result := make([]string, 0, len(targets))
-	seen := make(map[string]bool)
+	seen := make(map[netip.AddrPort]bool)
 	for i, raw := range targets {
 		addr := strings.TrimSpace(raw)
+		var target netip.AddrPort
 		if ip, err := netip.ParseAddr(tryTrimIpv6Brackets(addr)); err == nil {
-			addr = ip.String()
-			if u.Port() != "" {
-				addr = net.JoinHostPort(ip.String(), u.Port())
-			}
+			target = netip.AddrPortFrom(ip, port)
 		} else if ap, err := netip.ParseAddrPort(addr); err == nil && ap.Port() != 0 {
-			addr = ap.String()
+			target = ap
 		} else {
 			return nil, fmt.Errorf("dial_addr[%d]: expected an IP or IP:port, got %q", i, raw)
 		}
-		if !seen[addr] {
-			result = append(result, addr)
-			seen[addr] = true
+		if !seen[target] {
+			result = append(result, target.String())
+			seen[target] = true
 		}
 	}
 	return result, nil

@@ -31,6 +31,18 @@ type socketOpts struct {
 	bind_to_device string
 }
 
+// protocolPort takes a scheme normalized by parseServerURL.
+func protocolPort(scheme string) uint16 {
+	switch scheme {
+	case "https":
+		return 443
+	case "tls", "quic", "doq":
+		return 853
+	default:
+		return 53
+	}
+}
+
 func parseDialAddr(urlHost, dialAddr string, defaultPort uint16) (string, uint16, error) {
 	addr := urlHost
 	if len(dialAddr) > 0 {

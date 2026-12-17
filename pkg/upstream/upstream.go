@@ -353,9 +353,9 @@ func newTarget(addrURL *url.URL, opt Opt, multi bool) (_ Upstream, err error) {
 		}
 	}
 
+	defaultPort := protocolPort(addrURL.Scheme)
 	switch addrURL.Scheme {
 	case "", "udp":
-		const defaultPort = 53
 		const maxConcurrentQueryPreConn = 4096 // Protocol limit is 65535.
 		host, port, err := parseDialAddr(addrUrlHost, opt.DialAddr, defaultPort)
 		if err != nil {
@@ -395,7 +395,6 @@ func newTarget(addrURL *url.URL, opt Opt, multi bool) (_ Upstream, err error) {
 			t: transport.NewReuseConnTransport(transport.ReuseConnOpts{DialContext: dialTcpNetConn}),
 		}, nil
 	case "tcp":
-		const defaultPort = 53
 		tcpDialer, err := newTcpDialer(true, defaultPort)
 		if err != nil {
 			return nil, fmt.Errorf("failed to init tcp dialer, %w", err)
@@ -433,7 +432,6 @@ func newTarget(addrURL *url.URL, opt Opt, multi bool) (_ Upstream, err error) {
 		}
 		return transport.NewReuseConnTransport(transport.ReuseConnOpts{DialContext: dialNetConn, IdleTimeout: idleTimeout}), nil
 	case "tls":
-		const defaultPort = 853
 		tlsConfig := opt.TLSConfig.Clone()
 		if tlsConfig == nil {
 			tlsConfig = new(tls.Config)
@@ -482,8 +480,6 @@ func newTarget(addrURL *url.URL, opt Opt, multi bool) (_ Upstream, err error) {
 		}
 		return transport.NewReuseConnTransport(transport.ReuseConnOpts{DialContext: dialNetConn, IdleTimeout: opt.IdleTimeout}), nil
 	case "https":
-		const defaultPort = 443
-
 		idleConnTimeout := time.Second * 30
 		if opt.IdleTimeout > 0 {
 			idleConnTimeout = opt.IdleTimeout
@@ -564,7 +560,6 @@ func newTarget(addrURL *url.URL, opt Opt, multi bool) (_ Upstream, err error) {
 			multi:  multi,
 		}, nil
 	case "quic", "doq":
-		const defaultPort = 853
 		tlsConfig := opt.TLSConfig.Clone()
 		if tlsConfig == nil {
 			tlsConfig = new(tls.Config)
