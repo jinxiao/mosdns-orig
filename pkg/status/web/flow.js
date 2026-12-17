@@ -140,7 +140,8 @@ export function flow(plugins, source, result, only) {
       }
       return { ...block, next: ends };
     }
-    const sub = sequence(plugin, row, col, next, on, depth + 1);
+    // A child error is also logged on its caller. The entry edge was still taken.
+    const sub = sequence(plugin, row, col, [exit(n)], on, depth + 1);
     // jump resumes on return/end. goto discards the continuation. A plugin
     // reference runs an independent chain and then resumes its caller.
     const returns = [...sub.next, ...sub.back];

@@ -92,3 +92,20 @@ test('matcher errors stop on the condition, action failures highlight the action
     assert.equal(g.nodes.at(-1).failed, true);
   }
 });
+
+test('a propagated error preserves the path into the failed child but never resumes the caller', () => {
+  const plugins = {
+    main: seq({ action: '', target: 'child' }, { action: 'accept' }),
+    child: seq({ action: 'forward' }),
+  };
+  const events = [event(0, 'match'), event(0, 'match', 'child'), event(0, 'error', 'child'), event(0, 'error')];
+  for (const only of [false, true]) {
+    const graph = flow(plugins, source, { events }, only);
+    assert.deepEqual(route(graph), [
+      ['entry', '', 'sequence'],
+      ['sequence', '', 'forward'],
+    ]);
+    assert.ok(graph.nodes.find((n) => n.kind === 'forward').failed);
+    assert.ok(!graph.nodes.some((n) => n.kind === 'accept' && n.on));
+  }
+});
