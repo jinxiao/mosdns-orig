@@ -66,3 +66,14 @@ CGO_ENABLED=0 MOSDNS_GEODATA_DIR=/etc/mosdns go test ./plugin/data_provider \
 ```
 
 `config check` 会检查文件中各分组的外层长度，校验选中的规则和正则表达式，跳过查询索引的构建。未选分组的内部规则不会逐条校验。部署前请另外验证下载文件的校验和。
+
+## 测量 CN 域名查询
+
+在 `geosite.dat` 所在目录准备 `hit.txt` 和 `miss.txt`，每行写一个域名，分别存放会命中和不会命中该文件 `cn` 分组的样本。建议各取 4096 个不同的小写域名，保留 DNS 查询名末尾的点。对比两个版本时使用完全相同的规则文件和样本。
+
+```sh
+CGO_ENABLED=0 MOSDNS_GEODATA_DIR=/etc/mosdns go test ./plugin/data_provider \
+  -run '^$' -bench '^BenchmarkGeoSiteQuery$' -benchmem -count=5
+```
+
+基准先校验样本分类，再循环调用完整的 `qname $sites` 匹配器。计时不包含加载规则、创建请求、网络往返和上游解析。比较多轮 `ns/op` 的中位数及 `B/op`、`allocs/op`。混合大小写域名转换为小写时仍可能分配内存，正则候选和较深的子域名也会影响耗时。

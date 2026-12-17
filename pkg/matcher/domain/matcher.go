@@ -23,7 +23,10 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"regexp/syntax"
+	"slices"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/IrineSistiana/mosdns/v5/pkg/utils"
 )
@@ -43,7 +46,10 @@ func NewSubDomainMatcher[T any]() *SubDomainMatcher[T] {
 }
 
 func (m *SubDomainMatcher[T]) Match(s string) (T, bool) {
-	s = NormalizeDomain(s)
+	return m.matchNormalized(NormalizeDomain(s))
+}
+
+func (m *SubDomainMatcher[T]) matchNormalized(s string) (T, bool) {
 	ds := NewReverseDomainScanner(s)
 	currentNode := m.root
 	v, ok := currentNode.getValue()
@@ -99,7 +105,10 @@ func (m *FullMatcher[T]) Add(s string, v T) error {
 }
 
 func (m *FullMatcher[T]) Match(s string) (v T, ok bool) {
-	s = NormalizeDomain(s)
+	return m.matchNormalized(NormalizeDomain(s))
+}
+
+func (m *FullMatcher[T]) matchNormalized(s string) (v T, ok bool) {
 	v, ok = m.m[s]
 	return
 }
@@ -125,7 +134,10 @@ func (m *KeywordMatcher[T]) Add(keyword string, v T) error {
 }
 
 func (m *KeywordMatcher[T]) Match(s string) (v T, ok bool) {
-	s = NormalizeDomain(s)
+	return m.matchNormalized(NormalizeDomain(s))
+}
+
+func (m *KeywordMatcher[T]) matchNormalized(s string) (v T, ok bool) {
 	for k, v := range m.kws {
 		if strings.Contains(s, k) {
 			return v, true
@@ -145,8 +157,9 @@ type RegexMatcher[T any] struct {
 }
 
 type regElem[T any] struct {
-	reg *regexp.Regexp
-	v   T
+	reg      *regexp.Regexp
+	required string
+	v        T
 }
 
 func NewRegexMatcher[T any]() *RegexMatcher[T] {
@@ -161,8 +174,9 @@ func (m *RegexMatcher[T]) Add(expr string, v T) error {
 			return err
 		}
 		m.regs[expr] = &regElem[T]{
-			reg: reg,
-			v:   v,
+			reg:      reg,
+			required: requiredLiteral(expr),
+			v:        v,
 		}
 	} else {
 		e.v = v
@@ -170,10 +184,33 @@ func (m *RegexMatcher[T]) Add(expr string, v T) error {
 	return nil
 }
 
+// Direct literal terms of a concatenation must occur in every match.
+// Leave optional groups, alternatives and case folding to regexp. A literal
+// RuneError can also match invalid UTF-8, so it is not a safe byte filter.
+func requiredLiteral(expr string) string {
+	re, err := syntax.Parse(expr, syntax.Perl)
+	if err != nil || re.Op != syntax.OpConcat {
+		return ""
+	}
+	var best []rune
+	for _, sub := range re.Sub {
+		if sub.Op != syntax.OpLiteral || sub.Flags&syntax.FoldCase != 0 {
+			continue
+		}
+		if len(sub.Rune) > len(best) && !slices.Contains(sub.Rune, utf8.RuneError) {
+			best = sub.Rune
+		}
+	}
+	return string(best)
+}
+
 func (m *RegexMatcher[T]) Match(s string) (v T, ok bool) {
-	s = NormalizeDomain(s)
+	return m.matchNormalized(NormalizeDomain(s))
+}
+
+func (m *RegexMatcher[T]) matchNormalized(s string) (v T, ok bool) {
 	for _, e := range m.regs {
-		if e.reg.MatchString(s) {
+		if (e.required == "" || strings.Contains(s, e.required)) && e.reg.MatchString(s) {
 			return e.v, true
 		}
 	}
@@ -247,12 +284,21 @@ func (m *MixMatcher[T]) Add(s string, v T) error {
 }
 
 func (m *MixMatcher[T]) Match(s string) (v T, ok bool) {
-	for _, matcher := range [...]Matcher[T]{m.full, m.domain, m.regex, m.keyword} {
-		if v, ok = matcher.Match(s); ok {
-			return v, true
-		}
+	return m.MatchNormalized(NormalizeDomain(s))
+}
+
+// MatchNormalized matches a name already processed by NormalizeDomain.
+func (m *MixMatcher[T]) MatchNormalized(s string) (v T, ok bool) {
+	if v, ok = m.full.matchNormalized(s); ok {
+		return
 	}
-	return
+	if v, ok = m.domain.matchNormalized(s); ok {
+		return
+	}
+	if v, ok = m.regex.matchNormalized(s); ok {
+		return
+	}
+	return m.keyword.matchNormalized(s)
 }
 
 func (m *MixMatcher[T]) Len() int {

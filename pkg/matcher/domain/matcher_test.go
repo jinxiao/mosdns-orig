@@ -21,6 +21,7 @@ package domain
 
 import (
 	"reflect"
+	"regexp"
 	"testing"
 )
 
@@ -197,4 +198,39 @@ func Test_RegexMatcher(t *testing.T) {
 
 	expr = "*"
 	add(expr, nil, true)
+}
+
+func TestRegexPrefilter(t *testing.T) {
+	for _, expr := range []string{
+		`^.+-service[.]example$`, `^cdn\d+\.example\.(net|com)$`,
+		`^(optional)?example$`, `^one|two$`, `^(?:one|two)foo$`,
+		`(?i)^EXAMPLE$`, `^(?i:FOO)bar$`, `^x\x{FFFD}$`, `^例子[0-9]+$`,
+	} {
+		m := NewRegexMatcher[int]()
+		if err := m.Add(expr, 1); err != nil {
+			t.Fatal(err)
+		}
+		re := regexp.MustCompile(expr)
+		for _, name := range []string{"A-Service.Example.", "cdn12.example.net", "cdn.example.net", "cdn3.example.com", "example", "optionalexample", "one", "two", "twofoo", "foobar", "x\xff", "例子1", "other.test"} {
+			_, got := m.Match(name)
+			if want := re.MatchString(NormalizeDomain(name)); got != want {
+				t.Errorf("%q on %q: got %t, want %t", expr, name, got, want)
+			}
+		}
+	}
+}
+
+func TestMixMatchPriority(t *testing.T) {
+	m := NewMixMatcher[int]()
+	for i, rule := range []string{"full:a.sub.test", "domain:sub.test", `regexp:^a\.`, "keyword:test"} {
+		if err := m.Add(rule, i+1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assert := assertFunc[int](t, m)
+	assert("A.SUB.TEST.", true, 1)
+	assert("b.sub.test", true, 2)
+	assert("a.test.", true, 3)
+	assert("b.test", true, 4)
+	assert("else", false, 0)
 }
