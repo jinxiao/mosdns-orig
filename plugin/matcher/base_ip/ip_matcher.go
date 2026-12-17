@@ -42,18 +42,15 @@ type MatchFunc func(qCtx *query_context.Context, m netlist.Matcher) (bool, error
 
 type Matcher struct {
 	match MatchFunc
-
-	mg []netlist.Matcher
+	rules netlist.Matcher
 }
 
 func (m *Matcher) Match(_ context.Context, qCtx *query_context.Context) (matched bool, err error) {
-	return m.match(qCtx, ip_set.MatcherGroup(m.mg))
+	return m.match(qCtx, m.rules)
 }
 
-func NewMatcher(bq sequence.BQ, args *Args, f MatchFunc) (m *Matcher, err error) {
-	m = &Matcher{
-		match: f,
-	}
+func NewMatcher(bq sequence.BQ, args *Args, f MatchFunc) (*Matcher, error) {
+	var group ip_set.MatcherGroup
 
 	// Acquire lists from other plugins or files.
 	for _, tag := range args.IPSets {
@@ -63,7 +60,7 @@ func NewMatcher(bq sequence.BQ, args *Args, f MatchFunc) (m *Matcher, err error)
 			return nil, fmt.Errorf("cannot find ipset %s", tag)
 		}
 		l := provider.GetIPMatcher()
-		m.mg = append(m.mg, l)
+		group = append(group, l)
 	}
 
 	// Anonymous set from plugin's args and files.
@@ -74,10 +71,17 @@ func NewMatcher(bq sequence.BQ, args *Args, f MatchFunc) (m *Matcher, err error)
 		}
 		anonymousList.Sort()
 		if anonymousList.Len() > 0 {
-			m.mg = append(m.mg, anonymousList)
+			group = append(group, anonymousList)
 		}
 	}
 
+	// Convert the group to an interface once, outside the query path.
+	m := &Matcher{match: f}
+	if len(group) == 1 {
+		m.rules = group[0]
+	} else {
+		m.rules = group
+	}
 	return m, nil
 }
 

@@ -42,17 +42,15 @@ type MatchFunc func(qCtx *query_context.Context, m domain.Matcher[struct{}]) (bo
 
 type Matcher struct {
 	match MatchFunc
-	mg    []domain.Matcher[struct{}]
+	rules domain.Matcher[struct{}]
 }
 
 func (m *Matcher) Match(_ context.Context, qCtx *query_context.Context) (bool, error) {
-	return m.match(qCtx, domain_set.MatcherGroup(m.mg))
+	return m.match(qCtx, m.rules)
 }
 
-func NewMatcher(bq sequence.BQ, args *Args, f MatchFunc) (m *Matcher, err error) {
-	m = &Matcher{
-		match: f,
-	}
+func NewMatcher(bq sequence.BQ, args *Args, f MatchFunc) (*Matcher, error) {
+	var group domain_set.MatcherGroup
 
 	// Acquire matchers from other plugins.
 	for _, tag := range args.DomainSets {
@@ -62,7 +60,7 @@ func NewMatcher(bq sequence.BQ, args *Args, f MatchFunc) (m *Matcher, err error)
 			return nil, fmt.Errorf("cannot find domain set %s", tag)
 		}
 		dm := dsProvider.GetDomainMatcher()
-		m.mg = append(m.mg, dm)
+		group = append(group, dm)
 	}
 
 	// Anonymous set from plugin's args and files.
@@ -72,10 +70,17 @@ func NewMatcher(bq sequence.BQ, args *Args, f MatchFunc) (m *Matcher, err error)
 			return nil, err
 		}
 		if anonymousSet.Len() > 0 {
-			m.mg = append(m.mg, anonymousSet)
+			group = append(group, anonymousSet)
 		}
 	}
 
+	// Convert the group to an interface once, outside the query path.
+	m := &Matcher{match: f}
+	if len(group) == 1 {
+		m.rules = group[0]
+	} else {
+		m.rules = group
+	}
 	return m, nil
 }
 
