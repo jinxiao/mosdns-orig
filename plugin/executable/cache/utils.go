@@ -23,7 +23,6 @@ import (
 	"bytes"
 	"encoding/binary"
 	"hash/maphash"
-	"net"
 	"strings"
 	"time"
 
@@ -85,13 +84,13 @@ func getMsgKey(q *dns.Msg) string {
 			b |= doBit
 		}
 		if len(opt.Option) != 0 {
-			ecs, ok := getECS(opt)
+			ecs, ok := dnsutils.ECSOption(opt)
 			if !ok {
 				return ""
 			}
 			if ecs != nil {
 				var scratch [18]byte
-				subnet := subnetKey(ecs, &scratch)
+				subnet := dnsutils.SubnetKey(ecs, &scratch)
 				if subnet == nil || ecs.SourceScope != 0 {
 					return ""
 				}
@@ -111,52 +110,6 @@ func newKey(question dns.Question, b byte, subnetLen int) []byte {
 	binary.BigEndian.PutUint16(buf[3:5], question.Qclass)
 	copy(buf[keyHeaderSize+subnetLen:], question.Name)
 	return buf
-}
-
-// Reject ambiguous queries instead of sharing an unpartitioned entry.
-func getECS(opt *dns.OPT) (*dns.EDNS0_SUBNET, bool) {
-	var ecs *dns.EDNS0_SUBNET
-	if opt != nil {
-		for _, option := range opt.Option {
-			if option.Option() == dns.EDNS0SUBNET {
-				e, ok := option.(*dns.EDNS0_SUBNET)
-				if !ok || e == nil || ecs != nil {
-					return nil, false
-				}
-				ecs = e
-			}
-		}
-	}
-	return ecs, true
-}
-
-// subnetKey uses the exact source network sent on the wire, never a
-// broader scope from the answer. Generated ECS can still contain host bits.
-func subnetKey(ecs *dns.EDNS0_SUBNET, buf *[18]byte) []byte {
-	ip := ecs.Address
-	switch ecs.Family {
-	case 1:
-		ip = ip.To4()
-		if ip == nil {
-			return nil
-		}
-	case 2:
-		if len(ip) != net.IPv6len {
-			return nil
-		}
-	default:
-		return nil
-	}
-	bits := int(ecs.SourceNetmask)
-	if bits > len(ip)*8 {
-		return nil
-	}
-	buf[0], buf[1] = byte(ecs.Family), ecs.SourceNetmask
-	key := append(buf[:2], ip[:(bits+7)/8]...)
-	if rem := bits % 8; rem != 0 {
-		key[len(key)-1] &= 0xff << (8 - rem)
-	}
-	return key
 }
 
 type item struct {
@@ -214,17 +167,47 @@ func min[T constraints.Ordered](a, b T) T {
 	return b
 }
 
-// copyHit keeps the message and its two slice backing arrays in one
-// allocation for single-answer replies. Each hit still owns a mutable RR.
+// Single-answer hits own their mutable records and slice backing arrays.
+// Co-allocate the ECS data only when the upstream supplied a scope.
 func copyHit(m *dns.Msg) *dns.Msg {
-	if len(m.Question) != 1 || len(m.Answer) != 1 || len(m.Ns)+len(m.Extra) != 0 {
+	if len(m.Question) != 1 || len(m.Answer) != 1 || len(m.Ns) != 0 {
 		return m.Copy()
 	}
-	r := &struct {
+	type hit struct {
 		msg      dns.Msg
 		question [1]dns.Question
 		answer   [1]dns.RR
-	}{}
+	}
+	var r *hit
+	switch len(m.Extra) {
+	case 0:
+		r = new(hit)
+	case 1:
+		opt, ok := m.Extra[0].(*dns.OPT)
+		if !ok || len(opt.Option) != 1 {
+			return m.Copy()
+		}
+		ecs, ok := opt.Option[0].(*dns.EDNS0_SUBNET)
+		if !ok {
+			return m.Copy()
+		}
+		h := &struct {
+			hit
+			extra   [1]dns.RR
+			opt     dns.OPT
+			options [1]dns.EDNS0
+			ecs     dns.EDNS0_SUBNET
+			ip      [16]byte
+		}{opt: *opt, ecs: *ecs}
+		h.ecs.Address = append(h.ip[:0], ecs.Address...)
+		h.options[0] = &h.ecs
+		h.opt.Option = h.options[:]
+		h.extra[0] = &h.opt
+		h.msg.Extra = h.extra[:]
+		r = &h.hit
+	default:
+		return m.Copy()
+	}
 	r.msg.MsgHdr, r.msg.Compress = m.MsgHdr, m.Compress
 	r.question[0], r.answer[0] = m.Question[0], dns.Copy(m.Answer[0])
 	r.msg.Question, r.msg.Answer = r.question[:], r.answer[:]
@@ -292,13 +275,13 @@ func (c *Cache) saveContextResponse(msgKey string, ctx *query_context.Context) {
 	if (msgKey[0]&ecsBit != 0 || len(opt.Option) != 0) && getMsgKey(ctx.Q()) != msgKey {
 		return
 	}
-	ecs, ok := getECS(ctx.UpstreamOpt())
+	ecs, ok := dnsutils.ECSOption(ctx.UpstreamOpt())
 	if !ok {
 		return
 	}
 	if ecs != nil {
 		var scratch [18]byte
-		subnet := subnetKey(ecs, &scratch)
+		subnet := dnsutils.SubnetKey(ecs, &scratch)
 		if msgKey[0]&ecsBit == 0 || subnet == nil || !strings.HasPrefix(msgKey[keyHeaderSize:], string(subnet)) {
 			return
 		}

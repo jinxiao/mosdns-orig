@@ -20,9 +20,11 @@
 package query_context
 
 import (
+	"bytes"
 	"sync/atomic"
 	"time"
 
+	"github.com/IrineSistiana/mosdns/v5/pkg/dnsutils"
 	"github.com/IrineSistiana/mosdns/v5/pkg/server"
 	"github.com/miekg/dns"
 	"go.uber.org/zap"
@@ -38,7 +40,7 @@ const (
 type Context struct {
 	id                  uint32
 	TrackResponseSource bool // Only enabled for status page queries.
-	branchECS           bool // The winning branch used ECS in its own query.
+	branchECS           bool // The winning branch used a different ECS network.
 	startTime           time.Time
 
 	// ServerMeta contains some meta info from the server.
@@ -146,13 +148,29 @@ func (ctx *Context) AdoptResponse(branch *Context) {
 	ctx.source = branch.source
 	ctx.respOpt = branch.respOpt
 	ctx.upstreamOpt = branch.upstreamOpt
-	ctx.branchECS = branch.branchECS
-	for _, opt := range branch.QOpt().Option {
-		if opt.Option() == dns.EDNS0SUBNET {
-			ctx.branchECS = true
-			break
-		}
+	ctx.branchECS = branch.branchECS || !sameQuerySubnet(ctx.QOpt(), branch.QOpt())
+}
+
+// A fallback branch normally inherits its parent's options. Only a change
+// to the effective network (or ambiguous ECS) prevents caching its answer.
+func sameQuerySubnet(parent, branch *dns.OPT) bool {
+	if len(parent.Option) == 0 && len(branch.Option) == 0 {
+		return true
 	}
+	a, okA := dnsutils.ECSOption(parent)
+	b, okB := dnsutils.ECSOption(branch)
+	if !okA || !okB {
+		return false
+	}
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.SourceScope != 0 || b.SourceScope != 0 {
+		return false
+	}
+	var left, right [18]byte
+	key := dnsutils.SubnetKey(a, &left)
+	return key != nil && bytes.Equal(key, dnsutils.SubnetKey(b, &right))
 }
 
 // ResponseFromECSBranch reports whether an adopted answer depends on a

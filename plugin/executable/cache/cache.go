@@ -28,6 +28,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -35,6 +36,7 @@ import (
 
 	"github.com/IrineSistiana/mosdns/v5/coremain"
 	"github.com/IrineSistiana/mosdns/v5/pkg/cache"
+	"github.com/IrineSistiana/mosdns/v5/pkg/dnsutils"
 	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
 	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
 	"github.com/IrineSistiana/mosdns/v5/pkg/utils"
@@ -213,7 +215,7 @@ func (c *Cache) Exec(ctx context.Context, qCtx *query_context.Context, next sequ
 	// A later ecs_handler may forward the client's subnet. Until it has
 	// done so, a plain cache hit would bypass that decision.
 	if len(msgKey) > 0 && msgKey[0]&ecsBit == 0 && qCtx.ClientOpt() != nil {
-		if ecs, ok := getECS(qCtx.ClientOpt()); !ok || ecs != nil {
+		if ecs, ok := dnsutils.ECSOption(qCtx.ClientOpt()); !ok || ecs != nil {
 			msgKey = ""
 		}
 	}
@@ -433,7 +435,7 @@ func (c *Cache) writeDump(w io.Writer) (int, error) {
 		if cacheExpirationTime.Before(now) {
 			return nil
 		}
-		msg, err := v.resp.Pack()
+		msg, err := packCachedResponse(v.resp)
 		if err != nil {
 			return fmt.Errorf("failed to pack msg, %w", err)
 		}
@@ -572,4 +574,18 @@ func (c *Cache) readDump(r io.Reader) (int, error) {
 		return en, err
 	}
 	return en, gr.Close()
+}
+
+// Pack sets the extended RCODE on the last OPT, even for RCODE zero.
+// Hits may still be copying this message after releasing the shard lock.
+func packCachedResponse(m *dns.Msg) ([]byte, error) {
+	for i := len(m.Extra) - 1; i >= 0; i-- {
+		if opt, ok := m.Extra[i].(*dns.OPT); ok {
+			copyMsg, copyOpt := *m, *opt
+			copyMsg.Extra = slices.Clone(m.Extra)
+			copyMsg.Extra[i] = &copyOpt
+			return copyMsg.Pack()
+		}
+	}
+	return m.Pack()
 }

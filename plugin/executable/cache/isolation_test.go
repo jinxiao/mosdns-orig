@@ -265,3 +265,91 @@ func TestCacheHitCopiesResponse(t *testing.T) {
 	require.Equal(t, uint32(60), r.Answer[0].Header().Ttl)
 	require.Equal(t, byte(1), r.Answer[0].(*dns.A).A.To4()[3])
 }
+
+func TestCacheECSBranch(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		ip              string
+		nested, wantHit bool
+	}{
+		{"inherited", "192.0.2.1", false, true},
+		{"same network", "192.0.2.254", false, true},
+		{"changed", "192.0.3.1", false, false},
+		{"removed", "", false, false},
+		{"nested change", "192.0.3.1", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := NewCache(&Args{}, Opts{})
+			defer c.Close()
+			q := query_context.NewContext(testQuery())
+			q.QOpt().Option = []dns.EDNS0{testSubnet("192.0.2.1")}
+			branch := q.Copy()
+			if tc.ip == "" {
+				branch.QOpt().Option = nil
+			} else {
+				branch.QOpt().Option = []dns.EDNS0{testSubnet(tc.ip)}
+			}
+			branch.SetResponse(testReply(branch.Q(), 1))
+			if tc.nested {
+				middle := q.Copy()
+				middle.AdoptResponse(branch)
+				branch = middle
+			}
+			q.AdoptResponse(branch)
+			k := getMsgKey(q.Q())
+			c.saveContextResponse(k, q)
+			hit, _ := getRespFromCache(k, c.backend, false, 0)
+			require.Equal(t, tc.wantHit, hit != nil)
+		})
+	}
+}
+
+func TestCacheDumpKeepsSharedOPTImmutable(t *testing.T) {
+	c := NewCache(&Args{}, Opts{})
+	defer c.Close()
+	q := query_context.NewContext(testQuery())
+	e := testSubnet("192.0.2.0")
+	q.QOpt().Option = []dns.EDNS0{e}
+	k := getMsgKey(q.Q())
+	c.storeResponse(k, testReply(q.Q(), 1), e)
+	v, _, _ := c.backend.Get(key(k))
+	// A sentinel makes Pack's write visible even without the race detector.
+	opt := v.resp.IsEdns0()
+	hit := copyHit(v.resp)
+	hit.IsEdns0().Option[0].(*dns.EDNS0_SUBNET).Address.To4()[2]++
+	require.Equal(t, byte(2), opt.Option[0].(*dns.EDNS0_SUBNET).Address.To4()[2])
+	opt.SetExtendedRcode(dns.RcodeBadVers)
+	start := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		<-start
+		for range 500 {
+			copyHit(v.resp)
+		}
+	}()
+	close(start)
+	var dump bytes.Buffer
+	_, err := c.writeDump(&dump)
+	<-done
+	require.NoError(t, err)
+	require.EqualValues(t, dns.RcodeBadVers, opt.ExtendedRcode())
+}
+
+// Include the client's subnet and the upstream's ECS scope on every hit.
+func BenchmarkCacheHitECSScope(b *testing.B) {
+	c := NewCache(&Args{}, Opts{})
+	defer c.Close()
+	ctx := query_context.NewContext(testQuery())
+	ctx.QOpt().Option = []dns.EDNS0{testSubnet("192.0.2.1")}
+	e := testSubnet("192.0.2.0")
+	e.SourceScope = 20
+	c.storeResponse(getMsgKey(ctx.Q()), testReply(ctx.Q(), 1), e)
+	b.ReportAllocs()
+	for b.Loop() {
+		ctx.SetResponse(nil)
+		if err := c.Exec(b.Context(), ctx, sequence.ChainWalker{}); err != nil || ctx.UpstreamOpt() == nil {
+			b.Fatal("expected an ECS hit", err)
+		}
+	}
+}

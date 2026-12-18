@@ -21,6 +21,7 @@ package transport
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"net"
@@ -308,6 +309,13 @@ func (c *reusableConn) closeWithErr(err error) {
 
 		c.closeErr = err
 		close(c.closeNotify)
+		// TLS Close may spend five seconds writing close_notify to a
+		// stalled peer. Abort failed exchanges at the socket, but keep
+		// graceful TLS shutdown for an explicit transport Close.
+		if conn, ok := c.c.(*tls.Conn); ok && err != ErrClosedTransport {
+			conn.NetConn().Close()
+			return
+		}
 		c.c.Close()
 	})
 }

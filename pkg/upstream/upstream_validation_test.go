@@ -1,10 +1,16 @@
 package upstream
 
 import (
+	"context"
 	"crypto/tls"
+	"net"
 	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/IrineSistiana/mosdns/v5/pkg/dnsutils"
+	"github.com/IrineSistiana/mosdns/v5/pkg/upstream/transport"
+	"github.com/miekg/dns"
 	"github.com/stretchr/testify/require"
 )
 
@@ -81,5 +87,44 @@ func TestDoTConnectionEvents(t *testing.T) {
 				t.Errorf("one reused connection produced %d opens and %d closes", open, closed)
 			}
 		})
+	}
+}
+
+func TestDoTCancelWhilePeerStopsReading(t *testing.T) {
+	cert, cfg := testTLSConfig(t)
+	cfg.ServerName = "resolver.test"
+	client, server := net.Pipe()
+	defer server.Close()
+	defer client.Close()
+	peer := tls.Server(server, &tls.Config{Certificates: []tls.Certificate{cert}})
+	rt := transport.NewReuseConnTransport(transport.ReuseConnOpts{
+		DialContext: func(ctx context.Context) (transport.NetConn, error) {
+			c := tls.Client(client, cfg)
+			return c, c.HandshakeContext(ctx)
+		},
+	})
+	defer rt.Close()
+	q := new(dns.Msg).SetQuestion("example.test.", dns.TypeA)
+	wire, err := q.Pack()
+	require.NoError(t, err)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := rt.ExchangeContext(ctx, wire)
+		done <- err
+	}()
+	require.NoError(t, peer.SetDeadline(time.Now().Add(5*time.Second)))
+	_, _, err = dnsutils.ReadMsgFromTCP(peer)
+	require.NoError(t, err)
+	// Leave the server open without consuming the TLS close_notify alert.
+	cancel()
+	select {
+	case err := <-done:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(time.Second):
+		server.Close()
+		<-done
+		t.Fatal("cancellation blocked on TLS shutdown")
 	}
 }

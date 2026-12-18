@@ -3,6 +3,7 @@ package upstream
 import (
 	"context"
 	"crypto/tls"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,20 +15,26 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestDoQWireID(t *testing.T) {
+func doqTestPeer(t *testing.T) (context.Context, *quic.Conn, *quic.Conn) {
+	t.Helper()
 	cert, client := testTLSConfig(t)
 	client.NextProtos = []string{"doq"}
 	client.ServerName = "resolver.test"
 	l, err := quic.ListenAddr("127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: client.NextProtos}, nil)
 	require.NoError(t, err)
-	defer l.Close()
+	t.Cleanup(func() { l.Close() })
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 	conn, err := quic.DialAddr(ctx, l.Addr().String(), client, nil)
 	require.NoError(t, err)
-	defer conn.CloseWithError(0, "")
+	t.Cleanup(func() { conn.CloseWithError(0, "") })
 	peer, err := l.Accept(ctx)
 	require.NoError(t, err)
+	return ctx, conn, peer
+}
+
+func TestDoQWireID(t *testing.T) {
+	ctx, conn, peer := doqTestPeer(t)
 	q := new(dns.Msg).SetQuestion("example.test.", dns.TypeA)
 	q.Id = 123
 	wire, err := q.Pack()
@@ -62,4 +69,51 @@ func TestDoQWireID(t *testing.T) {
 			require.Error(t, err)
 		}
 	}
+}
+
+func TestDoQWrongIDFallsBack(t *testing.T) {
+	ctx, conn, peer := doqTestPeer(t)
+	first := transport.NewPipelineTransport(transport.PipelineOpts{
+		DialContext: func(context.Context) (transport.DnsConn, error) { return transport.NewQuicDnsConn(conn), nil },
+	})
+	defer first.Close()
+	q := new(dns.Msg).SetQuestion("example.test.", dns.TypeA)
+	wire, err := q.Pack()
+	require.NoError(t, err)
+	fallback := false
+	second := &testTarget{exchange: func(context.Context) (*[]byte, error) {
+		fallback = true
+		return pool.PackBuffer(new(dns.Msg).SetReply(q))
+	}}
+	m := &multiUpstream{targets: []Upstream{first, second}}
+	// Warm the pipeline, then send a bad ID. A third stream would succeed,
+	// masking the protocol error if the pipeline retries on the same address.
+	var streams atomic.Int32
+	go func() {
+		for {
+			stream, err := peer.AcceptStream(ctx)
+			if err != nil {
+				return
+			}
+			req, _, err := dnsutils.ReadMsgFromTCP(stream)
+			if err != nil {
+				return
+			}
+			r := new(dns.Msg).SetReply(req)
+			if streams.Add(1) == 2 {
+				r.Id = 1
+			}
+			if _, err := dnsutils.WriteMsgToTCP(stream, r); err != nil {
+				return
+			}
+			stream.Close()
+		}
+	}()
+	for _, u := range []Upstream{first, m} {
+		resp, err := u.ExchangeContext(ctx, wire)
+		require.NoError(t, err)
+		pool.ReleaseBuf(resp)
+	}
+	require.EqualValues(t, 2, streams.Load())
+	require.True(t, fallback)
 }
