@@ -24,3 +24,24 @@ func (ctx *Context) TraceLogger() *zap.Logger {
 	l, _ := v.(*zap.Logger)
 	return l
 }
+
+// ResponseSource belongs to one answer, not the shared event log. Parallel
+// branches can each select an upstream before fallback chooses the winner.
+type ResponseSource struct {
+	Kind    string `json:"kind"`
+	Plugin  string `json:"plugin,omitempty"`
+	Tag     string `json:"tag,omitempty"`
+	Index   *int   `json:"index,omitempty"`
+	Address string `json:"address,omitempty"`
+}
+
+func (ctx *Context) SetResponseSource(source ResponseSource) {
+	ctx.source = &source
+}
+
+func (ctx *Context) ResponseSource() ResponseSource {
+	if ctx.source != nil {
+		return *ctx.source
+	}
+	return ResponseSource{Kind: "local"}
+}

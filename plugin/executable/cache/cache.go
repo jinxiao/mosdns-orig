@@ -233,6 +233,13 @@ func (c *Cache) Exec(ctx context.Context, qCtx *query_context.Context, next sequ
 		c.hitTotal.Inc()
 		cachedResp.Id = q.Id // change msg id
 		qCtx.SetResponse(cachedResp)
+		if qCtx.TrackResponseSource {
+			kind := "cache"
+			if lazyHit {
+				kind = "lazy_cache"
+			}
+			qCtx.SetResponseSource(query_context.ResponseSource{Kind: kind, Plugin: c.logger.Name()})
+		}
 	}
 
 	err := next.ExecNext(ctx, qCtx)

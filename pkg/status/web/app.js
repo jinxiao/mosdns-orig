@@ -323,20 +323,67 @@ $('details').onclick = () => {
   timeline.hidden = !timeline.hidden;
   $('details').setAttribute('aria-expanded', String(!timeline.hidden));
 };
+function resultIcon(id) {
+  const icon = svg('svg', { 'aria-hidden': true });
+  icon.append(svg('use', { href: '#' + id }));
+  return icon;
+}
+
+function showSource(source) {
+  const names = { cache: '缓存命中', lazy_cache: '过期缓存', local: '本地应答', entry: '入口返回' };
+  const upstream = source.kind === 'upstream';
+  const label = upstream ? source.tag || '上游 #' + source.index : names[source.kind];
+  summary.append(resultIcon(source.kind.includes('cache') ? 'cache' : 'server'));
+  summary.append(el('span', '', upstream ? '应答上游' : '应答来源'), el('strong', '', label));
+  if (source.plugin && source.plugin !== label)
+    summary.append(el('span', 'source-plugin', (upstream ? '转发器 ' : '插件 ') + source.plugin));
+  if (source.address) summary.append(el('code', '', source.address));
+}
+
+function showRecords(records) {
+  const container = $('records');
+  if (!records.length) {
+    const errors = { NXDOMAIN: '域名不存在', SERVFAIL: '解析失败', REFUSED: '查询被拒绝' };
+    const message = result.rcode === 'NOERROR'
+      ? '应答中没有 ' + result.type + ' 记录'
+      : errors[result.rcode] || '没有应答记录';
+    container.append(el('p', 'no-records', message));
+    return;
+  }
+  const table = el('table');
+  table.setAttribute('aria-label', 'DNS 应答记录');
+  const header = table.createTHead().insertRow();
+  for (const title of ['类型', '记录名称', '记录值', 'TTL']) header.append(el('th', '', title));
+  const body = table.createTBody();
+  for (const record of records) {
+    const row = body.insertRow();
+    const badge = el('span', 'rr-type', record.type);
+    badge.dataset.type = record.type;
+    row.insertCell().append(badge);
+    row.append(el('td', 'owner', record.name));
+    const value = row.insertCell();
+    value.className = 'rr-data';
+    value.append(resultIcon('arrow'), el('span', 'answer', record.value));
+    row.append(el('td', 'ttl', record.ttl + ' s'));
+  }
+  container.append(table);
+}
+
 function showResult() {
   timeline.hidden = true;
   $('details').setAttribute('aria-expanded', 'false');
   $('result').hidden = only.parentElement.hidden = !result;
   summary.replaceChildren();
   timeline.replaceChildren();
+  $('records').replaceChildren();
   $('code').textContent = result?.rcode || '';
   $('code').className = result?.rcode === 'NOERROR' ? 'good' : 'bad';
   if (!result) return;
-  summary.append(el('strong', '', result.name.replace(/\.$/, '')), el('span', '', '→'));
-  for (const answer of result.answers || []) summary.append(el('span', 'answer', answer));
-  if (!result.answers?.length) summary.append(el('span', '', '无地址或别名记录'));
-  summary.append(el('span', 'time', result.elapsedMs.toFixed(3) + ' ms'));
-  if (result.truncated) summary.append(el('span', 'bad', '应答或追踪事件已截断'));
+  $('question').textContent = result.name.replace(/\.$/, '') + ' · ' + result.type;
+  $('elapsed').textContent = result.elapsedMs.toFixed(3) + ' ms';
+  $('truncated').hidden = !result.truncated;
+  showSource(result.source);
+  showRecords(result.records);
   $('details').hidden = !result.events?.length;
   if (!result.events?.length) return;
   for (const [i, e] of result.events.entries()) {

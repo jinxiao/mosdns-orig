@@ -24,6 +24,9 @@ GRAPH = {
 TRACE = {
     "name": "example.test.",
     "rcode": "SERVFAIL",
+    "type": "A",
+    "source": {"kind": "entry"},
+    "records": [],
     "elapsedMs": 1,
     "events": [
         {"kind": "rule", "plugin": "main", "index": 0, "result": "match"},
@@ -105,6 +108,8 @@ if __name__ == "__main__":
         page.fill("#domain", "example.test")
         page.click("#run")
         page.locator(".node.failed").wait_for()
+        assert "入口返回" in page.locator("#summary").inner_text()
+        assert page.locator("#records").inner_text() == "解析失败"
         check(page)
         page.check("#only")
         check(page)
@@ -144,4 +149,33 @@ if __name__ == "__main__":
         page.keyboard.press("Escape")
         page.locator("#inspector").wait_for(state="hidden")
         assert not requests, requests
+        alias = "x" * 63 + ".example.test."
+        TRACE.update(
+            rcode="NOERROR",
+            source={"kind": "upstream", "plugin": "main.r2", "tag": "local_dns", "index": 0},
+            records=[
+                {"name": "example.test.", "type": "CNAME", "value": alias, "ttl": 300},
+                {"name": alias, "type": "A", "value": "192.0.2.2", "ttl": 60},
+            ],
+            events=TRACE["events"][:-1] + [{"kind": "selected", "plugin": "main.r2", "tag": "local_dns", "index": 0}],
+        )
+        assert page.input_value("#type") == "A"
+        assert page.locator("#type option").all_text_contents() == ["A", "AAAA", "CNAME", "NS"]
+        page.fill("#domain", "example.test")
+        page.press("#domain", "Enter")
+        page.locator("#records table").wait_for()
+        assert page.locator("#summary strong").inner_text() == "local_dns"
+        assert page.locator(".rr-type").all_text_contents() == ["CNAME", "A"]
+        assert page.locator(".owner").all_text_contents() == ["example.test.", alias]
+        assert page.locator(".answer").all_text_contents() == [alias, "192.0.2.2"]
+        assert page.locator(".ttl").all_text_contents() == ["300 s", "60 s"]
+        for width in (1280, 360):
+            page.set_viewport_size({"width": width, "height": 800})
+            assert page.locator("#records").evaluate("e => e.scrollWidth <= e.clientWidth")
+            for theme in ("light", "dark"):
+                page.emulate_media(color_scheme=theme)
+                for badge in page.locator(".rr-type").all():
+                    assert contrast(badge) >= 4.5
+        page.select_option("#type", "NS")
+        assert page.locator("#result").is_hidden()
         browser.close()

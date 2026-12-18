@@ -58,13 +58,23 @@ type query struct {
 	Type  string `json:"type"`
 }
 
+type record struct {
+	Name  string `json:"name"`
+	Type  string `json:"type"`
+	TTL   uint32 `json:"ttl"`
+	Value string `json:"value"`
+}
+
 type result struct {
-	Name      string   `json:"name"`
-	Rcode     string   `json:"rcode"`
-	Elapsed   float64  `json:"elapsedMs"`
-	Answers   []string `json:"answers"`
-	Events    []event  `json:"events"`
-	Truncated bool     `json:"truncated"`
+	Type      string                       `json:"type"`
+	Source    query_context.ResponseSource `json:"source"`
+	Records   []record                     `json:"records"`
+	Name      string                       `json:"name"`
+	Rcode     string                       `json:"rcode"`
+	Elapsed   float64                      `json:"elapsedMs"`
+	Answers   []string                     `json:"answers"`
+	Events    []event                      `json:"events"`
+	Truncated bool                         `json:"truncated"`
 }
 
 func domainName(input string) string {
@@ -100,8 +110,11 @@ func (s *Service) trace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	name := domainName(q.Name)
-	if name == "" || (q.Type != "A" && q.Type != "AAAA") {
-		http.Error(w, "请输入有效的域名，并选择 A 或 AAAA", http.StatusBadRequest)
+	if q.Type == "" {
+		q.Type = "A"
+	}
+	if name == "" || (q.Type != "A" && q.Type != "AAAA" && q.Type != "CNAME" && q.Type != "NS") {
+		http.Error(w, "请输入有效的域名，并选择 A、AAAA、CNAME 或 NS", http.StatusBadRequest)
 		return
 	}
 	select {
@@ -119,13 +132,24 @@ func (s *Service) trace(w http.ResponseWriter, r *http.Request) {
 	qCtx := query_context.NewContext(msg)
 	qCtx.ServerMeta = meta
 	qCtx.EnableTrace(zap.New(log))
+	qCtx.TrackResponseSource = true
 	start := time.Now()
 	resp := e.resolve(r.Context(), qCtx)
 	out := result{
 		Name:      name,
+		Type:      q.Type,
+		Source:    qCtx.ResponseSource(),
+		Records:   []record{},
 		Elapsed:   float64(time.Since(start)) / float64(time.Millisecond),
 		Rcode:     dns.RcodeToString[resp.Rcode],
 		Truncated: resp.Truncated,
+	}
+	// The entry handler can synthesize SERVFAIL or REFUSED instead of
+	// returning the response previously installed by a plugin.
+	if resp != qCtx.R() {
+		out.Source = query_context.ResponseSource{Kind: "entry"}
+	} else if !s.details {
+		out.Source.Address = ""
 	}
 	if out.Rcode == "" {
 		out.Rcode = fmt.Sprint(resp.Rcode)
@@ -134,18 +158,26 @@ func (s *Service) trace(w http.ResponseWriter, r *http.Request) {
 	out.Events = events
 	out.Truncated = out.Truncated || overflow
 	for _, rr := range resp.Answer {
-		if len(out.Answers) >= 32 {
+		var value string
+		switch a := rr.(type) {
+		case *dns.A:
+			value = a.A.String()
+		case *dns.AAAA:
+			value = a.AAAA.String()
+		case *dns.CNAME:
+			value = a.Target
+		case *dns.NS:
+			value = a.Ns
+		default:
+			continue
+		}
+		if len(out.Records) >= 32 {
 			out.Truncated = true
 			break
 		}
-		switch a := rr.(type) {
-		case *dns.A:
-			out.Answers = append(out.Answers, a.A.String())
-		case *dns.AAAA:
-			out.Answers = append(out.Answers, a.AAAA.String())
-		case *dns.CNAME:
-			out.Answers = append(out.Answers, a.Target)
-		}
+		h := rr.Header()
+		out.Records = append(out.Records, record{Name: h.Name, Type: dns.TypeToString[h.Rrtype], TTL: h.Ttl, Value: value})
+		out.Answers = append(out.Answers, value)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(out)
