@@ -58,3 +58,38 @@ func TestMatcher(t *testing.T) {
 		t.Fatalf("want ip 2001:db8:10::1, got %s", got)
 	}
 }
+
+func TestReplyIsolatesRecords(t *testing.T) {
+	m := new(Matcher)
+	const zone = data + `example.com. IN TXT "original"
+`
+	if err := m.Load(strings.NewReader(zone)); err != nil {
+		t.Fatal(err)
+	}
+	q := new(dns.Msg).SetQuestion("example.com.", dns.TypeA)
+	q.Question = append(q.Question,
+		dns.Question{Name: "1.example.com.", Qtype: dns.TypeAAAA, Qclass: dns.ClassINET},
+		dns.Question{Name: "example.com.", Qtype: dns.TypeTXT, Qclass: dns.ClassINET})
+	first := m.Reply(q).Answer
+	first[0].Header().Ttl = 1
+	first[0].(*dns.A).A.To4()[3] = 99
+	first[1].(*dns.AAAA).AAAA[15] = 99
+	first[2].(*dns.TXT).Txt[0] = "changed"
+
+	got := m.Reply(q).Answer
+	if got[0].Header().Ttl != 3600 || got[0].(*dns.A).A.String() != "192.0.2.1" ||
+		got[1].(*dns.AAAA).AAAA.String() != "2001:db8:10::1" || got[2].(*dns.TXT).Txt[0] != "original" {
+		t.Fatalf("mutating a reply changed subsequent answers: %v", got)
+	}
+}
+
+func BenchmarkZoneReply(b *testing.B) {
+	m := new(Matcher)
+	if err := m.Load(strings.NewReader(data)); err != nil {
+		b.Fatal(err)
+	}
+	q := new(dns.Msg).SetQuestion("example.com.", dns.TypeA)
+	for b.Loop() {
+		m.Reply(q)
+	}
+}

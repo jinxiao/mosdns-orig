@@ -21,13 +21,16 @@ package transport
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/IrineSistiana/mosdns/v5/pkg/dnsutils"
 	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
+	"github.com/miekg/dns"
 	"go.uber.org/zap"
 )
 
@@ -88,40 +91,47 @@ func NewReuseConnTransport(opt ReuseConnOpts) *ReuseConnTransport {
 func (t *ReuseConnTransport) ExchangeContext(ctx context.Context, m []byte) (*[]byte, error) {
 	const maxRetry = 2
 
-	retry := 0
-	for {
-		var isNewConn bool
+	if len(m) < dnsHeaderLen {
+		return nil, dnsutils.ErrPayloadTooSmall
+	}
+	if len(m) > dns.MaxMsgSize {
+		return nil, ErrPayloadOverFlow
+	}
+	for retry := 0; ; retry++ {
+		if err := context.Cause(ctx); err != nil {
+			return nil, err
+		}
 		c, err := t.getIdleConn()
 		if err != nil {
 			return nil, err
 		}
-		if c == nil {
-			isNewConn = true
+		isNewConn := c == nil
+		if isNewConn {
 			c, err = t.getNewConn(ctx)
 			if err != nil {
 				return nil, err
 			}
 		}
 
-		queryPayload, err := copyMsgWithLenHdr(m)
-		if err != nil {
+		resp, err := c.exchange(ctx, m)
+		if err == nil {
+			return resp, nil
+		}
+		if cause := context.Cause(ctx); cause != nil {
+			return nil, cause
+		}
+		// The socket deadline may fire just before ctx.Done is closed.
+		if d, ok := ctx.Deadline(); ok && time.Until(d) <= 0 {
+			return nil, context.DeadlineExceeded
+		}
+		// A stale idle connection may have failed. Do not retry an ID mismatch.
+		if isNewConn || retry >= maxRetry || err == dns.ErrId {
 			return nil, err
 		}
-
-		resp, err := c.exchange(ctx, queryPayload)
-		if err != nil {
-			if !isNewConn && retry <= maxRetry {
-				retry++
-				continue // retry if c is a reused connection.
-			}
-			return nil, err
-		}
-		return resp, nil
 	}
 }
 
-// getNewConn dial a *reusableConn.
-// The caller must call releaseReusableConn to release the reusableConn.
+// getNewConn dials independently of the caller so a late connection can be reused.
 func (t *ReuseConnTransport) getNewConn(ctx context.Context) (*reusableConn, error) {
 	callCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -141,12 +151,13 @@ func (t *ReuseConnTransport) getNewConn(ctx context.Context) (*reusableConn, err
 			if ce := t.logger.Check(zap.WarnLevel, "fail to dial reusable conn"); ce != nil {
 				ce.Write(zap.String("error", ErrorSummary(err)))
 			}
-		}
-		if c != nil {
+			if c != nil {
+				c.Close()
+			}
+		} else if c != nil {
 			rc = t.newReusableConn(c)
 			if rc == nil { // transport closed
 				c.Close()
-				rc = nil
 				err = ErrClosedTransport
 			}
 		}
@@ -171,6 +182,11 @@ func (t *ReuseConnTransport) getNewConn(ctx context.Context) (*reusableConn, err
 }
 
 func (t *ReuseConnTransport) setIdle(c *reusableConn) {
+	// Also applies when dialing completed after the caller canceled.
+	if err := c.c.SetReadDeadline(time.Now().Add(t.idleTimeout)); err != nil {
+		c.closeWithErr(err)
+		return
+	}
 	t.m.Lock()
 	defer t.m.Unlock()
 	if t.closed {
@@ -183,7 +199,6 @@ func (t *ReuseConnTransport) setIdle(c *reusableConn) {
 
 // getIdleConn returns a *reusableConn from conn pool, or nil if no conn
 // is idle.
-// The caller must call releaseReusableConn to release the reusableConn.
 func (t *ReuseConnTransport) getIdleConn() (*reusableConn, error) {
 	t.m.Lock()
 	defer t.m.Unlock()
@@ -202,17 +217,21 @@ func (t *ReuseConnTransport) getIdleConn() (*reusableConn, error) {
 // It always returns a nil error.
 func (t *ReuseConnTransport) Close() error {
 	t.m.Lock()
-	defer t.m.Unlock()
 	if t.closed {
+		t.m.Unlock()
 		return nil
 	}
 	t.closed = true
-	for c := range t.conns {
-		delete(t.conns, c)
-		delete(t.idleConns, c)
-		c.closeWithErrByTransport(ErrClosedTransport)
-	}
+	// Detach the maps before waiting on closeOnce. A concurrent read error
+	// may already be inside closeOnce and waiting for t.m.
+	conns := t.conns
+	t.conns, t.idleConns = nil, nil
+	t.m.Unlock()
+
 	t.ctxCancel(ErrClosedTransport)
+	for c := range conns {
+		c.closeWithErr(ErrClosedTransport)
+	}
 	return nil
 }
 
@@ -220,8 +239,8 @@ type reusableConn struct {
 	c NetConn
 	t *ReuseConnTransport
 
-	m           sync.Mutex
-	waitingResp chan *[]byte
+	waitingResp atomic.Bool
+	respChan    chan *[]byte
 
 	closeOnce   sync.Once
 	closeNotify chan struct{}
@@ -233,6 +252,7 @@ func (t *ReuseConnTransport) newReusableConn(c NetConn) *reusableConn {
 	rc := &reusableConn{
 		c:           c,
 		t:           t,
+		respChan:    make(chan *[]byte),
 		closeNotify: make(chan struct{}),
 	}
 
@@ -259,27 +279,19 @@ func (c *reusableConn) readLoop() {
 			return
 		}
 
-		c.m.Lock()
-		respChan := c.waitingResp
-		c.waitingResp = nil
-		c.m.Unlock()
-
-		if respChan == nil {
+		if !c.waitingResp.Swap(false) {
 			pool.ReleaseBuf(resp)
 			c.closeWithErr(errUnexpectedResp)
 			return
 		}
 
-		// This connection is idled again.
-		c.c.SetReadDeadline(time.Now().Add(c.t.idleTimeout))
-		// Note: calling setIdle before sending resp back to make sure this connection is idle
-		// before Exchange call returning. Otherwise, Test_ReuseConnTransport may fail.
-		c.t.setIdle(c)
-
+		// An unbuffered send transfers ownership only to a live exchange.
+		// On cancellation or a failed write the reader still owns the buffer.
 		select {
-		case respChan <- resp:
-		default:
-			panic("bug: respChan has buffer, we shouldn't reach here")
+		case c.respChan <- resp:
+		case <-c.closeNotify:
+			pool.ReleaseBuf(resp)
+			return
 		}
 	}
 }
@@ -295,49 +307,56 @@ func (c *reusableConn) closeWithErr(err error) {
 		c.t.m.Unlock()
 
 		c.closeErr = err
-		c.c.Close()
 		close(c.closeNotify)
+		c.c.Close()
 	})
 }
 
-func (c *reusableConn) closeWithErrByTransport(err error) {
-	if err == nil {
-		err = net.ErrClosed
-	}
-	c.closeOnce.Do(func() {
-		c.closeErr = err
-		c.c.Close()
-		close(c.closeNotify)
-	})
-}
-
-func (c *reusableConn) exchange(ctx context.Context, q *[]byte) (*[]byte, error) {
-	respChan := make(chan *[]byte, 1)
-	c.m.Lock()
-	if c.waitingResp != nil {
-		c.m.Unlock()
-		panic("bug: reusableConn: concurrent exchange calls")
-	}
-	c.waitingResp = respChan
-	c.m.Unlock()
-
+func (c *reusableConn) exchange(ctx context.Context, q []byte) (*[]byte, error) {
 	waitRespTimeout := reuseConnQueryTimeout
 	if c.t.testWaitRespTimeout > 0 {
 		waitRespTimeout = c.t.testWaitRespTimeout
 	}
-	c.c.SetDeadline(time.Now().Add(waitRespTimeout))
-	_, err := c.c.Write(*q)
+	deadline := time.Now().Add(waitRespTimeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(deadline) {
+		deadline = d
+	}
+	if err := c.c.SetDeadline(deadline); err != nil {
+		c.closeWithErr(err)
+		return nil, err
+	}
+	if err := context.Cause(ctx); err != nil {
+		c.t.setIdle(c)
+		return nil, err
+	}
+
+	payload, err := copyMsgWithLenHdr(q)
+	if err != nil {
+		c.t.setIdle(c)
+		return nil, err
+	}
+	c.waitingResp.Store(true)
+	_, err = c.c.Write(*payload)
+	pool.ReleaseBuf(payload)
 	if err != nil {
 		c.closeWithErr(err)
 		return nil, err
 	}
 
 	select {
-	case resp := <-respChan:
+	case resp := <-c.respChan:
+		if binary.BigEndian.Uint16(*resp) != binary.BigEndian.Uint16(q) {
+			pool.ReleaseBuf(resp)
+			c.closeWithErr(dns.ErrId)
+			return nil, dns.ErrId
+		}
+		c.t.setIdle(c)
 		return resp, nil
 	case <-c.closeNotify:
 		return nil, c.closeErr
 	case <-ctx.Done():
-		return nil, context.Cause(ctx)
+		err := context.Cause(ctx)
+		c.closeWithErr(err)
+		return nil, err
 	}
 }

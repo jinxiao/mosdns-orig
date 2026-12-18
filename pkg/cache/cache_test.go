@@ -96,3 +96,64 @@ func Test_memCache_race(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// A key that schedules a store just before the expired entry is removed.
+type refreshKey struct {
+	onHash func()
+}
+
+func (k *refreshKey) Sum() uint64 {
+	if k.onHash != nil {
+		k.onHash()
+	}
+	return 0
+}
+
+func TestExpiredGetPreservesRefresh(t *testing.T) {
+	c := New[*refreshKey, int](Opts{CleanerInterval: time.Hour})
+	defer c.Close()
+	k := new(refreshKey)
+	c.m.Set(k, &elem[int]{v: 1, expirationTime: time.Now().Add(-time.Hour)})
+
+	expires := time.Now().Add(time.Hour)
+	// The first hash looks up the old value. The next selects the
+	// shard for deletion, after Get has released the read lock.
+	k.onHash = func() {
+		k.onHash = func() {
+			k.onHash = nil
+			c.Store(k, 2, expires)
+		}
+	}
+	if _, _, ok := c.Get(k); ok {
+		t.Fatal("expired value returned as a hit")
+	}
+	if k.onHash != nil {
+		t.Fatal("refresh did not run")
+	}
+	if v, exp, ok := c.Get(k); !ok || v != 2 || !exp.Equal(expires) {
+		t.Fatalf("lost refresh: got (%d, %v, %v)", v, exp, ok)
+	}
+}
+
+func TestExpiredGetRemovesEntry(t *testing.T) {
+	c := New[testKey, int](Opts{CleanerInterval: time.Hour})
+	defer c.Close()
+	c.m.Set(1, &elem[int]{v: 1, expirationTime: time.Now().Add(-time.Hour)})
+	if _, _, ok := c.Get(1); ok || c.Len() != 0 {
+		t.Fatal("expired entry was returned or left behind")
+	}
+}
+
+func BenchmarkCacheHit(b *testing.B) {
+	c := New[testKey, int](Opts{Size: 1024})
+	defer c.Close()
+	expires := time.Now().Add(time.Hour)
+	for i := range 1024 {
+		c.Store(testKey(i), i, expires)
+	}
+	i := 0
+	for b.Loop() {
+		c.Get(testKey(i % 1024))
+		i++
+	}
+}
