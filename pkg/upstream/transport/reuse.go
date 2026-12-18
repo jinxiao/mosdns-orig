@@ -98,8 +98,8 @@ func (t *ReuseConnTransport) ExchangeContext(ctx context.Context, m []byte) (*[]
 		return nil, ErrPayloadOverFlow
 	}
 	for retry := 0; ; retry++ {
-		if err := context.Cause(ctx); err != nil {
-			return nil, err
+		if ctx.Err() != nil {
+			return nil, context.Cause(ctx)
 		}
 		c, err := t.getIdleConn()
 		if err != nil {
@@ -325,9 +325,9 @@ func (c *reusableConn) exchange(ctx context.Context, q []byte) (*[]byte, error) 
 		c.closeWithErr(err)
 		return nil, err
 	}
-	if err := context.Cause(ctx); err != nil {
+	if ctx.Err() != nil {
 		c.t.setIdle(c)
-		return nil, err
+		return nil, context.Cause(ctx)
 	}
 
 	payload, err := copyMsgWithLenHdr(q)
