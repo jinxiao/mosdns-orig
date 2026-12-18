@@ -189,6 +189,13 @@ func checkTarget(u *url.URL, opt Opt, target string) error {
 			}
 		}
 	case "tls", "https", "quic", "doq":
+		// As in newTarget, literal dial addresses and SOCKS5 TCP dials
+		// bypass local bootstrap resolution.
+		proxied := opt.Socks5 != "" && (u.Scheme == "tls" || u.Scheme == "https" && !opt.EnableHTTP3)
+		if _, ipErr := netip.ParseAddr(host); ipErr != nil && opt.Bootstrap != "" && !proxied {
+			_, err := bootstrap.QueryType(opt.BootstrapVer)
+			return err
+		}
 	default:
 		return fmt.Errorf("unsupported upstream protocol %q", u.Scheme)
 	}

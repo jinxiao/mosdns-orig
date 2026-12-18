@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/IrineSistiana/mosdns/v5/coremain"
@@ -53,13 +54,12 @@ func (a *Args) init() {
 }
 
 type QuicServer struct {
-	args *Args
-
-	l *quic.Listener
+	l     *quic.Listener
+	close func() error
 }
 
 func (s *QuicServer) Close() error {
-	return s.l.Close()
+	return s.close()
 }
 
 func Init(bp *coremain.BP, args any) (any, error) {
@@ -112,21 +112,31 @@ func StartServer(bp *coremain.BP, args *Args) (*QuicServer, error) {
 		StatelessResetKey: (*quic.StatelessResetKey)(srk),
 	}
 
-	quicListener, err := qt.Listen(tlsConfig, quicConfig)
+	s, err := listenQUIC(qt, tlsConfig, quicConfig)
 	if err != nil {
-		qt.Close()
 		return nil, fmt.Errorf("failed to listen quic, %w", err)
 	}
-	bp.L().Info("quic server started", zap.Stringer("addr", quicListener.Addr()))
+	logger.Info("quic server started", zap.Stringer("addr", s.l.Addr()))
 
 	go func() {
-		defer quicListener.Close()
-		serverOpts := server.DoQServerOpts{Logger: bp.L(), IdleTimeout: idleTimeout}
-		err := server.ServeDoQ(quicListener, dh, serverOpts)
-		bp.M().GetSafeClose().SendCloseSignal(err)
+		serverOpts := server.DoQServerOpts{Logger: logger, IdleTimeout: idleTimeout}
+		err := server.ServeDoQ(s.l, dh, serverOpts)
+		bp.M().GetSafeClose().SendCloseSignal(errors.Join(err, s.Close()))
 	}()
+	return s, nil
+}
+
+// listenQUIC takes ownership of the transport and its caller-provided socket.
+// Closing a quic.Listener alone leaves both open.
+func listenQUIC(qt *quic.Transport, tlsConfig *tls.Config, quicConfig *quic.Config) (*QuicServer, error) {
+	l, err := qt.Listen(tlsConfig, quicConfig)
+	if err != nil {
+		return nil, errors.Join(err, qt.Close(), qt.Conn.Close())
+	}
 	return &QuicServer{
-		args: args,
-		l:    quicListener,
+		l: l,
+		close: sync.OnceValue(func() error {
+			return errors.Join(l.Close(), qt.Close(), qt.Conn.Close())
+		}),
 	}, nil
 }
