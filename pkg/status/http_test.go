@@ -2,6 +2,8 @@ package status
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -64,4 +66,96 @@ func TestTraceLimits(t *testing.T) {
 	log.Info("trace cache")
 	again, _ := rec.finish()
 	require.Equal(t, events, again)
+}
+
+func TestTraceRecords(t *testing.T) {
+	const name = "www.example.test."
+	const cname = "www.example.test. 300 IN CNAME edge.example.test."
+	const addr = "edge.example.test. 60 IN A 192.0.2.1"
+	for _, tc := range []struct {
+		typ  string
+		rrs  []string
+		want []record
+	}{
+		{"A", []string{cname, addr}, []record{{name, "CNAME", 300, "edge.example.test."}, {"edge.example.test.", "A", 60, "192.0.2.1"}}},
+		{"A", []string{cname}, []record{{name, "CNAME", 300, "edge.example.test."}}},
+		{"AAAA", []string{"www.example.test. 0 IN AAAA 2001:db8::1"}, []record{{name, "AAAA", 0, "2001:db8::1"}}},
+		{"CNAME", []string{cname}, []record{{name, "CNAME", 300, "edge.example.test."}}},
+		{"NS", []string{"www.example.test. 600 IN NS ns.test."}, []record{{name, "NS", 600, "ns.test."}}},
+		{"NS", nil, []record{}},
+	} {
+		t.Run(tc.typ, func(t *testing.T) {
+			s := New()
+			calls := 0
+			s.AddEntry("udp", "main", func(_ context.Context, q *query_context.Context) *dns.Msg {
+				calls++
+				require.Equal(t, dns.StringToType[tc.typ], q.QQuestion().Qtype)
+				r := new(dns.Msg).SetReply(q.Q())
+				for _, line := range tc.rrs {
+					rr, err := dns.NewRR(line)
+					require.NoError(t, err)
+					r.Answer = append(r.Answer, rr)
+				}
+				q.SetResponse(r)
+				return r
+			})
+			body := `{"entry":0,"name":"www.example.test"}`
+			if tc.typ != "A" {
+				body = fmt.Sprintf(`{"entry":0,"name":"www.example.test","type":%q}`, tc.typ)
+			}
+			out := traceRequest(t, s, body)
+			require.Equal(t, 1, calls)
+			require.Equal(t, tc.typ, out.Type)
+			require.Equal(t, tc.want, out.Records)
+			require.Len(t, out.Answers, len(tc.want))
+			for i, rr := range tc.want {
+				require.Equal(t, rr.Value, out.Answers[i])
+			}
+		})
+	}
+}
+
+func traceRequest(t *testing.T, s *Service, body string) result {
+	t.Helper()
+	router := chi.NewRouter()
+	s.Mount(router)
+	req := httptest.NewRequest(http.MethodPost, "/status/trace", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	router.ServeHTTP(w, req)
+	require.Equal(t, 200, w.Code)
+	var out result
+	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &out))
+	return out
+}
+
+func TestTraceResponseSource(t *testing.T) {
+	s := New()
+	s.AddEntry("udp", "main", func(_ context.Context, q *query_context.Context) *dns.Msg {
+		r := new(dns.Msg).SetReply(q.Q())
+		for range 33 {
+			r.Answer = append(r.Answer, &dns.CNAME{Hdr: dns.RR_Header{Name: "example.test.", Rrtype: dns.TypeCNAME}, Target: "alias.test."})
+		}
+		q.SetResponse(r)
+		q.SetResponseSource(query_context.ResponseSource{Kind: "upstream", Tag: "winner"})
+		winner := q.Copy()
+		q.SetResponse(nil)
+		require.Equal(t, "local", q.ResponseSource().Kind)
+		q.AdoptResponse(winner)
+		q.TraceLogger().Info("trace selected", zap.String("tag", "other"))
+		return q.R()
+	})
+	s.AddEntry("udp", "error", func(_ context.Context, q *query_context.Context) *dns.Msg {
+		q.SetResponse(new(dns.Msg).SetReply(q.Q()))
+		q.SetResponseSource(query_context.ResponseSource{Kind: "upstream", Tag: "discarded"})
+		return new(dns.Msg).SetRcode(q.Q(), dns.RcodeServerFailure)
+	})
+	out := traceRequest(t, s, `{"entry":0,"name":"example.test"}`)
+	require.Equal(t, "winner", out.Source.Tag)
+	require.True(t, out.Truncated)
+	require.Len(t, out.Records, 32)
+	require.Len(t, out.Answers, 32)
+	out = traceRequest(t, s, `{"entry":1,"name":"example.test"}`)
+	require.Equal(t, query_context.ResponseSource{Kind: "entry"}, out.Source)
+	require.Equal(t, "SERVFAIL", out.Rcode)
 }

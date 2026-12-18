@@ -96,6 +96,7 @@ plugins:
 		return w.Body.String()
 	}
 	first := trace(0, "www.EXAMPLE.test.", "A")
+	require.Contains(t, first, `"source":{"kind":"local"}`)
 	require.Contains(t, first, `"answers":["192.0.2.12"]`)
 	require.Contains(t, first, `"plugin":"domestic"`)
 	require.Contains(t, first, `"result":"skip"`)
@@ -103,6 +104,7 @@ plugins:
 	require.NotContains(t, first, `"index":5`)
 	second := trace(0, "www.example.test", "A")
 	require.Contains(t, second, `"result":"hit"`)
+	require.Contains(t, second, `"source":{"kind":"cache"`)
 	require.NotContains(t, second, "domestic")
 	require.Contains(t, trace(0, "other.invalid", "A"), `"rcode":"NXDOMAIN"`)
 	require.Contains(t, trace(1, "other.invalid", "AAAA"), "2001:db8::12")
@@ -149,7 +151,7 @@ func TestStatusFallbackAndForward(t *testing.T) {
 		require.Equal(t, 200, w.Code)
 		reply := w.Body.String()
 		require.Contains(t, reply, `"kind":"selected"`)
-		require.Contains(t, reply, `"tag":"resolver"`)
+		require.Contains(t, reply, `"source":{"kind":"upstream","plugin":"remote","tag":"resolver","index":0}`)
 		require.Contains(t, reply, "192.0.2.3")
 		require.NotContains(t, reply, pc.LocalAddr().String())
 		if i == 0 {
@@ -157,6 +159,38 @@ func TestStatusFallbackAndForward(t *testing.T) {
 		} else {
 			require.NotContains(t, reply, `"branch"`)
 		}
+	}
+
+	// A subsequent forward, local replacement, or drop must supersede
+	// the first selection even though its events remain in the trace.
+	cfg = &coremain.Config{API: coremain.APIConfig{HTTP: "127.0.0.1:0", StatusDetails: true}, Plugins: []coremain.PluginConfig{
+		{Tag: "remote", Type: "forward", Args: map[string]any{"upstreams": []map[string]string{
+			{"tag": "first", "addr": pc.LocalAddr().String()},
+			{"tag": "second", "addr": "udp://user:secret@" + pc.LocalAddr().String() + "/private?token=test"},
+		}}},
+		{Tag: "main", Type: "sequence", Args: &sequence.Args{
+			{Exec: "$remote first"},
+			{Matches: []string{"qname retry.test"}, Exec: "$remote second"},
+			{Matches: []string{"qname local.test"}, Exec: "black_hole 192.0.2.4"},
+			{Matches: []string{"qname drop.test"}, Exec: "drop_resp"},
+			{Matches: []string{"qname inline.test"}, Exec: "forward " + pc.LocalAddr().String()},
+		}},
+		{Tag: "udp", Type: "udp_server", Args: map[string]string{"entry": "main", "listen": "127.0.0.1:0"}},
+	}}
+	router = statusRouter(t, cfg)
+	for name, want := range map[string]string{
+		"retry.test":  `{"kind":"upstream","plugin":"remote","tag":"second","index":1,"address":"udp://` + pc.LocalAddr().String() + `"}`,
+		"inline.test": `{"kind":"upstream","plugin":"main.r4","index":0,"address":"udp://` + pc.LocalAddr().String() + `"}`,
+		"local.test":  `{"kind":"local"}`,
+		"drop.test":   `{"kind":"entry"}`,
+	} {
+		w := statusRequest(router, "/status/trace", fmt.Sprintf(`{"entry":0,"name":%q}`, name))
+		require.Equal(t, 200, w.Code)
+		var out struct{ Source json.RawMessage }
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &out))
+		require.JSONEq(t, want, string(out.Source), name)
+		require.NotContains(t, w.Body.String(), "secret")
+		require.Contains(t, w.Body.String(), `"tag":"first"`)
 	}
 }
 

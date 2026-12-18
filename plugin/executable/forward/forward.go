@@ -222,13 +222,8 @@ func (f *Forward) RegisterMetricsTo(r prometheus.Registerer) error {
 	return nil
 }
 
-func (f *Forward) Exec(ctx context.Context, qCtx *query_context.Context) (err error) {
-	r, err := f.exchange(ctx, qCtx, f.us)
-	if err != nil {
-		return err
-	}
-	qCtx.SetResponse(r)
-	return nil
+func (f *Forward) Exec(ctx context.Context, qCtx *query_context.Context) error {
+	return f.exchange(ctx, qCtx, f.us)
 }
 
 // QuickConfigureExec format: [upstream_tag]...
@@ -246,12 +241,7 @@ func (f *Forward) QuickConfigureExec(args string) (any, error) {
 		}
 	}
 	var execFunc sequence.ExecutableFunc = func(ctx context.Context, qCtx *query_context.Context) error {
-		r, err := f.exchange(ctx, qCtx, us)
-		if err != nil {
-			return err
-		}
-		qCtx.SetResponse(r)
-		return nil
+		return f.exchange(ctx, qCtx, us)
 	}
 	return execFunc, nil
 }
@@ -263,14 +253,14 @@ func (f *Forward) Close() error {
 	return nil
 }
 
-func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us []*upstreamWrapper) (*dns.Msg, error) {
+func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us []*upstreamWrapper) error {
 	if len(us) == 0 {
-		return nil, errors.New("no upstream to exchange")
+		return errors.New("no upstream to exchange")
 	}
 
 	queryPayload, err := pool.PackBuffer(qCtx.Q())
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer pool.ReleaseBuf(queryPayload)
 
@@ -347,16 +337,24 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 			if i < concurrent-1 && r.Rcode != dns.RcodeSuccess && r.Rcode != dns.RcodeNameError {
 				continue
 			}
+			qCtx.SetResponse(r)
+			if qCtx.TrackResponseSource {
+				endpoint := status.NewEndpoint(res.u.cfg.Tag, res.u.cfg.Addr)
+				qCtx.SetResponseSource(query_context.ResponseSource{
+					Kind: "upstream", Plugin: f.logger.Name(), Tag: endpoint.Tag,
+					Index: new(res.u.idx), Address: endpoint.Address,
+				})
+			}
 			if trace != nil {
 				trace.Info("trace selected", zap.String("forward", f.logger.Name()),
 					zap.Int("index", res.u.idx), zap.String("tag", res.u.cfg.Tag), zap.Int("rcode", r.Rcode))
 			}
-			return r, nil
+			return nil
 		case <-ctx.Done():
-			return nil, context.Cause(ctx)
+			return context.Cause(ctx)
 		}
 	}
-	return nil, errors.New("all upstream servers failed")
+	return errors.New("all upstream servers failed")
 }
 
 func quickSetup(bq sequence.BQ, s string) (any, error) {

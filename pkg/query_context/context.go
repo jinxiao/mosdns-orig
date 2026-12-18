@@ -36,8 +36,9 @@ const (
 // Context is a query context that pass through plugins.
 // All Context funcs are not safe for concurrent use.
 type Context struct {
-	id        uint32
-	startTime time.Time
+	id                  uint32
+	TrackResponseSource bool // Only enabled for status page queries.
+	startTime           time.Time
 
 	// ServerMeta contains some meta info from the server.
 	// It is read-only.
@@ -46,8 +47,9 @@ type Context struct {
 	clientOpt  *dns.OPT // may be nil
 
 	resp        *dns.Msg
-	respOpt     *dns.OPT // nil if clientOpt == nil
-	upstreamOpt *dns.OPT // may be nil
+	source      *ResponseSource // immutable, only set for traced responses
+	respOpt     *dns.OPT        // nil if clientOpt == nil
+	upstreamOpt *dns.OPT        // may be nil
 
 	// lazy init.
 	kv    map[uint32]any
@@ -126,6 +128,7 @@ func (ctx *Context) ClientOpt() *dns.OPT {
 // If m is nil. It removes existing response.
 func (ctx *Context) SetResponse(m *dns.Msg) {
 	ctx.resp = m
+	ctx.source = nil
 	if m == nil {
 		ctx.upstreamOpt = nil
 	} else {
@@ -138,6 +141,7 @@ func (ctx *Context) SetResponse(m *dns.Msg) {
 // Keep query changes, marks and stored values local to the branch.
 func (ctx *Context) AdoptResponse(branch *Context) {
 	ctx.resp = branch.resp
+	ctx.source = branch.source
 	ctx.respOpt = branch.respOpt
 	ctx.upstreamOpt = branch.upstreamOpt
 }
@@ -183,6 +187,7 @@ func (ctx *Context) Copy() *Context {
 // Note that values that stored by StoreValue is not deep-copied.
 func (ctx *Context) CopyTo(d *Context) *Context {
 	d.id = ctx.id
+	d.TrackResponseSource = ctx.TrackResponseSource
 	d.startTime = ctx.startTime
 
 	d.ServerMeta = ctx.ServerMeta
@@ -191,6 +196,7 @@ func (ctx *Context) CopyTo(d *Context) *Context {
 
 	if ctx.resp != nil {
 		d.resp = ctx.resp.Copy()
+		d.source = ctx.source
 	}
 	if ctx.respOpt != nil {
 		d.respOpt = dns.Copy(ctx.respOpt).(*dns.OPT)

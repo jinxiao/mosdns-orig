@@ -11,6 +11,7 @@
 <body>
 <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
   <symbol id="logo" viewBox="0 0 32 32"><path d="M5 10 16 4l11 6v12l-11 6-11-6zM5 10l11 7 11-7M16 17v11" stroke-width="2.7"/><circle cx="16" cy="17" r="4" fill="currentColor"/></symbol>
+  <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
   <symbol id="route" viewBox="0 0 24 24"><circle cx="6" cy="5" r="3"/><circle cx="18" cy="19" r="3"/><path d="M9 5h8a3.5 3.5 0 0 1 0 7H7a3.5 3.5 0 0 0 0 7h8"/></symbol>
   <symbol id="globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></symbol>
   <symbol id="play" viewBox="0 0 24 24"><path d="m7 4 12 8-12 8Z" fill="currentColor"/></symbol>
@@ -36,13 +37,25 @@
     </label>
     <div class="field domain"><svg><use href="#globe"/></svg>
       <input id="domain" type="text" inputmode="url" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="输入域名，如 example.com" maxlength="254" aria-label="查询域名" required>
-      <select id="type" aria-label="记录类型"><option>A</option><option>AAAA</option></select>
+      <select id="type" aria-label="记录类型"><option>A</option><option>AAAA</option><option>CNAME</option><option>NS</option></select>
     </div>
     <button id="run" type="submit" disabled><svg><use href="#play"/></svg><span>开始追踪</span></button>
     <button id="reset" type="button" title="重置" aria-label="重置"><svg><use href="#resetIcon"/></svg></button>
   </form>
   <p class="notice"><svg><use href="#info"/></svg>追踪将执行真实查询，可能访问上游、更新缓存或触发其他插件。</p>
   <div id="error" role="alert" hidden></div>
+  <div id="result" hidden>
+    <div class="ribbon">
+      <h2><svg aria-hidden="true"><use href="#globe"/></svg><span id="question"></span></h2>
+      <span id="code" role="status"></span>
+      <span class="time"><svg aria-hidden="true"><use href="#clock"/></svg><span id="elapsed"></span></span>
+      <button id="details" aria-controls="timeline" aria-expanded="false">执行记录<svg><use href="#arrow"/></svg></button>
+    </div>
+    <div id="summary"></div>
+    <div id="timeline" hidden></div>
+    <div id="records" aria-label="应答记录" role="region"></div>
+    <p id="truncated" class="bad" hidden>应答或追踪事件已截断，结果可能不完整。</p>
+  </div>
   <section>
     <div class="heading">
       <svg><use href="#route"/></svg><h2>解析流程</h2>
@@ -54,13 +67,6 @@
         <button id="more" aria-label="放大" title="放大">+</button>
         <button id="fitView" aria-label="适应画布" title="适应画布"><svg><use href="#fit"/></svg></button>
       </div>
-    </div>
-    <div id="result" hidden>
-      <div class="ribbon" aria-live="polite">
-        <span id="code"></span><div id="summary"></div>
-        <button id="details" aria-controls="timeline" aria-expanded="false">执行记录<svg><use href="#arrow"/></svg></button>
-      </div>
-      <div id="timeline" hidden></div>
     </div>
     <div id="graph" tabindex="0" aria-label="解析流程图"></div>
   </section>
