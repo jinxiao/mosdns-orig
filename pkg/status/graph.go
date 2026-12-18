@@ -90,6 +90,8 @@ func (s *Service) AddEntry(server, target string, resolve Resolve) {
 // Limit the graph to nodes reachable from actual listener entries.
 func (s *Service) graph() any {
 	nodes := make(map[string]Plugin)
+	// Send a shared set only once, and only when referenced by a reachable rule.
+	domainRules := make(map[string][]string)
 	var visit func(string, bool)
 	visit = func(tag string, restricted bool) {
 		if tag == "" {
@@ -109,6 +111,11 @@ func (s *Service) graph() any {
 		}
 		nodes[tag] = p
 		for _, r := range p.Rules {
+			for _, set := range r.DomainSets {
+				if len(set.rules) > 0 {
+					domainRules[set.Tag] = set.rules
+				}
+			}
 			visit(r.Target, len(r.Upstreams) > 0)
 		}
 		visit(p.Primary, false)
@@ -121,8 +128,9 @@ func (s *Service) graph() any {
 		visit(e.Target, false)
 	}
 	return struct {
-		Entries []entry           `json:"entries"`
-		Plugins map[string]Plugin `json:"plugins"`
-		Details bool              `json:"details,omitempty"`
-	}{entries, nodes, s.details}
+		Entries     []entry             `json:"entries"`
+		Plugins     map[string]Plugin   `json:"plugins"`
+		Details     bool                `json:"details,omitempty"`
+		DomainRules map[string][]string `json:"domainRules,omitempty"`
+	}{entries, nodes, s.details, domainRules}
 }

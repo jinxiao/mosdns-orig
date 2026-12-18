@@ -2,6 +2,7 @@ package status
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -36,4 +37,23 @@ func TestDirectAndRestrictedForward(t *testing.T) {
 		require.NoError(t, err)
 		require.Contains(t, string(graph), "udp://127.0.0.1")
 	}
+}
+
+func TestDomainRules(t *testing.T) {
+	s := NewWithDetails(true)
+	rules := []string{"domain:connect.test", "full:a.test", "bare.test", "keyword:needle", `regexp:^foo\.test$`, "中国.测试"}
+	s.RegisterDomainSet("shared", append(rules, "full:/private/file", "keyword:secret@host", "regexp:https://secret", `regexp:C:\private`, "full:private?token=secret"), nil)
+	s.RegisterDomainSet("unused", []string{"full:private.test"}, nil)
+	r := Rule{DomainSets: []*DomainSet{s.DomainSet("shared")}}
+	s.Register("main", Plugin{Rules: []Rule{r, r}})
+	s.Register("hidden", Plugin{Rules: []Rule{{DomainSets: []*DomainSet{s.DomainSet("unused")}}}})
+	s.AddEntry("udp", "main", nil)
+	graph, err := json.Marshal(s.graph())
+	require.NoError(t, err)
+	require.NotContains(t, string(graph), "private")
+	require.NotContains(t, string(graph), "secret")
+	require.Equal(t, 1, strings.Count(string(graph), "domain:connect.test"))
+	var g struct{ DomainRules map[string][]string }
+	require.NoError(t, json.Unmarshal(graph, &g))
+	require.Equal(t, map[string][]string{"shared": append(rules, "", "", "", "", "")}, g.DomainRules)
 }

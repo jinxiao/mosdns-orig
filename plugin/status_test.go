@@ -167,7 +167,7 @@ func TestStatusDetails(t *testing.T) {
 	require.NoError(t, os.WriteFile(site, []byte("\x0a\x17\x0a\x06GOOGLE\x12\x0d\x08\x03\x12\x09hide.test"), 0600))
 	for _, enabled := range []bool{false, true} {
 		cfg := &coremain.Config{API: coremain.APIConfig{HTTP: "127.0.0.1:0", StatusDetails: enabled}, Plugins: []coremain.PluginConfig{
-			{Tag: "special", Type: "domain_set", Args: map[string]any{"exps": []string{"full:hidden.test", "full:other.test"}, "geosite": []map[string]any{{"file": site, "tags": []string{"google"}}}}},
+			{Tag: "special", Type: "domain_set", Args: map[string]any{"exps": []string{"full:first.test", "domain:other.test"}, "geosite": []map[string]any{{"file": site, "tags": []string{"google"}}}}},
 			{Tag: "upstream", Type: "forward", Args: map[string]any{"upstreams": []map[string]string{
 				{"tag": "wan", "addr": "192.0.2.1:53"},
 				{"tag": "crypt", "addr": "https://user:secret@127.0.0.1/private?token=secret#fragment"},
@@ -188,23 +188,25 @@ func TestStatusDetails(t *testing.T) {
 		router := statusRouter(t, cfg)
 		graph := statusRequest(router, "/status/graph", "").Body.String()
 		require.JSONEq(t, graph, statusRequest(router, "/status/graph?details=true&status_details=true", "").Body.String())
-		for _, v := range []string{"192.0.2.99", "private", "secret", "token", "fragment", "user", "hidden", "other.test", "hide.test", site} {
+		for _, v := range []string{"192.0.2.99", "private", "secret", "token", "fragment", "user", "hidden", "hide.test", site} {
 			require.NotContains(t, graph, v)
 		}
 		var g struct {
-			Details bool
-			Plugins map[string]status.Plugin
+			Details     bool
+			Plugins     map[string]status.Plugin
+			DomainRules map[string][]string
 		}
 		require.NoError(t, json.Unmarshal([]byte(graph), &g))
 		require.Equal(t, enabled, g.Details)
 		require.Empty(t, g.Plugins["upstream"].Endpoints)
 		require.Equal(t, []string{"resp_ip"}, g.Plugins["filter"].Rules[0].Matches)
 		if !enabled {
-			for _, v := range []string{"details", "conditions", "endpoints", "domainSets", "thresholdMs", "google", "192.0.2.1", "127.0.0.", "2001:db8"} {
+			for _, v := range []string{"details", "conditions", "endpoints", "domainSets", "domainRules", "first.test", "other.test", "thresholdMs", "google", "192.0.2.1", "127.0.0.", "2001:db8"} {
 				require.NotContains(t, graph, v)
 			}
 			continue
 		}
+		require.Equal(t, map[string][]string{"special": {"full:first.test", "domain:other.test"}}, g.DomainRules)
 		main := g.Plugins["main"].Rules[0]
 		require.Equal(t, []string{"qname $special", "!client_ip 2001:db8::/32"}, main.Conditions)
 		require.Equal(t, []*status.DomainSet{{Tag: "special", GeoSite: []string{"google"}, Explicit: 2}}, main.DomainSets)

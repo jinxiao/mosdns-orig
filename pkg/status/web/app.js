@@ -81,6 +81,42 @@ inspector.onclick = (event) => {
   if (event.target === inspector) inspector.close();
 };
 
+function showDomainRules(sets = []) {
+  const container = $('domainRules');
+  container.replaceChildren();
+  container.hidden = !sets.length;
+  for (const set of sets) {
+    const group = el('div', 'rule-group');
+    const heading = el('h3', '', '$' + set.tag);
+    heading.append(el('span', '', set.explicit + ' 条显式域名规则'));
+    group.append(heading);
+    if (set.geosite?.length) {
+      const tags = el('p', 'geo-tags', 'GeoSite');
+      for (const tag of set.geosite) tags.append(el('span', '', tag));
+      group.append(tags);
+    }
+    const rules = config.domainRules?.[set.tag];
+    if (Array.isArray(rules) && rules.length) {
+      const list = el('ol', 'rule-list');
+      for (const rule of rules) {
+        const item = el('li');
+        if (rule) {
+          const split = rule.indexOf(':');
+          const code = el('code');
+          code.append(el('span', 'rule-type', split < 0 ? 'domain:' : rule.slice(0, split + 1)));
+          code.append(rule.slice(split + 1));
+          item.append(code);
+        } else {
+          item.append(el('span', 'redacted', '规则内容已隐藏'));
+        }
+        list.append(item);
+      }
+      group.append(list);
+    }
+    container.append(group);
+  }
+}
+
 function inspect(n) {
   const d = n.details;
   $('nodeName').textContent = n.title;
@@ -92,10 +128,6 @@ function inspect(n) {
   }
   if (d.conditions) {
     field('匹配条件', d.conditions.join('\n'));
-    for (const set of d.sets || []) {
-      field('$' + set.tag, set.explicit + ' 条显式域名规则');
-      if (set.geosite?.length) field('GeoSite', set.geosite.join(' · '));
-    }
     field('命中后', d.action === 'drop_resp' ? '丢弃应答 · drop_resp' : d.action);
   }
   for (const [i, endpoint] of (d.endpoints || []).entries()) {
@@ -107,7 +139,9 @@ function inspect(n) {
     field('threshold', d.fallback.thresholdMs + ' ms');
     field('always_standby', String(d.fallback.alwaysStandby));
   }
+  showDomainRules(d.sets);
   inspector.showModal();
+  inspector.scrollTop = 0;
 }
 
 function drawNode(n) {

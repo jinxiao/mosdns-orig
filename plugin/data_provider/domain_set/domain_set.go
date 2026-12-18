@@ -47,7 +47,7 @@ func Init(bp *coremain.BP, args any) (any, error) {
 		for _, source := range a.GeoSite {
 			tags = append(tags, source.Tags...)
 		}
-		svc.RegisterDomainSet(bp.Tag(), len(a.Exps), tags)
+		svc.RegisterDomainSet(bp.Tag(), a.Exps, tags)
 	}
 	set.rules.Start(bp)
 	return set, nil
