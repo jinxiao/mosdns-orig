@@ -24,3 +24,7 @@ sha256sum -c checksums.txt
 ```
 
 每个 ZIP 都包含对应平台的可执行文件、示例配置、README 和许可证。发布 PR 合并后，在已验证的 `main` 提交上推送版本标签，GitHub Actions 会发布对应的 ZIP 和 SHA-256 校验文件。带有 `-rc.1` 等预发布后缀的标签会标记为预发布。
+
+## OpenWrt
+
+请在[发布页](https://github.com/jinxiao/mosdns-orig/releases)选择包含 OpenWrt 安装包的版本。IPK（opkg）和 APK（apk）均内含 procd 服务脚本。请先按[安装指南](docs/openwrt.md)核对设备架构和 SHA-256。默认仅监听本机的 TCP/UDP 5335 端口，安装后需手动启用。
