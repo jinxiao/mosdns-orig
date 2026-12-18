@@ -119,9 +119,20 @@ func BenchmarkCacheKey(b *testing.B) {
 }
 
 func BenchmarkCacheHit(b *testing.B) {
+	benchmarkCacheHit(b, false)
+}
+
+func BenchmarkCacheHitECS(b *testing.B) {
+	benchmarkCacheHit(b, true)
+}
+
+func benchmarkCacheHit(b *testing.B, ecs bool) {
 	c := NewCache(&Args{}, Opts{})
 	defer c.Close()
 	ctx := query_context.NewContext(testQuery())
+	if ecs {
+		ctx.QOpt().Option = []dns.EDNS0{testSubnet("192.0.2.1")}
+	}
 	c.saveResponse(getMsgKey(ctx.Q()), testReply(ctx.Q(), 1))
 	b.ReportAllocs()
 	for b.Loop() {

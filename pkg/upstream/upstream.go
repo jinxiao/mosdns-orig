@@ -463,7 +463,7 @@ func newTarget(addrURL *url.URL, opt Opt, multi bool) (_ Upstream, err error) {
 				tlsConn.Close()
 				return nil, err
 			}
-			return wrapConn(tlsConn, opt.EventObserver), nil
+			return tlsConn, nil
 		}
 
 		if opt.EnablePipeline {

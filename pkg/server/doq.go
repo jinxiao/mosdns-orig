@@ -22,6 +22,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/netip"
 	"time"
@@ -113,11 +114,17 @@ func ServeDoQ(l *quic.Listener, h Handler, opts DoQServerOpts) error {
 					if resp == nil {
 						return
 					}
-					if _, err := stream.Write(*resp); err != nil {
+					if err := writeDoQResponse(stream, resp, pool.ReleaseBuf); err != nil {
 						warnWriteError(logger, clientAddr, err)
 					}
 				}()
 			}
 		}()
 	}
+}
+
+func writeDoQResponse(w io.Writer, resp *[]byte, release func(*[]byte)) error {
+	defer release(resp)
+	_, err := w.Write(*resp)
+	return err
 }
