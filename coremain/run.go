@@ -157,5 +157,9 @@ func loadConfig(filePath string) (*Config, string, error) {
 	if cfg.Log.Format == "" && v.IsSet("log.production") && !cfg.Log.Production {
 		cfg.Log.Format = "console"
 	}
+	// Overriding only the counts must not silently disable sampling.
+	if cfg.Log.Sampling != nil && !v.IsSet("log.sampling.enabled") {
+		cfg.Log.Sampling.Enabled = true
+	}
 	return cfg, v.ConfigFileUsed(), nil
 }

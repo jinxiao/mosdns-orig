@@ -23,7 +23,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"strings"
 	"sync"
 	"time"
 
@@ -72,7 +71,10 @@ var (
 
 // Validate performs the same checks as NewLogger without opening any files.
 func (lc LogConfig) Validate() error {
-	_, err := lc.prepare()
+	if _, err := lc.prepare(); err != nil {
+		return err
+	}
+	_, _, err := lc.outputPath()
 	return err
 }
 
@@ -92,9 +94,6 @@ func (lc *LogConfig) prepare() (zapcore.Level, error) {
 		return 0, fmt.Errorf("invalid log.format %q: expected pretty, console or json", lc.Format)
 	}
 	r, b := &lc.Rotation, &lc.Buffer
-	if (r.Enabled || b.Enabled) && (lc.File == "" || lc.File == "stderr" || lc.File == "stdout" || strings.Contains(lc.File, "://")) {
-		return 0, errors.New("log.rotation and log.buffer require a local log.file path")
-	}
 	if r.MaxSize < 0 || r.MaxSize > 1<<20 || r.MaxBackups < 0 || r.MaxAge < 0 || r.MaxAge > 36500 {
 		return 0, errors.New("invalid log.rotation: max_size must be 0..1048576 MiB, max_backups non-negative and max_age 0..36500 days")
 	}

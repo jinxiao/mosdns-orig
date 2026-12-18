@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -123,4 +124,44 @@ func TestAsyncWriteError(t *testing.T) {
 	_, err := b.Write([]byte("log"))
 	require.NoError(t, err)
 	require.ErrorIs(t, b.Stop(), failure)
+}
+
+func TestLogOutputPath(t *testing.T) {
+	for _, raw := range []string{"file:/var/log/dns%20server.log", "file:///var/log/dns%20server.log", "file://localhost/var/log/dns%20server.log"} {
+		cfg := LogConfig{File: raw, Rotation: RotationConfig{Enabled: true}}
+		require.NoError(t, cfg.Validate())
+		path, custom, err := cfg.outputPath()
+		require.NoError(t, err)
+		require.False(t, custom)
+		require.Equal(t, "/var/log/dns server.log", path)
+	}
+	for _, raw := range []string{"file://remote/tmp/dns", "file:/tmp/dns?x", "file:/tmp/dns#fragment", "file://user@localhost/tmp/log", "file:", "custom:sink"} {
+		cfg := LogConfig{File: raw, Buffer: BufferConfig{Enabled: true}}
+		require.ErrorContains(t, cfg.Validate(), "log.file")
+		_, err := NewLogger(cfg)
+		require.ErrorContains(t, err, "log.file")
+	}
+}
+
+func TestFileURLLogging(t *testing.T) {
+	if os.DevNull != "/dev/null" {
+		t.Skip("requires Unix file paths")
+	}
+	for _, rotate := range []bool{false, true} {
+		path := filepath.Join(t.TempDir(), "server log")
+		logger, err := NewLogger(LogConfig{
+			File:     "file:" + strings.ReplaceAll(path, " ", "%20"),
+			Rotation: RotationConfig{Enabled: rotate},
+		})
+		require.NoError(t, err)
+		logger.Info("via file URL")
+		require.NoError(t, Close(logger))
+		data, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Contains(t, string(data), "via file URL")
+	}
+	logger, err := NewLogger(LogConfig{File: "file:///dev/null"})
+	require.NoError(t, err)
+	logger.Info("discarded")
+	require.NoError(t, Close(logger))
 }

@@ -3,8 +3,9 @@ package mlog
 import (
 	"errors"
 	"io"
+	"net/url"
 	"os"
-	"strings"
+	"path/filepath"
 	"sync"
 
 	"go.uber.org/zap"
@@ -36,9 +37,38 @@ func (o *fileOutput) Sync() error {
 	return o.ws.Sync()
 }
 
+// Match Zap's distinction between native absolute paths (including Windows
+// drive letters), file URLs and registered sinks. Validation never opens one.
+func (lc LogConfig) outputPath() (path string, custom bool, err error) {
+	path = lc.File
+	if path != "" && !filepath.IsAbs(path) {
+		u, err := url.Parse(path)
+		if err != nil {
+			return "", false, errors.New("invalid log.file URL")
+		}
+		if u.Scheme == "" || u.Scheme == "file" {
+			if u.User != nil || u.Fragment != "" || u.RawQuery != "" || u.Path == "" ||
+				(u.Host != "" && u.Host != "localhost") {
+				return "", false, errors.New("invalid local log.file URL")
+			}
+			path = u.Path
+		} else {
+			custom = true
+		}
+	}
+	if (lc.Rotation.Enabled || lc.Buffer.Enabled) && (custom || path == "" || path == "stderr" || path == "stdout") {
+		return "", false, errors.New("log.rotation and log.buffer require a local log.file path")
+	}
+	return path, custom, nil
+}
+
 func openOutput(lc LogConfig) (zapcore.WriteSyncer, func() error, error) {
+	path, custom, err := lc.outputPath()
+	if err != nil {
+		return nil, nil, err
+	}
 	nopClose := func() error { return nil }
-	switch lc.File {
+	switch path {
 	case "", "stderr":
 		return stderr, nopClose, nil
 	case "stdout":
@@ -47,13 +77,12 @@ func openOutput(lc LogConfig) (zapcore.WriteSyncer, func() error, error) {
 	var ws zapcore.WriteSyncer
 	var closeFile func() error
 	if lc.Rotation.Enabled {
-		var err error
-		ws, closeFile, err = openRotatingFile(lc.File, lc.Rotation)
+		ws, closeFile, err = openRotatingFile(path, lc.Rotation)
 		if err != nil {
 			return nil, nil, err
 		}
-	} else if !strings.Contains(lc.File, "://") {
-		f, err := os.OpenFile(lc.File, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	} else if !custom {
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -68,7 +97,7 @@ func openOutput(lc LogConfig) (zapcore.WriteSyncer, func() error, error) {
 			ws = zapcore.AddSync(struct{ io.Writer }{f})
 		}
 	} else {
-		f, closeAll, err := zap.Open(lc.File)
+		f, closeAll, err := zap.Open(path)
 		if err != nil {
 			return nil, nil, err
 		}

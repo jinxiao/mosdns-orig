@@ -5,6 +5,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -127,4 +128,30 @@ func TestAPIListenErrorFlushedBeforeClose(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, string(data), "[ERROR] server exited")
 	require.Contains(t, string(data), cause)
+}
+
+func TestSamplingCountsKeepDefault(t *testing.T) {
+	for _, tc := range []struct {
+		options string
+		want    int
+	}{
+		{"initial: 2, thereafter: 5", 4},
+		{"enabled: false, initial: 2, thereafter: 5", 12},
+	} {
+		t.Run(tc.options, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			cfg := "log: {file: out.log, sampling: {" + tc.options + "}}\n"
+			require.NoError(t, os.WriteFile("config.yaml", []byte(cfg), 0600))
+			m, err := NewServer(&serverFlags{c: "config.yaml"})
+			require.NoError(t, err)
+			for range 12 {
+				m.Logger().Warn("repeated warning")
+			}
+			m.CloseWithErr(nil)
+			require.NoError(t, m.GetSafeClose().WaitClosed())
+			data, err := os.ReadFile("out.log")
+			require.NoError(t, err)
+			require.Equal(t, tc.want, strings.Count(string(data), "repeated warning"))
+		})
+	}
 }
