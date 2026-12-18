@@ -19,7 +19,7 @@ button,input,select{font:inherit;color:inherit;border:0;background:transparent;m
 button,select,.toggle{cursor:pointer}
 button,.field{height:44px;background:white;border:1px solid #cdd9e3;border-radius:10px;justify-content:center}
 button{font-weight:600;padding:0 14px;white-space:nowrap}
-button:hover:enabled{background:#f1f6f8;color:var(--teal)}
+button:where(:not(.node)):hover:enabled{background:#f1f6f8;color:var(--teal)}
 button:disabled{cursor:default;opacity:.65}
 .field{padding:0 12px;min-width:0}
 .field:focus-within,button:focus-visible{outline:3px solid #03a88d22;border-color:var(--hot)}
@@ -98,12 +98,26 @@ h2{font-size:16px}
 #normal{fill:#90a4b8}
 #hot{fill:var(--hot)}
 
+#inspectHint{font-size:12px;color:var(--muted)}
+button.node{padding:0;gap:0;text-align:center;white-space:pre;-webkit-tap-highlight-color:transparent}
+button.node:is(:hover,:focus-visible){--border:var(--teal);box-shadow:0 0 0 3px #12ae8830}
+button.node.condition:is(:hover,:focus-visible)::before{inset:3px}
+#inspector{width:min(440px,94vw);max-height:80dvh;padding:0;border:1px solid var(--line);border-radius:18px;background:white;color:var(--ink);box-shadow:0 18px 60px #05162333;overflow-wrap:anywhere}
+#inspector::backdrop{background:#06162b66}
+.inspector-head{position:sticky;top:0;display:flex;justify-content:space-between;align-items:center;gap:12px;padding:16px 16px 16px 22px;background:inherit;border-bottom:1px solid var(--line)}
+#nodeLocation{font:600 13px ui-monospace,monospace;color:var(--teal);margin-bottom:5px}
+#nodeName{font-size:18px}
+#closeInspector{width:40px;height:40px;flex:none;padding:0;border-radius:50%}
+#nodeFields{display:grid;grid-template-columns:minmax(0,34%) 1fr;gap:16px 12px;margin:0;padding:20px 22px}
+#nodeFields dt{color:var(--muted);font-size:13px}
+#nodeFields dd{margin:0;min-width:0;white-space:pre-line;font:600 14px/1.5 ui-monospace,monospace}
+
 @media (prefers-color-scheme: dark){
   :root{--ink:#edf4fc;--muted:#b6c6d9;--line:#35475c;--teal:#5eead4;--hot:#39e0c1}
   body{background:#0b1320}
-  header,section,button,.field,option{background:#152132}
+  header,section,button,.field,option,#inspector{background:#152132}
   button,.field{border-color:#465c75}
-  button:hover:enabled{background:#20344a}
+  button:where(:not(.node)):hover:enabled{background:#20344a}
   #run{background:#55dec5;color:#042e2a}
   #run:hover:enabled{background:#81efdc}
   #connection.online:before{background:var(--hot);box-shadow:0 0 0 4px #153d3c}
@@ -133,6 +147,9 @@ h2{font-size:16px}
 }
 
 @media(max-width:680px){
+#inspector{width:100%;max-width:100%;margin:auto 0 0;border-radius:20px 20px 0 0;padding-bottom:env(safe-area-inset-bottom)}
+.heading:has(.toggle:not([hidden])) #inspectHint{display:none}
+#inspectHint{font-size:11px}
 .bar{height:52px}
 .bar strong{font-size:19px}
 h1{font-size:14px;margin-left:2px;padding-left:10px}

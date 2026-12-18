@@ -75,13 +75,54 @@ function place(element, x, y) {
   return element;
 }
 
+const inspector = $('inspector');
+$('closeInspector').onclick = () => inspector.close();
+inspector.onclick = (event) => {
+  if (event.target === inspector) inspector.close();
+};
+
+function inspect(n) {
+  const d = n.details;
+  $('nodeName').textContent = n.title;
+  $('nodeLocation').textContent = d.location;
+  const fields = $('nodeFields');
+  fields.replaceChildren();
+  function field(label, value) {
+    fields.append(el('dt', '', label), el('dd', '', value));
+  }
+  if (d.conditions) {
+    field('匹配条件', d.conditions.join('\n'));
+    for (const set of d.sets || []) {
+      field('$' + set.tag, set.explicit + ' 条显式域名规则');
+      if (set.geosite?.length) field('GeoSite', set.geosite.join(' · '));
+    }
+    field('命中后', d.action === 'drop_resp' ? '丢弃应答 · drop_resp' : d.action);
+  }
+  for (const [i, endpoint] of (d.endpoints || []).entries()) {
+    field(endpoint.tag || '上游 #' + i, endpoint.address || '地址已隐藏');
+  }
+  if (d.fallback) {
+    field('主分支', d.primary);
+    field('备用分支', d.secondary);
+    field('threshold', d.fallback.thresholdMs + ' ms');
+    field('always_standby', String(d.fallback.alwaysStandby));
+  }
+  inspector.showModal();
+}
+
 function drawNode(n) {
   const { x, y, w, h, kind, on, failed } = n;
-  const node = place(el('div', 'node ' + kind + (on ? ' active' : '') + (failed ? ' failed' : '')), x, y);
+  const classes = 'node ' + kind + (on ? ' active' : '') + (failed ? ' failed' : '');
+  const node = place(el(n.details ? 'button' : 'div', classes), x, y);
+  if (n.details) {
+    node.type = 'button';
+    node.setAttribute('aria-haspopup', 'dialog');
+    node.onclick = () => inspect(n);
+  }
   node.title = [n.hint, n.title, ...(n.notes || [])].filter(Boolean).join(' · ');
   node.style.width = w + 'px';
   node.style.height = h + 'px';
-  const title = el('div', 'node-title');
+  const title = el('span', 'node-title');
   if (kind !== 'condition') {
     const icon = svg('svg', { width: 18, height: 18, 'aria-hidden': true });
     icon.append(svg('use', { href: '#' + (icons[kind] || 'branch') }));
@@ -158,6 +199,7 @@ compact.addEventListener('change', () => {
 });
 
 function render() {
+  inspector.close();
   const source = config.entries[Number(entry.value)];
   if (!source) return;
   const { nodes, edges } = flow(config.plugins, source, result, only.checked);
@@ -360,6 +402,7 @@ async function init() {
     const response = await fetch('/status/graph');
     if (!response.ok) throw Error();
     config = await response.json();
+    $('inspectHint').hidden = !config.details;
     const seen = new Set();
     for (const [i, e] of config.entries.entries()) {
       const label = protocol(e) + ' · ' + e.server + ' → ' + e.target;

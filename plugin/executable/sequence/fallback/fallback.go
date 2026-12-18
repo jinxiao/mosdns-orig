@@ -67,10 +67,18 @@ type Args struct {
 
 func Init(bp *coremain.BP, args any) (any, error) {
 	a := args.(*Args)
-	if svc := bp.M().Status(); svc != nil {
-		svc.Register(bp.Tag(), status.Plugin{Primary: a.Primary, Secondary: a.Secondary})
+	f, err := newFallbackPlugin(bp, a)
+	if err != nil {
+		return nil, err
 	}
-	return newFallbackPlugin(bp, a)
+	if svc := bp.M().Status(); svc != nil {
+		p := status.Plugin{Primary: a.Primary, Secondary: a.Secondary}
+		if svc.DetailsEnabled() {
+			p.Fallback = &status.Fallback{ThresholdMS: f.fastFallbackDuration.Milliseconds(), AlwaysStandby: f.alwaysStandby}
+		}
+		svc.Register(bp.Tag(), p)
+	}
+	return f, nil
 }
 
 func newFallbackPlugin(bp *coremain.BP, args *Args) (*fallback, error) {

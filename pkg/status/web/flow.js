@@ -18,6 +18,25 @@ const names = {
 };
 const cacheResults = { hit: '已命中', lazy_hit: '命中过期缓存', miss: '未命中', skip: '已跳过' };
 
+// Preserve the calling rule when a shared plugin appears in several branches.
+// Only a call without a tag selection may use the full list of endpoints.
+function details(rule, plugin, location) {
+  const endpoints = rule.upstreams ? rule.endpoints : plugin?.endpoints;
+  if (!rule.conditions && !endpoints && !plugin?.fallback) return;
+  return {
+    location,
+    conditions: rule.conditions,
+    sets: rule.domainSets,
+    action: rule.action
+      ? [rule.action, rule.target].filter(Boolean).join(' ')
+      : ['$' + rule.target, ...(rule.upstreams || [])].join(' '),
+    endpoints,
+    fallback: plugin?.fallback,
+    primary: plugin?.primary,
+    secondary: plugin?.secondary,
+  };
+}
+
 function question(matches) {
   return (
     matches
@@ -89,7 +108,7 @@ export function flow(plugins, source, result, only) {
   const expanded = new Set();
   // A sequence can be referenced repeatedly. Allow small repeated subtrees
   // but bound expansion even for deeply nested, highly shared configurations.
-  function action(rule, plugin, row, col, incoming, on, hint, failed = false, depth = 0) {
+  function action(rule, plugin, row, col, incoming, on, location, failed = false, depth = 0) {
     const p = rule.target && plugins[rule.target];
     const kind = p?.type || rule.action;
     let title = names[kind] || kind || plugin;
@@ -101,7 +120,13 @@ export function flow(plugins, source, result, only) {
       if (!only || state)
         notes.push((state === 'selected' ? '✓ ' : state ? '尝试 ' : '') + (tag || '上游 #' + i));
     }
-    const n = node(row, col, incoming, { kind, title, hint, on, notes, failed });
+    const hint = location === plugin
+      ? location
+      : location + ' · ' + (rule.action || '') + (rule.target ? ' ' + rule.target : '');
+    const n = node(row, col, incoming, {
+      kind, title, hint, on, notes, failed,
+      details: details(rule, p, location),
+    });
     const next = [exit(n, on && !failed)];
     const block = { row, next, back: [], stop: [] };
     if (kind === 'return') return { ...block, next: [], back: next };
@@ -159,7 +184,7 @@ export function flow(plugins, source, result, only) {
       if (only && !state) continue;
       const matched = !!state && state.has('match'),
         failed = !!state && state.has('error');
-      const hint = tag + ' #' + i + ' · ' + (rule.action || '') + (rule.target ? ' ' + rule.target : '');
+      const location = tag + ' #' + i;
       let bypass = [],
         lane = col;
       row++;
@@ -167,7 +192,8 @@ export function flow(plugins, source, result, only) {
         const check = node(row, col, next, {
           kind: 'condition',
           title: question(rule.matches),
-          hint: tag + ' #' + i + ' · ' + rule.matches.join(' && '),
+          details: details(rule, rule.target && plugins[rule.target], location),
+          hint: location + ' · ' + rule.matches.join(' && '),
           on: !!state,
           failed: failed && !matched,
         });
@@ -187,7 +213,7 @@ export function flow(plugins, source, result, only) {
         lane,
         next,
         matched,
-        hint,
+        location,
         matched && failed,
         depth,
       );

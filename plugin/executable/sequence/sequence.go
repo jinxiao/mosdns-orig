@@ -69,12 +69,33 @@ func registerRules(svc *status.Service, tag string, rules []RuleConfig) {
 			r.Target = cfg.Args
 		}
 		if cfg.Type == "forward" {
-			r.Upstreams = make([]string, len(strings.Fields(cfg.Args)))
+			addresses := strings.Fields(cfg.Args)
+			r.Upstreams = make([]string, len(addresses))
+			if svc.DetailsEnabled() {
+				for _, addr := range addresses {
+					r.Endpoints = append(r.Endpoints, status.NewEndpoint("", addr))
+				}
+			}
 		} else if cfg.Tag != "" && svc.PluginType(cfg.Tag) == "forward" {
 			r.Upstreams = strings.Fields(cfg.Args)
+			r.Endpoints = svc.SelectedEndpoints(cfg.Tag, r.Upstreams)
 		}
 		for _, m := range cfg.Matches {
-			r.Matches = append(r.Matches, m.label())
+			r.Matches = append(r.Matches, m.label(false))
+			if !svc.DetailsEnabled() {
+				continue
+			}
+			r.Conditions = append(r.Conditions, m.label(true))
+			if m.Type != "qname" && m.Type != "cname" {
+				continue
+			}
+			for _, arg := range strings.Fields(m.Args) {
+				if tag, ok := strings.CutPrefix(arg, "$"); ok {
+					if set := svc.DomainSet(tag); set != nil {
+						r.DomainSets = append(r.DomainSets, set)
+					}
+				}
+			}
 		}
 		p.Rules = append(p.Rules, r)
 	}

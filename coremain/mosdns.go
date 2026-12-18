@@ -68,7 +68,7 @@ func NewMosdns(cfg *Config) (*Mosdns, error) {
 	m.initHttpMux()
 
 	if cfg.API.statusEnabled() {
-		m.status = status.New()
+		m.status = status.NewWithDetails(cfg.API.StatusDetails)
 	}
 
 	// Load plugins.
