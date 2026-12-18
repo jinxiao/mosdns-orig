@@ -75,6 +75,15 @@ func TestReuseRetry(t *testing.T) {
 	}
 }
 
+func requireReuseCounts(t *testing.T, rt *ReuseConnTransport, total, idle int) {
+	t.Helper()
+	rt.m.Lock()
+	conns, idleConns := len(rt.conns), len(rt.idleConns)
+	rt.m.Unlock()
+	require.Equal(t, total, conns, "open connections")
+	require.Equal(t, idle, idleConns, "idle connections")
+}
+
 func TestReuseLateDialExpires(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		conn, peer := net.Pipe()
@@ -99,11 +108,10 @@ func TestReuseLateDialExpires(t *testing.T) {
 		require.ErrorIs(t, err, context.Canceled)
 		close(finish)
 		synctest.Wait()
-		require.Len(t, rt.idleConns, 1)
+		requireReuseCounts(t, rt, 1, 1)
 		time.Sleep(rt.idleTimeout + time.Millisecond)
 		synctest.Wait()
-		require.Empty(t, rt.idleConns)
-		require.Empty(t, rt.conns)
+		requireReuseCounts(t, rt, 0, 0)
 		require.Error(t, peer.SetDeadline(time.Now()), "late connection is still open")
 	})
 }
@@ -169,7 +177,7 @@ func TestReuseWrongID(t *testing.T) {
 		t.Fatalf("query ID %#x received response ID %#x", binary.BigEndian.Uint16(query), binary.BigEndian.Uint16(*resp))
 	}
 	require.ErrorIs(t, err, dns.ErrId)
-	require.Empty(t, rt.conns)
+	requireReuseCounts(t, rt, 0, 0)
 }
 
 func TestReuseReplyBeforeWriteFailure(t *testing.T) {
@@ -186,7 +194,7 @@ func TestReuseReplyBeforeWriteFailure(t *testing.T) {
 					require.NoError(t, err)
 					// The reader has a complete reply but no receiver yet.
 					synctest.Wait()
-					require.Empty(t, rt.idleConns, "write is still in progress")
+					requireReuseCounts(t, rt, 1, 0) // Write is still in progress.
 					return len(frame), io.ErrClosedPipe
 				}}, nil
 			},
@@ -196,7 +204,7 @@ func TestReuseReplyBeforeWriteFailure(t *testing.T) {
 		require.ErrorIs(t, err, io.ErrClosedPipe)
 		require.Nil(t, resp)
 		synctest.Wait()
-		require.Empty(t, rt.conns)
+		requireReuseCounts(t, rt, 0, 0)
 	})
 }
 

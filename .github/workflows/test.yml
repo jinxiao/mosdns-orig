@@ -37,12 +37,4 @@ jobs:
         with:
           go-version: "stable"
           check-latest: true
-      - name: Run go test -race ./...
-        shell: bash
-        run: |
-          if ! go test -race ./... 2>&1 | tee "$RUNNER_TEMP/race.log"; then
-            grep -E '(^FAIL|--- FAIL|^panic:|^fatal error:|^WARNING: DATA RACE|\.go:[0-9]+|Error:|^# )' "$RUNNER_TEMP/race.log" | head -60 | while IFS= read -r line; do
-              echo "::error::$line"
-            done
-            exit 1
-          fi
+      - run: go test -race ./...
