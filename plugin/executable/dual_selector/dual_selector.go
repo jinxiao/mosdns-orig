@@ -115,7 +115,7 @@ func (s *Selector) Exec(ctx context.Context, qCtx *query_context.Context, next s
 		defer cancel()
 		err := next.ExecNext(ctx, qCtx)
 		if err != nil {
-			s.L().Warn("reference query routine err", qCtx.InfoField(), zap.Error(err))
+			qCtx.Log(s.L(), zap.WarnLevel, "reference query routine err", err)
 			close(shouldPass)
 			return
 		}

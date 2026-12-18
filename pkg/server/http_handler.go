@@ -62,8 +62,14 @@ func NewHttpHandler(h Handler, opts HttpHandlerOpts) *HttpHandler {
 	return hh
 }
 
-func (h *HttpHandler) warnErr(req *http.Request, msg string, err error) {
-	h.logger.Warn(msg, zap.String("from", req.RemoteAddr), zap.String("method", req.Method), zap.String("url", req.RequestURI), zap.Error(err))
+func (h *HttpHandler) warnRequest(client netip.Addr, method, msg string, reason error) {
+	if ce := h.logger.Check(zap.WarnLevel, msg); ce != nil {
+		// Never log the request URI, raw headers or an arbitrary HTTP method.
+		if method != http.MethodGet && method != http.MethodPost {
+			method = "other"
+		}
+		ce.Write(zap.Stringer("client", client), zap.String("method", method), zap.Error(reason))
+	}
 }
 
 func (h *HttpHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
@@ -78,7 +84,7 @@ func (h *HttpHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		if xff := req.Header.Get(header); len(xff) != 0 {
 			addr, err := readClientAddrFromXFF(xff)
 			if err != nil {
-				h.warnErr(req, "failed to get client ip from header", fmt.Errorf("failed to prase header %s: %s, %s", header, xff, err))
+				h.warnRequest(addrPort.Addr(), req.Method, "failed to get client ip from header", nil)
 				w.WriteHeader(http.StatusBadRequest)
 				return
 			}
@@ -89,7 +95,7 @@ func (h *HttpHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	// read msg
 	q, err := ReadMsgFromReq(req)
 	if err != nil {
-		h.warnErr(req, "invalid request", err)
+		h.warnRequest(addrPort.Addr(), req.Method, "invalid request", err)
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
@@ -111,7 +117,7 @@ func (h *HttpHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	defer pool.ReleaseBuf(resp)
 	w.Header().Set("Content-Type", "application/dns-message")
 	if _, err := w.Write(*resp); err != nil {
-		h.warnErr(req, "failed to write response", err)
+		warnWriteError(h.logger, addrPort.Addr(), err)
 		return
 	}
 }
@@ -126,6 +132,16 @@ func readClientAddrFromXFF(s string) (netip.Addr, error) {
 var errInvalidMediaType = errors.New("missing or invalid media type header")
 
 var bufPool = pool.NewBytesBufPool(512)
+
+// Keep the cause for callers of ReadMsgFromReq, but never print peer-supplied
+// data from request body or DNS decoder errors.
+type requestError struct {
+	reason string
+	cause  error
+}
+
+func (e *requestError) Error() string { return e.reason }
+func (e *requestError) Unwrap() error { return e.cause }
 
 func ReadMsgFromReq(req *http.Request) (*dns.Msg, error) {
 	var b []byte
@@ -149,7 +165,7 @@ func ReadMsgFromReq(req *http.Request) (*dns.Msg, error) {
 		var err error
 		b, err = base64.RawURLEncoding.DecodeString(s)
 		if err != nil {
-			return nil, fmt.Errorf("failed to decode base64 query: %w", err)
+			return nil, &requestError{"failed to decode base64 query", err}
 		}
 
 	case http.MethodPost:
@@ -162,16 +178,16 @@ func ReadMsgFromReq(req *http.Request) (*dns.Msg, error) {
 		defer bufPool.Release(buf)
 		_, err := buf.ReadFrom(io.LimitReader(req.Body, dns.MaxMsgSize))
 		if err != nil {
-			return nil, fmt.Errorf("failed to read request body: %w", err)
+			return nil, &requestError{"failed to read request body", err}
 		}
 		b = buf.Bytes()
 	default:
-		return nil, fmt.Errorf("unsupported method: %s", req.Method)
+		return nil, errors.New("unsupported method")
 	}
 
 	m := new(dns.Msg)
 	if err := m.Unpack(b); err != nil {
-		return nil, fmt.Errorf("failed to unpack msg [%x], %w", b, err)
+		return nil, &requestError{"failed to unpack DNS message", err}
 	}
 	return m, nil
 }

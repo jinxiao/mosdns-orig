@@ -61,10 +61,6 @@ func NewSummaryLogger(l *zap.Logger, msg string) *SummaryLogger {
 
 func (l *SummaryLogger) Exec(ctx context.Context, qCtx *query_context.Context, next sequence.ChainWalker) error {
 	err := next.ExecNext(ctx, qCtx)
-	l.l.Info(
-		l.msg,
-		zap.Inline(qCtx),
-		zap.Error(err),
-	)
+	qCtx.Log(l.l, zap.InfoLevel, l.msg, err)
 	return err
 }

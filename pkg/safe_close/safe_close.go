@@ -19,7 +19,10 @@
 
 package safe_close
 
-import "sync"
+import (
+	"errors"
+	"sync"
+)
 
 // SafeClose can achieve safe close where WaitClosed returns only after
 // all sub goroutines exited.
@@ -33,19 +36,29 @@ type SafeClose struct {
 	wg          sync.WaitGroup
 	closeSignal chan struct{}
 	closeErr    error
+	cleanup     func(error) error
+	done        chan struct{}
 }
 
 func NewSafeClose() *SafeClose {
+	return NewWithCleanup(nil)
+}
+
+// NewWithCleanup runs cleanup once after every attached service has finished.
+// The callback receives the cause from the first SendCloseSignal.
+// WaitClosed waits for cleanup and reports any error to all waiters.
+func NewWithCleanup(cleanup func(error) error) *SafeClose {
 	return &SafeClose{
 		closeSignal: make(chan struct{}),
+		done:        make(chan struct{}),
+		cleanup:     cleanup,
 	}
 }
 
 // WaitClosed waits until all SendCloseSignal is called and all
 // attached funcs in SafeClose are done.
 func (s *SafeClose) WaitClosed() error {
-	<-s.closeSignal
-	s.wg.Wait()
+	<-s.done
 	return s.closeErr
 }
 
@@ -57,8 +70,17 @@ func (s *SafeClose) SendCloseSignal(err error) {
 	select {
 	case <-s.closeSignal:
 	default:
-		s.closeErr = err
 		close(s.closeSignal)
+		go func() {
+			s.wg.Wait()
+			s.closeErr = err
+			if s.cleanup != nil {
+				if e := s.cleanup(err); e != nil {
+					s.closeErr = errors.Join(err, e)
+				}
+			}
+			close(s.done)
+		}()
 	}
 	s.m.Unlock()
 }

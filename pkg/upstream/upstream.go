@@ -133,7 +133,7 @@ func parseServerURL(addr string, opt *Opt) (*url.URL, error) {
 	}
 	addrURL, err := url.Parse(addr)
 	if err != nil {
-		return nil, fmt.Errorf("invalid server address, %w", err)
+		return nil, errors.New("invalid server address")
 	}
 
 	// Apply helper protocol
@@ -161,7 +161,7 @@ func CheckAddress(addr string, opt Opt) error {
 	}
 	if opt.Bootstrap != "" {
 		if _, err := parseBootstrapAp(opt.Bootstrap); err != nil {
-			return fmt.Errorf("invalid bootstrap, %w", err)
+			return errors.New("invalid bootstrap address")
 		}
 	}
 	targets, err := dialTargets(u, opt)
@@ -185,7 +185,7 @@ func checkTarget(u *url.URL, opt Opt, target string) error {
 	case "udp", "tcp":
 		if u.Scheme == "udp" || opt.Socks5 == "" {
 			if _, err := netip.ParseAddr(host); err != nil {
-				return fmt.Errorf("addr must be an ip address, %w", err)
+				return errors.New("addr must be an ip address")
 			}
 		}
 	case "tls", "https", "quic", "doq":
@@ -252,7 +252,7 @@ func newTarget(addrURL *url.URL, opt Opt, multi bool) (_ Upstream, err error) {
 	if s := opt.Bootstrap; len(s) > 0 {
 		bootstrapAp, err = parseBootstrapAp(s)
 		if err != nil {
-			return nil, fmt.Errorf("invalid bootstrap, %w", err)
+			return nil, errors.New("invalid bootstrap address")
 		}
 	}
 
@@ -362,7 +362,7 @@ func newTarget(addrURL *url.URL, opt Opt, multi bool) (_ Upstream, err error) {
 			return nil, err
 		}
 		if _, err := netip.ParseAddr(host); err != nil {
-			return nil, fmt.Errorf("addr must be an ip address, %w", err)
+			return nil, errors.New("addr must be an ip address")
 		}
 		dialAddr := joinPort(host, port)
 

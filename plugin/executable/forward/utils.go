@@ -110,15 +110,6 @@ func (uw *upstreamWrapper) registerMetricsTo(r prometheus.Registerer) error {
 	return nil
 }
 
-// name returns upstream tag if it was set in the config.
-// Otherwise, it returns upstream address.
-func (uw *upstreamWrapper) name() string {
-	if t := uw.cfg.Tag; len(t) > 0 {
-		return uw.cfg.Tag
-	}
-	return uw.cfg.Addr
-}
-
 func (uw *upstreamWrapper) ExchangeContext(ctx context.Context, m []byte) (*[]byte, error) {
 	uw.queryTotal.Inc()
 

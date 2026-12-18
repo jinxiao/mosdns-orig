@@ -20,7 +20,7 @@
 package upstream
 
 import (
-	"fmt"
+	"errors"
 	"net"
 	"net/netip"
 	"strconv"
@@ -78,7 +78,7 @@ func trySplitHostPort(s string) (string, uint16, error) {
 	if err == nil {
 		n, err := strconv.ParseUint(portS, 10, 16)
 		if err != nil {
-			return "", 0, fmt.Errorf("invalid port, %w", err)
+			return "", 0, errors.New("invalid port")
 		}
 		port = uint16(n)
 		return host, port, nil

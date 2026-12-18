@@ -55,9 +55,9 @@ func (ss *serverService) Start(s service.Service) error {
 	go func() {
 		err := m.GetSafeClose().WaitClosed()
 		if err != nil {
-			m.Logger().Fatal("server exited", zap.Error(err))
+			mlog.L().Fatal("server exited", zap.Error(err))
 		} else {
-			m.Logger().Info("server exited")
+			mlog.L().Info("server exited")
 		}
 	}()
 	return nil
@@ -143,7 +143,7 @@ func newSvcStartCmd() *cobra.Command {
 			time.Sleep(time.Second)
 			s, err := svc.Status()
 			if err != nil {
-				mlog.S().Warn("cannot get service status, %w", err)
+				mlog.L().Warn("cannot get service status", zap.Error(err))
 			} else {
 				switch s {
 				case service.StatusRunning:

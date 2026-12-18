@@ -169,8 +169,21 @@ func (ctx *Context) UpstreamOpt() *dns.OPT {
 	return ctx.upstreamOpt
 }
 
-// InfoField returns a zap.Field contains a brief summary of this Context.
-// Useful in log.
+// Log writes the query summary as top-level fields. Check the level and
+// sampling decision before allocating fields on the query path.
+func (ctx *Context) Log(logger *zap.Logger, level zapcore.Level, msg string, err error) {
+	ce := logger.Check(level, msg)
+	if ce == nil {
+		return
+	}
+	if err != nil {
+		ce.Write(zap.Inline(ctx), zap.Error(err))
+	} else {
+		ce.Write(zap.Inline(ctx))
+	}
+}
+
+// InfoField returns the summary nested under "query" for external plugins.
 func (ctx *Context) InfoField() zap.Field {
 	return zap.Object("query", ctx)
 }
@@ -252,7 +265,7 @@ func (ctx *Context) MarshalLogObject(encoder zapcore.ObjectEncoder) error {
 	encoder.AddUint32("uqid", ctx.id)
 
 	if clientAddr := ctx.ServerMeta.ClientAddr; clientAddr.IsValid() {
-		zap.Stringer("client", clientAddr).AddTo(encoder)
+		encoder.AddString("client", clientAddr.String())
 	}
 
 	question := ctx.query.Question[0]

@@ -48,9 +48,14 @@ func QuickSetup(bq sequence.BQ, s string) (any, error) {
 }
 
 func (b *DebugPrint) Exec(_ context.Context, qCtx *query_context.Context) error {
-	b.BQ.L().Info(b.msg, zap.Stringer("query", qCtx.Q()))
+	logger := b.BQ.L()
+	if ce := logger.Check(zap.InfoLevel, b.msg); ce != nil {
+		ce.Write(zap.Inline(qCtx), zap.Stringer("query", qCtx.Q()))
+	}
 	if r := qCtx.R(); r != nil {
-		b.BQ.L().Info(b.msg, zap.Stringer("response", r))
+		if ce := logger.Check(zap.InfoLevel, b.msg); ce != nil {
+			ce.Write(zap.Inline(qCtx), zap.Stringer("response", r))
+		}
 	}
 	return nil
 }

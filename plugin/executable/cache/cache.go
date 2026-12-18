@@ -258,20 +258,20 @@ func (c *Cache) doLazyUpdate(msgKey string, qCtx *query_context.Context, next se
 		defer c.lazyUpdateSF.Forget(msgKey)
 		qCtx := qCtxCopy
 
-		c.logger.Debug("start lazy cache update", qCtx.InfoField())
+		qCtx.Log(c.logger, zap.DebugLevel, "start lazy cache update", nil)
 		ctx, cancel := context.WithTimeout(context.Background(), defaultLazyUpdateTimeout)
 		defer cancel()
 
 		err := next.ExecNext(ctx, qCtx)
 		if err != nil {
-			c.logger.Warn("failed to update lazy cache", qCtx.InfoField(), zap.Error(err))
+			qCtx.Log(c.logger, zap.WarnLevel, "failed to update lazy cache", err)
 		}
 
 		r := qCtx.R()
 		if r != nil {
 			c.saveResponse(msgKey, r)
 		}
-		c.logger.Debug("lazy cache updated", qCtx.InfoField())
+		qCtx.Log(c.logger, zap.DebugLevel, "lazy cache updated", nil)
 		return nil, nil
 	}
 	c.lazyUpdateSF.DoChan(msgKey, lazyUpdateFunc) // DoChan won't block this goroutine

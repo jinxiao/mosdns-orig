@@ -114,7 +114,7 @@ func ServeDoQ(l *quic.Listener, h Handler, opts DoQServerOpts) error {
 						return
 					}
 					if _, err := stream.Write(*resp); err != nil {
-						logger.Warn("failed to write response", zap.Stringer("client", c.RemoteAddr()), zap.Error(err))
+						warnWriteError(logger, clientAddr, err)
 					}
 				}()
 			}

@@ -21,6 +21,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 
@@ -62,18 +63,24 @@ func ServeUDP(c *net.UDPConn, h Handler, opts UDPServerOpts) error {
 	for {
 		n, oobn, _, remoteAddr, err := c.ReadMsgUDPAddrPort(*rb, ob)
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return err
+			}
 			if n == 0 {
-				// Err with zero read. Most likely because c was closed.
 				return fmt.Errorf("unexpected read err: %w", err)
 			}
 			// Temporary err.
-			logger.Warn("read err", zap.Error(err))
+			if ce := logger.Check(zap.WarnLevel, "read err"); ce != nil {
+				ce.Write(zap.Error(err))
+			}
 			continue
 		}
 
 		q := new(dns.Msg)
 		if err := q.Unpack((*rb)[:n]); err != nil {
-			logger.Warn("invalid msg", zap.Error(err), zap.Binary("msg", (*rb)[:n]), zap.Stringer("from", remoteAddr))
+			if ce := logger.Check(zap.WarnLevel, "invalid msg"); ce != nil {
+				ce.Write(zap.Stringer("client", remoteAddr.Addr()), zap.Int("bytes", n))
+			}
 			continue
 		}
 
@@ -82,7 +89,9 @@ func ServeUDP(c *net.UDPConn, h Handler, opts UDPServerOpts) error {
 			var err error
 			dstIpFromCm, err = oobReader(ob[:oobn])
 			if err != nil {
-				logger.Error("failed to get dst address from oob", zap.Error(err))
+				if ce := logger.Check(zap.ErrorLevel, "failed to get dst address from oob"); ce != nil {
+					ce.Write(zap.Error(err))
+				}
 			}
 		}
 
@@ -99,7 +108,7 @@ func ServeUDP(c *net.UDPConn, h Handler, opts UDPServerOpts) error {
 				oob = oobWriter(dstIpFromCm)
 			}
 			if _, _, err := c.WriteMsgUDPAddrPort(*payload, oob, remoteAddr); err != nil {
-				logger.Warn("failed to write response", zap.Stringer("client", remoteAddr), zap.Error(err))
+				warnWriteError(logger, remoteAddr.Addr(), err)
 			}
 		}()
 	}
