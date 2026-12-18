@@ -21,7 +21,6 @@ package coremain
 
 import (
 	"fmt"
-	"github.com/IrineSistiana/mosdns/v5/mlog"
 	"github.com/go-viper/mapstructure/v2"
 	"github.com/kardianos/service"
 	"github.com/spf13/cobra"
@@ -119,16 +118,13 @@ func NewServer(sf *serverFlags) (*Mosdns, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to change the current working directory, %w", err)
 		}
-		mlog.L().Info("working directory changed", zap.String("path", sf.dir))
 	}
 
 	cfg, fileUsed, err := loadConfig(sf.c)
 	if err != nil {
 		return nil, fmt.Errorf("fail to load config, %w", err)
 	}
-	mlog.L().Info("main config loaded", zap.String("file", fileUsed))
-
-	return NewMosdns(cfg)
+	return newMosdns(cfg, sf.dir, fileUsed)
 }
 
 // loadConfig load a config from a file. If filePath is empty, it will
@@ -156,6 +152,10 @@ func loadConfig(filePath string) (*Config, string, error) {
 	cfg := new(Config)
 	if err := v.Unmarshal(cfg, decoderOpt); err != nil {
 		return nil, v.ConfigFileUsed(), fmt.Errorf("failed to unmarshal config: %w", err)
+	}
+	// Distinguish an explicit legacy production: false from an omitted flag.
+	if cfg.Log.Format == "" && v.IsSet("log.production") && !cfg.Log.Production {
+		cfg.Log.Format = "console"
 	}
 	return cfg, v.ConfigFileUsed(), nil
 }

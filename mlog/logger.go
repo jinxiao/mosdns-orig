@@ -34,6 +34,7 @@ import (
 type LogConfig struct {
 	Level      string          `yaml:"level"`
 	File       string          `yaml:"file"`
+	Format     string          `yaml:"format"`
 	Production bool            `yaml:"production"`
 	Rotation   RotationConfig  `yaml:"rotation"`
 	Buffer     BufferConfig    `yaml:"buffer"`
@@ -63,7 +64,7 @@ type SamplingConfig struct {
 var (
 	stderr = zapcore.Lock(os.Stderr)
 	lvl    = zap.NewAtomicLevelAt(zap.InfoLevel)
-	l      = zap.New(zapcore.NewCore(zapcore.NewConsoleEncoder(zap.NewDevelopmentEncoderConfig()), stderr, lvl))
+	l      = zap.New(zapcore.NewCore(newPrettyEncoder(), stderr, lvl))
 	s      = l.Sugar()
 
 	nop = zap.NewNop()
@@ -79,6 +80,16 @@ func (lc *LogConfig) prepare() (zapcore.Level, error) {
 	level, err := zapcore.ParseLevel(lc.Level)
 	if err != nil {
 		return 0, fmt.Errorf("invalid log level: %w", err)
+	}
+	switch lc.Format {
+	case "":
+		lc.Format = "pretty"
+		if lc.Production {
+			lc.Format = "json"
+		}
+	case "pretty", "console", "json":
+	default:
+		return 0, fmt.Errorf("invalid log.format %q: expected pretty, console or json", lc.Format)
 	}
 	r, b := &lc.Rotation, &lc.Buffer
 	if (r.Enabled || b.Enabled) && (lc.File == "" || lc.File == "stderr" || lc.File == "stdout" || strings.Contains(lc.File, "://")) {
@@ -133,9 +144,12 @@ func NewLogger(lc LogConfig) (*zap.Logger, error) {
 		return nil, fmt.Errorf("open log file: %w", err)
 	}
 	var enc zapcore.Encoder
-	if lc.Production {
+	switch lc.Format {
+	case "pretty":
+		enc = newPrettyEncoder()
+	case "json":
 		enc = zapcore.NewJSONEncoder(zap.NewProductionEncoderConfig())
-	} else {
+	case "console":
 		enc = zapcore.NewConsoleEncoder(zap.NewDevelopmentEncoderConfig())
 	}
 	core := &ownedCore{Core: zapcore.NewCore(enc, out, level), close: sync.OnceValue(closeOutput)}

@@ -27,6 +27,7 @@ func TestLogOptions(t *testing.T) {
 		{"file: out.log, rotation: {enabled: true, max_size: 1}, buffer: {enabled: true, size: 1025}", "log.buffer.size"},
 		{"sampling: {enabled: true, thereafter: -1}", "log.sampling"},
 		{"rotation: {typo: true}", "typo"},
+		{"file: out.log, format: text", "log.format"},
 	} {
 		require.NoError(t, os.WriteFile("config.yaml", []byte("log: {"+tc.log+"}\n"), 0600))
 		err := CheckConfig("config.yaml", check)
@@ -67,5 +68,35 @@ func TestLoggerShutdown(t *testing.T) {
 		if !failed {
 			require.Contains(t, string(content), "before shutdown")
 		}
+	}
+}
+
+func TestLogFormat(t *testing.T) {
+	for _, tc := range []struct{ config, want string }{
+		{"", "pretty"},
+		{"production: false", "console"},
+		{"production: true", "json"},
+		{"format: pretty, production: true", "pretty"},
+		{"format: console, production: true", "console"},
+		{"format: json, production: false", "json"},
+	} {
+		t.Run(tc.config, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			require.NoError(t, os.WriteFile("config.yaml", []byte("log: {file: out.log, "+tc.config+"}\n"), 0600))
+			m, err := NewServer(&serverFlags{c: "config.yaml"})
+			require.NoError(t, err)
+			m.CloseWithErr(nil)
+			require.NoError(t, m.GetSafeClose().WaitClosed())
+			data, err := os.ReadFile("out.log")
+			require.NoError(t, err)
+			switch tc.want {
+			case "pretty":
+				require.Contains(t, string(data), "[INFO] main config loaded file=config.yaml")
+			case "console":
+				require.Contains(t, string(data), "\tINFO\tmain config loaded\t")
+			case "json":
+				require.Contains(t, string(data), `"msg":"main config loaded"`)
+			}
+		})
 	}
 }

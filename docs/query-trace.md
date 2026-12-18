@@ -7,7 +7,7 @@
 ```yaml
 log:
   level: info
-  production: true
+  format: json
 
 plugins:
   - tag: remote

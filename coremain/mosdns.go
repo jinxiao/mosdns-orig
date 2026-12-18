@@ -50,10 +50,20 @@ type Mosdns struct {
 
 // NewMosdns initializes a mosdns instance and its plugins.
 func NewMosdns(cfg *Config) (*Mosdns, error) {
-	// Init logger.
+	return newMosdns(cfg, "", "")
+}
+
+func newMosdns(cfg *Config, dir, fileUsed string) (*Mosdns, error) {
 	lg, err := mlog.NewLogger(cfg.Log)
 	if err != nil {
 		return nil, fmt.Errorf("failed to init logger: %w", err)
+	}
+
+	if dir != "" {
+		lg.Info("working directory changed", zap.String("path", dir))
+	}
+	if fileUsed != "" {
+		lg.Info("main config loaded", zap.String("file", fileUsed))
 	}
 
 	m := &Mosdns{

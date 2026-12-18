@@ -1,11 +1,20 @@
 # 日志配置
 
-mosdns 使用 Zap。默认以可读文本写入标准错误，不创建日志文件。OpenWrt 上的 procd 会接收标准输出和标准错误，可用 `logread -e mosdns` 查看。希望由系统管理日志时，保留以下配置即可。
+mosdns 使用 Zap。默认以 `pretty` 格式写入标准错误，不创建日志文件。OpenWrt 上可以用 `logread -e mosdns` 查看 procd 收集的日志。
 
 ```yaml
 log:
   level: info
+  format: pretty
 ```
+
+| `log.format` | 输出 | 适用场景 |
+| --- | --- | --- |
+| `pretty`（默认） | 时间、级别、插件名和 `键=值`，DNS 类型和响应码显示为名称 | 终端查看、OpenWrt 排查 |
+| `console` | Zap 控制台文本，制表符分列，末尾附 JSON 字段 | 保留原有文本格式 |
+| `json` | 每行一个 JSON 对象 | 日志采集、过滤和统计 |
+
+省略 `format` 和 `production` 时使用 `pretty`。旧配置中显式写了 `production: false` 的继续使用 `console`，写了 `production: true` 的继续使用 `json`。两项同时存在时以 `format` 为准。如果采集程序依赖旧版默认的制表符分隔格式，请在升级前显式设置 `production: false`，升级后可改为 `format: console`。
 
 ## 实际日志输出
 
@@ -16,7 +25,6 @@ log:
 ```yaml
 log:
   level: info
-  production: false
 plugins:
   - tag: main
     type: sequence
@@ -30,38 +38,69 @@ plugins:
       entry: main
 ```
 
-保存为 `demo.yaml`，运行 `mosdns start -c demo.yaml`，在另一终端执行 `dig @127.0.0.1 -p 15353 example.test. A`。以下是三次独立运行的日志原文节选，时间、耗时和查询编号会随运行变化。
+保存为 `demo.yaml`，运行 `mosdns start -c demo.yaml`，在另一终端执行 `dig @127.0.0.1 -p 15353 example.test. A`。切换格式时，在 `level` 同级设置 `format` 并重启。
 
-### 控制台文本
+下面是本地运行 mosdns 采集的日志原文节选。每种格式分别跑了两次，时间和耗时会随运行变化，重启后可能再次出现相同的 `uqid`。
 
-默认的 `production: false` 使用制表符分隔各列。第一行表示 UDP 服务开始监听，第二行是本次查询的摘要。
+- **正常查询**使用上面的配置，客户端收到 `192.0.2.1`。查询摘要不列出应答 IP，可在 `dig` 的 ANSWER SECTION 中查看。
+- **上游拒绝连接**将固定应答换成了名为 `resolver` 的转发插件，唯一的 DoH 上游标记为 `primary`，指向本机未监听的端口。按同一次运行中的 `uqid` 可关联上游告警、查询摘要和入口告警。入口在摘要写出后才生成 SERVFAIL 响应，所以摘要中有 `error`，没有 `status` 或 `rcode`，客户端收到的响应码为 2。
+
+### pretty（默认）
+
+时间使用本地时区，精确到毫秒。`[main.r0]` 是记录摘要的规则。`type=A`、`class=IN` 和 `status=NOERROR` 直接显示 DNS 名称，未知编号保留数字。包含空格的字段值会加引号，换行符会转义。
+
+**启动和正常查询**
 
 ```text
-2026-12-18T13:13:51.685Z	INFO	dns	udp server started	{"addr": "127.0.0.1:15353"}
-2026-12-18T13:13:51.882Z	INFO	main.r0	query summary	{"uqid": 1, "client": "127.0.0.1", "qname": "example.test.", "qtype": 1, "qclass": 1, "rcode": 0, "elapsed": "160.799µs"}
+2026-12-18 13:20:19.014 [INFO] [dns] udp server started addr=127.0.0.1:15353
+2026-12-18 13:20:19.182 [INFO] [main.r0] query summary uqid=1 client=127.0.0.1 domain=example.test. type=A class=IN status=NOERROR elapsed=3.225507ms
 ```
 
-`qtype: 1` 表示 A 记录，`qclass: 1` 表示 IN，`rcode: 0` 表示 NOERROR。摘要不列出应答 IP，可在 `dig` 的 ANSWER SECTION 中查看。
+**上游拒绝连接**
 
-### 逐行 JSON
-
-改为 `production: true`，重启后再次查询。每条日志占一行，`ts` 是 Unix 时间戳，`elapsed` 以秒为单位。这里的 `0.000169186` 秒约为 169 微秒。
-
-```json
-{"level":"info","ts":1797599632.0896623,"logger":"main.r0","msg":"query summary","uqid":1,"client":"127.0.0.1","qname":"example.test.","qtype":1,"qclass":1,"rcode":0,"elapsed":0.000169186}
+```text
+2026-12-18 13:20:19.847 [WARN] [resolver] upstream error uqid=1 domain=example.test. class=IN type=A upstream_index=0 upstream=primary error="connection refused"
+2026-12-18 13:20:19.847 [INFO] [main.r0] query summary uqid=1 client=127.0.0.1 domain=example.test. type=A class=IN elapsed=944.557µs error="all upstream servers failed"
+2026-12-18 13:20:19.847 [WARN] [dns] entry err uqid=1 client=127.0.0.1 domain=example.test. type=A class=IN elapsed=955.523µs error="all upstream servers failed"
 ```
 
-### 上游连接失败
+### console（制表符分列）
 
-另一次测试将本地固定应答换成了名为 `resolver` 的转发插件。唯一的 DoH 上游标记为 `primary`，指向本机未监听的端口。按同一次运行中的 `uqid` 可以串起这三条记录。
+设置 `format: console`。末尾的 `qtype: 1` 表示 A 记录，`qclass: 1` 表示 IN，`rcode: 0` 表示 NOERROR。
+
+**启动和正常查询**
+
+```text
+2026-12-18T13:20:19.228Z	INFO	dns	udp server started	{"addr": "127.0.0.1:15353"}
+2026-12-18T13:20:19.418Z	INFO	main.r0	query summary	{"uqid": 1, "client": "127.0.0.1", "qname": "example.test.", "qtype": 1, "qclass": 1, "rcode": 0, "elapsed": "3.791927ms"}
+```
+
+**上游拒绝连接**
+
+```text
+2026-12-18T13:20:20.060Z	WARN	resolver	upstream error	{"uqid": 1, "qname": "example.test.", "qclass": 1, "qtype": 1, "upstream_index": 0, "upstream_tag": "primary", "error": "connection refused"}
+2026-12-18T13:20:20.060Z	INFO	main.r0	query summary	{"uqid": 1, "client": "127.0.0.1", "qname": "example.test.", "qtype": 1, "qclass": 1, "elapsed": "860.697µs", "error": "all upstream servers failed"}
+2026-12-18T13:20:20.060Z	WARN	dns	entry err	{"uqid": 1, "client": "127.0.0.1", "qname": "example.test.", "qtype": 1, "qclass": 1, "elapsed": "870.221µs", "error": "all upstream servers failed"}
+```
+
+### json（逐行 JSON）
+
+设置 `format: json`。`ts` 是 Unix 时间戳，`elapsed` 的单位为秒。
+
+**启动和正常查询**
 
 ```jsonl
-{"level":"warn","ts":1797599632.3117547,"logger":"resolver","msg":"upstream error","uqid":1,"qname":"example.test.","qclass":1,"qtype":1,"upstream_index":0,"upstream_tag":"primary","error":"connection refused"}
-{"level":"info","ts":1797599632.3123968,"logger":"main.r0","msg":"query summary","uqid":1,"client":"127.0.0.1","qname":"example.test.","qtype":1,"qclass":1,"elapsed":0.005762776,"error":"all upstream servers failed"}
-{"level":"warn","ts":1797599632.3124063,"logger":"dns","msg":"entry err","uqid":1,"client":"127.0.0.1","qname":"example.test.","qtype":1,"qclass":1,"elapsed":0.005772731,"error":"all upstream servers failed"}
+{"level":"info","ts":1797600019.4411595,"logger":"dns","msg":"udp server started","addr":"127.0.0.1:15353"}
+{"level":"info","ts":1797600019.6366847,"logger":"main.r0","msg":"query summary","uqid":1,"client":"127.0.0.1","qname":"example.test.","qtype":1,"qclass":1,"rcode":0,"elapsed":0.000185436}
 ```
 
-第一条 WARN 显示第一个上游拒绝连接，只记录序号和标签来标识上游。第二条是 INFO 级别的查询摘要，失败原因见 `error`。第三条是入口处理失败的告警。这个例子中，入口在摘要写出后才生成 SERVFAIL 响应，所以摘要没有 `rcode`，客户端收到的响应码为 2。
+**上游拒绝连接**
+
+```jsonl
+{"level":"warn","ts":1797600020.2853308,"logger":"resolver","msg":"upstream error","uqid":1,"qname":"example.test.","qclass":1,"qtype":1,"upstream_index":0,"upstream_tag":"primary","error":"connection refused"}
+{"level":"info","ts":1797600020.2854276,"logger":"main.r0","msg":"query summary","uqid":1,"client":"127.0.0.1","qname":"example.test.","qtype":1,"qclass":1,"elapsed":0.000702758,"error":"all upstream servers failed"}
+{"level":"warn","ts":1797600020.285437,"logger":"dns","msg":"entry err","uqid":1,"client":"127.0.0.1","qname":"example.test.","qtype":1,"qclass":1,"elapsed":0.000713303,"error":"all upstream servers failed"}
+```
 
 ## 文件日志示例
 
@@ -71,7 +110,7 @@ plugins:
 log:
   level: info
   file: /tmp/mosdns.log
-  production: true
+  format: json
   rotation:
     enabled: true
     max_size: 5
@@ -108,8 +147,8 @@ log:
 
 ## 字段和隐私
 
-`production: true` 选择逐行 JSON。使用 `query_summary` 时，按 `uqid` 关联查询。查询摘要和内置查询错误使用顶层字段 `uqid`、`qname`、`qtype`、`qclass`、`elapsed`。有来源地址时包含 `client`，有响应时包含 `rcode`，失败时包含 `error`。原来解析 `query.qname` 等嵌套字段的采集规则需改为顶层字段。JSON 中 `elapsed` 的单位为秒。
+在 `console` 和 `json` 中，查询摘要和内置查询错误使用顶层字段 `uqid`、`qname`、`qtype`、`qclass`、`elapsed`。有来源地址时包含 `client`，有响应时包含 `rcode`，失败时包含 `error`。原来解析 `query.qname` 等嵌套字段的采集规则需改为顶层字段。`pretty` 中对应的 `qname`、`qtype`、`qclass` 和 `rcode` 分别显示为 `domain`、`type`、`class` 和 `status`。
 
-转发失败通过从 0 起算的 `upstream_index` 和 `upstream_tag` 定位，不再输出原始上游 URL。DoH 错误保留状态码或错误类别，省略响应正文和请求参数。请求解析告警也会省略原始报文和请求头值。
+转发失败通过从 0 起算的 `upstream_index` 和 `upstream_tag`（`pretty` 中为 `upstream`）定位，不再输出原始上游 URL。DoH 错误保留状态码或错误类别，省略响应正文和请求参数。请求解析告警也会省略原始报文和请求头值。
 
 查询域名、客户端地址和用户设置的标签仍可能写入日志。不要将密钥写入标签或自定义日志消息。显式启用 `debug_print` 会记录完整 DNS 报文，请限制使用范围和日志访问权限。
