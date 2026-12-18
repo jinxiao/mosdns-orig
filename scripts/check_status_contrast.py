@@ -112,18 +112,34 @@ if __name__ == "__main__":
         GRAPH["details"] = True
         rules = GRAPH["plugins"]["main"]["rules"]
         rules[1]["conditions"] = ["qname $connectivity"]
-        rules[1]["domainSets"] = [{"tag": "connectivity", "geosite": ["cn"], "explicit": 2}]
+        patterns = ["domain:example.test", "full:login.test", "keyword:apple", r"regexp:^cdn\.", "x" * 70 + ".test"]
+        GRAPH["domainRules"] = {"connectivity": patterns}
+        rules[1]["domainSets"] = [{"tag": "connectivity", "geosite": ["cn"], "explicit": len(patterns)}]
         rules[2]["endpoints"] = [{"tag": "local_dns", "address": "udp://127.0.0.1:53"}]
         page.reload()
         page.locator("button.condition").wait_for()
         requests = []
         page.on("request", lambda req: requests.append(req.url))
         page.tap("button.condition")
-        assert "2 条显式域名规则" in page.locator("#inspector").inner_text()
+        panel = page.locator("#inspector")
+        assert "5 条显式域名规则" in panel.inner_text()
+        expected = patterns[:-1] + ["domain:" + patterns[-1]]
+        assert panel.locator(".rule-list code").all_text_contents() == expected
+        assert panel.evaluate("e => e.scrollWidth <= e.clientWidth")
         page.tap("#closeInspector")
         page.locator("#inspector").wait_for(state="hidden")
         page.set_viewport_size({"width": 1280, "height": 900})
+        page.locator("button.condition").press("Enter")
+        panel.evaluate("e => Promise.all(e.getAnimations().map(a => a.finished))")
+        assert panel.evaluate("e => Math.abs(e.getBoundingClientRect().bottom - innerHeight) < 1")
+        assert panel.locator(".rule-list code").all_text_contents() == expected
+        assert page.locator("#nodeFields").bounding_box()["x"] < page.locator("#domainRules").bounding_box()["x"]
+        page.keyboard.press("Escape")
+        page.emulate_media(reduced_motion="reduce")
         page.locator("button.forward").press("Enter")
+        assert panel.evaluate("e => getComputedStyle(e).animationName") == "none"
+        assert page.locator("#domainRules").is_hidden()
+        assert not panel.locator(".rule-list").count()
         assert "udp://127.0.0.1:53" in page.locator("#inspector").inner_text()
         page.keyboard.press("Escape")
         page.locator("#inspector").wait_for(state="hidden")

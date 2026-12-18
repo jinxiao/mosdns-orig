@@ -3,6 +3,7 @@ package status
 import (
 	"net/url"
 	"strings"
+	"unicode"
 )
 
 type Endpoint struct {
@@ -14,6 +15,7 @@ type DomainSet struct {
 	Tag      string   `json:"tag"`
 	GeoSite  []string `json:"geosite,omitempty"`
 	Explicit int      `json:"explicit"`
+	rules    []string
 }
 
 type Fallback struct {
@@ -23,8 +25,41 @@ type Fallback struct {
 
 func (s *Service) DetailsEnabled() bool { return s.details }
 
-func (s *Service) RegisterDomainSet(tag string, explicit int, tags []string) {
-	set := &DomainSet{Tag: tag, Explicit: explicit}
+// Only show inline domain patterns. Keep an empty slot for redacted values
+// so the order and count still agree with the configured exps.
+func displayRule(exp string) string {
+	kind, pattern, ok := strings.Cut(exp, ":")
+	if !ok {
+		kind, pattern = "domain", exp
+	}
+	switch kind {
+	case "domain", "full", "keyword", "regexp":
+	default:
+		return ""
+	}
+	if pattern == "" || strings.Contains(pattern, `:\`) || strings.HasPrefix(pattern, `\\`) {
+		return ""
+	}
+	for _, r := range pattern {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) || unicode.IsMark(r) || strings.ContainsRune("._-", r) {
+			continue
+		}
+		if kind == "regexp" && strings.ContainsRune(`\^$*+?()[]{}|,:`, r) {
+			continue
+		}
+		return ""
+	}
+	return exp
+}
+
+func (s *Service) RegisterDomainSet(tag string, exps, tags []string) {
+	if !s.details {
+		return
+	}
+	set := &DomainSet{Tag: tag, Explicit: len(exps)}
+	for _, exp := range exps {
+		set.rules = append(set.rules, displayRule(exp))
+	}
 	for _, t := range tags {
 		if !strings.ContainsAny(t, "/\\:?#") {
 			set.GeoSite = append(set.GeoSite, t)
