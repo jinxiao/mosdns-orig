@@ -171,7 +171,7 @@ func min[T constraints.Ordered](a, b T) T {
 // Co-allocate the ECS data only when the upstream supplied a scope.
 func copyHit(m *dns.Msg) *dns.Msg {
 	if len(m.Question) != 1 || len(m.Answer) != 1 || len(m.Ns) != 0 {
-		return m.Copy()
+		return copyComplexHit(m)
 	}
 	type hit struct {
 		msg      dns.Msg
@@ -185,11 +185,11 @@ func copyHit(m *dns.Msg) *dns.Msg {
 	case 1:
 		opt, ok := m.Extra[0].(*dns.OPT)
 		if !ok || len(opt.Option) != 1 {
-			return m.Copy()
+			return copyComplexHit(m)
 		}
 		ecs, ok := opt.Option[0].(*dns.EDNS0_SUBNET)
 		if !ok {
-			return m.Copy()
+			return copyComplexHit(m)
 		}
 		h := &struct {
 			hit
@@ -206,12 +206,26 @@ func copyHit(m *dns.Msg) *dns.Msg {
 		h.msg.Extra = h.extra[:]
 		r = &h.hit
 	default:
-		return m.Copy()
+		return copyComplexHit(m)
 	}
 	r.msg.MsgHdr, r.msg.Compress = m.MsgHdr, m.Compress
 	r.question[0], r.answer[0] = m.Question[0], dns.Copy(m.Answer[0])
 	r.msg.Question, r.msg.Answer = r.question[:], r.answer[:]
 	return &r.msg
+}
+
+func copyComplexHit(m *dns.Msg) *dns.Msg {
+	r := m.Copy()
+	// miekg/dns copies the ECS option but shares its address bytes.
+	// ecs_handler can expose these through the mutable client response.
+	if opt := r.IsEdns0(); opt != nil {
+		for _, option := range opt.Option {
+			if e, ok := option.(*dns.EDNS0_SUBNET); ok {
+				e.Address = bytes.Clone(e.Address)
+			}
+		}
+	}
+	return r
 }
 
 // getRespFromCache returns the cached response from cache.

@@ -315,9 +315,6 @@ func TestCacheDumpKeepsSharedOPTImmutable(t *testing.T) {
 	v, _, _ := c.backend.Get(key(k))
 	// A sentinel makes Pack's write visible even without the race detector.
 	opt := v.resp.IsEdns0()
-	hit := copyHit(v.resp)
-	hit.IsEdns0().Option[0].(*dns.EDNS0_SUBNET).Address.To4()[2]++
-	require.Equal(t, byte(2), opt.Option[0].(*dns.EDNS0_SUBNET).Address.To4()[2])
 	opt.SetExtendedRcode(dns.RcodeBadVers)
 	start := make(chan struct{})
 	done := make(chan struct{})
@@ -351,5 +348,27 @@ func BenchmarkCacheHitECSScope(b *testing.B) {
 		if err := c.Exec(b.Context(), ctx, sequence.ChainWalker{}); err != nil || ctx.UpstreamOpt() == nil {
 			b.Fatal("expected an ECS hit", err)
 		}
+	}
+}
+
+func TestCacheHitIsolatesECSAddress(t *testing.T) {
+	for _, mode := range []string{"single", "multiple", "negative"} {
+		t.Run(mode, func(t *testing.T) {
+			q := testQuery()
+			r := testReply(q, 1).SetEdns0(1232, false)
+			e := testSubnet("192.0.2.0")
+			r.IsEdns0().Option = []dns.EDNS0{e}
+			switch mode {
+			case "multiple":
+				r.Answer = append(r.Answer, testReply(q, 2).Answer[0])
+			case "negative":
+				r.Answer = nil
+				r.Rcode = dns.RcodeNameError
+				r.Ns = []dns.RR{&dns.SOA{Hdr: dns.RR_Header{Name: "test.", Rrtype: dns.TypeSOA, Class: dns.ClassINET, Ttl: 60}}}
+			}
+			hit := copyHit(r)
+			hit.IsEdns0().Option[0].(*dns.EDNS0_SUBNET).Address.To4()[2]++
+			require.Equal(t, byte(2), e.Address.To4()[2])
+		})
 	}
 }
