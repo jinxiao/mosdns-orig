@@ -146,3 +146,77 @@ func TestBufferedConcurrentRotation(t *testing.T) {
 	}
 	require.Len(t, seen, workers*records)
 }
+
+func TestRotationInterruptedCompression(t *testing.T) {
+	for _, suffix := range []string{".gz.tmp", ".gz"} {
+		t.Run(suffix, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "dns.log")
+			backup := path + ".mosdns-" + time.Now().UTC().Format(backupTime)
+			require.NoError(t, os.WriteFile(backup, []byte("complete"), 0600))
+			require.NoError(t, os.WriteFile(backup+suffix, []byte{0x1f, 0x8b}, 0600))
+			// Startup must not count a partial gzip as the only retained backup.
+			_, closeLog, err := openRotatingFile(path, RotationConfig{MaxSize: 1, MaxBackups: 1, Compress: true})
+			require.NoError(t, err)
+			require.NoError(t, closeLog())
+			got, err := os.ReadFile(backup)
+			require.NoError(t, err)
+			require.Equal(t, "complete", string(got))
+			require.NoFileExists(t, backup+suffix)
+		})
+	}
+}
+
+func TestRotationRejectsSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	path, target := filepath.Join(dir, "dns.log"), filepath.Join(dir, "target")
+	require.NoError(t, os.WriteFile(target, []byte("unchanged"), 0600))
+	if err := os.Symlink(target, path); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	_, _, err := openRotatingFile(path, RotationConfig{MaxSize: 1, MaxBackups: 1})
+	require.Error(t, err)
+	require.Error(t, compressBackup(path))
+	require.NoFileExists(t, path+".gz")
+	require.NoFileExists(t, path+".gz.tmp")
+	data, err := os.ReadFile(target)
+	require.NoError(t, err)
+	require.Equal(t, "unchanged", string(data))
+}
+
+func TestRotationRejectsNonRegularFile(t *testing.T) {
+	// Opening the null device succeeds, but the descriptor isn't a regular file.
+	_, _, err := openRegular(os.DevNull, os.O_WRONLY)
+	require.ErrorContains(t, err, "regular file")
+}
+
+func TestRotationRetriesFailedRename(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "dns.log")
+	require.NoError(t, os.WriteFile(path, make([]byte, 1<<20), 0600))
+	log, closeLog, err := openRotatingFile(path, RotationConfig{MaxSize: 1, MaxBackups: 1})
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, closeLog()) })
+	// Force a deterministic rename failure even under root.
+	r := log.(*rotatingFile)
+	r.last = time.Now().UTC().Add(time.Hour)
+	backup := path + ".mosdns-" + r.last.Add(time.Nanosecond).Format(backupTime)
+	require.NoError(t, os.Mkdir(backup, 0700))
+	for range 3 {
+		n, err := log.Write([]byte("blocked"))
+		require.Error(t, err)
+		require.Zero(t, n)
+		info, err := os.Stat(path)
+		require.NoError(t, err)
+		require.Equal(t, int64(1<<20), info.Size())
+	}
+	require.NoError(t, os.Remove(backup))
+	n, err := log.Write([]byte("recovered"))
+	require.NoError(t, err)
+	require.Equal(t, len("recovered"), n)
+	require.NoError(t, closeLog())
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "recovered", string(data))
+	info, err := os.Stat(backup)
+	require.NoError(t, err)
+	require.Equal(t, int64(1<<20), info.Size())
+}

@@ -36,7 +36,7 @@ type SafeClose struct {
 	wg          sync.WaitGroup
 	closeSignal chan struct{}
 	closeErr    error
-	cleanup     func() error
+	cleanup     func(error) error
 	done        chan struct{}
 }
 
@@ -45,8 +45,9 @@ func NewSafeClose() *SafeClose {
 }
 
 // NewWithCleanup runs cleanup once after every attached service has finished.
+// The callback receives the cause from the first SendCloseSignal.
 // WaitClosed waits for cleanup and reports any error to all waiters.
-func NewWithCleanup(cleanup func() error) *SafeClose {
+func NewWithCleanup(cleanup func(error) error) *SafeClose {
 	return &SafeClose{
 		closeSignal: make(chan struct{}),
 		done:        make(chan struct{}),
@@ -74,7 +75,7 @@ func (s *SafeClose) SendCloseSignal(err error) {
 			s.wg.Wait()
 			s.closeErr = err
 			if s.cleanup != nil {
-				if e := s.cleanup(); e != nil {
+				if e := s.cleanup(err); e != nil {
 					s.closeErr = errors.Join(err, e)
 				}
 			}

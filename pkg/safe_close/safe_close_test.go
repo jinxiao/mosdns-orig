@@ -10,7 +10,10 @@ import (
 func TestCleanup(t *testing.T) {
 	var finished, cleaned atomic.Bool
 	cause, flush := errors.New("service"), errors.New("flush")
-	s := NewWithCleanup(func() error {
+	s := NewWithCleanup(func(got error) error {
+		if got != cause {
+			t.Errorf("unexpected shutdown cause %v", got)
+		}
 		if !finished.Load() || cleaned.Swap(true) {
 			t.Error("cleanup was early or repeated")
 		}

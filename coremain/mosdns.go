@@ -66,12 +66,20 @@ func newMosdns(cfg *Config, dir, fileUsed string) (*Mosdns, error) {
 		lg.Info("main config loaded", zap.String("file", fileUsed))
 	}
 
+	// Registration completes before the shutdown handler can finish.
+	// Startup errors go back to the caller and may contain config values.
+	started := false
 	m := &Mosdns{
 		logger:     lg,
 		plugins:    make(map[string]any),
 		httpMux:    chi.NewRouter(),
 		metricsReg: newMetricsReg(),
-		sc:         safe_close.NewWithCleanup(func() error { return mlog.Close(lg) }),
+		sc: safe_close.NewWithCleanup(func(cause error) error {
+			if started && cause != nil {
+				lg.Error("server exited", zap.Error(cause))
+			}
+			return mlog.Close(lg)
+		}),
 	}
 	// This must be called after m.httpMux and m.metricsReg been set.
 	m.initHttpMux()
@@ -112,6 +120,7 @@ func newMosdns(cfg *Config, dir, fileUsed string) (*Mosdns, error) {
 		}
 		return nil, errors.Join(err, shutdownErr)
 	}
+	started = true
 	defer close(registered)
 	m.logger.Info("all plugins are loaded")
 	// Finish registering plugin routes and diagnostic entries before serving.

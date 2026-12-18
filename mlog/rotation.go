@@ -38,17 +38,27 @@ func openRotatingFile(path string, cfg RotationConfig) (zapcore.WriteSyncer, fun
 	return r, r.close, nil
 }
 
-func (r *rotatingFile) open() error {
-	if info, err := os.Lstat(r.path); err == nil && !info.Mode().IsRegular() {
-		return fmt.Errorf("log rotation requires a regular file: %s", r.path)
-	}
-	f, err := os.OpenFile(r.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+// Check the opened descriptor, both for the live file and when reopening a
+// rotated backup for compression. A path check before OpenFile alone races.
+func openRegular(path string, flags int) (*os.File, os.FileInfo, error) {
+	f, err := os.OpenFile(path, flags|rotationOpenFlags, 0600)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	info, err := f.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = fmt.Errorf("log rotation requires a regular file: %s", path)
+	}
 	if err != nil {
-		return errors.Join(err, f.Close())
+		return nil, nil, errors.Join(err, f.Close())
+	}
+	return f, info, nil
+}
+
+func (r *rotatingFile) open() error {
+	f, info, err := openRegular(r.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND)
+	if err != nil {
+		return err
 	}
 	r.file, r.size = f, info.Size()
 	return nil
@@ -74,13 +84,18 @@ func (r *rotatingFile) Write(p []byte) (int, error) {
 	// Never split a log record or a buffered batch. A single oversized
 	// write may exceed the limit, and the next write starts a new file.
 	limit := int64(r.cfg.MaxSize) << 20
-	if r.file != nil && r.size > 0 && int64(len(p)) > limit-r.size {
-		if err := r.rotate(); err != nil {
-			return 0, err
+	// A failed close or rename may leave the old file at the original
+	// path. Reopen and measure it before deciding whether we can append.
+	for {
+		if r.file == nil {
+			if err := r.open(); err != nil {
+				return 0, err
+			}
 		}
-	}
-	if r.file == nil {
-		if err := r.open(); err != nil {
+		if r.size == 0 || int64(len(p)) <= limit-r.size {
+			break
+		}
+		if err := r.rotate(); err != nil {
 			return 0, err
 		}
 	}
@@ -144,9 +159,27 @@ func (r *rotatingFile) prune() error {
 		if !ok || !entry.Type().IsRegular() {
 			continue
 		}
-		suffix = strings.TrimSuffix(suffix, ".gz")
+		suffix, partial := strings.CutSuffix(suffix, ".gz.tmp")
+		if !partial {
+			suffix = strings.TrimSuffix(suffix, ".gz")
+		}
 		stamp, err := time.Parse(backupTime, suffix)
 		if err != nil || suffix != stamp.Format(backupTime) {
+			continue
+		}
+		// A crash can leave both forms of a backup. Prefer the original
+		// even for legacy .gz files that may have been written only partly.
+		if original, gz := strings.CutSuffix(entry.Name(), ".gz"); gz {
+			info, err := os.Lstat(dir + original)
+			if err != nil && !os.IsNotExist(err) {
+				return err
+			}
+			partial = err == nil && info.Mode().IsRegular()
+		}
+		if partial {
+			if err := os.Remove(dir + entry.Name()); err != nil {
+				return err
+			}
 			continue
 		}
 		if stamp.After(r.last) {
@@ -164,19 +197,25 @@ func (r *rotatingFile) prune() error {
 }
 
 func compressBackup(path string) error {
-	src, err := os.Open(path)
+	src, _, err := openRegular(path, os.O_RDONLY)
 	if err != nil {
 		return err
 	}
-	dst, err := os.OpenFile(path+".gz", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	// Only complete gzip streams may appear under a retention filename.
+	dst, err := os.OpenFile(path+".gz.tmp", os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
 		return errors.Join(err, src.Close())
 	}
 	zw := gzip.NewWriter(dst)
 	_, err = io.Copy(zw, src)
-	if err := errors.Join(err, zw.Close(), dst.Close(), src.Close()); err != nil {
+	if err := errors.Join(err, zw.Close(), dst.Sync(), dst.Close(), src.Close()); err != nil {
 		// Keep the uncompressed original on every failure.
 		return errors.Join(err, os.Remove(dst.Name()))
 	}
-	return os.Remove(path)
+	// Link publishes atomically without replacing an existing backup. On
+	// filesystems without hard links the original remains available.
+	if err := os.Link(dst.Name(), path+".gz"); err != nil {
+		return errors.Join(err, os.Remove(dst.Name()))
+	}
+	return errors.Join(os.Remove(dst.Name()), os.Remove(path))
 }

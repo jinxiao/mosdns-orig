@@ -2,6 +2,7 @@ package coremain
 
 import (
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"testing"
@@ -67,6 +68,7 @@ func TestLoggerShutdown(t *testing.T) {
 		require.Contains(t, string(content), "all plugins were closed")
 		if !failed {
 			require.Contains(t, string(content), "before shutdown")
+			require.Contains(t, string(content), "server exited error=stop")
 		}
 	}
 }
@@ -89,6 +91,7 @@ func TestLogFormat(t *testing.T) {
 			require.NoError(t, m.GetSafeClose().WaitClosed())
 			data, err := os.ReadFile("out.log")
 			require.NoError(t, err)
+			require.NotContains(t, string(data), "server exited")
 			switch tc.want {
 			case "pretty":
 				require.Contains(t, string(data), "[INFO] main config loaded file=config.yaml")
@@ -99,4 +102,29 @@ func TestLogFormat(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAPIListenErrorFlushedBeforeClose(t *testing.T) {
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	path := filepath.Join(t.TempDir(), "server.log")
+	m, err := NewMosdns(&Config{
+		API: APIConfig{HTTP: listener.Addr().String()},
+		Log: mlog.LogConfig{File: path, Level: "error", Buffer: mlog.BufferConfig{Enabled: true, FlushInterval: time.Hour}},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { m.CloseWithErr(nil) })
+	select {
+	case <-m.GetSafeClose().ReceiveCloseSignal():
+	case <-time.After(5 * time.Second):
+		t.Fatal("API listener did not report a bind failure")
+	}
+	err = m.GetSafeClose().WaitClosed()
+	require.ErrorContains(t, err, listener.Addr().String())
+	cause := err.Error()
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Contains(t, string(data), "[ERROR] server exited")
+	require.Contains(t, string(data), cause)
 }
