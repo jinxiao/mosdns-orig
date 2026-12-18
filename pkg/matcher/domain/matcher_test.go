@@ -234,3 +234,24 @@ func TestMixMatchPriority(t *testing.T) {
 	assert("b.test", true, 4)
 	assert("else", false, 0)
 }
+
+func TestDomainRootLen(t *testing.T) {
+	m := NewMixMatcher[int]()
+	assertInt(t, 0, m.Len())
+	for i, tc := range []struct {
+		rule string
+		want int
+	}{
+		{"domain:.", 1},
+		{"domain:.", 1},
+		{"domain:example.org", 2},
+	} {
+		if err := m.Add(tc.rule, i); err != nil {
+			t.Fatal(err)
+		}
+		assertInt(t, tc.want, m.Len())
+	}
+	assert := assertFunc[int](t, m)
+	assert("any.domain.", true, 1)
+	assert("www.example.org.", true, 2)
+}

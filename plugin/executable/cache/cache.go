@@ -27,6 +27,8 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -34,6 +36,7 @@ import (
 
 	"github.com/IrineSistiana/mosdns/v5/coremain"
 	"github.com/IrineSistiana/mosdns/v5/pkg/cache"
+	"github.com/IrineSistiana/mosdns/v5/pkg/dnsutils"
 	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
 	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
 	"github.com/IrineSistiana/mosdns/v5/pkg/utils"
@@ -61,9 +64,9 @@ const (
 	expiredMsgTtl            = 5
 
 	minimumChangesToDump   = 1024
-	dumpHeader             = "mosdns_cache_v2"
+	dumpHeader             = "mosdns_cache_v3" // v2 had no class, RD or ECS partition.
 	dumpBlockSize          = 128
-	dumpMaximumBlockLength = 1 << 20 // 1M block. 8kb pre entry. Should be enough.
+	dumpMaximumBlockLength = 1 << 20 // Maximum uncompressed protobuf block size.
 )
 
 var _ sequence.RecursiveExecutable = (*Cache)(nil)
@@ -102,6 +105,7 @@ type Cache struct {
 	lazyUpdateSF singleflight.Group
 	closeOnce    sync.Once
 	closeNotify  chan struct{}
+	dumpWG       sync.WaitGroup
 	updatedKey   atomic.Uint64
 
 	queryTotal   prometheus.Counter
@@ -208,6 +212,13 @@ func (c *Cache) Exec(ctx context.Context, qCtx *query_context.Context, next sequ
 	q := qCtx.Q()
 
 	msgKey := getMsgKey(q)
+	// A later ecs_handler may forward the client's subnet. Until it has
+	// done so, a plain cache hit would bypass that decision.
+	if len(msgKey) > 0 && msgKey[0]&ecsBit == 0 && qCtx.ClientOpt() != nil {
+		if ecs, ok := dnsutils.ECSOption(qCtx.ClientOpt()); !ok || ecs != nil {
+			msgKey = ""
+		}
+	}
 	if len(msgKey) == 0 { // skip cache
 		if l := qCtx.TraceLogger(); l != nil {
 			l.Info("trace cache", zap.String("cache", c.logger.Name()), zap.String("result", "skip"))
@@ -244,8 +255,8 @@ func (c *Cache) Exec(ctx context.Context, qCtx *query_context.Context, next sequ
 
 	err := next.ExecNext(ctx, qCtx)
 
-	if r := qCtx.R(); r != nil && cachedResp != r { // pointer compare. r is not cachedResp
-		c.saveResponse(msgKey, r)
+	if r := qCtx.R(); err == nil && r != nil && cachedResp != r {
+		c.saveContextResponse(msgKey, qCtx)
 	}
 	return err
 }
@@ -265,11 +276,12 @@ func (c *Cache) doLazyUpdate(msgKey string, qCtx *query_context.Context, next se
 		err := next.ExecNext(ctx, qCtx)
 		if err != nil {
 			qCtx.Log(c.logger, zap.WarnLevel, "failed to update lazy cache", err)
+			return nil, err
 		}
 
 		r := qCtx.R()
 		if r != nil {
-			c.saveResponse(msgKey, r)
+			c.saveContextResponse(msgKey, qCtx)
 		}
 		qCtx.Log(c.logger, zap.DebugLevel, "lazy cache updated", nil)
 		return nil, nil
@@ -278,11 +290,14 @@ func (c *Cache) doLazyUpdate(msgKey string, qCtx *query_context.Context, next se
 }
 
 func (c *Cache) Close() error {
-	if err := c.dumpCache(); err != nil {
-		c.logger.Error("failed to dump cache", zap.Error(err))
-	}
 	c.closeOnce.Do(func() {
 		close(c.closeNotify)
+		// Let an in-flight periodic dump finish before opening the same
+		// file for the final snapshot, even if Close is called twice.
+		c.dumpWG.Wait()
+		if err := c.dumpCache(); err != nil {
+			c.logger.Error("failed to dump cache", zap.Error(err))
+		}
 	})
 	return c.backend.Close()
 }
@@ -309,7 +324,7 @@ func (c *Cache) startDumpLoop() {
 	if len(c.args.DumpFile) == 0 {
 		return
 	}
-	go func() {
+	c.dumpWG.Go(func() {
 		ticker := time.NewTicker(time.Duration(c.args.DumpInterval) * time.Second)
 		defer ticker.Stop()
 		for {
@@ -329,7 +344,7 @@ func (c *Cache) startDumpLoop() {
 				return
 			}
 		}
-	}()
+	})
 }
 
 func (c *Cache) dumpCache() error {
@@ -337,15 +352,21 @@ func (c *Cache) dumpCache() error {
 		return nil
 	}
 
-	f, err := os.Create(c.args.DumpFile)
+	// Publish a complete snapshot from the same filesystem. Do not
+	// truncate the last good dump on a pack, write, or close error.
+	f, err := os.CreateTemp(filepath.Dir(c.args.DumpFile), ".mosdns-cache-*")
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-
-	en, err := c.writeDump(f)
-	if err != nil {
+	en, writeErr := c.writeDump(f)
+	closeErr := f.Close()
+	if err := errors.Join(writeErr, closeErr); err != nil {
+		os.Remove(f.Name())
 		return fmt.Errorf("failed to write dump, %w", err)
+	}
+	if err := os.Rename(f.Name(), c.args.DumpFile); err != nil {
+		os.Remove(f.Name())
+		return fmt.Errorf("failed to replace cache dump, %w", err)
 	}
 	c.logger.Info("cache dumped", zap.Int("entries", en))
 	return nil
@@ -381,10 +402,15 @@ func (c *Cache) writeDump(w io.Writer) (int, error) {
 	gw.Name = dumpHeader
 
 	block := new(CacheDumpBlock)
+	blockBytes := 0
 	writeBlock := func() error {
 		b, err := proto.Marshal(block)
 		if err != nil {
 			return fmt.Errorf("failed to marshal protobuf, %w", err)
+		}
+
+		if len(b) > dumpMaximumBlockLength {
+			return fmt.Errorf("cache dump entry too large: %d bytes", len(b))
 		}
 
 		l := make([]byte, 8)
@@ -400,6 +426,7 @@ func (c *Cache) writeDump(w io.Writer) (int, error) {
 
 		en += len(block.GetEntries())
 		block.Reset()
+		blockBytes = 0
 		return nil
 	}
 
@@ -408,7 +435,7 @@ func (c *Cache) writeDump(w io.Writer) (int, error) {
 		if cacheExpirationTime.Before(now) {
 			return nil
 		}
-		msg, err := v.resp.Pack()
+		msg, err := packCachedResponse(v.resp)
 		if err != nil {
 			return fmt.Errorf("failed to pack msg, %w", err)
 		}
@@ -419,9 +446,19 @@ func (c *Cache) writeDump(w io.Writer) (int, error) {
 			MsgStoredTime:       v.storedTime.Unix(),
 			Msg:                 msg,
 		}
+		// Bound the protobuf overhead without sizing every message twice:
+		// five fields plus the enclosing entry, each with a one-byte tag
+		// and at most one varint (length or timestamp).
+		const maxOverhead = 6 * (1 + binary.MaxVarintLen64)
+		n := len(e.Key) + len(e.Msg) + maxOverhead
+		if blockBytes+n > dumpMaximumBlockLength && len(block.Entries) > 0 {
+			if err := writeBlock(); err != nil {
+				return err
+			}
+		}
 		block.Entries = append(block.Entries, e)
+		blockBytes += n
 
-		// Block is big enough for a write operation.
 		if len(block.Entries) >= dumpBlockSize {
 			return writeBlock()
 		}
@@ -510,10 +547,12 @@ func (c *Cache) readDump(r io.Reader) (int, error) {
 				storedTime:     storedTime,
 				expirationTime: msgExpTime,
 			}
-			// Older dumps lost the high byte of QTYPE. A CAA response
-			// stored under an A key must never be reused for an A query.
+			// A mismatched question must not populate another partition.
 			k := entry.GetKey()
-			if len(k) >= 4 && (len(resp.Question) != 1 || binary.BigEndian.Uint16(k[1:3]) != resp.Question[0].Qtype) {
+			if len(k) >= keyHeaderSize && (len(resp.Question) != 1 ||
+				binary.BigEndian.Uint16(k[1:3]) != resp.Question[0].Qtype ||
+				binary.BigEndian.Uint16(k[3:5]) != resp.Question[0].Qclass ||
+				(k[0]&rdBit != 0) != resp.RecursionDesired) {
 				continue
 			}
 			c.backend.Store(key(k), i, cacheExpTime)
@@ -535,4 +574,18 @@ func (c *Cache) readDump(r io.Reader) (int, error) {
 		return en, err
 	}
 	return en, gr.Close()
+}
+
+// Pack sets the extended RCODE on the last OPT, even for RCODE zero.
+// Hits may still be copying this message after releasing the shard lock.
+func packCachedResponse(m *dns.Msg) ([]byte, error) {
+	for i := len(m.Extra) - 1; i >= 0; i-- {
+		if opt, ok := m.Extra[i].(*dns.OPT); ok {
+			copyMsg, copyOpt := *m, *opt
+			copyMsg.Extra = slices.Clone(m.Extra)
+			copyMsg.Extra[i] = &copyOpt
+			return copyMsg.Pack()
+		}
+	}
+	return m.Pack()
 }

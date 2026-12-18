@@ -1,7 +1,6 @@
 import netaddr
 import requests
 import logging
-import math
 
 logger = logging.getLogger(__name__)
 
@@ -26,10 +25,10 @@ def update_ip_list():
             try:
                 if line.find('|CN|ipv4|') != -1:
                     elems = line.split('|')
-                    ip_start = elems[3]
-                    count = int(elems[4])
-                    cidr_prefix_length = int(32 - math.log(count, 2))
-                    ipNetwork_list.append(netaddr.IPNetwork(f'{ip_start}/{cidr_prefix_length}\n'))
+                    start = netaddr.IPAddress(elems[3], version=4)
+                    # APNIC gives a count, not necessarily one aligned CIDR.
+                    end = start + (int(elems[4]) - 1)
+                    ipNetwork_list.extend(netaddr.iprange_to_cidrs(start, end))
 
                 if line.find('|CN|ipv6|') != -1:
                     elems = line.split('|')

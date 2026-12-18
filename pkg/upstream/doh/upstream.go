@@ -27,6 +27,7 @@ import (
 	"io"
 	"net/http"
 	urlpkg "net/url"
+	"strings"
 	"time"
 
 	"github.com/IrineSistiana/mosdns/v5/pkg/dnsutils"
@@ -49,6 +50,7 @@ type Upstream struct {
 	logger      *zap.Logger // non-nil
 	urlTemplate *urlpkg.URL
 	reqTemplate *http.Request
+	queryPrefix string
 }
 
 func NewUpstream(endPoint string, rt http.RoundTripper, logger *zap.Logger) (*Upstream, error) {
@@ -68,7 +70,28 @@ func NewUpstream(endPoint string, rt http.RoundTripper, logger *zap.Logger) (*Up
 		logger:      logger,
 		urlTemplate: req.URL,
 		reqTemplate: req,
+		queryPrefix: queryPrefix(req.URL.RawQuery),
 	}, nil
+}
+
+// Preserve the order and escaping of endpoint parameters. Only the dns
+// parameter belongs to the individual request, including escaped spellings.
+func queryPrefix(raw string) string {
+	if raw == "" {
+		return "dns="
+	}
+	var prefix strings.Builder
+	prefix.Grow(len(raw) + len("&dns="))
+	for param := range strings.SplitSeq(raw, "&") {
+		key, _, _ := strings.Cut(param, "=")
+		if name, _ := urlpkg.QueryUnescape(key); name == "dns" || param == "" {
+			continue
+		}
+		prefix.WriteString(param)
+		prefix.WriteByte('&')
+	}
+	prefix.WriteString("dns=")
+	return prefix.String()
 }
 
 // Close releases the connection pool owned by this DoH target.
@@ -110,11 +133,10 @@ func (u *Upstream) exchangeQuery(ctx context.Context, q []byte, bounded bool) (*
 	wire[0] = 0
 	wire[1] = 0
 
-	queryLen := 4 + base64.RawURLEncoding.EncodedLen(len(wire))
+	queryLen := len(u.queryPrefix) + base64.RawURLEncoding.EncodedLen(len(wire))
 	queryBuf := make([]byte, queryLen)
 
-	p := 0
-	p += copy(queryBuf, "dns=")
+	p := copy(queryBuf, u.queryPrefix)
 
 	// Padding characters for base64url MUST NOT be included.
 	// See: https://tools.ietf.org/html/rfc8484#section-6.
@@ -199,6 +221,10 @@ func (u *Upstream) exchange(ctx context.Context, dnsQuery string) (*[]byte, erro
 	}
 	if bb.Len() < dnsutils.DnsHeaderLen {
 		return nil, dnsutils.ErrPayloadTooSmall
+	}
+	// Verify the ID sent on the wire before restoring the caller's ID.
+	if binary.BigEndian.Uint16(bb.Bytes()) != 0 {
+		return nil, dns.ErrId
 	}
 	payload := pool.GetBuf(bb.Len())
 	copy(*payload, bb.Bytes())

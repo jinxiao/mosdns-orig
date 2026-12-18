@@ -21,6 +21,7 @@ package concurrent_map
 
 import (
 	"errors"
+	"runtime"
 	"sync"
 	"testing"
 )
@@ -187,4 +188,84 @@ func Benchmark_RWMutexMap_Get_And_Set(b *testing.B) {
 			rwm.RUnlock()
 		}
 	})
+}
+
+func TestMapCacheCapacity(t *testing.T) {
+	const entries = 4 * MapShardSize
+	for _, tt := range []struct{ size, want int }{
+		{-1, entries}, {0, entries}, {1, 1}, {MapShardSize - 1, MapShardSize - 1},
+		{MapShardSize, MapShardSize}, {MapShardSize + 1, MapShardSize}, {2 * MapShardSize, 2 * MapShardSize},
+	} {
+		for _, method := range []string{"Set", "TestAndSet"} {
+			m := NewMapCache[testMapHashable, int](tt.size)
+			for i := range entries {
+				key := testMapHashable(i)
+				if method == "Set" {
+					m.Set(key, i)
+				} else {
+					m.TestAndSet(key, func(int, bool) (int, bool, bool) { return i, true, false })
+				}
+				if got, ok := m.Get(key); !ok || got != i {
+					t.Fatalf("%s size %d: lost newly inserted key %d", method, tt.size, key)
+				}
+			}
+			if n := m.Len(); n != tt.want {
+				t.Errorf("%s size %d: retained %d entries, want %d", method, tt.size, n, tt.want)
+			}
+		}
+	}
+}
+
+func TestMapCacheUpdateAtCapacity(t *testing.T) {
+	m := NewMapCache[testMapHashable, int](2)
+	m.Set(0, 1)
+	m.Set(1, 1)
+	m.Set(0, 2)
+	m.TestAndSet(1, func(v int, ok bool) (int, bool, bool) { return v + 1, true, false })
+	for key := range testMapHashable(2) {
+		if v, ok := m.Get(key); !ok || v != 2 {
+			t.Errorf("update evicted key %d or lost its value: %d, %v", key, v, ok)
+		}
+	}
+}
+
+func TestFlushWaitsForReaders(t *testing.T) {
+	m := NewMap[testMapHashable, int]()
+	m.Set(0, 1)
+	lock := &m.getShard(0).l
+	lock.RLock()
+	done := make(chan struct{})
+	go func() {
+		m.Flush()
+		close(done)
+	}()
+
+	// A pending writer prevents new readers from acquiring the lock.
+	for lock.TryRLock() {
+		lock.RUnlock()
+		select {
+		case <-done:
+			lock.RUnlock()
+			t.Fatal("Flush completed while a reader held the shard lock")
+		default:
+			runtime.Gosched()
+		}
+	}
+	lock.RUnlock()
+	<-done
+	if m.Len() != 0 {
+		t.Fatal("Flush left entries behind")
+	}
+}
+
+func BenchmarkMapCacheHit(b *testing.B) {
+	m := NewMapCache[testMapHashable, int](1024)
+	for i := range 1024 {
+		m.Set(testMapHashable(i), i)
+	}
+	i := 0
+	for b.Loop() {
+		m.Get(testMapHashable(i % 1024))
+		i++
+	}
 }

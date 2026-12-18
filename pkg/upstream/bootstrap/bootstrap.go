@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -59,9 +60,9 @@ func New(
 		return nil, errors.New("invalid bootstrap server address")
 	}
 	dp.bootstrap = net.UDPAddrFromAddrPort(bootstrapServer)
-	qt, ok := bootstrapVer2Qt(bootstrapVer)
-	if !ok {
-		return nil, fmt.Errorf("invalid bootstrap version %d", bootstrapVer)
+	qt, err := QueryType(bootstrapVer)
+	if err != nil {
+		return nil, err
 	}
 	dp.qt = qt
 	dp.logger = logger
@@ -213,37 +214,72 @@ func (sp *Bootstrap) resolve(ctx context.Context, qt uint16) (netip.Addr, uint32
 			return netip.Addr{}, 0, fmt.Errorf("failed to read resp, %w", err)
 		}
 
-		for _, v := range resp.Answer {
-			var ip net.IP
-			var ttl uint32
-			switch rr := v.(type) {
-			case *dns.A:
-				ip = rr.A
-				ttl = rr.Hdr.Ttl
-			case *dns.AAAA:
-				ip = rr.AAAA
-				ttl = rr.Hdr.Ttl
-			default:
-				continue
-			}
-			addr, ok := netip.AddrFromSlice(ip)
-			if ok {
-				return addr, ttl, nil
-			}
+		question := q.Question[0]
+		if !dnsutils.MatchesReply(resp, q.Id, q.Opcode, question) || resp.Truncated || resp.Rcode != dns.RcodeSuccess {
+			return netip.Addr{}, 0, errors.New("invalid bootstrap response")
 		}
-
-		// No ip addr in resp.
-		return netip.Addr{}, 0, errNoAddrInResp
+		return answerAddr(question, resp.Answer)
 	}
 }
 
-func bootstrapVer2Qt(ver int) (uint16, bool) {
+// Answers are unordered. Follow only aliases rooted at the question and
+// bound the walk by the answer count so a cycle cannot keep it running.
+func answerAddr(q dns.Question, answers []dns.RR) (netip.Addr, uint32, error) {
+	name := q.Name
+	ttl := ^uint32(0)
+	for range answers {
+		var target string
+		var addr netip.Addr
+		for _, rr := range answers {
+			h := rr.Header()
+			if h.Class != q.Qclass || !strings.EqualFold(h.Name, name) {
+				continue
+			}
+			if alias, ok := rr.(*dns.CNAME); ok {
+				if target != "" && !strings.EqualFold(target, alias.Target) {
+					return netip.Addr{}, 0, errNoAddrInResp
+				}
+				target = alias.Target
+				ttl = min(ttl, h.Ttl)
+				continue
+			}
+			if h.Rrtype != q.Qtype || addr.IsValid() {
+				continue
+			}
+			switch a := rr.(type) {
+			case *dns.A:
+				addr, _ = netip.AddrFromSlice(a.A.To4())
+			case *dns.AAAA:
+				if a.AAAA.To4() == nil {
+					addr, _ = netip.AddrFromSlice(a.AAAA)
+				}
+			}
+			if addr.IsValid() {
+				ttl = min(ttl, h.Ttl)
+			}
+		}
+		if target == "" {
+			if addr.IsValid() {
+				return addr, ttl, nil
+			}
+			break
+		}
+		if addr.IsValid() {
+			break // A CNAME owner cannot also have an address.
+		}
+		name = target
+	}
+	return netip.Addr{}, 0, errNoAddrInResp
+}
+
+// QueryType validates a bootstrap version and returns its DNS query type.
+func QueryType(ver int) (uint16, error) {
 	switch ver {
 	case 0, 4:
-		return dns.TypeA, true
+		return dns.TypeA, nil
 	case 6:
-		return dns.TypeAAAA, true
+		return dns.TypeAAAA, nil
 	default:
-		return 0, false
+		return 0, fmt.Errorf("invalid bootstrap version %d", ver)
 	}
 }

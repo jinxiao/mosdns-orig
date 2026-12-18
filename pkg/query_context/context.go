@@ -20,9 +20,11 @@
 package query_context
 
 import (
+	"bytes"
 	"sync/atomic"
 	"time"
 
+	"github.com/IrineSistiana/mosdns/v5/pkg/dnsutils"
 	"github.com/IrineSistiana/mosdns/v5/pkg/server"
 	"github.com/miekg/dns"
 	"go.uber.org/zap"
@@ -38,6 +40,7 @@ const (
 type Context struct {
 	id                  uint32
 	TrackResponseSource bool // Only enabled for status page queries.
+	branchECS           bool // The winning branch used a different ECS network.
 	startTime           time.Time
 
 	// ServerMeta contains some meta info from the server.
@@ -76,7 +79,7 @@ func NewContext(q *dns.Msg) *Context {
 		// RFC 3225 3
 		// The DO bit of the query MUST be copied in the response.
 		if ctx.clientOpt.Do() {
-			setDo(ctx.respOpt, true)
+			ctx.respOpt.SetDo()
 		}
 	}
 	return ctx
@@ -128,6 +131,7 @@ func (ctx *Context) ClientOpt() *dns.OPT {
 // If m is nil. It removes existing response.
 func (ctx *Context) SetResponse(m *dns.Msg) {
 	ctx.resp = m
+	ctx.branchECS = false
 	ctx.source = nil
 	if m == nil {
 		ctx.upstreamOpt = nil
@@ -144,6 +148,35 @@ func (ctx *Context) AdoptResponse(branch *Context) {
 	ctx.source = branch.source
 	ctx.respOpt = branch.respOpt
 	ctx.upstreamOpt = branch.upstreamOpt
+	ctx.branchECS = branch.branchECS || !sameQuerySubnet(ctx.QOpt(), branch.QOpt())
+}
+
+// A fallback branch normally inherits its parent's options. Only a change
+// to the effective network (or ambiguous ECS) prevents caching its answer.
+func sameQuerySubnet(parent, branch *dns.OPT) bool {
+	if len(parent.Option) == 0 && len(branch.Option) == 0 {
+		return true
+	}
+	a, okA := dnsutils.ECSOption(parent)
+	b, okB := dnsutils.ECSOption(branch)
+	if !okA || !okB {
+		return false
+	}
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.SourceScope != 0 || b.SourceScope != 0 {
+		return false
+	}
+	var left, right [18]byte
+	key := dnsutils.SubnetKey(a, &left)
+	return key != nil && bytes.Equal(key, dnsutils.SubnetKey(b, &right))
+}
+
+// ResponseFromECSBranch reports whether an adopted answer depends on a
+// branch-local subnet that cannot be inferred from this context's query.
+func (ctx *Context) ResponseFromECSBranch() bool {
+	return ctx.branchECS
 }
 
 // R returns the response that will be sent to client. It might be nil.
@@ -210,6 +243,7 @@ func (ctx *Context) CopyTo(d *Context) *Context {
 	if ctx.resp != nil {
 		d.resp = ctx.resp.Copy()
 		d.source = ctx.source
+		d.branchECS = ctx.branchECS
 	}
 	if ctx.respOpt != nil {
 		d.respOpt = dns.Copy(ctx.respOpt).(*dns.OPT)
@@ -296,7 +330,9 @@ func addNewAndSwapOldOpt(m *dns.Msg) *dns.OPT {
 		// If m has oldOpt
 		if oldOpt, ok := m.Extra[i].(*dns.OPT); ok {
 			// replace it directly
-			m.Extra[i] = newOpt()
+			upstream := newOpt()
+			upstream.SetDo(oldOpt.Do())
+			m.Extra[i] = upstream
 			return oldOpt
 		}
 	}
@@ -329,11 +365,4 @@ func newOpt() *dns.OPT {
 	opt.Hdr.Rrtype = dns.TypeOPT
 	opt.SetUDPSize(edns0Size)
 	return opt
-}
-
-func setDo(opt *dns.OPT, do bool) {
-	const doBit = 1 << 15 // DNSSEC OK
-	if do {
-		opt.Hdr.Ttl |= doBit
-	}
 }

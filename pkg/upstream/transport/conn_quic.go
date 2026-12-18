@@ -7,6 +7,7 @@ import (
 
 	"github.com/IrineSistiana/mosdns/v5/pkg/dnsutils"
 	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
+	"github.com/miekg/dns"
 	"github.com/quic-go/quic-go"
 )
 
@@ -18,6 +19,7 @@ const (
 	// RFC 9250 4.3. DoQ Error Codes
 	_DOQ_NO_ERROR          = quic.StreamErrorCode(0x0)
 	_DOQ_INTERNAL_ERROR    = quic.StreamErrorCode(0x1)
+	_DOQ_PROTOCOL_ERROR    = quic.StreamErrorCode(0x2)
 	_DOQ_REQUEST_CANCELLED = quic.StreamErrorCode(0x3)
 )
 
@@ -109,7 +111,13 @@ func (ote *quicReservedExchanger) ExchangeReserved(ctx context.Context, q []byte
 		resp := r.resp
 		err := r.err
 		if resp != nil {
-			binary.BigEndian.PutUint16((*resp), orgQid)
+			// RFC 9250 section 4.2.1 requires a zero ID in both directions.
+			if binary.BigEndian.Uint16(*resp) != 0 {
+				pool.ReleaseBuf(resp)
+				stream.CancelRead(_DOQ_PROTOCOL_ERROR)
+				return nil, dns.ErrId
+			}
+			binary.BigEndian.PutUint16(*resp, orgQid)
 		}
 		stream.CancelRead(_DOQ_NO_ERROR)
 		return resp, err

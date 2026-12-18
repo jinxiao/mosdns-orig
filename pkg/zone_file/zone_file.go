@@ -64,21 +64,70 @@ func (m *Matcher) Load(r io.Reader) error {
 	return parser.Err()
 }
 
-func (m *Matcher) Search(q dns.Question) []dns.RR {
+func (m *Matcher) lookup(q dns.Question) []dns.RR {
 	q.Name = strings.ToLower(q.Name)
 	return m.m[q]
+}
+
+func (m *Matcher) Search(q dns.Question) []dns.RR {
+	return copyRecords(m.lookup(q))
+}
+
+func copyRecords(records []dns.RR) []dns.RR {
+	if len(records) == 0 {
+		return nil
+	}
+	result := make([]dns.RR, len(records))
+	for i, rr := range records {
+		result[i] = dns.Copy(rr)
+	}
+	return result
+}
+
+// The common single-address reply owns its mutable RR and IP bytes in
+// the same allocation as the message. Plugins may rewrite either one.
+type addressAnswer[T any] struct {
+	msg    dns.Msg
+	rr     T
+	ip     [16]byte
+	answer [1]dns.RR
+}
+
+func replyWithRecords(q *dns.Msg, records []dns.RR) *dns.Msg {
+	if len(records) == 1 {
+		switch src := records[0].(type) {
+		case *dns.A:
+			dst := &addressAnswer[dns.A]{rr: *src}
+			dst.rr.A = append(dst.ip[:0], src.A...)
+			dst.answer[0] = &dst.rr
+			dst.msg.Answer = dst.answer[:]
+			return dst.msg.SetReply(q)
+		case *dns.AAAA:
+			dst := &addressAnswer[dns.AAAA]{rr: *src}
+			dst.rr.AAAA = append(dst.ip[:0], src.AAAA...)
+			dst.answer[0] = &dst.rr
+			dst.msg.Answer = dst.answer[:]
+			return dst.msg.SetReply(q)
+		}
+	}
+	r := new(dns.Msg).SetReply(q)
+	r.Answer = copyRecords(records)
+	return r
 }
 
 func (m *Matcher) Reply(q *dns.Msg) *dns.Msg {
 	var r *dns.Msg
 	for _, question := range q.Question {
-		rr := m.Search(question)
-		if rr != nil {
-			if r == nil {
-				r = new(dns.Msg)
-				r.SetReply(q)
+		records := m.lookup(question)
+		if len(records) == 0 {
+			continue
+		}
+		if r == nil {
+			r = replyWithRecords(q, records)
+		} else {
+			for _, rr := range records {
+				r.Answer = append(r.Answer, dns.Copy(rr))
 			}
-			r.Answer = append(r.Answer, rr...)
 		}
 	}
 	return r

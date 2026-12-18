@@ -24,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/miekg/dns"
 	"go.uber.org/zap"
 )
 
@@ -80,9 +81,8 @@ func (t *PipelineTransport) ExchangeContext(ctx context.Context, m []byte) (*[]b
 		}
 		r, err := dc.ExchangeReserved(ctx, m)
 		if err != nil {
-			// Reused connection may not stable.
-			// Try to re-send this query if it failed on a reused connection.
-			if !isNewConn && retry < maxRetry && ctx.Err() == nil {
+			// An ID mismatch is a protocol error, not a stale connection.
+			if err != dns.ErrId && !isNewConn && retry < maxRetry && ctx.Err() == nil {
 				retry++
 				continue
 			}

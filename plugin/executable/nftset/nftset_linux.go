@@ -40,23 +40,18 @@ type nftSetPlugin struct {
 }
 
 func newNftSetPlugin(args *Args) (*nftSetPlugin, error) {
-	utils.SetDefaultUnsignNum(&args.IPv4.Mask, 24)
-	utils.SetDefaultUnsignNum(&args.IPv6.Mask, 48)
-	if m := args.IPv4.Mask; m > 32 {
-		return nil, fmt.Errorf("invalid ipv4 mask %d", m)
-	}
-	if m := args.IPv6.Mask; m > 128 {
-		return nil, fmt.Errorf("invalid ipv6 mask %d", m)
-	}
-
 	p := &nftSetPlugin{
 		args: args,
 	}
 
-	newHandler := func(sa SetArgs) (*nftset_utils.NftSetHandler, error) {
-		if !(len(sa.Table) > 0 && len(sa.TableFamily) > 0 && len(sa.Set) > 0) {
+	newHandler := func(sa *SetArgs, bits, defaultMask int) (*nftset_utils.NftSetHandler, error) {
+		if *sa == (SetArgs{}) {
 			return nil, nil
 		}
+		if err := sa.validate(bits); err != nil {
+			return nil, err
+		}
+		utils.SetDefaultNum(&sa.Mask, defaultMask)
 		f, ok := parseTableFamily(sa.TableFamily)
 		if !ok {
 			return nil, fmt.Errorf("unsupported nftables family [%s]", sa.TableFamily)
@@ -68,13 +63,13 @@ func newNftSetPlugin(args *Args) (*nftSetPlugin, error) {
 		}), nil
 	}
 	var err error
-	p.v4Handler, err = newHandler(args.IPv4)
+	p.v4Handler, err = newHandler(&args.IPv4, 32, 24)
 	if err != nil {
 		return nil, err
 	}
-	p.v6Handler, err = newHandler(args.IPv6)
+	p.v6Handler, err = newHandler(&args.IPv6, 128, 48)
 	if err != nil {
-		_ = p.v4Handler.Close()
+		_ = p.Close()
 		return nil, err
 	}
 	return p, nil
