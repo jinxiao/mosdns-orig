@@ -49,7 +49,7 @@ func dialTargets(u *url.URL, opt Opt) ([]string, error) {
 		} else if ap, err := netip.ParseAddrPort(addr); err == nil && ap.Port() != 0 {
 			target = ap
 		} else {
-			return nil, fmt.Errorf("dial_addr[%d]: expected an IP or IP:port, got %q", i, raw)
+			return nil, fmt.Errorf("dial_addr[%d]: expected an IP or IP:port", i)
 		}
 		if !seen[target] {
 			result = append(result, target.String())

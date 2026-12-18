@@ -133,7 +133,7 @@ func (f *fallback) doFallback(ctx context.Context, qCtx *query_context.Context) 
 		f.trace(qCtx, "primary", "start")
 		err := f.primary.Exec(ctx, qCtx)
 		if err != nil {
-			f.logger.Warn("primary error", qCtx.InfoField(), zap.Error(err))
+			qCtx.Log(f.logger, zap.WarnLevel, "primary error", err)
 		}
 
 		if err != nil || qCtx.R() == nil {
@@ -165,7 +165,7 @@ func (f *fallback) doFallback(ctx context.Context, qCtx *query_context.Context) 
 		f.trace(qCtx, "secondary", "start")
 		err := f.secondary.Exec(ctx, qCtx)
 		if err != nil {
-			f.logger.Warn("secondary error", qCtx.InfoField(), zap.Error(err))
+			qCtx.Log(f.logger, zap.WarnLevel, "secondary error", err)
 		}
 		if err != nil || qCtx.R() == nil {
 			respChan <- nil

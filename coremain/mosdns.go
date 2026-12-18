@@ -31,7 +31,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.uber.org/zap"
-	"go.uber.org/zap/zapcore"
 	"io"
 	"net/http"
 	"net/http/pprof"
@@ -62,7 +61,7 @@ func NewMosdns(cfg *Config) (*Mosdns, error) {
 		plugins:    make(map[string]any),
 		httpMux:    chi.NewRouter(),
 		metricsReg: newMetricsReg(),
-		sc:         safe_close.NewSafeClose(),
+		sc:         safe_close.NewWithCleanup(func() error { return mlog.Close(lg) }),
 	}
 	// This must be called after m.httpMux and m.metricsReg been set.
 	m.initHttpMux()
@@ -73,35 +72,37 @@ func NewMosdns(cfg *Config) (*Mosdns, error) {
 
 	// Load plugins.
 
-	// Close all plugins on signal.
-	// From here, call m.sc.SendCloseSignal() if any plugin failed to load.
+	// A listener can fail while later plugins are still registering. Wait
+	// for registration to finish before iterating the map and closing logs.
+	registered := make(chan struct{})
 	m.sc.Attach(func(done func(), closeSignal <-chan struct{}) {
-		go func() {
-			defer done()
-			<-closeSignal
-			m.logger.Info("starting shutdown sequences")
-			for tag, p := range m.plugins {
-				if closer, _ := p.(io.Closer); closer != nil {
-					m.logger.Info("closing plugin", zap.String("tag", tag))
-					_ = closer.Close()
-				}
+		defer done()
+		<-closeSignal
+		<-registered
+		m.logger.Info("starting shutdown sequences")
+		for tag, p := range m.plugins {
+			if closer, ok := p.(io.Closer); ok {
+				m.logger.Info("closing plugin", zap.String("tag", tag))
+				_ = closer.Close()
 			}
-			m.logger.Info("all plugins were closed")
-		}()
+		}
+		m.logger.Info("all plugins were closed")
 	})
 
-	// Preset plugins
-	if err := m.loadPresetPlugins(); err != nil {
-		m.sc.SendCloseSignal(err)
-		_ = m.sc.WaitClosed()
-		return nil, err
+	err = m.loadPresetPlugins()
+	if err == nil {
+		err = m.loadPluginsFromCfg(cfg, 0, nil)
 	}
-	// Plugins from config.
-	if err := m.loadPluginsFromCfg(cfg, 0, nil); err != nil {
+	if err != nil {
+		close(registered)
 		m.sc.SendCloseSignal(err)
-		_ = m.sc.WaitClosed()
-		return nil, err
+		shutdownErr := m.sc.WaitClosed()
+		if errors.Is(shutdownErr, err) {
+			return nil, shutdownErr
+		}
+		return nil, errors.Join(err, shutdownErr)
 	}
+	defer close(registered)
 	m.logger.Info("all plugins are loaded")
 	// Finish registering plugin routes and diagnostic entries before serving.
 	if m.status != nil {
@@ -241,8 +242,8 @@ func CheckConfig(filePath string, check NewPluginFunc) error {
 		}
 		return fmt.Errorf("%s: %w", path, err)
 	}
-	if _, err := zapcore.ParseLevel(cfg.Log.Level); err != nil {
-		return fmt.Errorf("%s: invalid log level: %w", path, err)
+	if err := cfg.Log.Validate(); err != nil {
+		return fmt.Errorf("%s: %w", path, err)
 	}
 	m := &Mosdns{logger: mlog.Nop(), plugins: make(map[string]any), metricsReg: newMetricsReg()}
 	if err := m.loadPresetPlugins(); err != nil {

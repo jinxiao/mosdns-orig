@@ -33,6 +33,7 @@ import (
 	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
 	"github.com/IrineSistiana/mosdns/v5/pkg/status"
 	"github.com/IrineSistiana/mosdns/v5/pkg/upstream"
+	"github.com/IrineSistiana/mosdns/v5/pkg/upstream/transport"
 	"github.com/IrineSistiana/mosdns/v5/pkg/utils"
 	"github.com/IrineSistiana/mosdns/v5/plugin/executable/sequence"
 	"github.com/miekg/dns"
@@ -179,7 +180,7 @@ func newForward(args *Args, opt Opts, checkOnly bool) (*Forward, error) {
 				InsecureSkipVerify: c.InsecureSkipVerify,
 				ClientSessionCache: tls.NewLRUClientSessionCache(4),
 			},
-			Logger:        opt.Logger,
+			Logger:        opt.Logger.With(zap.Int("upstream_index", i), zap.String("upstream_tag", c.Tag)),
 			EventObserver: uw,
 		}
 
@@ -301,15 +302,17 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 			var r *dns.Msg
 			respPayload, err := u.ExchangeContext(upstreamCtx, *qc)
 			if err != nil {
-				f.logger.Warn(
-					"upstream error",
-					zap.Uint32("uqid", uqid),
-					zap.String("qname", question.Name),
-					zap.Uint16("qclass", question.Qclass),
-					zap.Uint16("qtype", question.Qtype),
-					zap.String("upstream", u.name()),
-					zap.Error(err),
-				)
+				if ce := f.logger.Check(zap.WarnLevel, "upstream error"); ce != nil {
+					ce.Write(
+						zap.Uint32("uqid", uqid),
+						zap.String("qname", question.Name),
+						zap.Uint16("qclass", question.Qclass),
+						zap.Uint16("qtype", question.Qtype),
+						zap.Int("upstream_index", u.idx),
+						zap.String("upstream_tag", u.cfg.Tag),
+						zap.String("error", transport.ErrorSummary(err)),
+					)
+				}
 			} else {
 				r = new(dns.Msg)
 				err = r.Unpack(*respPayload)

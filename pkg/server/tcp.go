@@ -109,7 +109,7 @@ func ServeTCP(l net.Listener, h Handler, opts TCPServerOpts) error {
 					defer pool.ReleaseBuf(r)
 
 					if _, err := c.Write(*r); err != nil {
-						logger.Warn("failed to write response", zap.Stringer("client", c.RemoteAddr()), zap.Error(err))
+						warnWriteError(logger, clientAddr, err)
 						return
 					}
 				}()

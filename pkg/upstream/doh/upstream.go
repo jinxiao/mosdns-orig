@@ -23,7 +23,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/binary"
-	"fmt"
+	"errors"
 	"io"
 	"net/http"
 	urlpkg "net/url"
@@ -31,6 +31,7 @@ import (
 
 	"github.com/IrineSistiana/mosdns/v5/pkg/dnsutils"
 	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
+	"github.com/IrineSistiana/mosdns/v5/pkg/upstream/transport"
 	"github.com/IrineSistiana/mosdns/v5/pkg/utils"
 	"github.com/miekg/dns"
 	"go.uber.org/zap"
@@ -53,7 +54,7 @@ type Upstream struct {
 func NewUpstream(endPoint string, rt http.RoundTripper, logger *zap.Logger) (*Upstream, error) {
 	req, err := http.NewRequest(http.MethodGet, endPoint, nil)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse http request, %w", err)
+		return nil, errors.New("failed to parse DoH request URL")
 	}
 
 	req.Header["Accept"] = []string{"application/dns-message"}
@@ -142,7 +143,10 @@ func (u *Upstream) exchangeQuery(ctx context.Context, q []byte, bounded bool) (*
 		defer cancel()
 		r, err := u.exchange(ctx, utils.BytesToStringUnsafe(queryBuf))
 		if err != nil {
-			u.logger.Check(zap.WarnLevel, "exchange failed").Write(zap.Error(err))
+			// The forward plugin logs the final failure with its upstream index.
+			if ce := u.logger.Check(zap.DebugLevel, "exchange failed"); ce != nil {
+				ce.Write(zap.String("error", transport.ErrorSummary(err)))
+			}
 		}
 		resChan <- res{r: r, err: err}
 	}()
@@ -160,6 +164,15 @@ func (u *Upstream) exchangeQuery(ctx context.Context, q []byte, bounded bool) (*
 	}
 }
 
+// Preserve errors.Is/As for callers without formatting arbitrary HTTP errors.
+type requestError struct {
+	op    string
+	cause error
+}
+
+func (e *requestError) Error() string { return e.op + ": " + transport.ErrorSummary(e.cause) }
+func (e *requestError) Unwrap() error { return e.cause }
+
 func (u *Upstream) exchange(ctx context.Context, dnsQuery string) (*[]byte, error) {
 	req := u.reqTemplate.WithContext(ctx)
 	req.URL = new(urlpkg.URL)
@@ -167,24 +180,22 @@ func (u *Upstream) exchange(ctx context.Context, dnsQuery string) (*[]byte, erro
 	req.URL.RawQuery = dnsQuery
 	resp, err := u.rt.RoundTrip(req)
 	if err != nil {
-		return nil, fmt.Errorf("http request failed: %w", err)
+		return nil, &requestError{"http request failed", err}
 	}
 	defer resp.Body.Close()
 
 	// check status code
 	if resp.StatusCode != http.StatusOK {
-		body1k, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		if body1k != nil {
-			return nil, fmt.Errorf("bad http status codes %d with body [%s]", resp.StatusCode, body1k)
-		}
-		return nil, fmt.Errorf("bad http status codes %d", resp.StatusCode)
+		// Drain small error responses for connection reuse. Never log the body.
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1024))
+		return nil, transport.HTTPStatusError(resp.StatusCode)
 	}
 
 	bb := bufPool4k.Get()
 	defer bufPool4k.Release(bb)
 	_, err = bb.ReadFrom(io.LimitReader(resp.Body, dns.MaxMsgSize))
 	if err != nil {
-		return nil, fmt.Errorf("failed to read http body: %w", err)
+		return nil, &requestError{"failed to read http body", err}
 	}
 	if bb.Len() < dnsutils.DnsHeaderLen {
 		return nil, dnsutils.ErrPayloadTooSmall

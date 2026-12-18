@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/IrineSistiana/mosdns/v5/pkg/dnsutils"
+	"github.com/IrineSistiana/mosdns/v5/pkg/upstream/transport"
 	"github.com/miekg/dns"
 	"go.uber.org/zap"
 )
@@ -110,22 +111,22 @@ func (sp *Bootstrap) tryUpdate() {
 				start := time.Now()
 				addr, ttl, err := sp.updateAddr(ctx)
 				if err != nil {
-					sp.logger.Check(zap.WarnLevel, "failed to update bootstrap addr").Write(
-						zap.String("fqdn", sp.fqdn),
-						zap.Error(err),
-					)
+					if ce := sp.logger.Check(zap.WarnLevel, "failed to update bootstrap addr"); ce != nil {
+						ce.Write(zap.String("error", transport.ErrorSummary(err)))
+					}
 					sp.nextUpdate = time.Now().Add(retryInterval)
 				} else {
 					updateInterval := time.Second * time.Duration(ttl)
 					if updateInterval < minimumUpdateInterval {
 						updateInterval = minimumUpdateInterval
 					}
-					sp.logger.Check(zap.DebugLevel, "bootstrap addr updated").Write(
-						zap.String("fqdn", sp.fqdn),
-						zap.Stringer("addr", addr),
-						zap.Duration("ttl", updateInterval),
-						zap.Duration("elapse", time.Since(start)),
-					)
+					if ce := sp.logger.Check(zap.DebugLevel, "bootstrap addr updated"); ce != nil {
+						ce.Write(
+							zap.Stringer("addr", addr),
+							zap.Duration("ttl", updateInterval),
+							zap.Duration("elapse", time.Since(start)),
+						)
+					}
 					sp.nextUpdate = time.Now().Add(updateInterval)
 				}
 			}()

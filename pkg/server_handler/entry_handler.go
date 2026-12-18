@@ -94,7 +94,7 @@ func (h *EntryHandler) Handle(ctx context.Context, q *dns.Msg, serverMeta server
 	resp := h.Resolve(ctx, qCtx)
 	payload, err := packMsgPayload(resp)
 	if err != nil {
-		h.opts.Logger.Error("internal err: failed to pack resp msg", qCtx.InfoField(), zap.Error(err))
+		qCtx.Log(h.opts.Logger, zap.ErrorLevel, "internal err: failed to pack resp msg", err)
 		return nil
 	}
 	return payload
@@ -113,7 +113,7 @@ func (h *EntryHandler) Resolve(ctx context.Context, qCtx *query_context.Context)
 	err := h.opts.Entry.Exec(ctx, qCtx)
 	var resp *dns.Msg
 	if err != nil {
-		h.opts.Logger.Warn("entry err", qCtx.InfoField(), zap.Error(err))
+		qCtx.Log(h.opts.Logger, zap.WarnLevel, "entry err", err)
 		resp = new(dns.Msg)
 		resp.SetReply(q)
 		resp.Rcode = dns.RcodeServerFailure

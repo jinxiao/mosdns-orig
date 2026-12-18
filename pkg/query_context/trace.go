@@ -11,11 +11,14 @@ func (ctx *Context) EnableTrace(l *zap.Logger) {
 		return
 	}
 	q := ctx.QQuestion()
-	l = l.With(zap.Uint32("uqid", ctx.Id()), zap.String("qname", q.Name), zap.Uint16("qtype", q.Qtype))
+	client := zap.Skip()
 	if addr := ctx.ServerMeta.ClientAddr; addr.IsValid() {
-		l = l.With(zap.Stringer("client", addr))
+		client = zap.String("client", addr.String())
 	}
-	ctx.StoreValue(traceKey, l)
+	ctx.StoreValue(traceKey, l.With(
+		zap.Uint32("uqid", ctx.Id()), client, zap.String("qname", q.Name),
+		zap.Uint16("qtype", q.Qtype), zap.Uint16("qclass", q.Qclass),
+	))
 }
 
 // TraceLogger returns nil unless a diagnostic query or query_trace enabled tracing.

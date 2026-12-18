@@ -63,13 +63,15 @@ func init() {
 				return err
 			}
 
-			go func() {
-				c := make(chan os.Signal, 1)
-				signal.Notify(c, syscall.SIGINT, syscall.SIGTERM)
-				sig := <-c
+			c := make(chan os.Signal, 1)
+			signal.Notify(c, syscall.SIGINT, syscall.SIGTERM)
+			defer signal.Stop(c)
+			select {
+			case sig := <-c:
 				m.logger.Warn("signal received", zap.Stringer("signal", sig))
 				m.sc.SendCloseSignal(nil)
-			}()
+			case <-m.sc.ReceiveCloseSignal():
+			}
 			return m.GetSafeClose().WaitClosed()
 		},
 		DisableFlagsInUseLine: true,

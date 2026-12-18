@@ -53,7 +53,9 @@ func newLazyDnsConn(
 		dc, err := dial(dialCtx)
 		cancelDial()
 		if err != nil {
-			logger.Check(zap.WarnLevel, "failed to dial dns conn").Write(zap.Error(err))
+			if ce := logger.Check(zap.WarnLevel, "failed to dial dns conn"); ce != nil {
+				ce.Write(zap.String("error", ErrorSummary(err)))
+			}
 		}
 		lc.mu.Lock()
 		if lc.closed { // lc was closed and dial was canceled

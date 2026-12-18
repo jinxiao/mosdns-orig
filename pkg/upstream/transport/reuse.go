@@ -138,7 +138,9 @@ func (t *ReuseConnTransport) getNewConn(ctx context.Context) (*reusableConn, err
 		var rc *reusableConn
 		c, err := t.dialFunc(dialCtx)
 		if err != nil {
-			t.logger.Check(zap.WarnLevel, "fail to dial reusable conn").Write(zap.Error(err))
+			if ce := t.logger.Check(zap.WarnLevel, "fail to dial reusable conn"); ce != nil {
+				ce.Write(zap.String("error", ErrorSummary(err)))
+			}
 		}
 		if c != nil {
 			rc = t.newReusableConn(c)
