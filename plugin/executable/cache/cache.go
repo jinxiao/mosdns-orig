@@ -27,6 +27,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -63,7 +64,7 @@ const (
 	minimumChangesToDump   = 1024
 	dumpHeader             = "mosdns_cache_v3" // v2 had no class, RD or ECS partition.
 	dumpBlockSize          = 128
-	dumpMaximumBlockLength = 1 << 20 // 1M block. 8kb pre entry. Should be enough.
+	dumpMaximumBlockLength = 1 << 20 // Maximum uncompressed protobuf block size.
 )
 
 var _ sequence.RecursiveExecutable = (*Cache)(nil)
@@ -102,6 +103,7 @@ type Cache struct {
 	lazyUpdateSF singleflight.Group
 	closeOnce    sync.Once
 	closeNotify  chan struct{}
+	dumpWG       sync.WaitGroup
 	updatedKey   atomic.Uint64
 
 	queryTotal   prometheus.Counter
@@ -251,7 +253,7 @@ func (c *Cache) Exec(ctx context.Context, qCtx *query_context.Context, next sequ
 
 	err := next.ExecNext(ctx, qCtx)
 
-	if r := qCtx.R(); r != nil && cachedResp != r { // pointer compare. r is not cachedResp
+	if r := qCtx.R(); err == nil && r != nil && cachedResp != r {
 		c.saveContextResponse(msgKey, qCtx)
 	}
 	return err
@@ -272,6 +274,7 @@ func (c *Cache) doLazyUpdate(msgKey string, qCtx *query_context.Context, next se
 		err := next.ExecNext(ctx, qCtx)
 		if err != nil {
 			qCtx.Log(c.logger, zap.WarnLevel, "failed to update lazy cache", err)
+			return nil, err
 		}
 
 		r := qCtx.R()
@@ -285,11 +288,14 @@ func (c *Cache) doLazyUpdate(msgKey string, qCtx *query_context.Context, next se
 }
 
 func (c *Cache) Close() error {
-	if err := c.dumpCache(); err != nil {
-		c.logger.Error("failed to dump cache", zap.Error(err))
-	}
 	c.closeOnce.Do(func() {
 		close(c.closeNotify)
+		// Let an in-flight periodic dump finish before opening the same
+		// file for the final snapshot, even if Close is called twice.
+		c.dumpWG.Wait()
+		if err := c.dumpCache(); err != nil {
+			c.logger.Error("failed to dump cache", zap.Error(err))
+		}
 	})
 	return c.backend.Close()
 }
@@ -316,7 +322,7 @@ func (c *Cache) startDumpLoop() {
 	if len(c.args.DumpFile) == 0 {
 		return
 	}
-	go func() {
+	c.dumpWG.Go(func() {
 		ticker := time.NewTicker(time.Duration(c.args.DumpInterval) * time.Second)
 		defer ticker.Stop()
 		for {
@@ -336,7 +342,7 @@ func (c *Cache) startDumpLoop() {
 				return
 			}
 		}
-	}()
+	})
 }
 
 func (c *Cache) dumpCache() error {
@@ -344,15 +350,21 @@ func (c *Cache) dumpCache() error {
 		return nil
 	}
 
-	f, err := os.Create(c.args.DumpFile)
+	// Publish a complete snapshot from the same filesystem. Do not
+	// truncate the last good dump on a pack, write, or close error.
+	f, err := os.CreateTemp(filepath.Dir(c.args.DumpFile), ".mosdns-cache-*")
 	if err != nil {
 		return err
 	}
-	defer f.Close()
-
-	en, err := c.writeDump(f)
-	if err != nil {
+	en, writeErr := c.writeDump(f)
+	closeErr := f.Close()
+	if err := errors.Join(writeErr, closeErr); err != nil {
+		os.Remove(f.Name())
 		return fmt.Errorf("failed to write dump, %w", err)
+	}
+	if err := os.Rename(f.Name(), c.args.DumpFile); err != nil {
+		os.Remove(f.Name())
+		return fmt.Errorf("failed to replace cache dump, %w", err)
 	}
 	c.logger.Info("cache dumped", zap.Int("entries", en))
 	return nil
@@ -388,10 +400,15 @@ func (c *Cache) writeDump(w io.Writer) (int, error) {
 	gw.Name = dumpHeader
 
 	block := new(CacheDumpBlock)
+	blockBytes := 0
 	writeBlock := func() error {
 		b, err := proto.Marshal(block)
 		if err != nil {
 			return fmt.Errorf("failed to marshal protobuf, %w", err)
+		}
+
+		if len(b) > dumpMaximumBlockLength {
+			return fmt.Errorf("cache dump entry too large: %d bytes", len(b))
 		}
 
 		l := make([]byte, 8)
@@ -407,6 +424,7 @@ func (c *Cache) writeDump(w io.Writer) (int, error) {
 
 		en += len(block.GetEntries())
 		block.Reset()
+		blockBytes = 0
 		return nil
 	}
 
@@ -426,9 +444,19 @@ func (c *Cache) writeDump(w io.Writer) (int, error) {
 			MsgStoredTime:       v.storedTime.Unix(),
 			Msg:                 msg,
 		}
+		// Bound the protobuf overhead without sizing every message twice:
+		// five fields plus the enclosing entry, each with a one-byte tag
+		// and at most one varint (length or timestamp).
+		const maxOverhead = 6 * (1 + binary.MaxVarintLen64)
+		n := len(e.Key) + len(e.Msg) + maxOverhead
+		if blockBytes+n > dumpMaximumBlockLength && len(block.Entries) > 0 {
+			if err := writeBlock(); err != nil {
+				return err
+			}
+		}
 		block.Entries = append(block.Entries, e)
+		blockBytes += n
 
-		// Block is big enough for a write operation.
 		if len(block.Entries) >= dumpBlockSize {
 			return writeBlock()
 		}

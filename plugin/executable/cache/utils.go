@@ -72,8 +72,15 @@ func getMsgKey(q *dns.Msg) string {
 	if q.RecursionDesired {
 		b |= rdBit
 	}
-	var subnet []byte
-	if opt := q.IsEdns0(); opt != nil {
+	// Query contexts normally contain exactly one OPT. Avoid walking
+	// the additional section and calling RR.Header on that path.
+	var opt *dns.OPT
+	if len(q.Extra) == 1 {
+		opt, _ = q.Extra[0].(*dns.OPT)
+	} else if len(q.Extra) > 1 {
+		opt = q.IsEdns0()
+	}
+	if opt != nil {
 		if opt.Do() {
 			b |= doBit
 		}
@@ -84,25 +91,26 @@ func getMsgKey(q *dns.Msg) string {
 			}
 			if ecs != nil {
 				var scratch [18]byte
-				subnet = subnetKey(ecs, &scratch)
+				subnet := subnetKey(ecs, &scratch)
 				if subnet == nil || ecs.SourceScope != 0 {
 					return ""
 				}
-				b |= ecsBit
+				buf := newKey(question, b|ecsBit, len(subnet))
+				copy(buf[keyHeaderSize:], subnet)
+				return utils.BytesToStringUnsafe(buf)
 			}
 		}
 	}
-	buf := make([]byte, keyHeaderSize+len(subnet)+len(question.Name))
+	return utils.BytesToStringUnsafe(newKey(question, b, 0))
+}
+
+func newKey(question dns.Question, b byte, subnetLen int) []byte {
+	buf := make([]byte, keyHeaderSize+subnetLen+len(question.Name))
 	buf[0] = b
 	binary.BigEndian.PutUint16(buf[1:3], question.Qtype)
 	binary.BigEndian.PutUint16(buf[3:5], question.Qclass)
-	tail := buf[keyHeaderSize:]
-	if subnet != nil {
-		copy(tail, subnet)
-		tail = tail[len(subnet):]
-	}
-	copy(tail, question.Name)
-	return utils.BytesToStringUnsafe(buf)
+	copy(buf[keyHeaderSize+subnetLen:], question.Name)
+	return buf
 }
 
 // Reject ambiguous queries instead of sharing an unpartitioned entry.

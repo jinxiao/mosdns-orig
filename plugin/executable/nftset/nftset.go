@@ -21,9 +21,10 @@ package nftset
 
 import (
 	"fmt"
-	"github.com/IrineSistiana/mosdns/v5/plugin/executable/sequence"
 	"strconv"
 	"strings"
+
+	"github.com/IrineSistiana/mosdns/v5/plugin/executable/sequence"
 )
 
 const PluginType = "nftset"
@@ -46,6 +47,21 @@ type SetArgs struct {
 	Mask        int    `yaml:"mask"`
 }
 
+func (sa SetArgs) validate(bits int) error {
+	switch sa.TableFamily {
+	case "ip", "ip6", "inet":
+	default:
+		return fmt.Errorf("unsupported nftables family [%s]", sa.TableFamily)
+	}
+	if sa.Table == "" || sa.Set == "" {
+		return fmt.Errorf("nftables table and set names are required")
+	}
+	if sa.Mask < 0 || sa.Mask > bits {
+		return fmt.Errorf("invalid mask %d, expected 0 to %d", sa.Mask, bits)
+	}
+	return nil
+}
+
 // QuickSetup format: [{ip|ip6|inet},table_name,set_name,{ipv4_addr|ipv6_addr},mask] *2 (can repeat once)
 // e.g. "inet,my_table,my_set,ipv4_addr,24 inet,my_table,my_set,ipv6_addr,48"
 func QuickSetup(_ sequence.BQ, s string) (any, error) {
@@ -59,8 +75,8 @@ func QuickSetup(_ sequence.BQ, s string) (any, error) {
 // ParseArgs parses inline arguments without contacting the kernel.
 func ParseArgs(s string) (*Args, error) {
 	fs := strings.Fields(s)
-	if len(fs) > 2 {
-		return nil, fmt.Errorf("expect no more than 2 fields, got %d", len(fs))
+	if len(fs) == 0 || len(fs) > 2 {
+		return nil, fmt.Errorf("expect one or two sets, got %d", len(fs))
 	}
 
 	args := new(Args)
@@ -82,11 +98,17 @@ func ParseArgs(s string) (*Args, error) {
 		}
 		switch ss[3] {
 		case "ipv4_addr":
+			if err := sa.validate(32); err != nil {
+				return nil, fmt.Errorf("ipv4: %w", err)
+			}
 			args.IPv4 = sa
 		case "ipv6_addr":
+			if err := sa.validate(128); err != nil {
+				return nil, fmt.Errorf("ipv6: %w", err)
+			}
 			args.IPv6 = sa
 		default:
-			return nil, fmt.Errorf("invalid ip type, %s", ss[0])
+			return nil, fmt.Errorf("invalid ip type, %s", ss[3])
 		}
 	}
 	return args, nil

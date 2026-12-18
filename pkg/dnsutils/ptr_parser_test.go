@@ -22,6 +22,7 @@ package dnsutils
 import (
 	"net/netip"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -77,5 +78,26 @@ func Test_reverse6(t *testing.T) {
 				t.Errorf("reverse4() got = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestParsePTRQNameHex(t *testing.T) {
+	suffix := strings.Repeat(".0", 31) + IP6arpa
+	for _, c := range "gGzZ" {
+		if addr, err := ParsePTRQName(string(c) + suffix); err == nil {
+			t.Errorf("accepted non-hex label %c as %v", c, addr)
+		}
+	}
+	for _, c := range "fF" {
+		if addr, err := ParsePTRQName(string(c) + suffix); err != nil || addr != netip.MustParseAddr("::f") {
+			t.Errorf("valid hex label %c: got %v, %v", c, addr, err)
+		}
+	}
+}
+
+func BenchmarkParsePTRQNameIPv6(b *testing.B) {
+	name := "b.a.9.8.7.6.5.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.8.b.d.0.1.0.0.2.ip6.arpa."
+	for b.Loop() {
+		ParsePTRQName(name)
 	}
 }

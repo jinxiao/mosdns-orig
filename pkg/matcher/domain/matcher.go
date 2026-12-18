@@ -68,7 +68,12 @@ func (m *SubDomainMatcher[T]) matchNormalized(s string) (T, bool) {
 }
 
 func (m *SubDomainMatcher[T]) Len() int {
-	return m.root.len()
+	// labelNode.len counts only descendants.
+	n := m.root.len()
+	if m.root.hasValue() {
+		n++
+	}
+	return n
 }
 
 func (m *SubDomainMatcher[T]) Add(s string, v T) error {
