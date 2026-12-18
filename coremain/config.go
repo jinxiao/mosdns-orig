@@ -49,8 +49,9 @@ type PluginConfig struct {
 }
 
 type APIConfig struct {
-	HTTP   string `yaml:"http"`
-	Status *bool  `yaml:"status"`
+	HTTP          string `yaml:"http"`
+	Status        *bool  `yaml:"status"`
+	StatusDetails bool   `yaml:"status_details"`
 }
 
 // Do not expose a new diagnostic query endpoint on existing public listeners.

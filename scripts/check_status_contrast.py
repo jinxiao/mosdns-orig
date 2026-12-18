@@ -108,4 +108,24 @@ if __name__ == "__main__":
         check(page)
         page.check("#only")
         check(page)
+        assert page.locator("button.node").count() == 0
+        GRAPH["details"] = True
+        rules = GRAPH["plugins"]["main"]["rules"]
+        rules[1]["conditions"] = ["qname $connectivity"]
+        rules[1]["domainSets"] = [{"tag": "connectivity", "geosite": ["cn"], "explicit": 2}]
+        rules[2]["endpoints"] = [{"tag": "local_dns", "address": "udp://127.0.0.1:53"}]
+        page.reload()
+        page.locator("button.condition").wait_for()
+        requests = []
+        page.on("request", lambda req: requests.append(req.url))
+        page.tap("button.condition")
+        assert "2 条显式域名规则" in page.locator("#inspector").inner_text()
+        page.tap("#closeInspector")
+        page.locator("#inspector").wait_for(state="hidden")
+        page.set_viewport_size({"width": 1280, "height": 900})
+        page.locator("button.forward").press("Enter")
+        assert "udp://127.0.0.1:53" in page.locator("#inspector").inner_text()
+        page.keyboard.press("Escape")
+        page.locator("#inspector").wait_for(state="hidden")
+        assert not requests, requests
         browser.close()

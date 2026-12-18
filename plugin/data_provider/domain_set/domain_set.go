@@ -37,9 +37,17 @@ func init() {
 }
 
 func Init(bp *coremain.BP, args any) (any, error) {
-	set, err := NewDomainSet(bp, args.(*Args))
+	a := args.(*Args)
+	set, err := NewDomainSet(bp, a)
 	if err != nil {
 		return nil, err
+	}
+	if svc := bp.M().Status(); svc != nil && svc.DetailsEnabled() {
+		var tags []string
+		for _, source := range a.GeoSite {
+			tags = append(tags, source.Tags...)
+		}
+		svc.RegisterDomainSet(bp.Tag(), len(a.Exps), tags)
 	}
 	set.rules.Start(bp)
 	return set, nil

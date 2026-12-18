@@ -9,18 +9,23 @@ import (
 )
 
 type Rule struct {
-	Action    string   `json:"action"`
-	Target    string   `json:"target,omitempty"`
-	Upstreams []string `json:"upstreams,omitempty"`
-	Matches   []string `json:"matches,omitempty"`
+	Action     string       `json:"action"`
+	Target     string       `json:"target,omitempty"`
+	Upstreams  []string     `json:"upstreams,omitempty"`
+	Matches    []string     `json:"matches,omitempty"`
+	Conditions []string     `json:"conditions,omitempty"`
+	DomainSets []*DomainSet `json:"domainSets,omitempty"`
+	Endpoints  []Endpoint   `json:"endpoints,omitempty"`
 }
 
 type Plugin struct {
-	Type      string   `json:"type"`
-	Upstreams []string `json:"upstreams,omitempty"`
-	Rules     []Rule   `json:"rules,omitempty"`
-	Primary   string   `json:"primary,omitempty"`
-	Secondary string   `json:"secondary,omitempty"`
+	Type      string     `json:"type"`
+	Upstreams []string   `json:"upstreams,omitempty"`
+	Rules     []Rule     `json:"rules,omitempty"`
+	Primary   string     `json:"primary,omitempty"`
+	Secondary string     `json:"secondary,omitempty"`
+	Endpoints []Endpoint `json:"endpoints,omitempty"`
+	Fallback  *Fallback  `json:"fallback,omitempty"`
 }
 
 type Resolve func(context.Context, *query_context.Context) *dns.Msg
@@ -33,19 +38,41 @@ type entry struct {
 }
 
 // Service is populated during plugin initialization, before HTTP starts.
-// Keep only public labels, never raw plugin arguments or upstream addresses.
+// Retain only allowlisted summaries, never raw arguments or complete URLs.
 type Service struct {
-	entries []entry
-	plugins map[string]Plugin
-	slots   chan struct{}
+	details        bool
+	domainSets     map[string]*DomainSet
+	endpointsByTag map[string]map[string]Endpoint
+	entries        []entry
+	plugins        map[string]Plugin
+	slots          chan struct{}
 }
 
 func New() *Service {
-	return &Service{plugins: make(map[string]Plugin), entries: []entry{}, slots: make(chan struct{}, 4)}
+	return NewWithDetails(false)
+}
+
+func NewWithDetails(details bool) *Service {
+	return &Service{
+		details:        details,
+		domainSets:     make(map[string]*DomainSet),
+		endpointsByTag: make(map[string]map[string]Endpoint),
+		plugins:        make(map[string]Plugin),
+		slots:          make(chan struct{}, 4),
+	}
 }
 
 func (s *Service) Register(tag string, p Plugin) {
 	s.plugins[tag] = p
+	if len(p.Endpoints) > 0 {
+		index := make(map[string]Endpoint, len(p.Endpoints))
+		for _, e := range p.Endpoints {
+			if e.Tag != "" {
+				index[e.Tag] = e
+			}
+		}
+		s.endpointsByTag[tag] = index
+	}
 }
 
 func (s *Service) PluginType(tag string) string { return s.plugins[tag].Type }
@@ -63,30 +90,39 @@ func (s *Service) AddEntry(server, target string, resolve Resolve) {
 // Limit the graph to nodes reachable from actual listener entries.
 func (s *Service) graph() any {
 	nodes := make(map[string]Plugin)
-	var visit func(string)
-	visit = func(tag string) {
+	var visit func(string, bool)
+	visit = func(tag string, restricted bool) {
 		if tag == "" {
 			return
 		}
-		if _, ok := nodes[tag]; ok {
+		p := s.plugins[tag]
+		// Restricted calls carry only their selected endpoints on the rule.
+		// A direct entry or unrestricted call also needs the full plugin list.
+		if restricted {
+			p.Endpoints = nil
+		}
+		if _, seen := nodes[tag]; seen {
+			if len(p.Endpoints) > 0 {
+				nodes[tag] = p
+			}
 			return
 		}
-		p := s.plugins[tag]
 		nodes[tag] = p
 		for _, r := range p.Rules {
-			visit(r.Target)
+			visit(r.Target, len(r.Upstreams) > 0)
 		}
-		visit(p.Primary)
-		visit(p.Secondary)
+		visit(p.Primary, false)
+		visit(p.Secondary, false)
 	}
 	entries := make([]entry, len(s.entries))
 	for i, e := range s.entries {
 		e.Type = s.plugins[e.Server].Type
 		entries[i] = e
-		visit(e.Target)
+		visit(e.Target, false)
 	}
 	return struct {
 		Entries []entry           `json:"entries"`
 		Plugins map[string]Plugin `json:"plugins"`
-	}{entries, nodes}
+		Details bool              `json:"details,omitempty"`
+	}{entries, nodes, s.details}
 }

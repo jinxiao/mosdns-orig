@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/IrineSistiana/mosdns/v5/coremain"
+	"github.com/IrineSistiana/mosdns/v5/pkg/status"
 	"github.com/IrineSistiana/mosdns/v5/plugin/executable/sequence"
 	"github.com/miekg/dns"
 	"github.com/stretchr/testify/require"
@@ -156,5 +157,64 @@ func TestStatusFallbackAndForward(t *testing.T) {
 		} else {
 			require.NotContains(t, reply, `"branch"`)
 		}
+	}
+}
+
+func TestStatusDetails(t *testing.T) {
+	// A tiny GeoSite group containing one domain. Neither the domain nor the
+	// filename should be included in the summary.
+	site := filepath.Join(t.TempDir(), "hidden.dat")
+	require.NoError(t, os.WriteFile(site, []byte("\x0a\x17\x0a\x06GOOGLE\x12\x0d\x08\x03\x12\x09hide.test"), 0600))
+	for _, enabled := range []bool{false, true} {
+		cfg := &coremain.Config{API: coremain.APIConfig{HTTP: "127.0.0.1:0", StatusDetails: enabled}, Plugins: []coremain.PluginConfig{
+			{Tag: "special", Type: "domain_set", Args: map[string]any{"exps": []string{"full:hidden.test", "full:other.test"}, "geosite": []map[string]any{{"file": site, "tags": []string{"google"}}}}},
+			{Tag: "upstream", Type: "forward", Args: map[string]any{"upstreams": []map[string]string{
+				{"tag": "wan", "addr": "192.0.2.1:53"},
+				{"tag": "crypt", "addr": "https://user:secret@127.0.0.1/private?token=secret#fragment"},
+				{"tag": "unused", "addr": "192.0.2.99:5353"},
+			}}},
+			{Tag: "filter", Type: "sequence", Args: &sequence.Args{{Matches: []string{"resp_ip 127.0.0.1/32"}, Exec: "drop_resp"}}},
+			{Tag: "primary", Type: "sequence", Args: &sequence.Args{
+				{Exec: "$upstream wan"},
+				{Matches: []string{"resp_ip 127.0.0.1/32"}, Exec: "$upstream crypt"},
+				{Exec: "$filter"},
+			}},
+			{Tag: "backup", Type: "sequence", Args: &sequence.Args{{Exec: "forward https://127.0.0.2/private?token=secret"}}},
+			{Tag: "choose", Type: "fallback", Args: map[string]any{"primary": "primary", "secondary": "backup", "threshold": 800, "always_standby": false}},
+			{Tag: "main", Type: "sequence", Args: &sequence.Args{{Matches: []string{"qname $special", "!client_ip 2001:db8::/32"}, Exec: "$choose"}}},
+			{Tag: "udp", Type: "udp_server", Args: map[string]string{"entry": "main", "listen": "127.0.0.1:0"}},
+			{Tag: "tcp", Type: "tcp_server", Args: map[string]string{"entry": "main", "listen": "127.0.0.1:0"}},
+		}}
+		router := statusRouter(t, cfg)
+		graph := statusRequest(router, "/status/graph", "").Body.String()
+		require.JSONEq(t, graph, statusRequest(router, "/status/graph?details=true&status_details=true", "").Body.String())
+		for _, v := range []string{"192.0.2.99", "private", "secret", "token", "fragment", "user", "hidden", "other.test", "hide.test", site} {
+			require.NotContains(t, graph, v)
+		}
+		var g struct {
+			Details bool
+			Plugins map[string]status.Plugin
+		}
+		require.NoError(t, json.Unmarshal([]byte(graph), &g))
+		require.Equal(t, enabled, g.Details)
+		require.Empty(t, g.Plugins["upstream"].Endpoints)
+		require.Equal(t, []string{"resp_ip"}, g.Plugins["filter"].Rules[0].Matches)
+		if !enabled {
+			for _, v := range []string{"details", "conditions", "endpoints", "domainSets", "thresholdMs", "google", "192.0.2.1", "127.0.0.", "2001:db8"} {
+				require.NotContains(t, graph, v)
+			}
+			continue
+		}
+		main := g.Plugins["main"].Rules[0]
+		require.Equal(t, []string{"qname $special", "!client_ip 2001:db8::/32"}, main.Conditions)
+		require.Equal(t, []*status.DomainSet{{Tag: "special", GeoSite: []string{"google"}, Explicit: 2}}, main.DomainSets)
+		require.Equal(t, &status.Fallback{ThresholdMS: 800}, g.Plugins["choose"].Fallback)
+		require.Contains(t, graph, `"alwaysStandby":false`)
+		primary := g.Plugins["primary"].Rules
+		require.Equal(t, []status.Endpoint{{Tag: "wan", Address: "udp://192.0.2.1:53"}}, primary[0].Endpoints)
+		require.Equal(t, []status.Endpoint{{Tag: "crypt", Address: "https://127.0.0.1"}}, primary[1].Endpoints)
+		require.Equal(t, []string{"resp_ip 127.0.0.1/32"}, primary[1].Conditions)
+		require.Equal(t, primary[1].Conditions, g.Plugins["filter"].Rules[0].Conditions)
+		require.Equal(t, []status.Endpoint{{Address: "https://127.0.0.2"}}, g.Plugins["backup"].Rules[0].Endpoints)
 	}
 }

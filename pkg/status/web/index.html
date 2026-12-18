@@ -46,6 +46,7 @@
   <section>
     <div class="heading">
       <svg><use href="#route"/></svg><h2>解析流程</h2>
+      <span id="inspectHint" hidden>点按节点查看详情</span>
       <label class="toggle" hidden><input id="only" type="checkbox" disabled>仅看实际路径</label>
       <div class="zoom">
         <button id="less" aria-label="缩小" title="缩小">−</button>
@@ -64,4 +65,13 @@
     <div id="graph" tabindex="0" aria-label="解析流程图"></div>
   </section>
 </main>
+<dialog id="inspector" aria-labelledby="nodeName">
+  <div class="inspector-head">
+    <div><div id="nodeLocation"></div><h2 id="nodeName"></h2></div>
+    <button id="closeInspector" type="button" aria-label="关闭节点详情" autofocus>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg>
+    </button>
+  </div>
+  <dl id="nodeFields"></dl>
+</dialog>
 </body></html>

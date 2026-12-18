@@ -109,3 +109,36 @@ test('a propagated error preserves the path into the failed child but never resu
     assert.ok(!graph.nodes.some((n) => n.kind === 'accept' && n.on));
   }
 });
+
+test('node details follow the calling rule without changing labels or trace routing', () => {
+  const wan = { tag: 'wan', address: 'udp://192.0.2.1:53' };
+  const crypt = { tag: 'crypt', address: 'udp://127.0.0.1:15353' };
+  const match = { matches: ['resp_ip'], conditions: ['resp_ip 127.0.0.1/32'] };
+  const plugins = {
+    main: seq(
+      { target: 'upstream', upstreams: ['wan'], endpoints: [wan] },
+      { ...match, target: 'upstream', upstreams: ['crypt'], endpoints: [crypt] },
+      { ...match, action: 'drop_resp' },
+      { target: 'upstream' },
+    ),
+    upstream: { type: 'forward', upstreams: ['wan', 'crypt'], endpoints: [wan, crypt] },
+  };
+  const { nodes } = flow(plugins, source, null, false);
+  const checks = nodes.filter((n) => n.kind === 'condition');
+  assert.equal(checks[0].title, checks[1].title);
+  assert.ok(!checks[0].title.includes('127.0.0.1'));
+  assert.deepEqual(checks.map((n) => n.details.action), ['$upstream crypt', 'drop_resp']);
+  assert.deepEqual(checks[0].details.endpoints, [crypt]);
+  assert.deepEqual(nodes.filter((n) => n.kind === 'forward').map((n) => n.details.endpoints),
+    [[wan], [crypt], [wan, crypt]]);
+  const result = { events: [event(0, 'match'), event(1, 'skip'), event(2, 'match')] };
+  const filtered = flow(plugins, source, result, true);
+  const redacted = {
+    main: seq(...plugins.main.rules.map(({ conditions, endpoints, ...rule }) => rule)),
+    upstream: { type: 'forward', upstreams: ['wan', 'crypt'] },
+  };
+  const baseline = flow(redacted, source, result, true);
+  assert.ok(baseline.nodes.every((n) => !n.details));
+  assert.deepEqual(route(filtered), route(baseline));
+  assert.equal(filtered.nodes.find((n) => n.kind === 'condition').details.location, 'main #1');
+});

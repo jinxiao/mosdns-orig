@@ -98,6 +98,9 @@ func Init(bp *coremain.BP, args any) (any, error) {
 		var p status.Plugin
 		for _, up := range f.us {
 			p.Upstreams = append(p.Upstreams, up.cfg.Tag)
+			if svc.DetailsEnabled() {
+				p.Endpoints = append(p.Endpoints, status.NewEndpoint(up.cfg.Tag, up.cfg.Addr))
+			}
 		}
 		svc.Register(bp.Tag(), p)
 	}

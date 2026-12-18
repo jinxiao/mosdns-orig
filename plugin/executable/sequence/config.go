@@ -19,7 +19,10 @@
 
 package sequence
 
-import "strings"
+import (
+	"net/netip"
+	"strings"
+)
 
 type RuleArgs struct {
 	Matches []string `yaml:"matches"`
@@ -88,9 +91,9 @@ func trimPrefixField(s, p string) (string, bool) {
 	return s, false
 }
 
-// Only display matcher names, provider references and numeric DNS types.
+// Only opt-in details may include validated literal IPs and prefixes.
 // Raw expressions can contain paths, regular expressions or environment data.
-func (m MatchConfig) label() string {
+func (m MatchConfig) label(details bool) string {
 	name := m.Type
 	if m.Tag != "" {
 		name = "$" + m.Tag
@@ -100,7 +103,16 @@ func (m MatchConfig) label() string {
 	}
 	for _, arg := range strings.Fields(m.Args) {
 		switch m.Type {
-		case "qname", "cname", "resp_ip", "client_ip", "ptr_ip":
+		case "resp_ip", "client_ip", "ptr_ip":
+			if details {
+				ip, err := netip.ParseAddr(arg)
+				_, prefixErr := netip.ParsePrefix(arg)
+				if (err == nil && ip.Zone() == "") || prefixErr == nil {
+					name += " " + arg
+				}
+			}
+			fallthrough
+		case "qname", "cname":
 			if strings.HasPrefix(arg, "$") {
 				name += " " + arg
 			}
