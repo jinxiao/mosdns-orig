@@ -42,7 +42,13 @@ archives:
 checksum:
   name_template: checksums.txt
   algorithm: sha256
+  extra_files:
+    - glob: '{{ if not .IsSnapshot }}release/openwrt/*.ipk{{ end }}'
+    - glob: '{{ if not .IsSnapshot }}release/openwrt/*.apk{{ end }}'
 
 release:
   name_template: 'mosdns-orig {{ .Tag }}'
   prerelease: auto
+  extra_files:
+    - glob: release/openwrt/*.ipk
+    - glob: release/openwrt/*.apk

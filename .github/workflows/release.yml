@@ -1,10 +1,12 @@
 name: Release mosdns
 
 on:
+  workflow_dispatch:
   pull_request:
     paths:
       - ".goreleaser.yml"
       - ".github/workflows/release.yml"
+      - "scripts/openwrt/**"
   push:
     tags:
       - "v*"
@@ -27,7 +29,41 @@ jobs:
           version: ${{ env.GORELEASER_VERSION }}
           args: check
 
+  openwrt:
+    name: OpenWrt (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [amd64, x86, arm64, armv7, armv5, mips, mipsle, riscv64]
+    env:
+      PACKAGE_TAG: ${{ github.event_name == 'push' && github.ref_name || 'v0.0.0-rc.1' }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: "stable"
+          check-latest: true
+          cache: true
+      - name: Build IPK and APK packages
+        run: scripts/openwrt/build.sh "${{ matrix.target }}" "$PACKAGE_TAG"
+      - name: Install on OpenWrt 23.05, 24.10 and 25.12
+        if: matrix.target == 'amd64'
+        run: scripts/openwrt/test-install.sh "$PACKAGE_TAG"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: openwrt-${{ matrix.target }}
+          path: |
+            release/openwrt/*.ipk
+            release/openwrt/*.apk
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
   build-release:
+    needs: openwrt
     if: github.event_name == 'push'
     permissions:
       contents: write
@@ -47,6 +83,26 @@ jobs:
           go-version: "stable"
           check-latest: true
           cache: true
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: openwrt-*
+          merge-multiple: true
+          path: release/openwrt
+
+      - name: Verify all OpenWrt packages before publishing
+        working-directory: release/openwrt
+        run: |
+          shopt -s nullglob
+          ipks=(mosdns-orig_*-r1_*.ipk)
+          apks=(mosdns-orig-*-r1.*.apk)
+          echo "Found ${#ipks[@]} IPKs and ${#apks[@]} APKs"
+          [[ ${#ipks[@]} -eq 26 && ${#apks[@]} -eq 26 ]]
+          for ipk in "${ipks[@]}"; do
+            arch=${ipk##*-r1_}
+            apk=(mosdns-orig-*-r1."${arch%.ipk}".apk)
+            [[ -s "$ipk" && ${#apk[@]} -eq 1 && -s "${apk[0]}" ]]
+          done
 
       - name: Use release notes for this tag when available
         id: notes
