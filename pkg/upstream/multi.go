@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/IrineSistiana/mosdns/v5/pkg/upstream/transport"
+	"github.com/miekg/dns"
 )
 
 // dialTargets leaves the legacy single IP / hostname path alone. Validate the
@@ -82,6 +83,17 @@ func (m *multiUpstream) Close() error {
 }
 
 func (m *multiUpstream) ExchangeContext(ctx context.Context, q []byte) (*[]byte, error) {
+	var query, reply dns.Msg
+	if err := query.Unpack(q); err != nil {
+		return nil, err
+	}
+	if len(query.Question) != 1 {
+		return nil, dns.ErrRdata
+	}
+	return m.exchange(ctx, q, query.Question[0], &reply)
+}
+
+func (m *multiUpstream) exchange(ctx context.Context, q []byte, question dns.Question, reply *dns.Msg) (*[]byte, error) {
 	if err := context.Cause(ctx); err != nil {
 		return nil, err
 	}
@@ -111,7 +123,7 @@ func (m *multiUpstream) ExchangeContext(ctx context.Context, q []byte) (*[]byte,
 			now := time.Now()
 			attempt, cancel = context.WithDeadline(ctx, now.Add(deadline.Sub(now)/time.Duration(left)))
 		}
-		r, err := m.targets[idx].ExchangeContext(attempt, q)
+		r, err := exchangeChecked(attempt, m.targets[idx], q, question, reply)
 		if cancel != nil {
 			cancel()
 		}

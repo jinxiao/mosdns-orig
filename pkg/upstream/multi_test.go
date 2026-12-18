@@ -82,6 +82,9 @@ func (s *testTarget) ExchangeContext(ctx context.Context, _ []byte) (*[]byte, er
 }
 
 func TestMultiDeadline(t *testing.T) {
+	q := new(dns.Msg).SetQuestion("example.test.", dns.TypeA)
+	wire, err := q.Pack()
+	require.NoError(t, err)
 	synctest.Test(t, func(t *testing.T) {
 		for _, timeout := range []time.Duration{time.Second, 0} {
 			ctx := t.Context()
@@ -101,7 +104,7 @@ func TestMultiDeadline(t *testing.T) {
 				return nil, ctx.Err()
 			}}
 			m := &multiUpstream{targets: []Upstream{slow, slow}}
-			_, err := m.ExchangeContext(ctx, nil)
+			_, err := m.ExchangeContext(ctx, wire)
 			require.ErrorIs(t, err, context.DeadlineExceeded)
 			require.Equal(t, 2, calls)
 			require.Equal(t, budget, time.Since(start))
@@ -110,36 +113,45 @@ func TestMultiDeadline(t *testing.T) {
 }
 
 func TestMultiCancellation(t *testing.T) {
+	q := new(dns.Msg).SetQuestion("example.test.", dns.TypeA)
+	wire, err := q.Pack()
+	require.NoError(t, err)
 	ctx, cancel := context.WithCancelCause(t.Context())
 	cause := errors.New("stop query")
 	first := &testTarget{exchange: func(ctx context.Context) (*[]byte, error) { cancel(cause); return nil, ctx.Err() }}
 	second := &testTarget{exchange: func(ctx context.Context) (*[]byte, error) { t.Fatal("retried after cancellation"); return nil, nil }}
 	m := &multiUpstream{targets: []Upstream{first, second}}
-	_, err := m.ExchangeContext(ctx, nil)
+	_, err = m.ExchangeContext(ctx, wire)
 	require.ErrorIs(t, err, cause)
 	require.NoError(t, m.Close())
 	require.NoError(t, m.Close())
 	require.EqualValues(t, 1, first.closed.Load())
 	require.EqualValues(t, 1, second.closed.Load())
-	_, err = m.ExchangeContext(t.Context(), nil)
+	_, err = m.ExchangeContext(t.Context(), wire)
 	require.ErrorIs(t, err, transport.ErrClosedTransport)
 }
 
 func TestMultiRoundRobin(t *testing.T) {
+	q := new(dns.Msg).SetQuestion("example.test.", dns.TypeA)
+	wire, err := q.Pack()
+	require.NoError(t, err)
 	var counts [3]atomic.Int32
 	m := new(multiUpstream)
 	for i := range counts {
 		m.targets = append(m.targets, &testTarget{exchange: func(context.Context) (*[]byte, error) {
 			counts[i].Add(1)
-			return &[]byte{byte(i)}, nil
+			return pool.PackBuffer(new(dns.Msg).SetReply(q))
 		}})
 	}
 	var wg sync.WaitGroup
 	for range 90 {
 		wg.Go(func() {
-			if _, err := m.ExchangeContext(t.Context(), nil); err != nil {
+			resp, err := m.ExchangeContext(t.Context(), wire)
+			if err != nil {
 				t.Error(err)
+				return
 			}
+			pool.ReleaseBuf(resp)
 		})
 	}
 	wg.Wait()

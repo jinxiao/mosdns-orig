@@ -20,12 +20,16 @@
 package cache
 
 import (
+	"bytes"
 	"encoding/binary"
 	"hash/maphash"
+	"net"
+	"strings"
 	"time"
 
 	"github.com/IrineSistiana/mosdns/v5/pkg/cache"
 	"github.com/IrineSistiana/mosdns/v5/pkg/dnsutils"
+	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
 	"github.com/IrineSistiana/mosdns/v5/pkg/utils"
 	"github.com/miekg/dns"
 	"golang.org/x/exp/constraints"
@@ -39,39 +43,112 @@ func (k key) Sum() uint64 {
 	return maphash.String(seed, string(k))
 }
 
-// getMsgKey returns a string key for the query msg, or an empty
-// string if query should not be cached.
+const (
+	adBit = 1 << iota
+	cdBit
+	doBit
+	rdBit
+	ecsBit
+)
+
+const keyHeaderSize = 5 // flags, QTYPE, QCLASS
+
+// getMsgKey returns an empty key for uncacheable queries. The name is
+// last so it needs no length field, even for escaped presentation names.
 func getMsgKey(q *dns.Msg) string {
 	if q.Response || q.Opcode != dns.OpcodeQuery || len(q.Question) != 1 {
 		return ""
 	}
 
-	const (
-		adBit = 1 << iota
-		cdBit
-		doBit
-	)
-
 	question := q.Question[0]
-	buf := make([]byte, 1+2+1+len(question.Name)) // bits + qtype + qname length + qname
 	b := byte(0)
-	// RFC 6840 5.7: The AD bit in a query as a signal
-	// indicating that the requester understands and is interested in the
-	// value of the AD bit in the response.
+	// RFC 6840 section 5.7: AD in a query signals interest in AD in the answer.
 	if q.AuthenticatedData {
-		b = b | adBit
+		b |= adBit
 	}
 	if q.CheckingDisabled {
-		b = b | cdBit
+		b |= cdBit
 	}
-	if opt := q.IsEdns0(); opt != nil && opt.Do() {
-		b = b | doBit
+	if q.RecursionDesired {
+		b |= rdBit
 	}
+	var subnet []byte
+	if opt := q.IsEdns0(); opt != nil {
+		if opt.Do() {
+			b |= doBit
+		}
+		if len(opt.Option) != 0 {
+			ecs, ok := getECS(opt)
+			if !ok {
+				return ""
+			}
+			if ecs != nil {
+				var scratch [18]byte
+				subnet = subnetKey(ecs, &scratch)
+				if subnet == nil || ecs.SourceScope != 0 {
+					return ""
+				}
+				b |= ecsBit
+			}
+		}
+	}
+	buf := make([]byte, keyHeaderSize+len(subnet)+len(question.Name))
 	buf[0] = b
 	binary.BigEndian.PutUint16(buf[1:3], question.Qtype)
-	buf[3] = byte(len(question.Name))
-	copy(buf[4:], question.Name)
+	binary.BigEndian.PutUint16(buf[3:5], question.Qclass)
+	tail := buf[keyHeaderSize:]
+	if subnet != nil {
+		copy(tail, subnet)
+		tail = tail[len(subnet):]
+	}
+	copy(tail, question.Name)
 	return utils.BytesToStringUnsafe(buf)
+}
+
+// Reject ambiguous queries instead of sharing an unpartitioned entry.
+func getECS(opt *dns.OPT) (*dns.EDNS0_SUBNET, bool) {
+	var ecs *dns.EDNS0_SUBNET
+	if opt != nil {
+		for _, option := range opt.Option {
+			if option.Option() == dns.EDNS0SUBNET {
+				e, ok := option.(*dns.EDNS0_SUBNET)
+				if !ok || e == nil || ecs != nil {
+					return nil, false
+				}
+				ecs = e
+			}
+		}
+	}
+	return ecs, true
+}
+
+// subnetKey uses the exact source network sent on the wire, never a
+// broader scope from the answer. Generated ECS can still contain host bits.
+func subnetKey(ecs *dns.EDNS0_SUBNET, buf *[18]byte) []byte {
+	ip := ecs.Address
+	switch ecs.Family {
+	case 1:
+		ip = ip.To4()
+		if ip == nil {
+			return nil
+		}
+	case 2:
+		if len(ip) != net.IPv6len {
+			return nil
+		}
+	default:
+		return nil
+	}
+	bits := int(ecs.SourceNetmask)
+	if bits > len(ip)*8 {
+		return nil
+	}
+	buf[0], buf[1] = byte(ecs.Family), ecs.SourceNetmask
+	key := append(buf[:2], ip[:(bits+7)/8]...)
+	if rem := bits % 8; rem != 0 {
+		key[len(key)-1] &= 0xff << (8 - rem)
+	}
+	return key
 }
 
 type item struct {
@@ -129,6 +206,23 @@ func min[T constraints.Ordered](a, b T) T {
 	return b
 }
 
+// copyHit keeps the message and its two slice backing arrays in one
+// allocation for single-answer replies. Each hit still owns a mutable RR.
+func copyHit(m *dns.Msg) *dns.Msg {
+	if len(m.Question) != 1 || len(m.Answer) != 1 || len(m.Ns)+len(m.Extra) != 0 {
+		return m.Copy()
+	}
+	r := &struct {
+		msg      dns.Msg
+		question [1]dns.Question
+		answer   [1]dns.RR
+	}{}
+	r.msg.MsgHdr, r.msg.Compress = m.MsgHdr, m.Compress
+	r.question[0], r.answer[0] = m.Question[0], dns.Copy(m.Answer[0])
+	r.msg.Question, r.msg.Answer = r.question[:], r.answer[:]
+	return &r.msg
+}
+
 // getRespFromCache returns the cached response from cache.
 // The ttl of returned msg will be changed properly.
 // Returned bool indicates whether this response is hit by lazy cache.
@@ -143,7 +237,7 @@ func getRespFromCache(msgKey string, backend *cache.Cache[key, *item], lazyCache
 
 		// Not expired.
 		if now.Before(v.expirationTime) {
-			r := v.resp.Copy()
+			r := copyHit(v.resp)
 			dnsutils.SubtractTTL(r, uint32(now.Sub(v.storedTime).Seconds()))
 			return r, false
 		}
@@ -151,7 +245,7 @@ func getRespFromCache(msgKey string, backend *cache.Cache[key, *item], lazyCache
 		// Msg expired but cache isn't. This is a lazy cache enabled entry.
 		// If lazy cache is enabled, return the response.
 		if lazyCacheEnabled {
-			r := v.resp.Copy()
+			r := copyHit(v.resp)
 			dnsutils.SetTTL(r, uint32(lazyTtl))
 			return r, true
 		}
@@ -180,7 +274,35 @@ func (a *Args) negativeTTL(rcode int) (time.Duration, bool) {
 	}
 }
 
+// A downstream handler can add or change ECS after lookup. Check again
+// before storing both foreground answers and background refreshes.
+func (c *Cache) saveContextResponse(msgKey string, ctx *query_context.Context) {
+	if ctx.ResponseFromECSBranch() {
+		return
+	}
+	opt := ctx.QOpt()
+	if (msgKey[0]&ecsBit != 0 || len(opt.Option) != 0) && getMsgKey(ctx.Q()) != msgKey {
+		return
+	}
+	ecs, ok := getECS(ctx.UpstreamOpt())
+	if !ok {
+		return
+	}
+	if ecs != nil {
+		var scratch [18]byte
+		subnet := subnetKey(ecs, &scratch)
+		if msgKey[0]&ecsBit == 0 || subnet == nil || !strings.HasPrefix(msgKey[keyHeaderSize:], string(subnet)) {
+			return
+		}
+	}
+	c.storeResponse(msgKey, ctx.R(), ecs)
+}
+
 func (c *Cache) saveResponse(msgKey string, r *dns.Msg) {
+	c.storeResponse(msgKey, r, nil)
+}
+
+func (c *Cache) storeResponse(msgKey string, r *dns.Msg, ecs *dns.EDNS0_SUBNET) {
 	if r.Truncated {
 		return
 	}
@@ -215,6 +337,13 @@ func (c *Cache) saveResponse(msgKey string, r *dns.Msg) {
 		resp:           copyNoOpt(r),
 		storedTime:     now,
 		expirationTime: now.Add(msgTtl),
+	}
+	if ecs != nil {
+		// Keep only ECS so an enclosing ecs_handler can echo its scope on hits.
+		e := *ecs
+		e.Address = bytes.Clone(ecs.Address)
+		v.resp.SetEdns0(1232, false)
+		v.resp.IsEdns0().Option = []dns.EDNS0{&e}
 	}
 	c.backend.Store(key(msgKey), v, now.Add(cacheTtl))
 	c.updatedKey.Add(1)

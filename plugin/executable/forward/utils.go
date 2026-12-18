@@ -110,12 +110,12 @@ func (uw *upstreamWrapper) registerMetricsTo(r prometheus.Registerer) error {
 	return nil
 }
 
-func (uw *upstreamWrapper) ExchangeContext(ctx context.Context, m []byte) (*[]byte, error) {
+func (uw *upstreamWrapper) exchangeMsg(ctx context.Context, m []byte, question dns.Question) (*dns.Msg, error) {
 	uw.queryTotal.Inc()
 
 	start := time.Now()
 	uw.thread.Inc()
-	r, err := uw.u.ExchangeContext(ctx, m)
+	r, err := upstream.ExchangeMsg(ctx, uw.u, m, question)
 	uw.thread.Dec()
 
 	if err != nil {

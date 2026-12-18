@@ -11,7 +11,7 @@ import (
 
 func TestCacheKeyQType(t *testing.T) {
 	q := new(dns.Msg).SetQuestion("example.test.", dns.TypeA)
-	require.Equal(t, "\x00\x00\x01\x0dexample.test.", getMsgKey(q))
+	require.Equal(t, "\x08\x00\x01\x00\x01example.test.", getMsgKey(q))
 	for _, typ := range []uint16{dns.TypeCAA, dns.TypeURI, 0xff01, 0xffff} {
 		q.Question[0].Qtype = typ
 		k := getMsgKey(q)

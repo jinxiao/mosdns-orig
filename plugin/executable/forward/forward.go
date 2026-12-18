@@ -299,8 +299,7 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 			upstreamCtx, cancel := context.WithTimeout(context.Background(), queryTimeout)
 			defer cancel()
 
-			var r *dns.Msg
-			respPayload, err := u.ExchangeContext(upstreamCtx, *qc)
+			r, err := u.exchangeMsg(upstreamCtx, *qc, question)
 			if err != nil {
 				if ce := f.logger.Check(zap.WarnLevel, "upstream error"); ce != nil {
 					ce.Write(
@@ -312,13 +311,6 @@ func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us 
 						zap.String("upstream_tag", u.cfg.Tag),
 						zap.String("error", transport.ErrorSummary(err)),
 					)
-				}
-			} else {
-				r = new(dns.Msg)
-				err = r.Unpack(*respPayload)
-				pool.ReleaseBuf(respPayload)
-				if err != nil {
-					r = nil
 				}
 			}
 			select {

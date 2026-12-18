@@ -61,7 +61,7 @@ const (
 	expiredMsgTtl            = 5
 
 	minimumChangesToDump   = 1024
-	dumpHeader             = "mosdns_cache_v2"
+	dumpHeader             = "mosdns_cache_v3" // v2 had no class, RD or ECS partition.
 	dumpBlockSize          = 128
 	dumpMaximumBlockLength = 1 << 20 // 1M block. 8kb pre entry. Should be enough.
 )
@@ -208,6 +208,13 @@ func (c *Cache) Exec(ctx context.Context, qCtx *query_context.Context, next sequ
 	q := qCtx.Q()
 
 	msgKey := getMsgKey(q)
+	// A later ecs_handler may forward the client's subnet. Until it has
+	// done so, a plain cache hit would bypass that decision.
+	if len(msgKey) > 0 && msgKey[0]&ecsBit == 0 && qCtx.ClientOpt() != nil {
+		if ecs, ok := getECS(qCtx.ClientOpt()); !ok || ecs != nil {
+			msgKey = ""
+		}
+	}
 	if len(msgKey) == 0 { // skip cache
 		if l := qCtx.TraceLogger(); l != nil {
 			l.Info("trace cache", zap.String("cache", c.logger.Name()), zap.String("result", "skip"))
@@ -245,7 +252,7 @@ func (c *Cache) Exec(ctx context.Context, qCtx *query_context.Context, next sequ
 	err := next.ExecNext(ctx, qCtx)
 
 	if r := qCtx.R(); r != nil && cachedResp != r { // pointer compare. r is not cachedResp
-		c.saveResponse(msgKey, r)
+		c.saveContextResponse(msgKey, qCtx)
 	}
 	return err
 }
@@ -269,7 +276,7 @@ func (c *Cache) doLazyUpdate(msgKey string, qCtx *query_context.Context, next se
 
 		r := qCtx.R()
 		if r != nil {
-			c.saveResponse(msgKey, r)
+			c.saveContextResponse(msgKey, qCtx)
 		}
 		qCtx.Log(c.logger, zap.DebugLevel, "lazy cache updated", nil)
 		return nil, nil
@@ -510,10 +517,12 @@ func (c *Cache) readDump(r io.Reader) (int, error) {
 				storedTime:     storedTime,
 				expirationTime: msgExpTime,
 			}
-			// Older dumps lost the high byte of QTYPE. A CAA response
-			// stored under an A key must never be reused for an A query.
+			// A mismatched question must not populate another partition.
 			k := entry.GetKey()
-			if len(k) >= 4 && (len(resp.Question) != 1 || binary.BigEndian.Uint16(k[1:3]) != resp.Question[0].Qtype) {
+			if len(k) >= keyHeaderSize && (len(resp.Question) != 1 ||
+				binary.BigEndian.Uint16(k[1:3]) != resp.Question[0].Qtype ||
+				binary.BigEndian.Uint16(k[3:5]) != resp.Question[0].Qclass ||
+				(k[0]&rdBit != 0) != resp.RecursionDesired) {
 				continue
 			}
 			c.backend.Store(key(k), i, cacheExpTime)
