@@ -7,6 +7,62 @@ log:
   level: info
 ```
 
+## 实际日志输出
+
+**要看到每次查询的摘要，需要在处理请求的 sequence 中加入 `query_summary`，并把日志级别设为 `info` 或 `debug`。** 仅设置 `level: info` 不会自动开启查询摘要。把它放在要观察的规则之前，下游规则执行完毕后才会记录结果。
+
+下面是独立的本地测试配置。它只监听回环地址，固定返回 `192.0.2.1`，不访问公网。请勿用它替换生产配置。
+
+```yaml
+log:
+  level: info
+  production: false
+plugins:
+  - tag: main
+    type: sequence
+    args:
+      - exec: query_summary
+      - exec: black_hole 192.0.2.1
+  - tag: dns
+    type: udp_server
+    args:
+      listen: "127.0.0.1:15353"
+      entry: main
+```
+
+保存为 `demo.yaml`，运行 `mosdns start -c demo.yaml`，在另一终端执行 `dig @127.0.0.1 -p 15353 example.test. A`。以下是三次独立运行的日志原文节选，时间、耗时和查询编号会随运行变化。
+
+### 控制台文本
+
+默认的 `production: false` 使用制表符分隔各列。第一行表示 UDP 服务开始监听，第二行是本次查询的摘要。
+
+```text
+2026-12-18T13:13:51.685Z	INFO	dns	udp server started	{"addr": "127.0.0.1:15353"}
+2026-12-18T13:13:51.882Z	INFO	main.r0	query summary	{"uqid": 1, "client": "127.0.0.1", "qname": "example.test.", "qtype": 1, "qclass": 1, "rcode": 0, "elapsed": "160.799µs"}
+```
+
+`qtype: 1` 表示 A 记录，`qclass: 1` 表示 IN，`rcode: 0` 表示 NOERROR。摘要不列出应答 IP，可在 `dig` 的 ANSWER SECTION 中查看。
+
+### 逐行 JSON
+
+改为 `production: true`，重启后再次查询。每条日志占一行，`ts` 是 Unix 时间戳，`elapsed` 以秒为单位。这里的 `0.000169186` 秒约为 169 微秒。
+
+```json
+{"level":"info","ts":1797599632.0896623,"logger":"main.r0","msg":"query summary","uqid":1,"client":"127.0.0.1","qname":"example.test.","qtype":1,"qclass":1,"rcode":0,"elapsed":0.000169186}
+```
+
+### 上游连接失败
+
+另一次测试将本地固定应答换成了名为 `resolver` 的转发插件。唯一的 DoH 上游标记为 `primary`，指向本机未监听的端口。按同一次运行中的 `uqid` 可以串起这三条记录。
+
+```jsonl
+{"level":"warn","ts":1797599632.3117547,"logger":"resolver","msg":"upstream error","uqid":1,"qname":"example.test.","qclass":1,"qtype":1,"upstream_index":0,"upstream_tag":"primary","error":"connection refused"}
+{"level":"info","ts":1797599632.3123968,"logger":"main.r0","msg":"query summary","uqid":1,"client":"127.0.0.1","qname":"example.test.","qtype":1,"qclass":1,"elapsed":0.005762776,"error":"all upstream servers failed"}
+{"level":"warn","ts":1797599632.3124063,"logger":"dns","msg":"entry err","uqid":1,"client":"127.0.0.1","qname":"example.test.","qtype":1,"qclass":1,"elapsed":0.005772731,"error":"all upstream servers failed"}
+```
+
+第一条 WARN 显示第一个上游拒绝连接，只记录序号和标签来标识上游。第二条是 INFO 级别的查询摘要，失败原因见 `error`。第三条是入口处理失败的告警。这个例子中，入口在摘要写出后才生成 SERVFAIL 响应，所以摘要没有 `rcode`，客户端收到的响应码为 2。
+
 ## 文件日志示例
 
 需要把日志保存在本地时，在主配置中使用下面的 `log` 段。示例按 5 MiB 轮转，保留两个备份，启用异步写入和重复错误采样。请先确认目标目录存在且服务有写入权限。OpenWrt 的 `/tmp` 通常占用内存，重启后文件会消失。
