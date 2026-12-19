@@ -27,7 +27,6 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/IrineSistiana/mosdns/v5/pkg/dnsutils"
@@ -193,12 +192,12 @@ func (dc *TraditionalDnsConn) writeQuery(ctx context.Context, q []byte, assigned
 	case dc.writing <- struct{}{}:
 		defer func() { <-dc.writing }()
 	case <-ctx.Done():
-		return context.Cause(ctx)
+		return dc.stopWaiting(ctx, context.Cause(ctx))
 	case <-dc.closeNotify:
 		return dc.closeErr
 	}
 	if ctx.Err() != nil {
-		return context.Cause(ctx)
+		return dc.stopWaiting(ctx, context.Cause(ctx))
 	}
 	var payload *[]byte
 	if dc.isTcp {
@@ -225,7 +224,7 @@ func (dc *TraditionalDnsConn) writeQuery(ctx context.Context, q []byte, assigned
 		}
 	}
 	if err != nil {
-		if !dc.isTcp && errors.Is(err, syscall.EMSGSIZE) {
+		if !dc.isTcp && IsPayloadTooLarge(err) {
 			return ErrPayloadOverFlow
 		}
 		// A failed stream write may have left a partial frame.

@@ -158,12 +158,44 @@ func TestReuseStopsDialAfterDeadline(t *testing.T) {
 	})
 }
 
-func TestUDPOversizeKeepsSocket(t *testing.T) {
+func TestUDPOversizeKeepsSocket(t *testing.T) { checkUDPOversize(t, syscall.EMSGSIZE) }
+func checkUDPOversize(t *testing.T, sizeErr error) {
+	t.Helper()
 	conn, peer := net.Pipe()
 	defer peer.Close()
-	dc := NewDnsConn(TraditionalDnsConnOpts{}, reuseTestConn{conn, func([]byte) (int, error) { return 0, syscall.EMSGSIZE }})
+	dc := NewDnsConn(TraditionalDnsConnOpts{}, reuseTestConn{conn, func([]byte) (int, error) { return 0, sizeErr }})
 	defer dc.Close()
 	_, err := dc.exchange(t.Context(), reuseTestQuery(t))
 	require.ErrorIs(t, err, ErrPayloadOverFlow)
 	require.False(t, dc.IsClosed())
+}
+
+func TestQueuedWriteDeadlineRetiresSocket(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		conn, peer := net.Pipe()
+		defer peer.Close()
+		dc := NewDnsConn(TraditionalDnsConnOpts{}, conn)
+		defer dc.Close()
+		q := reuseTestQuery(t)
+		first, _ := dc.ReserveNewQuery()
+		ctx, stop := context.WithCancel(t.Context())
+		defer stop()
+		done := make(chan error, 1)
+		go func() {
+			_, err := first.ExchangeReserved(ctx, q)
+			done <- err
+		}()
+		synctest.Wait()
+		second, _ := dc.ReserveNewQuery()
+		limited, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+		defer cancel()
+		_, err := second.ExchangeReserved(limited, q)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.False(t, dc.IsClosed())
+		next, _ := dc.ReserveNewQuery()
+		require.Nil(t, next, "timed-out writer should retire the socket")
+		stop()
+		require.ErrorIs(t, <-done, context.Canceled)
+		require.True(t, dc.IsClosed())
+	})
 }

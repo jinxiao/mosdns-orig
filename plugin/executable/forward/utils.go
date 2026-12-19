@@ -24,7 +24,6 @@ import (
 	"errors"
 	"net"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
@@ -155,7 +154,7 @@ func (uw *upstreamWrapper) exchangeMsg(ctx context.Context, m []byte, question d
 		r, err = nil, context.DeadlineExceeded
 	}
 	// A local message size limit says nothing about upstream health.
-	if err == nil || (!errors.Is(err, transport.ErrPayloadOverFlow) && !errors.Is(err, syscall.EMSGSIZE)) {
+	if err == nil || !transport.IsPayloadTooLarge(err) {
 		uw.health.record(err)
 	}
 	if err == nil {
