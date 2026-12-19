@@ -5,9 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"maps"
 	"mime"
 	"net/http"
 	"net/netip"
+	"slices"
 	"strings"
 	"time"
 
@@ -22,7 +24,8 @@ import (
 var assets embed.FS
 
 func (s *Service) Mount(mux *chi.Mux) {
-	graph, _ := json.Marshal(s.graph())
+	g := s.graph()
+	graph, _ := json.Marshal(g)
 	mux.Group(func(r chi.Router) {
 		r.Use(http.NewCrossOriginProtection().Handler)
 		r.Use(func(next http.Handler) http.Handler {
@@ -48,8 +51,43 @@ func (s *Service) Mount(mux *chi.Mux) {
 			w.Header().Set("Content-Type", "application/json")
 			w.Write(graph)
 		})
+		r.Get("/status/upstreams", s.upstreams(g.forward))
 		r.Post("/status/trace", s.trace)
 	})
+}
+
+type upstreamRow struct {
+	Plugin  string `json:"plugin"`
+	Index   int    `json:"index"`
+	Tag     string `json:"tag,omitempty"`
+	Address string `json:"address,omitempty"`
+	UpstreamStats
+	TimeoutRate float64 `json:"timeoutRate"`
+}
+
+func (s *Service) upstreams(visible upstreamSelection) http.HandlerFunc {
+	groups := slices.Sorted(maps.Keys(visible))
+	return func(w http.ResponseWriter, r *http.Request) {
+		rows := make([]upstreamRow, 0)
+		for _, group := range groups {
+			p := s.plugins[group]
+			for i, tag := range p.Upstreams {
+				if selected := visible[group]; selected != nil && !selected[tag] {
+					continue
+				}
+				row := upstreamRow{Plugin: group, Index: i, Tag: tag, UpstreamStats: p.UpstreamStats(i)}
+				if s.details && i < len(p.Endpoints) {
+					row.Address = p.Endpoints[i].Address
+				}
+				if row.Queries > 0 {
+					row.TimeoutRate = float64(row.Timeouts) / float64(row.Queries)
+				}
+				rows = append(rows, row)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(rows)
+	}
 }
 
 type query struct {

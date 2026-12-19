@@ -23,6 +23,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"runtime"
+	"syscall"
 	"time"
 )
 
@@ -32,6 +34,14 @@ var (
 	ErrNewConnCannotReserveQueryExchanger  = errors.New("new connection failed to reserve query exchanger")
 	ErrLazyConnCannotReserveQueryExchanger = errors.New("lazy connection failed to reserve query exchanger")
 )
+
+// IsPayloadTooLarge identifies local size errors, which do not indicate
+// an upstream failure. Winsock returns WSAEMSGSIZE, not Go's synthetic errno.
+func IsPayloadTooLarge(err error) bool {
+	const wsaEMSGSIZE = syscall.Errno(10040)
+	return errors.Is(err, ErrPayloadOverFlow) || errors.Is(err, syscall.EMSGSIZE) ||
+		(runtime.GOOS == "windows" && errors.Is(err, wsaEMSGSIZE))
+}
 
 const (
 	defaultIdleTimeout = time.Second * 10

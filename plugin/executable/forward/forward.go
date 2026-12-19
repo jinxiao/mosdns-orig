@@ -24,19 +24,17 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
-	"math/rand/v2"
+	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/IrineSistiana/mosdns/v5/coremain"
-	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
 	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
 	"github.com/IrineSistiana/mosdns/v5/pkg/status"
 	"github.com/IrineSistiana/mosdns/v5/pkg/upstream"
-	"github.com/IrineSistiana/mosdns/v5/pkg/upstream/transport"
 	"github.com/IrineSistiana/mosdns/v5/pkg/utils"
 	"github.com/IrineSistiana/mosdns/v5/plugin/executable/sequence"
-	"github.com/miekg/dns"
 	"github.com/prometheus/client_golang/prometheus"
 	"go.uber.org/zap"
 )
@@ -56,6 +54,11 @@ const (
 type Args struct {
 	Upstreams  []UpstreamConfig `yaml:"upstreams"`
 	Concurrent int              `yaml:"concurrent"`
+
+	Strategy    string      `yaml:"strategy"`
+	Timeout     int         `yaml:"timeout_ms"`
+	Retries     int         `yaml:"retries"`
+	HealthCheck HealthCheck `yaml:"health_check"`
 
 	// Global options.
 	Socks5       string `yaml:"socks5"`
@@ -103,6 +106,7 @@ func Init(bp *coremain.BP, args any) (any, error) {
 				p.Endpoints = append(p.Endpoints, status.NewEndpoint(up.cfg.Tag, up.cfg.Addr))
 			}
 		}
+		p.UpstreamStats = func(index int) status.UpstreamStats { return f.us[index].stats() }
 		svc.Register(bp.Tag(), p)
 	}
 	return f, nil
@@ -112,7 +116,11 @@ var _ sequence.Executable = (*Forward)(nil)
 var _ sequence.QuickConfigurableExec = (*Forward)(nil)
 
 type Forward struct {
-	args *Args
+	args       *Args
+	health     *healthMonitor
+	next       atomic.Uint64
+	failed     atomic.Uint64
+	metricsTag string
 
 	logger       *zap.Logger
 	us           []*upstreamWrapper
@@ -140,12 +148,32 @@ func newForward(args *Args, opt Opts, checkOnly bool) (*Forward, error) {
 	if len(args.Upstreams) == 0 {
 		return nil, errors.New("no upstream is configured")
 	}
+	if args.Timeout < 0 || args.Timeout > 60000 {
+		return nil, errors.New("timeout_ms must be between 0 and 60000")
+	}
+	if args.Retries < 0 || args.Retries > 3 {
+		return nil, errors.New("retries must be between 0 and 3")
+	}
+	switch args.Strategy {
+	case "", "race":
+	case "round_robin":
+		if args.Concurrent > 1 {
+			return nil, errors.New("round_robin requires concurrent <= 1")
+		}
+	default:
+		return nil, errors.New("strategy must be race or round_robin")
+	}
+	health, err := args.HealthCheck.validate()
+	if err != nil {
+		return nil, err
+	}
 	if opt.Logger == nil {
 		opt.Logger = zap.NewNop()
 	}
 
 	f := &Forward{
 		args:         args,
+		metricsTag:   opt.MetricsTag,
 		logger:       opt.Logger,
 		tag2Upstream: make(map[string]*upstreamWrapper),
 	}
@@ -207,6 +235,9 @@ func newForward(args *Args, opt Opts, checkOnly bool) (*Forward, error) {
 		}
 	}
 
+	if !checkOnly {
+		f.health = startHealthMonitor(health, f.us)
+	}
 	return f, nil
 }
 
@@ -220,11 +251,14 @@ func (f *Forward) RegisterMetricsTo(r prometheus.Registerer) error {
 			return err
 		}
 	}
-	return nil
+	return r.Register(prometheus.NewCounterFunc(prometheus.CounterOpts{
+		Name: "all_failed_total", Help: "Forward queries ending without a valid response, excluding cancellations.",
+		ConstLabels: prometheus.Labels{"tag": f.metricsTag},
+	}, func() float64 { return float64(f.failed.Load()) }))
 }
 
 func (f *Forward) Exec(ctx context.Context, qCtx *query_context.Context) error {
-	return f.exchange(ctx, qCtx, f.us)
+	return f.exchange(ctx, qCtx, f.us, &f.next)
 }
 
 // QuickConfigureExec format: [upstream_tag]...
@@ -238,118 +272,24 @@ func (f *Forward) QuickConfigureExec(args string) (any, error) {
 			if u == nil {
 				return nil, fmt.Errorf("cannot find upstream by tag %s", tag)
 			}
-			us = append(us, u)
+			if !slices.Contains(us, u) {
+				us = append(us, u)
+			}
 		}
 	}
+	var next atomic.Uint64
 	var execFunc sequence.ExecutableFunc = func(ctx context.Context, qCtx *query_context.Context) error {
-		return f.exchange(ctx, qCtx, us)
+		return f.exchange(ctx, qCtx, us, &next)
 	}
 	return execFunc, nil
 }
 
 func (f *Forward) Close() error {
+	f.health.close()
 	for _, u := range f.us {
 		_ = u.Close()
 	}
 	return nil
-}
-
-func (f *Forward) exchange(ctx context.Context, qCtx *query_context.Context, us []*upstreamWrapper) error {
-	if len(us) == 0 {
-		return errors.New("no upstream to exchange")
-	}
-
-	queryPayload, err := pool.PackBuffer(qCtx.Q())
-	if err != nil {
-		return err
-	}
-	defer pool.ReleaseBuf(queryPayload)
-
-	concurrent := f.args.Concurrent
-	if concurrent <= 0 {
-		concurrent = 1
-	}
-	if concurrent > maxConcurrentQueries {
-		concurrent = maxConcurrentQueries
-	}
-
-	type res struct {
-		r   *dns.Msg
-		err error
-		u   *upstreamWrapper
-	}
-
-	resChan := make(chan res)
-	done := make(chan struct{})
-	defer close(done)
-
-	r := rand.IntN(len(us))
-	trace := qCtx.TraceLogger()
-	for i := 0; i < concurrent; i++ {
-		u := us[(r+i)%len(us)]
-		if trace != nil {
-			// An untagged upstream's name may be a URL containing credentials.
-			trace.Info("trace upstream", zap.String("forward", f.logger.Name()),
-				zap.Int("index", u.idx), zap.String("tag", u.cfg.Tag))
-		}
-		qc := copyPayload(queryPayload)
-		go func(uqid uint32, question dns.Question) {
-			defer pool.ReleaseBuf(qc)
-			// Give each upstream a fixed timeout to finish the query.
-			upstreamCtx, cancel := context.WithTimeout(context.Background(), queryTimeout)
-			defer cancel()
-
-			r, err := u.exchangeMsg(upstreamCtx, *qc, question)
-			if err != nil {
-				if ce := f.logger.Check(zap.WarnLevel, "upstream error"); ce != nil {
-					ce.Write(
-						zap.Uint32("uqid", uqid),
-						zap.String("qname", question.Name),
-						zap.Uint16("qclass", question.Qclass),
-						zap.Uint16("qtype", question.Qtype),
-						zap.Int("upstream_index", u.idx),
-						zap.String("upstream_tag", u.cfg.Tag),
-						zap.String("error", transport.ErrorSummary(err)),
-					)
-				}
-			}
-			select {
-			case resChan <- res{r: r, err: err, u: u}:
-			case <-done:
-			}
-		}(qCtx.Id(), qCtx.QQuestion())
-	}
-
-	for i := 0; i < concurrent; i++ {
-		select {
-		case res := <-resChan:
-			r, err := res.r, res.err
-			if err != nil {
-				continue
-			}
-
-			// Retry until the last
-			if i < concurrent-1 && r.Rcode != dns.RcodeSuccess && r.Rcode != dns.RcodeNameError {
-				continue
-			}
-			qCtx.SetResponse(r)
-			if qCtx.TrackResponseSource {
-				endpoint := status.NewEndpoint(res.u.cfg.Tag, res.u.cfg.Addr)
-				qCtx.SetResponseSource(query_context.ResponseSource{
-					Kind: "upstream", Plugin: f.logger.Name(), Tag: endpoint.Tag,
-					Index: new(res.u.idx), Address: endpoint.Address,
-				})
-			}
-			if trace != nil {
-				trace.Info("trace selected", zap.String("forward", f.logger.Name()),
-					zap.Int("index", res.u.idx), zap.String("tag", res.u.cfg.Tag), zap.Int("rcode", r.Rcode))
-			}
-			return nil
-		case <-ctx.Done():
-			return context.Cause(ctx)
-		}
-	}
-	return errors.New("all upstream servers failed")
 }
 
 func quickSetup(bq sequence.BQ, s string) (any, error) {
@@ -360,7 +300,12 @@ func quickSetup(bq sequence.BQ, s string) (any, error) {
 func ParseArgs(s string) *Args {
 	args := new(Args)
 	args.Concurrent = maxConcurrentQueries
+	seen := make(map[string]bool)
 	for _, u := range strings.Fields(s) {
+		if seen[u] {
+			continue
+		}
+		seen[u] = true
 		args.Upstreams = append(args.Upstreams, UpstreamConfig{Addr: u})
 	}
 	return args

@@ -117,3 +117,35 @@ func TestDoQWrongIDFallsBack(t *testing.T) {
 	require.EqualValues(t, 2, streams.Load())
 	require.True(t, fallback)
 }
+
+func TestDoQCancelRead(t *testing.T) {
+	ctx, conn, peer := doqTestPeer(t)
+	x, _ := transport.NewQuicDnsConn(conn).ReserveNewQuery()
+	require.NotNil(t, x)
+	wire, err := new(dns.Msg).SetQuestion("example.test.", dns.TypeA).Pack()
+	require.NoError(t, err)
+	request, cancel := context.WithCancel(ctx)
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		r, err := x.ExchangeReserved(request, wire)
+		if r != nil {
+			pool.ReleaseBuf(r)
+		}
+		done <- err
+	}()
+	stream, err := peer.AcceptStream(ctx)
+	require.NoError(t, err)
+	deadline, _ := ctx.Deadline()
+	require.NoError(t, stream.SetDeadline(deadline))
+	_, _, err = dnsutils.ReadMsgFromTCP(stream)
+	require.NoError(t, err)
+	cancel()
+	require.ErrorIs(t, <-done, context.Canceled)
+	select {
+	case <-stream.Context().Done():
+		require.NoError(t, conn.Context().Err(), "cancel only the request stream")
+	case <-ctx.Done():
+		t.Fatal("peer did not receive stream cancellation")
+	}
+}

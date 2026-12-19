@@ -38,6 +38,10 @@ plugins:
   - tag: resolve
     type: forward
     args:
+      strategy: round_robin
+      timeout_ms: 1800
+      retries: 1
+      health_check: {enabled: true, failure_threshold: 2, interval_ms: 1000, timeout_ms: 500, domain: probe.test}
       upstreams:
         - {tag: primary, addr: "h3://dns.invalid/dns-query"}
         - {tag: backup, addr: "quic://dns.invalid"}
@@ -103,6 +107,8 @@ func TestCheckErrors(t *testing.T) {
 		{"bad fallback", "type: fallback, args: {primary: prior, secondary: missing}", "secondary executable missing"},
 		{"bad inline forward", "type: sequence, args: [{exec: forward bogus://dns.invalid}]", "protocol"},
 		{"bad upstream tag", "type: sequence, args: [{exec: '$prior missing'}]", "tag missing"},
+		{"bad forward policy", "type: forward, args: {strategy: round_robin, concurrent: 2, upstreams: [{addr: '192.0.2.1'}]}", "round_robin"},
+		{"bad probe interval", "type: forward, args: {health_check: {enabled: true, interval_ms: 1}, upstreams: [{addr: '192.0.2.1'}]}", "interval_ms"},
 		{"missing upstream", "type: forward, args: {}", "no upstream"},
 		{"bad upstream port", "type: forward, args: {upstreams: [{addr: '1.1.1.1:65536'}]}", "invalid port"},
 		{"bad UDP entry", "type: udp_server, args: {entry: absent}", "tag absent"},

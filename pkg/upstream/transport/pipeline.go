@@ -75,14 +75,24 @@ func (t *PipelineTransport) ExchangeContext(ctx context.Context, m []byte) (*[]b
 	const maxRetry = 2
 	retry := 0
 	for {
+		if ctx.Err() != nil {
+			return nil, context.Cause(ctx)
+		}
 		dc, isNewConn, err := t.getReservedExchanger()
 		if err != nil {
 			return nil, err
 		}
+		if ctx.Err() != nil {
+			dc.WithdrawReserved()
+			return nil, context.Cause(ctx)
+		}
 		r, err := dc.ExchangeReserved(ctx, m)
 		if err != nil {
+			if cause := queryExpired(ctx); cause != nil {
+				return nil, cause
+			}
 			// An ID mismatch is a protocol error, not a stale connection.
-			if err != dns.ErrId && !isNewConn && retry < maxRetry && ctx.Err() == nil {
+			if err != dns.ErrId && err != ErrPayloadOverFlow && !isNewConn && retry < maxRetry {
 				retry++
 				continue
 			}
@@ -90,6 +100,18 @@ func (t *PipelineTransport) ExchangeContext(ctx context.Context, m []byte) (*[]b
 		}
 		return r, nil
 	}
+}
+
+// A socket deadline or a UDP ticker can fire just before the context timer.
+// Check the deadline as well as cancellation before sending another packet.
+func queryExpired(ctx context.Context) error {
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+	if d, ok := ctx.Deadline(); ok && time.Until(d) <= 0 {
+		return context.DeadlineExceeded
+	}
+	return nil
 }
 
 // Close closes PipelineTransport and all its connections.
