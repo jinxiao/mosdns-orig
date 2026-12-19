@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -103,8 +104,8 @@ func TestPipelineCanceledBeforeDial(t *testing.T) {
 	})
 }
 
-func TestCancelBlockedStreamWrite(t *testing.T) {
-	for _, mode := range []string{"reuse", "pipeline"} {
+func TestCancelBlockedWrite(t *testing.T) {
+	for _, mode := range []string{"reuse", "pipeline", "udp"} {
 		t.Run(mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				conn, peer := net.Pipe()
@@ -117,7 +118,7 @@ func TestCancelBlockedStreamWrite(t *testing.T) {
 					defer rt.Close()
 					exchange = rt.ExchangeContext
 				} else {
-					dc := NewDnsConn(TraditionalDnsConnOpts{WithLengthHeader: true}, conn)
+					dc := NewDnsConn(TraditionalDnsConnOpts{WithLengthHeader: mode != "udp"}, conn)
 					defer dc.Close()
 					x, _ := dc.ReserveNewQuery()
 					exchange = x.ExchangeReserved
@@ -132,4 +133,26 @@ func TestCancelBlockedStreamWrite(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestReuseStopsDialAfterDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var active atomic.Int32
+		rt := NewReuseConnTransport(ReuseConnOpts{DialContext: func(ctx context.Context) (NetConn, error) {
+			active.Add(1)
+			defer active.Add(-1)
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}})
+		defer rt.Close()
+		for range 3 {
+			ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+			_, err := rt.ExchangeContext(ctx, reuseTestQuery(t))
+			cancel()
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			synctest.Wait()
+			require.Zero(t, active.Load())
+			time.Sleep(100 * time.Millisecond)
+		}
+	})
 }

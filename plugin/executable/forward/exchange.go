@@ -79,6 +79,12 @@ func (f *Forward) exchange(ctx context.Context, q *query_context.Context, us []*
 	parentDeadline, ok := ctx.Deadline()
 	if ok && parentDeadline.Before(deadline) {
 		deadline = parentDeadline
+	} else if f.args.Retries > 0 {
+		// Bound cleanup between rounds by the same total budget.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline)
+		defer cancel()
+		parentDeadline = deadline
 	}
 
 	wire, err := pool.PackBuffer(q.Q())
@@ -86,6 +92,9 @@ func (f *Forward) exchange(ctx context.Context, q *query_context.Context, us []*
 		return err
 	}
 	defer pool.ReleaseBuf(wire)
+	if len(*wire) > dns.MaxMsgSize {
+		return transport.ErrPayloadOverFlow
+	}
 	width := min(max(1, f.args.Concurrent), maxConcurrentQueries, len(us))
 	pos := 0
 	if len(us) > 1 {
@@ -129,7 +138,14 @@ func (f *Forward) exchange(ctx context.Context, q *query_context.Context, us []*
 		} else if count > 1 {
 			attempt, cancel = context.WithCancel(ctx)
 		}
-		answer := f.round(attempt, q, wire, group[:count])
+		// An intermediate deadline cancels the workers, but before picking
+		// the next group we need their socket retirement and health updates.
+		// Winners and the overall deadline never wait for losing workers.
+		stop := attempt
+		if remaining > 1 {
+			stop = ctx
+		}
+		answer := f.round(attempt, stop, q, wire, group[:count])
 		if cancel != nil {
 			cancel()
 		}
@@ -157,7 +173,7 @@ type result struct {
 	err error
 }
 
-func (f *Forward) round(ctx context.Context, q *query_context.Context, wire *[]byte, group []*upstreamWrapper) result {
+func (f *Forward) round(ctx, stop context.Context, q *query_context.Context, wire *[]byte, group []*upstreamWrapper) result {
 	if trace := q.TraceLogger(); trace != nil {
 		for _, u := range group {
 			trace.Info("trace upstream", zap.String("forward", f.logger.Name()),
@@ -178,31 +194,28 @@ func (f *Forward) round(ctx context.Context, q *query_context.Context, wire *[]b
 			results <- f.ask(ctx, u, *payload, id, question)
 		}()
 	}
-	var fallback result
+	fallback := result{err: context.DeadlineExceeded}
 	for range group {
 		select {
 		case res := <-results:
 			if res.err != nil {
+				if res.err != context.DeadlineExceeded && fallback.r == nil {
+					fallback.err = errAllFailed
+				}
 				continue
 			}
 			if res.r.Rcode == dns.RcodeSuccess || res.r.Rcode == dns.RcodeNameError {
 				return res
 			}
 			fallback = res
-		case <-ctx.Done():
+		case <-stop.Done():
 			if fallback.r != nil {
 				return fallback
 			}
-			return result{err: context.Cause(ctx)}
+			return result{err: context.Cause(stop)}
 		}
 	}
-	if fallback.r != nil {
-		return fallback
-	}
-	if ctx.Err() != nil {
-		return result{err: context.Cause(ctx)}
-	}
-	return result{err: errAllFailed}
+	return fallback
 }
 
 func (f *Forward) ask(ctx context.Context, u *upstreamWrapper, wire []byte, id uint32, question dns.Question) result {
@@ -216,7 +229,7 @@ func (f *Forward) ask(ctx context.Context, u *upstreamWrapper, wire []byte, id u
 					zap.String("error", transport.ErrorSummary(err)))
 			}
 		}
-		if ctx.Err() == context.DeadlineExceeded {
+		if isTimeout(err) {
 			return result{err: context.DeadlineExceeded}
 		}
 		return result{err: errAllFailed}

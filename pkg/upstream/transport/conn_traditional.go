@@ -59,8 +59,8 @@ type TraditionalDnsConn struct {
 	nextQid       uint16
 	queue         map[uint32]chan *[]byte // uint32 has fast path
 
-	// Stream write deadlines are connection-wide. Only the current writer
-	// may interrupt its own write. Datagram sends do not take this lock.
+	// Write deadlines affect the whole socket, including for datagrams.
+	// Only the current writer can interrupt its own write.
 	writing     chan struct{}
 	interrupted chan struct{}
 
@@ -90,10 +90,8 @@ func NewDnsConn(opt TraditionalDnsConnOpts, conn NetConn) *TraditionalDnsConn {
 		isTcp:       opt.WithLengthHeader,
 		closeNotify: make(chan struct{}),
 		queue:       make(map[uint32]chan *[]byte),
-	}
-	if dc.isTcp {
-		dc.writing = make(chan struct{}, 1)
-		dc.interrupted = make(chan struct{})
+		writing:     make(chan struct{}, 1),
+		interrupted: make(chan struct{}),
 	}
 	setDefaultGZ(&dc.idleTimeout, opt.IdleTimeout, defaultIdleTimeout)
 	setDefaultGZ(&dc.maxCq, opt.MaxConcurrentQuery, defaultTdcMaxConcurrentQuery)
@@ -179,38 +177,41 @@ func (dc *TraditionalDnsConn) interruptWrite() {
 }
 
 func (dc *TraditionalDnsConn) writeQuery(ctx context.Context, q []byte, assignedQid uint16) error {
+	select {
+	case dc.writing <- struct{}{}:
+		defer func() { <-dc.writing }()
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	case <-dc.closeNotify:
+		return dc.closeErr
+	}
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
 	var payload *[]byte
 	if dc.isTcp {
-		select {
-		case dc.writing <- struct{}{}:
-			defer func() { <-dc.writing }()
-		case <-ctx.Done():
-			return context.Cause(ctx)
-		case <-dc.closeNotify:
-			return dc.closeErr
-		}
-		if ctx.Err() != nil {
-			return context.Cause(ctx)
-		}
 		var err error
 		payload, err = copyMsgWithLenHdr(q)
 		if err != nil {
 			return err
 		}
 		binary.BigEndian.PutUint16((*payload)[2:], assignedQid)
-		stop := context.AfterFunc(ctx, dc.interruptWrite)
-		defer func() {
-			if !stop() {
-				<-dc.interrupted
-				dc.c.SetWriteDeadline(time.Time{})
-			}
-		}()
 	} else {
 		payload = copyMsg(q)
 		binary.BigEndian.PutUint16(*payload, assignedQid)
 	}
+	stop := context.AfterFunc(ctx, dc.interruptWrite)
 	_, err := dc.c.Write(*payload)
 	pool.ReleaseBuf(payload)
+	if !stop() {
+		<-dc.interrupted
+		dc.c.SetWriteDeadline(time.Time{})
+		// UDP writes are atomic. An interrupted send cannot corrupt the
+		// next datagram or invalidate other queries on the socket.
+		if !dc.isTcp {
+			return dc.stopWaiting(ctx, context.Cause(ctx))
+		}
+	}
 	if err != nil {
 		// A failed stream write may have left a partial frame.
 		dc.CloseWithErr(fmt.Errorf("write err, %w", err))

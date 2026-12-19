@@ -128,9 +128,10 @@ func (t *ReuseConnTransport) ExchangeContext(ctx context.Context, m []byte) (*[]
 	}
 }
 
-// getNewConn dials independently of the caller so a late connection can be reused.
+// Cancel the dial when this attempt ends. A dialer that still returns
+// a usable connection after cancellation can put it in the idle pool.
 func (t *ReuseConnTransport) getNewConn(ctx context.Context) (*reusableConn, error) {
-	callCtx, cancel := context.WithCancel(ctx)
+	dialCtx, cancel := context.WithTimeout(ctx, t.dialTimeout)
 	defer cancel()
 
 	type dialRes struct {
@@ -139,14 +140,13 @@ func (t *ReuseConnTransport) getNewConn(ctx context.Context) (*reusableConn, err
 	}
 	dialChan := make(chan dialRes)
 	go func() {
-		dialCtx, cancelDial := context.WithTimeout(t.ctx, t.dialTimeout)
-		defer cancelDial()
-
 		var rc *reusableConn
 		c, err := t.dialFunc(dialCtx)
 		if err != nil {
-			if ce := t.logger.Check(zap.WarnLevel, "fail to dial reusable conn"); ce != nil {
-				ce.Write(zap.String("error", ErrorSummary(err)))
+			if dialCtx.Err() == nil {
+				if ce := t.logger.Check(zap.WarnLevel, "fail to dial reusable conn"); ce != nil {
+					ce.Write(zap.String("error", ErrorSummary(err)))
+				}
 			}
 			if c != nil {
 				c.Close()
@@ -161,7 +161,7 @@ func (t *ReuseConnTransport) getNewConn(ctx context.Context) (*reusableConn, err
 
 		select {
 		case dialChan <- dialRes{c: rc, err: err}:
-		case <-callCtx.Done(): // caller canceled getNewConn() call
+		case <-dialCtx.Done():
 			if rc != nil { // put this conn to pool
 				t.setIdle(rc)
 			}
@@ -169,8 +169,8 @@ func (t *ReuseConnTransport) getNewConn(ctx context.Context) (*reusableConn, err
 	}()
 
 	select {
-	case <-callCtx.Done():
-		return nil, context.Cause(ctx)
+	case <-dialCtx.Done():
+		return nil, context.Cause(dialCtx)
 	case <-t.ctx.Done():
 		return nil, context.Cause(t.ctx)
 	case res := <-dialChan:

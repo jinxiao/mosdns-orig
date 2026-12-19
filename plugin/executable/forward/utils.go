@@ -24,11 +24,13 @@ import (
 	"errors"
 	"net"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
 	"github.com/IrineSistiana/mosdns/v5/pkg/status"
 	"github.com/IrineSistiana/mosdns/v5/pkg/upstream"
+	"github.com/IrineSistiana/mosdns/v5/pkg/upstream/transport"
 	"github.com/miekg/dns"
 	"github.com/prometheus/client_golang/prometheus"
 )
@@ -152,7 +154,10 @@ func (uw *upstreamWrapper) exchangeMsg(ctx context.Context, m []byte, question d
 	case context.DeadlineExceeded:
 		r, err = nil, context.DeadlineExceeded
 	}
-	uw.health.record(err)
+	// A local message size limit says nothing about upstream health.
+	if err == nil || (!errors.Is(err, transport.ErrPayloadOverFlow) && !errors.Is(err, syscall.EMSGSIZE)) {
+		uw.health.record(err)
+	}
 	if err == nil {
 		elapsed := time.Since(start)
 		uw.latencyNS.Add(uint64(elapsed))
@@ -160,11 +165,19 @@ func (uw *upstreamWrapper) exchangeMsg(ctx context.Context, m []byte, question d
 		uw.responseLatency.Observe(float64(elapsed) / float64(time.Millisecond))
 	} else {
 		uw.failures.Add(1)
-		if e, ok := errors.AsType[net.Error](err); errors.Is(err, context.DeadlineExceeded) || (ok && e.Timeout()) {
+		if isTimeout(err) {
 			uw.timeouts.Add(1)
 		}
 	}
 	return r, err
+}
+
+func isTimeout(err error) bool {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	e, ok := errors.AsType[net.Error](err)
+	return ok && e.Timeout()
 }
 
 func (uw *upstreamWrapper) Close() error {

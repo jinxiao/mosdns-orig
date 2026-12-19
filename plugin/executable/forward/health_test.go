@@ -116,15 +116,17 @@ func TestHealthRecovery(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg, err := (HealthCheck{Enabled: true, Domain: "probe.test", FailureThreshold: 2, Interval: 100}).validate()
 		require.NoError(t, err)
-		var probes []dns.Question
+		probes := make(chan dns.Question, 3)
+		first := true
 		u := &upstreamWrapper{u: probeFunc(func(ctx context.Context, wire []byte) (*[]byte, error) {
 			q := new(dns.Msg)
 			if err := q.Unpack(wire); err != nil {
 				return nil, err
 			}
-			probes = append(probes, q.Question[0])
+			probes <- q.Question[0]
 			r := new(dns.Msg).SetRcode(q, dns.RcodeNameError)
-			if len(probes) == 1 {
+			if first {
+				first = false
 				r.Id++ // A mismatched reply must not restore the upstream.
 			}
 			reply, err := r.Pack()
@@ -155,14 +157,16 @@ func TestHealthRecovery(t *testing.T) {
 		require.Empty(t, probes)
 		advance(time.Millisecond)
 		want := dns.Question{Name: "probe.test.", Qtype: dns.TypeA, Qclass: dns.ClassINET}
-		require.Equal(t, []dns.Question{want}, probes)
+		require.Len(t, probes, 1)
+		require.Equal(t, want, <-probes)
 		require.Equal(t, "unhealthy", h.state())
 		advance(100 * time.Millisecond)
 		require.True(t, h.healthy())
 		require.Equal(t, "healthy", h.state())
 		h.record(io.EOF)
 		advance(time.Minute)
-		require.Equal(t, []dns.Question{want, want}, probes)
+		require.Len(t, probes, 1)
+		require.Equal(t, want, <-probes)
 	})
 }
 
@@ -170,10 +174,10 @@ func TestHealthProbeTimeoutAndClose(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg, err := (HealthCheck{Enabled: true, FailureThreshold: 1, Interval: 100, Timeout: 200}).validate()
 		require.NoError(t, err)
-		var stopped []error
+		stopped := make(chan error, 2)
 		u := &upstreamWrapper{u: probeFunc(func(ctx context.Context, _ []byte) (*[]byte, error) {
 			<-ctx.Done()
-			stopped = append(stopped, ctx.Err())
+			stopped <- ctx.Err()
 			return nil, ctx.Err()
 		})}
 		m := startHealthMonitor(cfg, []*upstreamWrapper{u})
@@ -188,13 +192,15 @@ func TestHealthProbeTimeoutAndClose(t *testing.T) {
 		require.False(t, u.health.healthy())
 		time.Sleep(299 * time.Millisecond)
 		synctest.Wait()
-		require.Equal(t, []error{context.DeadlineExceeded}, stopped)
+		require.Len(t, stopped, 1)
+		require.ErrorIs(t, <-stopped, context.DeadlineExceeded)
 		require.Equal(t, "unhealthy", u.health.state())
 		time.Sleep(time.Millisecond)
 		synctest.Wait()
 		require.Equal(t, "probing", u.health.state())
 		m.close()
-		require.Equal(t, []error{context.DeadlineExceeded, context.Canceled}, stopped)
+		require.Len(t, stopped, 1)
+		require.ErrorIs(t, <-stopped, context.Canceled)
 	})
 }
 

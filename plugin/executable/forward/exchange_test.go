@@ -4,11 +4,13 @@ import (
 	"context"
 	"errors"
 	"io"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/IrineSistiana/mosdns/v5/pkg/query_context"
+	"github.com/IrineSistiana/mosdns/v5/pkg/upstream/transport"
 	"github.com/IrineSistiana/mosdns/v5/plugin/executable/sequence"
 	"github.com/miekg/dns"
 	"github.com/prometheus/client_golang/prometheus"
@@ -204,5 +206,56 @@ func TestRaceTimeoutAndFallback(t *testing.T) {
 				require.EqualValues(t, 1, f.failed.Load())
 			}
 		})
+	}
+}
+
+func TestRetryWaitsForEjection(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		f := &Forward{args: &Args{Timeout: 100, Retries: 1, Concurrent: 2}, logger: zap.NewNop()}
+		for i := range 2 {
+			u := newWrapper(i, UpstreamConfig{}, "test")
+			u.u = probeFunc(func(ctx context.Context, _ []byte) (*[]byte, error) {
+				<-ctx.Done()
+				time.Sleep(time.Millisecond) // Transport is still retiring its socket.
+				return nil, ctx.Err()
+			})
+			f.us = append(f.us, u)
+		}
+		cfg, err := (HealthCheck{Enabled: true, FailureThreshold: 1}).validate()
+		require.NoError(t, err)
+		f.health = startHealthMonitor(cfg, f.us)
+		defer f.Close()
+		require.ErrorIs(t, f.Exec(t.Context(), newTestQuery()), context.DeadlineExceeded)
+		time.Sleep(2 * time.Millisecond)
+		for _, u := range f.us {
+			require.EqualValues(t, 1, u.stats().Timeouts)
+			require.False(t, u.health.healthy())
+		}
+	})
+}
+
+func TestRequestTooLargeDoesNotEject(t *testing.T) {
+	for _, err := range []error{transport.ErrPayloadOverFlow, syscall.EMSGSIZE} {
+		f := fixedForward(t, new(dns.Msg))
+		u := f.us[0]
+		u.u = probeFunc(func(context.Context, []byte) (*[]byte, error) { return nil, err })
+		cfg, e := (HealthCheck{Enabled: true, FailureThreshold: 1}).validate()
+		require.NoError(t, e)
+		f.health = startHealthMonitor(cfg, f.us)
+		require.Error(t, f.Exec(t.Context(), newTestQuery()))
+		f.Close()
+		require.True(t, u.health.healthy())
+	}
+}
+
+func TestTransportDeadline(t *testing.T) {
+	for _, n := range []int{1, 2} {
+		f := &Forward{args: &Args{Concurrent: n}, logger: zap.NewNop()}
+		for i := range n {
+			u := newWrapper(i, UpstreamConfig{}, "test")
+			u.u = probeFunc(func(context.Context, []byte) (*[]byte, error) { return nil, context.DeadlineExceeded })
+			f.us = append(f.us, u)
+		}
+		require.ErrorIs(t, f.Exec(t.Context(), newTestQuery()), context.DeadlineExceeded)
 	}
 }
