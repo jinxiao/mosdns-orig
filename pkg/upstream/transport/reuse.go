@@ -118,12 +118,8 @@ func (t *ReuseConnTransport) ExchangeContext(ctx context.Context, m []byte) (*[]
 		if err == nil {
 			return resp, nil
 		}
-		if cause := context.Cause(ctx); cause != nil {
+		if cause := queryExpired(ctx); cause != nil {
 			return nil, cause
-		}
-		// The socket deadline may fire just before ctx.Done is closed.
-		if d, ok := ctx.Deadline(); ok && time.Until(d) <= 0 {
-			return nil, context.DeadlineExceeded
 		}
 		// A stale idle connection may have failed. Do not retry an ID mismatch.
 		if isNewConn || retry >= maxRetry || err == dns.ErrId {
@@ -344,8 +340,15 @@ func (c *reusableConn) exchange(ctx context.Context, q []byte) (*[]byte, error) 
 		return nil, err
 	}
 	c.waitingResp.Store(true)
+	// A losing upstream can be canceled well before its socket deadline.
+	// This connection belongs exclusively to the current request.
+	stop := context.AfterFunc(ctx, func() { c.closeWithErr(context.Canceled) })
 	_, err = c.c.Write(*payload)
 	pool.ReleaseBuf(payload)
+	if !stop() {
+		c.closeWithErr(context.Cause(ctx))
+		return nil, context.Cause(ctx)
+	}
 	if err != nil {
 		c.closeWithErr(err)
 		return nil, err

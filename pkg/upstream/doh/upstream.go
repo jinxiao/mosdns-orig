@@ -110,16 +110,28 @@ var (
 )
 
 func (u *Upstream) ExchangeContext(ctx context.Context, q []byte) (*[]byte, error) {
-	return u.exchangeQuery(ctx, q, false)
+	// Preserve the single-target timeout without detaching the request from
+	// a shorter caller deadline or the cancellation of a losing forward.
+	if d, ok := ctx.Deadline(); !ok || time.Until(d) > defaultDoHTimeout {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, defaultDoHTimeout)
+		defer cancel()
+	}
+	r, err := u.ExchangeAttempt(ctx, q)
+	if err != nil && ctx.Err() == nil {
+		if ce := u.logger.Check(zap.DebugLevel, "exchange failed"); ce != nil {
+			ce.Write(zap.String("error", transport.ErrorSummary(err)))
+		}
+	}
+	return r, err
 }
 
 // ExchangeAttempt cancels the HTTP request when this address's time slice
 // expires. Do not keep a stale request running during failover.
 func (u *Upstream) ExchangeAttempt(ctx context.Context, q []byte) (*[]byte, error) {
-	return u.exchangeQuery(ctx, q, true)
-}
-
-func (u *Upstream) exchangeQuery(ctx context.Context, q []byte, bounded bool) (*[]byte, error) {
+	if ctx.Err() != nil {
+		return nil, context.Cause(ctx)
+	}
 	bp := pool.GetBuf(len(q))
 	defer pool.ReleaseBuf(bp)
 	wire := *bp
@@ -142,48 +154,17 @@ func (u *Upstream) exchangeQuery(ctx context.Context, q []byte, bounded bool) (*
 	// See: https://tools.ietf.org/html/rfc8484#section-6.
 	base64.RawURLEncoding.Encode(queryBuf[p:], wire)
 
-	if bounded {
-		r, err := u.exchange(ctx, utils.BytesToStringUnsafe(queryBuf))
+	r, err := u.exchange(ctx, utils.BytesToStringUnsafe(queryBuf))
+	if ctx.Err() != nil {
 		if r != nil {
-			binary.BigEndian.PutUint16(*r, binary.BigEndian.Uint16(q))
+			pool.ReleaseBuf(r)
 		}
-		return r, err
-	}
-
-	type res struct {
-		r   *[]byte
-		err error
-	}
-
-	resChan := make(chan res, 1)
-	go func() {
-		// We overwrite the ctx with a fixed timeout context here.
-		// Because the http package may close the underlay connection
-		// if the context is done before the query is completed. This
-		// reduces the connection reuse efficiency.
-		ctx, cancel := context.WithTimeout(context.Background(), defaultDoHTimeout)
-		defer cancel()
-		r, err := u.exchange(ctx, utils.BytesToStringUnsafe(queryBuf))
-		if err != nil {
-			// The forward plugin logs the final failure with its upstream index.
-			if ce := u.logger.Check(zap.DebugLevel, "exchange failed"); ce != nil {
-				ce.Write(zap.String("error", transport.ErrorSummary(err)))
-			}
-		}
-		resChan <- res{r: r, err: err}
-	}()
-
-	select {
-	case <-ctx.Done():
 		return nil, context.Cause(ctx)
-	case res := <-resChan:
-		r := res.r
-		err := res.err
-		if r != nil {
-			binary.BigEndian.PutUint16(*r, binary.BigEndian.Uint16(q))
-		}
-		return r, err
 	}
+	if r != nil {
+		binary.BigEndian.PutUint16(*r, binary.BigEndian.Uint16(q))
+	}
+	return r, err
 }
 
 // Preserve errors.Is/As for callers without formatting arbitrary HTTP errors.

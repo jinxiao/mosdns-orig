@@ -26,6 +26,18 @@ type Plugin struct {
 	Secondary string     `json:"secondary,omitempty"`
 	Endpoints []Endpoint `json:"endpoints,omitempty"`
 	Fallback  *Fallback  `json:"fallback,omitempty"`
+	// UpstreamStats reads one live snapshot by index in Upstreams.
+	UpstreamStats func(int) UpstreamStats `json:"-"`
+}
+
+// UpstreamStats counts completed attempts, excluding cancellations.
+// Failures includes timeouts. Only valid responses contribute to AvgLatencyMS.
+type UpstreamStats struct {
+	Health       string  `json:"health"`
+	Queries      uint64  `json:"queries"`
+	Failures     uint64  `json:"failures"`
+	Timeouts     uint64  `json:"timeouts"`
+	AvgLatencyMS float64 `json:"avgLatencyMs"`
 }
 
 type Resolve func(context.Context, *query_context.Context) *dns.Msg
@@ -87,20 +99,54 @@ func (s *Service) AddEntry(server, target string, resolve Resolve) {
 	s.entries = append(s.entries, entry{Server: server, Target: target, resolve: resolve})
 }
 
+type graph struct {
+	Entries     []entry             `json:"entries"`
+	Plugins     map[string]Plugin   `json:"plugins"`
+	Details     bool                `json:"details,omitempty"`
+	DomainRules map[string][]string `json:"domainRules,omitempty"`
+
+	forward upstreamSelection
+}
+
+// Keep the union of tags selected across all reachable rules. An unrestricted
+// call makes the entire group visible, regardless of traversal order.
+type upstreamSelection map[string]map[string]bool
+
+func (groups upstreamSelection) include(group string, selected []string) {
+	if len(selected) == 0 {
+		groups[group] = nil
+		return
+	}
+	tags, seen := groups[group]
+	if !seen {
+		tags = make(map[string]bool)
+		groups[group] = tags
+	}
+	if tags != nil {
+		for _, name := range selected {
+			tags[name] = true
+		}
+	}
+}
+
 // Limit the graph to nodes reachable from actual listener entries.
-func (s *Service) graph() any {
+func (s *Service) graph() graph {
 	nodes := make(map[string]Plugin)
+	forward := make(upstreamSelection)
 	// Send a shared set only once, and only when referenced by a reachable rule.
 	domainRules := make(map[string][]string)
-	var visit func(string, bool)
-	visit = func(tag string, restricted bool) {
+	var visit func(string, []string)
+	visit = func(tag string, selected []string) {
 		if tag == "" {
 			return
 		}
 		p := s.plugins[tag]
+		if p.UpstreamStats != nil {
+			forward.include(tag, selected)
+		}
 		// Restricted calls carry only their selected endpoints on the rule.
 		// A direct entry or unrestricted call also needs the full plugin list.
-		if restricted {
+		if len(selected) > 0 {
 			p.Endpoints = nil
 		}
 		if _, seen := nodes[tag]; seen {
@@ -116,21 +162,16 @@ func (s *Service) graph() any {
 					domainRules[set.Tag] = set.rules
 				}
 			}
-			visit(r.Target, len(r.Upstreams) > 0)
+			visit(r.Target, r.Upstreams)
 		}
-		visit(p.Primary, false)
-		visit(p.Secondary, false)
+		visit(p.Primary, nil)
+		visit(p.Secondary, nil)
 	}
 	entries := make([]entry, len(s.entries))
 	for i, e := range s.entries {
 		e.Type = s.plugins[e.Server].Type
 		entries[i] = e
-		visit(e.Target, false)
+		visit(e.Target, nil)
 	}
-	return struct {
-		Entries     []entry             `json:"entries"`
-		Plugins     map[string]Plugin   `json:"plugins"`
-		Details     bool                `json:"details,omitempty"`
-		DomainRules map[string][]string `json:"domainRules,omitempty"`
-	}{entries, nodes, s.details, domainRules}
+	return graph{entries, nodes, s.details, domainRules, forward}
 }

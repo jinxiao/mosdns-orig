@@ -43,6 +43,26 @@
     <button id="reset" type="button" title="重置" aria-label="重置"><svg><use href="#resetIcon"/></svg></button>
   </form>
   <p class="notice"><svg><use href="#info"/></svg>追踪将执行真实查询，可能访问上游、更新缓存或触发其他插件。</p>
+  <details id="upstreams" hidden>
+    <summary>
+      <svg aria-hidden="true"><use href="#server"/></svg>上游状态
+      <span>健康检查与转发统计</span>
+      <svg aria-hidden="true"><use href="#arrow"/></svg>
+    </summary>
+    <div class="upstream-tools">
+      <span id="upstreamStatus" role="status"></span>
+      <button id="refreshUpstreams" type="button"><svg aria-hidden="true"><use href="#resetIcon"/></svg>刷新统计</button>
+    </div>
+    <div id="upstreamStats" hidden>
+      <table aria-label="上游状态与转发统计">
+        <thead><tr>
+          <th>转发器 / 上游</th><th>健康检查</th><th>平均响应时间</th><th>超时率</th><th>超时次数</th><th>失败次数</th><th>完成次数</th>
+        </tr></thead>
+        <tbody id="upstreamRows"></tbody>
+      </table>
+      <p>自启动起按上游累计，取消的请求不计入统计。平均响应时间仅统计有效应答，失败次数包含超时。无样本时显示「—」。</p>
+    </div>
+  </details>
   <div id="error" role="alert" hidden></div>
   <div id="result" hidden>
     <div class="ribbon">

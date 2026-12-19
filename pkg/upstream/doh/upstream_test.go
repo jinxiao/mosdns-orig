@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
 	"github.com/miekg/dns"
@@ -86,4 +88,35 @@ func BenchmarkDoHGET(b *testing.B) {
 			}
 		})
 	}
+}
+
+type waitTransport struct {
+	started chan struct{}
+	done    chan struct{}
+}
+
+func (w waitTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	close(w.started)
+	<-req.Context().Done()
+	close(w.done)
+	return nil, req.Context().Err()
+}
+
+func TestDoHCancelRequest(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		rt := waitTransport{make(chan struct{}), make(chan struct{})}
+		u, err := NewUpstream("https://resolver.test/dns-query", rt, nil)
+		require.NoError(t, err)
+		ctx, cancel := context.WithCancelCause(t.Context())
+		defer cancel(nil)
+		go func() {
+			<-rt.started
+			cancel(io.EOF)
+		}()
+		start := time.Now()
+		_, err = u.ExchangeContext(ctx, make([]byte, 12))
+		require.ErrorIs(t, err, io.EOF)
+		<-rt.done
+		require.Equal(t, start, time.Now(), "request outlived caller cancellation")
+	})
 }

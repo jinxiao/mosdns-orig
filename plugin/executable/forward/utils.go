@@ -21,23 +21,28 @@ package fastforward
 
 import (
 	"context"
+	"errors"
+	"net"
+	"sync/atomic"
 	"time"
 
 	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
+	"github.com/IrineSistiana/mosdns/v5/pkg/status"
 	"github.com/IrineSistiana/mosdns/v5/pkg/upstream"
 	"github.com/miekg/dns"
 	"github.com/prometheus/client_golang/prometheus"
-	"go.uber.org/zap/zapcore"
 )
 
 type upstreamWrapper struct {
-	idx             int
-	u               upstream.Upstream
-	cfg             UpstreamConfig
-	queryTotal      prometheus.Counter
-	errTotal        prometheus.Counter
-	thread          prometheus.Gauge
-	responseLatency prometheus.Histogram
+	health                                           *upstreamHealth
+	idx                                              int
+	u                                                upstream.Upstream
+	cfg                                              UpstreamConfig
+	queryTotal                                       prometheus.Counter
+	labels                                           prometheus.Labels
+	replies, failures, timeouts, canceled, latencyNS atomic.Uint64
+	thread                                           prometheus.Gauge
+	responseLatency                                  prometheus.Histogram
 
 	connOpened prometheus.Counter
 	connClosed prometheus.Counter
@@ -64,11 +69,7 @@ func newWrapper(idx int, cfg UpstreamConfig, pluginTag string) *upstreamWrapper 
 			Help:        "The total number of queries processed by this upstream",
 			ConstLabels: lb,
 		}),
-		errTotal: prometheus.NewCounter(prometheus.CounterOpts{
-			Name:        "err_total",
-			Help:        "The total number of queries failed",
-			ConstLabels: lb,
-		}),
+		labels: lb,
 		thread: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name:        "thread",
 			Help:        "The number of threads (queries) that are currently being processed",
@@ -97,7 +98,17 @@ func newWrapper(idx int, cfg UpstreamConfig, pluginTag string) *upstreamWrapper 
 func (uw *upstreamWrapper) registerMetricsTo(r prometheus.Registerer) error {
 	for _, collector := range [...]prometheus.Collector{
 		uw.queryTotal,
-		uw.errTotal,
+		uw.counter("err_total", "Failed attempts, excluding cancellations.", &uw.failures),
+		uw.counter("timeout_total", "Failed attempts due to a timeout.", &uw.timeouts),
+		uw.counter("canceled_total", "Attempts canceled by a caller or another winner.", &uw.canceled),
+		prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name: "healthy", Help: "Whether the upstream is eligible for queries (1 when checks are disabled).", ConstLabels: uw.labels,
+		}, func() float64 {
+			if uw.health.healthy() {
+				return 1
+			}
+			return 0
+		}),
 		uw.thread,
 		uw.responseLatency,
 		uw.connOpened,
@@ -110,38 +121,54 @@ func (uw *upstreamWrapper) registerMetricsTo(r prometheus.Registerer) error {
 	return nil
 }
 
+func (uw *upstreamWrapper) counter(name, help string, v *atomic.Uint64) prometheus.CounterFunc {
+	return prometheus.NewCounterFunc(prometheus.CounterOpts{Name: name, Help: help, ConstLabels: uw.labels}, func() float64 { return float64(v.Load()) })
+}
+
+func (uw *upstreamWrapper) stats() status.UpstreamStats {
+	timeouts := uw.timeouts.Load()
+	failures := uw.failures.Load()
+	replies := uw.replies.Load()
+	s := status.UpstreamStats{Health: uw.health.state(), Queries: replies + failures, Failures: failures, Timeouts: timeouts}
+	if replies != 0 {
+		s.AvgLatencyMS = float64(uw.latencyNS.Load()) / float64(replies) / float64(time.Millisecond)
+	}
+	return s
+}
+
 func (uw *upstreamWrapper) exchangeMsg(ctx context.Context, m []byte, question dns.Question) (*dns.Msg, error) {
 	uw.queryTotal.Inc()
-
-	start := time.Now()
 	uw.thread.Inc()
+	start := time.Now()
 	r, err := upstream.ExchangeMsg(ctx, uw.u, m, question)
 	uw.thread.Dec()
 
-	if err != nil {
-		uw.errTotal.Inc()
+	// The caller may use a custom cancel cause, or the transport may
+	// return a socket error while tearing down the canceled request.
+	switch ctx.Err() {
+	case context.Canceled:
+		uw.canceled.Add(1)
+		return nil, context.Canceled
+	case context.DeadlineExceeded:
+		r, err = nil, context.DeadlineExceeded
+	}
+	uw.health.record(err)
+	if err == nil {
+		elapsed := time.Since(start)
+		uw.latencyNS.Add(uint64(elapsed))
+		uw.replies.Add(1)
+		uw.responseLatency.Observe(float64(elapsed) / float64(time.Millisecond))
 	} else {
-		uw.responseLatency.Observe(float64(time.Since(start).Milliseconds()))
+		uw.failures.Add(1)
+		if e, ok := errors.AsType[net.Error](err); errors.Is(err, context.DeadlineExceeded) || (ok && e.Timeout()) {
+			uw.timeouts.Add(1)
+		}
 	}
 	return r, err
 }
 
 func (uw *upstreamWrapper) Close() error {
 	return uw.u.Close()
-}
-
-type queryInfo dns.Msg
-
-func (q *queryInfo) MarshalLogObject(encoder zapcore.ObjectEncoder) error {
-	if len(q.Question) != 1 {
-		encoder.AddBool("odd_question", true)
-	} else {
-		question := q.Question[0]
-		encoder.AddString("qname", question.Name)
-		encoder.AddUint16("qtype", question.Qtype)
-		encoder.AddUint16("qclass", question.Qclass)
-	}
-	return nil
 }
 
 func copyPayload(b *[]byte) *[]byte {

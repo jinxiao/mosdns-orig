@@ -6,7 +6,7 @@
 
 docker 镜像: [docker hub](https://hub.docker.com/r/irinesistiana/mosdns)
 
-本仓库支持[解析路径与单次查询追踪](docs/status.md)、[原生加载 GeoSite 和 GeoIP](docs/geodata.md)、[规则热重载](docs/rule-reload.md)、[部署前检查配置](docs/config-check.md)和[日志格式、输出示例、轮转与采样](docs/logging.md)。
+本仓库支持[上游竞速、轮询与故障自动恢复](docs/forward.md)、[解析路径与单次查询追踪](docs/status.md)、[原生加载 GeoSite 和 GeoIP](docs/geodata.md)、[规则热重载](docs/rule-reload.md)、[部署前检查配置](docs/config-check.md)和[日志格式、输出示例、轮转与采样](docs/logging.md)。
 
 ## 版本号
 

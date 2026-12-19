@@ -329,6 +329,59 @@ function resultIcon(id) {
   return icon;
 }
 
+const upstreams = $('upstreams');
+const refresh = $('refreshUpstreams');
+const upstreamHeaders = $('upstreamStats').querySelectorAll('thead th');
+const healthLabels = { disabled: '未启用', healthy: '健康', unhealthy: '异常', probing: '探测中' };
+function upstreamRow(up) {
+  const row = el('tr');
+  const name = el('th');
+  name.scope = 'row';
+  name.append(el('span', '', up.plugin + ' / '), up.tag || '上游 #' + up.index);
+  if (up.address) name.append(el('code', '', up.address));
+  const health = el('span', 'health', healthLabels[up.health] || '未知');
+  health.dataset.state = up.health;
+  row.append(name);
+  row.insertCell().append(health);
+  const values = [
+    up.queries > up.failures ? up.avgLatencyMs.toFixed(2) + ' ms' : '—',
+    up.queries ? (up.timeoutRate * 100).toFixed(2) + '%' : '—',
+    up.timeouts, up.failures, up.queries,
+  ];
+  for (const [i, value] of values.entries()) {
+    const cell = row.insertCell();
+    cell.dataset.label = upstreamHeaders[i + 2].textContent;
+    cell.textContent = value;
+  }
+  return row;
+}
+
+async function refreshUpstreams() {
+  if (!upstreams.open || refresh.disabled) return;
+  const status = $('upstreamStatus');
+  refresh.disabled = true;
+  status.className = '';
+  status.textContent = '正在读取上游状态…';
+  try {
+    const response = await fetch('/status/upstreams', { signal: AbortSignal.timeout(8000) });
+    if (!response.ok) throw Error();
+    const rows = await response.json();
+    $('upstreamRows').replaceChildren(...rows.map(upstreamRow));
+    $('upstreamStats').hidden = !rows.length;
+    status.textContent = rows.length
+      ? rows.length + ' 个上游 · 更新于 ' + new Date().toLocaleTimeString('zh-CN')
+      : '没有可用的上游统计';
+  } catch {
+    $('upstreamStats').hidden = true;
+    status.className = 'bad';
+    status.textContent = '无法读取上游状态，请重试';
+  } finally {
+    refresh.disabled = false;
+  }
+}
+upstreams.ontoggle = refreshUpstreams;
+refresh.onclick = refreshUpstreams;
+
 function showSource(source) {
   const names = { cache: '缓存命中', lazy_cache: '过期缓存', local: '本地应答', entry: '入口返回' };
   const upstream = source.kind === 'upstream';
@@ -457,6 +510,7 @@ $('query').onsubmit = async (ev) => {
       return;
     }
     result = await response.json();
+    refreshUpstreams();
     only.disabled = false;
     showResult();
     render();
@@ -483,6 +537,7 @@ async function init() {
     const response = await fetch('/status/graph');
     if (!response.ok) throw Error();
     config = await response.json();
+    upstreams.hidden = !Object.values(config.plugins).some((p) => p.type === 'forward');
     $('inspectHint').hidden = !config.details;
     const seen = new Set();
     for (const [i, e] of config.entries.entries()) {

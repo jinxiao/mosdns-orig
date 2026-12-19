@@ -21,6 +21,7 @@ package transport
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -54,8 +55,14 @@ type TraditionalDnsConn struct {
 
 	queueMu       sync.RWMutex
 	reservedQuery int
+	draining      bool // timed out, accept no more queries and close after the last reservation
 	nextQid       uint16
 	queue         map[uint32]chan *[]byte // uint32 has fast path
+
+	// Stream write deadlines are connection-wide. Only the current writer
+	// may interrupt its own write. Datagram sends do not take this lock.
+	writing     chan struct{}
+	interrupted chan struct{}
 
 	// waitingResp indicates connection is waiting a reply from the peer.
 	// It can identify c is dead or buggy in some circumstances. e.g. Network is dropped
@@ -84,6 +91,10 @@ func NewDnsConn(opt TraditionalDnsConnOpts, conn NetConn) *TraditionalDnsConn {
 		closeNotify: make(chan struct{}),
 		queue:       make(map[uint32]chan *[]byte),
 	}
+	if dc.isTcp {
+		dc.writing = make(chan struct{}, 1)
+		dc.interrupted = make(chan struct{})
+	}
 	setDefaultGZ(&dc.idleTimeout, opt.IdleTimeout, defaultIdleTimeout)
 	setDefaultGZ(&dc.maxCq, opt.MaxConcurrentQuery, defaultTdcMaxConcurrentQuery)
 
@@ -93,6 +104,9 @@ func NewDnsConn(opt TraditionalDnsConnOpts, conn NetConn) *TraditionalDnsConn {
 
 // exchange sends q out and waits for its reply.
 func (dc *TraditionalDnsConn) exchange(ctx context.Context, q []byte) (*[]byte, error) {
+	if ctx.Err() != nil {
+		return nil, context.Cause(ctx)
+	}
 	select {
 	case <-dc.closeNotify:
 		return nil, ErrTDCClosed
@@ -105,13 +119,7 @@ func (dc *TraditionalDnsConn) exchange(ctx context.Context, q []byte) (*[]byte, 
 	}
 	defer dc.deleteQueueC(assignedQid)
 
-	// Reminder: Set write deadline here is not very useful to avoid dead connections.
-	// Typically, a write operation will time out only if its socket buffer is full.
-	// Ser read deadline is enough.
-	err := dc.writeQuery(q, assignedQid)
-	if err != nil {
-		// Write error usually is fatal. Abort and close this connection.
-		dc.CloseWithErr(fmt.Errorf("write err, %w", err))
+	if err := dc.writeQuery(ctx, q, assignedQid); err != nil {
 		return nil, err
 	}
 
@@ -126,19 +134,23 @@ func (dc *TraditionalDnsConn) exchange(ctx context.Context, q []byte) (*[]byte, 
 
 	var resend <-chan time.Time
 	if !dc.isTcp {
-		ticker := time.NewTicker(time.Second)
-		resend = ticker.C
-		defer ticker.Stop()
+		// Short attempts cannot use a retransmit timer.
+		if d, ok := ctx.Deadline(); !ok || time.Until(d) > time.Second {
+			ticker := time.NewTicker(time.Second)
+			resend = ticker.C
+			defer ticker.Stop()
+		}
 	}
 
 wait:
 	select {
 	case <-ctx.Done():
-		return nil, context.Cause(ctx)
+		return nil, dc.stopWaiting(ctx, context.Cause(ctx))
 	case <-resend:
-		err := dc.writeQuery(q, assignedQid)
-		if err != nil {
-			dc.CloseWithErr(fmt.Errorf("write err, %w", err))
+		if err := queryExpired(ctx); err != nil {
+			return nil, dc.stopWaiting(ctx, err)
+		}
+		if err := dc.writeQuery(ctx, q, assignedQid); err != nil {
 			return nil, err
 		}
 		goto wait
@@ -151,21 +163,61 @@ wait:
 	}
 }
 
-func (dc *TraditionalDnsConn) writeQuery(q []byte, assignedQid uint16) error {
+func (dc *TraditionalDnsConn) stopWaiting(ctx context.Context, cause error) error {
+	// Losing a race to another upstream says nothing about this connection.
+	if ctx.Err() != context.Canceled {
+		dc.queueMu.Lock()
+		dc.draining = true
+		dc.queueMu.Unlock()
+	}
+	return cause
+}
+
+func (dc *TraditionalDnsConn) interruptWrite() {
+	dc.c.SetWriteDeadline(time.Now())
+	dc.interrupted <- struct{}{}
+}
+
+func (dc *TraditionalDnsConn) writeQuery(ctx context.Context, q []byte, assignedQid uint16) error {
 	var payload *[]byte
 	if dc.isTcp {
+		select {
+		case dc.writing <- struct{}{}:
+			defer func() { <-dc.writing }()
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-dc.closeNotify:
+			return dc.closeErr
+		}
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
 		var err error
 		payload, err = copyMsgWithLenHdr(q)
 		if err != nil {
 			return err
 		}
 		binary.BigEndian.PutUint16((*payload)[2:], assignedQid)
+		stop := context.AfterFunc(ctx, dc.interruptWrite)
+		defer func() {
+			if !stop() {
+				<-dc.interrupted
+				dc.c.SetWriteDeadline(time.Time{})
+			}
+		}()
 	} else {
 		payload = copyMsg(q)
 		binary.BigEndian.PutUint16(*payload, assignedQid)
 	}
 	_, err := dc.c.Write(*payload)
 	pool.ReleaseBuf(payload)
+	if err != nil {
+		// A failed stream write may have left a partial frame.
+		dc.CloseWithErr(fmt.Errorf("write err, %w", err))
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+	}
 	return err
 }
 
@@ -223,6 +275,11 @@ func (dc *TraditionalDnsConn) CloseWithErr(err error) {
 		dc.closed.Store(true)
 		dc.closeErr = err
 		close(dc.closeNotify)
+		if c, ok := dc.c.(*tls.Conn); ok && err != ErrTDCClosed {
+			// A failed TLS connection may block writing close_notify.
+			c.NetConn().Close()
+			return
+		}
 		dc.c.Close()
 	})
 }
@@ -278,7 +335,7 @@ func (dc *TraditionalDnsConn) ReserveNewQuery() (_ ReservedExchanger, closed boo
 
 	dc.queueMu.Lock()
 	defer dc.queueMu.Unlock()
-	if len(dc.queue)+dc.reservedQuery >= dc.maxCq {
+	if dc.draining || len(dc.queue)+dc.reservedQuery >= dc.maxCq {
 		return nil, false
 	}
 	dc.reservedQuery++
@@ -297,5 +354,9 @@ func (ote *tdcOneTimeExchanger) ExchangeReserved(ctx context.Context, q []byte) 
 func (ote *tdcOneTimeExchanger) WithdrawReserved() {
 	ote.queueMu.Lock()
 	ote.reservedQuery--
+	closeConn := ote.draining && ote.reservedQuery == 0
 	ote.queueMu.Unlock()
+	if closeConn {
+		(*TraditionalDnsConn)(ote).CloseWithErr(context.DeadlineExceeded)
+	}
 }

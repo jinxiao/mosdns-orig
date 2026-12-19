@@ -228,6 +228,14 @@ func Test_dnsConn_exchange(t *testing.T) {
 			r.NoError(err)
 
 			rec, closed := dc.ReserveNewQuery()
+			// An injected read error can reach the background reader before
+			// the first reservation. Verify that failure in either order.
+			if closed && tt.rErrProb == 1 {
+				<-dc.closeNotify
+				r.ErrorContains(dc.closeErr, "read err")
+				r.Nil(rec)
+				return
+			}
 			r.Equal(tt.connClosed, closed)
 			if rec == nil {
 				return
