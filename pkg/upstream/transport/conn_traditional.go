@@ -27,6 +27,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/IrineSistiana/mosdns/v5/pkg/dnsutils"
@@ -63,6 +64,7 @@ type TraditionalDnsConn struct {
 	// Only the current writer can interrupt its own write.
 	writing     chan struct{}
 	interrupted chan struct{}
+	spareTicker atomic.Pointer[time.Ticker]
 
 	// waitingResp indicates connection is waiting a reply from the peer.
 	// It can identify c is dead or buggy in some circumstances. e.g. Network is dropped
@@ -134,9 +136,19 @@ func (dc *TraditionalDnsConn) exchange(ctx context.Context, q []byte) (*[]byte, 
 	if !dc.isTcp {
 		// Short attempts cannot use a retransmit timer.
 		if d, ok := ctx.Deadline(); !ok || time.Until(d) > time.Second {
-			ticker := time.NewTicker(time.Second)
+			// Cache at most one stopped ticker per socket. Overlapping
+			// exchanges never share a timer or change each other's cadence.
+			ticker := dc.spareTicker.Swap(nil)
+			if ticker == nil {
+				ticker = time.NewTicker(time.Second)
+			} else {
+				ticker.Reset(time.Second)
+			}
 			resend = ticker.C
-			defer ticker.Stop()
+			defer func() {
+				ticker.Stop()
+				dc.spareTicker.Store(ticker)
+			}()
 		}
 	}
 
@@ -213,6 +225,9 @@ func (dc *TraditionalDnsConn) writeQuery(ctx context.Context, q []byte, assigned
 		}
 	}
 	if err != nil {
+		if !dc.isTcp && errors.Is(err, syscall.EMSGSIZE) {
+			return ErrPayloadOverFlow
+		}
 		// A failed stream write may have left a partial frame.
 		dc.CloseWithErr(fmt.Errorf("write err, %w", err))
 		if ctx.Err() != nil {

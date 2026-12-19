@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -155,4 +156,14 @@ func TestReuseStopsDialAfterDeadline(t *testing.T) {
 			time.Sleep(100 * time.Millisecond)
 		}
 	})
+}
+
+func TestUDPOversizeKeepsSocket(t *testing.T) {
+	conn, peer := net.Pipe()
+	defer peer.Close()
+	dc := NewDnsConn(TraditionalDnsConnOpts{}, reuseTestConn{conn, func([]byte) (int, error) { return 0, syscall.EMSGSIZE }})
+	defer dc.Close()
+	_, err := dc.exchange(t.Context(), reuseTestQuery(t))
+	require.ErrorIs(t, err, ErrPayloadOverFlow)
+	require.False(t, dc.IsClosed())
 }

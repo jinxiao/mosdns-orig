@@ -92,7 +92,7 @@ func (t *PipelineTransport) ExchangeContext(ctx context.Context, m []byte) (*[]b
 				return nil, cause
 			}
 			// An ID mismatch is a protocol error, not a stale connection.
-			if err != dns.ErrId && !isNewConn && retry < maxRetry {
+			if err != dns.ErrId && err != ErrPayloadOverFlow && !isNewConn && retry < maxRetry {
 				retry++
 				continue
 			}

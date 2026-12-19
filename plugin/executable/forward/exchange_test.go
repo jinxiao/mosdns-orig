@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -257,5 +258,43 @@ func TestTransportDeadline(t *testing.T) {
 			f.us = append(f.us, u)
 		}
 		require.ErrorIs(t, f.Exec(t.Context(), newTestQuery()), context.DeadlineExceeded)
+	}
+}
+
+// Include a DNS entry deadline and a real loopback UDP round trip.
+func BenchmarkLocalUDP(b *testing.B) {
+	c, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer c.Close()
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, p, err := c.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			buf[2] |= 128
+			if _, err = c.WriteTo(buf[:n], p); err != nil {
+				return
+			}
+		}
+	}()
+	f, err := NewForward(&Args{Upstreams: []UpstreamConfig{{Addr: c.LocalAddr().String()}}}, Opts{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer f.Close()
+	q := query_context.NewContext(new(dns.Msg).SetQuestion("example.test.", dns.TypeA))
+	ctx := b.Context()
+	b.ReportAllocs()
+	for b.Loop() {
+		p, cancel := context.WithTimeout(ctx, 5*time.Second)
+		err = f.Exec(p, q)
+		cancel()
+		if err != nil {
+			b.Fatal(err)
+		}
 	}
 }
