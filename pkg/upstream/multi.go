@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/IrineSistiana/mosdns/v5/internal/dnswire"
 	"github.com/IrineSistiana/mosdns/v5/pkg/upstream/transport"
 	"github.com/miekg/dns"
 )
@@ -83,19 +84,20 @@ func (m *multiUpstream) Close() error {
 }
 
 func (m *multiUpstream) ExchangeContext(ctx context.Context, q []byte) (*[]byte, error) {
-	var query, reply dns.Msg
-	if err := query.Unpack(q); err != nil {
+	query, err := dnswire.Unpack(q)
+	if err != nil {
 		return nil, err
 	}
 	if len(query.Question) != 1 {
 		return nil, dns.ErrRdata
 	}
-	return m.exchange(ctx, q, query.Question[0], &reply)
+	buf, _, err := m.exchange(ctx, q, query.Question[0])
+	return buf, err
 }
 
-func (m *multiUpstream) exchange(ctx context.Context, q []byte, question dns.Question, reply *dns.Msg) (*[]byte, error) {
+func (m *multiUpstream) exchange(ctx context.Context, q []byte, question dns.Question) (*[]byte, *dns.Msg, error) {
 	if err := context.Cause(ctx); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	deadline, ok := ctx.Deadline()
 	if !ok {
@@ -109,10 +111,10 @@ func (m *multiUpstream) exchange(ctx context.Context, q []byte, question dns.Que
 	var failures []error
 	for i := range n {
 		if err := context.Cause(ctx); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if m.closed.Load() {
-			return nil, transport.ErrClosedTransport
+			return nil, nil, transport.ErrClosedTransport
 		}
 		idx := (start + i) % n
 		// Reserve a fair share for each remaining address. Fast failures
@@ -123,18 +125,18 @@ func (m *multiUpstream) exchange(ctx context.Context, q []byte, question dns.Que
 			now := time.Now()
 			attempt, cancel = context.WithDeadline(ctx, now.Add(deadline.Sub(now)/time.Duration(left)))
 		}
-		r, err := exchangeChecked(attempt, m.targets[idx], q, question, reply)
+		buf, reply, err := exchangeChecked(attempt, m.targets[idx], q, question)
 		if cancel != nil {
 			cancel()
 		}
 		// DNS errors such as NXDOMAIN are valid replies.
 		if err == nil {
-			return r, nil
+			return buf, reply, nil
 		}
 		failures = append(failures, fmt.Errorf("dial_addr[%d]: %w", idx, err))
 	}
 	if err := context.Cause(ctx); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	return nil, errors.Join(failures...)
+	return nil, nil, errors.Join(failures...)
 }

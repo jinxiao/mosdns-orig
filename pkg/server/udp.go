@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"net"
 
+	"github.com/IrineSistiana/mosdns/v5/internal/dnswire"
 	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
 	"github.com/miekg/dns"
 	"go.uber.org/zap"
@@ -76,8 +77,8 @@ func ServeUDP(c *net.UDPConn, h Handler, opts UDPServerOpts) error {
 			continue
 		}
 
-		q := new(dns.Msg)
-		if err := q.Unpack((*rb)[:n]); err != nil {
+		q, err := dnswire.Unpack((*rb)[:n])
+		if err != nil {
 			if ce := logger.Check(zap.WarnLevel, "invalid msg"); ce != nil {
 				ce.Write(zap.Stringer("client", remoteAddr.Addr()), zap.Int("bytes", n))
 			}

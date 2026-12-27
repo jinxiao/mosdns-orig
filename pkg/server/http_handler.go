@@ -28,6 +28,7 @@ import (
 	"net/netip"
 	"strings"
 
+	"github.com/IrineSistiana/mosdns/v5/internal/dnswire"
 	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
 	"github.com/miekg/dns"
 	"go.uber.org/zap"
@@ -185,8 +186,8 @@ func ReadMsgFromReq(req *http.Request) (*dns.Msg, error) {
 		return nil, errors.New("unsupported method")
 	}
 
-	m := new(dns.Msg)
-	if err := m.Unpack(b); err != nil {
+	m, err := dnswire.Unpack(b)
+	if err != nil {
 		return nil, &requestError{"failed to unpack DNS message", err}
 	}
 	return m, nil

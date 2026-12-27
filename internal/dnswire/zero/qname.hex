@@ -1,0 +1,21 @@
+; zerolang-leaf-v1. rdi = presentation name, rsi = byte count (1..64).
+; Bit i in rax marks a dot at index i. Any escape forces a zero result.
+; r8 follows the loop counter, so no data-dependent shifts or writes.
+0000: 31 c0             ; xor eax, eax
+0002: 31 c9             ; xor ecx, ecx
+0004: 48 85 f6          ; test rsi, rsi
+0007: 74 22             ; je done
+0009: 41 b8 01 00 00 00 ; mov r8d, 1
+000f: 0f b6 14 0f       ; next: movzx edx, byte [rdi+rcx]
+0013: 83 fa 5c          ; cmp edx, 92
+0016: 74 14             ; je bad
+0018: 83 fa 2e          ; cmp edx, '.'
+001b: 75 03             ; jne advance
+001d: 4c 09 c0          ; or rax, r8
+0020: 49 d1 e0          ; advance: shl r8, 1
+0023: 48 ff c1          ; inc rcx
+0026: 48 39 f1          ; cmp rcx, rsi
+0029: 72 e4             ; jb next
+002b: c3                ; done: ret
+002c: 31 c0             ; bad: xor eax, eax
+002e: c3                ; ret

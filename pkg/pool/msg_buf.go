@@ -23,6 +23,7 @@ import (
 	"encoding/binary"
 	"fmt"
 
+	"github.com/IrineSistiana/mosdns/v5/internal/dnswire"
 	"github.com/miekg/dns"
 )
 
@@ -35,6 +36,9 @@ const packBufferSize = 8191
 // Callers should release the buf by calling ReleaseBuf after they have done
 // with the wire []byte.
 func PackBuffer(m *dns.Msg) (*[]byte, error) {
+	if b := dnswire.Pack(m, 0, GetBuf); b != nil {
+		return b, nil
+	}
 	packBuf := GetBuf(packBufferSize)
 	defer ReleaseBuf(packBuf)
 	wire, err := m.PackBuffer(*packBuf)
@@ -47,9 +51,13 @@ func PackBuffer(m *dns.Msg) (*[]byte, error) {
 	return msgBuf, nil
 }
 
-// PackBuffer packs the dns msg m to wire format, with to bytes length header.
+// PackTCPBuffer prefixes the DNS wire message with its two-byte length.
 // Callers should release the buf by calling ReleaseBuf.
 func PackTCPBuffer(m *dns.Msg) (*[]byte, error) {
+	if b := dnswire.Pack(m, 2, GetBuf); b != nil {
+		binary.BigEndian.PutUint16(*b, uint16(len(*b)-2))
+		return b, nil
+	}
 	packBuf := GetBuf(packBufferSize)
 	defer ReleaseBuf(packBuf)
 	wire, err := m.PackBuffer((*packBuf)[2:])

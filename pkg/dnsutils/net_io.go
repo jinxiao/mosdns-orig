@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"io"
 
+	"github.com/IrineSistiana/mosdns/v5/internal/dnswire"
 	"github.com/IrineSistiana/mosdns/v5/pkg/pool"
 	"github.com/miekg/dns"
 )
@@ -130,8 +131,8 @@ func ReadMsgFromUDP(c io.Reader, bufSize int) (*dns.Msg, int, error) {
 }
 
 func unpackMsgWithDetailedErr(b []byte) (*dns.Msg, error) {
-	m := new(dns.Msg)
-	if err := m.Unpack(b); err != nil {
+	m, err := dnswire.Unpack(b)
+	if err != nil {
 		return nil, fmt.Errorf("failed to unpack msg [%x], %w", b, err)
 	}
 	return m, nil

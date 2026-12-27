@@ -8,6 +8,8 @@ docker 镜像: [docker hub](https://hub.docker.com/r/irinesistiana/mosdns)
 
 本仓库支持[上游竞速、轮询与故障自动恢复](docs/forward.md)、[解析路径与单次查询追踪](docs/status.md)、[原生加载 GeoSite 和 GeoIP](docs/geodata.md)、[规则热重载](docs/rule-reload.md)、[部署前检查配置](docs/config-check.md)和[日志格式、输出示例、轮转与采样](docs/logging.md)。
 
+[ZeroLang 报文编解码与性能复测](docs/zero.md)
+
 ## 版本号
 
 从 [v2026.12.1](https://github.com/jinxiao/mosdns-orig/releases/tag/v2026.12.1) 起，本仓库采用 `v年.月.当月序号`。月份不补零，序号每月从 1 开始。例如同月第二次发布为 `v2026.12.2`，次月首次发布为 `v2027.1.1`。可执行文件仍为 `mosdns`，可用 `mosdns version` 查看版本。
