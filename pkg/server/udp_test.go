@@ -236,3 +236,51 @@ func TestUDPBatchAddresses(t *testing.T) {
 		})
 	}
 }
+
+// Simulate a busy resolver on a quiet socket. A short first batch must
+// cause subsequent reads to use the single-packet path for a full window.
+type shortUDPBatch struct {
+	partialBatch
+	first  chan struct{}
+	second chan struct{}
+}
+
+func (b *shortUDPBatch) ReadBatch(_ []ipv4.Message, _ int) (int, error) {
+	b.calls++
+	if b.calls == 1 {
+		close(b.first)
+		return 0, nil
+	}
+	close(b.second)
+	return -1, net.ErrClosed
+}
+
+func TestUDPBatchBackoff(t *testing.T) {
+	c := listenTestUDP(t)
+	s := &udpServer{conn: c, logger: nopLogger, limit: 4096, jobs: make(chan udpJob, udpBatchThreshold)}
+	s.active.Store(udpBatchThreshold)
+	b := &shortUDPBatch{first: make(chan struct{}), second: make(chan struct{})}
+	done := make(chan error, 1)
+	go func() { done <- s.readLoop(b, defaultUDPBatchSize, true) }()
+	select {
+	case <-b.first:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no batch attempt")
+	}
+	client := dialTestUDP(t, c)
+	q := new(dns.Msg).SetQuestion("cooldown.test.", dns.TypeA)
+	for range udpBatchThreshold {
+		require.NoError(t, client.WriteMsg(q))
+		select {
+		case <-s.jobs:
+		case <-time.After(3 * time.Second):
+			t.Fatal("single read did not deliver query")
+		}
+	}
+	select {
+	case <-b.second:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no batch retry")
+	}
+	require.ErrorIs(t, <-done, net.ErrClosed)
+}

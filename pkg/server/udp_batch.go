@@ -42,10 +42,10 @@ func newUDPReadSlots(size int, oob bool) udpReadSlots {
 
 // ReadBatch uses recvmmsg on the nonblocking socket. It waits for the first
 // packet only. Singletons can skip the writer goroutine as well.
-func (msgs udpReadSlots) read(c udpBatchConn, s *udpServer) error {
+func (msgs udpReadSlots) read(c udpBatchConn, s *udpServer) (int, error) {
 	n, err := c.ReadBatch(msgs, 0)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	for i := range n {
 		m := &msgs[i]
@@ -56,7 +56,7 @@ func (msgs udpReadSlots) read(c udpBatchConn, s *udpServer) error {
 		}
 		s.dispatch(m.Buffers[0][:m.N], m.OOB[:m.NN], peer)
 	}
-	return nil
+	return n, nil
 }
 
 func (s *udpServer) writeBatches(c udpBatchConn, size int) {

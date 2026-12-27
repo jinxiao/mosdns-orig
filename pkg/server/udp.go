@@ -39,6 +39,7 @@ const (
 	udpWorkers            = 32
 	defaultUDPConcurrency = 4096
 	defaultUDPBatchSize   = 16
+	udpBatchThreshold     = 64
 )
 
 type UDPServerOpts struct {
@@ -145,6 +146,7 @@ func ServeUDP(c *net.UDPConn, h Handler, opts UDPServerOpts) error {
 
 func (s *udpServer) readLoop(batch udpBatchConn, size int, adaptive bool) error {
 	var slots udpReadSlots
+	var singleReads int
 	rb := pool.GetBuf(dns.MaxMsgSize)
 	defer pool.ReleaseBuf(rb)
 	var ob []byte
@@ -154,12 +156,17 @@ func (s *udpServer) readLoop(batch udpBatchConn, size int, adaptive bool) error 
 	for {
 		// At light load the single-packet API avoids allocating a UDPAddr
 		// for every packet. Allocate additional receive slots only on demand.
-		if batch != nil && (!adaptive || s.active.Load() >= int64(size)) {
+		if batch != nil && (!adaptive || (singleReads == 0 && s.active.Load() >= udpBatchThreshold)) {
 			if slots == nil {
 				slots = newUDPReadSlots(size, s.readOOB != nil)
 			}
-			err := slots.read(batch, s)
+			n, err := slots.read(batch, s)
 			if err == nil {
+				// A slow upstream can keep many handlers busy even on a quiet
+				// socket. Back off after a short read instead of polling in batches.
+				if adaptive && n < size {
+					singleReads = udpBatchThreshold
+				}
 				continue
 			}
 			if errors.Is(err, net.ErrClosed) {
@@ -182,6 +189,9 @@ func (s *udpServer) readLoop(batch udpBatchConn, size int, adaptive bool) error 
 			continue
 		}
 		s.dispatch((*rb)[:n], ob[:nn], udpPeer{addr: addr})
+		if singleReads > 0 {
+			singleReads--
+		}
 	}
 }
 
