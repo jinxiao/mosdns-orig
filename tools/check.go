@@ -85,6 +85,9 @@ func checkPlugin(bp *coremain.BP, args any) (any, error) {
 	case *cache.Args, *reverselookup.Args:
 		return sequence.ActionAccept{}, nil
 	case *udp_server.Args:
+		if err := a.ServerOpts().Validate(); err != nil {
+			return nil, err
+		}
 		return checkServer(bp, a.Entry, a.Listen, "", "", false)
 	case *tcp_server.Args:
 		return checkServer(bp, a.Entry, a.Listen, a.Cert, a.Key, false)

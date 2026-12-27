@@ -111,6 +111,8 @@ func TestCheckErrors(t *testing.T) {
 		{"bad probe interval", "type: forward, args: {health_check: {enabled: true, interval_ms: 1}, upstreams: [{addr: '192.0.2.1'}]}", "interval_ms"},
 		{"missing upstream", "type: forward, args: {}", "no upstream"},
 		{"bad upstream port", "type: forward, args: {upstreams: [{addr: '1.1.1.1:65536'}]}", "invalid port"},
+		{"bad UDP batch size", "type: udp_server, args: {entry: prior, batch_size: 33}", "batch_size"},
+		{"bad UDP limit", "type: udp_server, args: {entry: prior, max_concurrent: -1}", "max_concurrent"},
 		{"bad UDP entry", "type: udp_server, args: {entry: absent}", "tag absent"},
 		{"bad TCP address", "type: tcp_server, args: {entry: prior, listen: ':99999'}", "listen port"},
 		{"bad HTTP entry", "type: http_server, args: {entries: [{path: /, exec: absent}]}", "tag absent"},

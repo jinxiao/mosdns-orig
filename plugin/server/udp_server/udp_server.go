@@ -38,8 +38,14 @@ func init() {
 }
 
 type Args struct {
-	Entry  string `yaml:"entry"`
-	Listen string `yaml:"listen"`
+	Entry         string `yaml:"entry"`
+	Listen        string `yaml:"listen"`
+	MaxConcurrent int    `yaml:"max_concurrent"`
+	BatchSize     int    `yaml:"batch_size"`
+}
+
+func (a *Args) ServerOpts() server.UDPServerOpts {
+	return server.UDPServerOpts{MaxConcurrent: a.MaxConcurrent, BatchSize: a.BatchSize}
 }
 
 func (a *Args) init() {
@@ -62,6 +68,11 @@ func Init(bp *coremain.BP, args any) (any, error) {
 
 func StartServer(bp *coremain.BP, args *Args) (*UdpServer, error) {
 	args.init()
+	opts := args.ServerOpts()
+	if err := opts.Validate(); err != nil {
+		return nil, err
+	}
+	opts.Logger = bp.L()
 	dh, err := server_utils.NewHandler(bp, args.Entry)
 	if err != nil {
 		return nil, fmt.Errorf("failed to init dns handler, %w", err)
@@ -69,7 +80,9 @@ func StartServer(bp *coremain.BP, args *Args) (*UdpServer, error) {
 
 	socketOpt := server_utils.ListenerSocketOpts{
 		SO_REUSEPORT: true,
-		SO_RCVBUF:    64 * 1024,
+		// Absorb short scheduling stalls and bursts while handlers are busy.
+		// Linux clamps this request to the host receive-buffer limit.
+		SO_RCVBUF: 1 << 20,
 	}
 	lc := net.ListenConfig{Control: server_utils.ListenerControl(socketOpt)}
 	c, err := lc.ListenPacket(context.Background(), "udp", args.Listen)
@@ -80,7 +93,7 @@ func StartServer(bp *coremain.BP, args *Args) (*UdpServer, error) {
 
 	go func() {
 		defer c.Close()
-		err := server.ServeUDP(c.(*net.UDPConn), dh, server.UDPServerOpts{Logger: bp.L()})
+		err := server.ServeUDP(c.(*net.UDPConn), dh, opts)
 		bp.M().GetSafeClose().SendCloseSignal(err)
 	}()
 	return &UdpServer{
