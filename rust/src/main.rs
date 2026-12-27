@@ -1,0 +1,101 @@
+#![forbid(unsafe_code)]
+mod cache;
+mod config;
+mod engine;
+mod forward;
+mod udp;
+mod wire;
+
+use anyhow::{Context, Result, bail, ensure};
+use std::{env, fs, os::unix::process::CommandExt, path::PathBuf, process::Command, sync::Arc};
+
+fn run(servers: Vec<Arc<config::Listener>>, workers: usize) -> Result<()> {
+    let mut groups = Vec::new();
+    for _ in 0..workers {
+        let mut group = Vec::new();
+        for s in &servers {
+            group.push((
+                udp::bind(s.addr).with_context(|| format!("bind {}", s.addr))?,
+                s.clone(),
+            ));
+        }
+        groups.push(group);
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    for group in groups {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let result = std::panic::catch_unwind(|| -> Result<()> {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()?;
+                rt.block_on(async move {
+                    let mut listeners = tokio::task::JoinSet::new();
+                    for (socket, s) in group {
+                        listeners.spawn(udp::serve(socket, s));
+                    }
+                    listeners.join_next().await.unwrap()??;
+                    bail!("UDP listener stopped")
+                })
+            });
+            let _ = tx.send(result.unwrap_or_else(|_| Err(anyhow::anyhow!("worker panicked"))));
+        });
+    }
+    drop(tx);
+    eprintln!("mosdns-rust native UDP, {workers} workers");
+    rx.recv()?
+}
+
+fn main() -> Result<()> {
+    let args: Vec<_> = env::args().skip(1).collect();
+    let (check, rest) = match args.as_slice() {
+        [cmd, rest @ ..] if cmd == "start" => (false, rest),
+        [cmd, sub, rest @ ..] if cmd == "config" && sub == "check" => (true, rest),
+        [cmd] if cmd == "version" => {
+            println!("mosdns-rust {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        _ => bail!("usage: mosdns-rust start|config check [-c config.yaml]"),
+    };
+    let file = match rest {
+        [] => "config.yaml",
+        [flag, name] if flag == "-c" || flag == "--config" => name,
+        _ => bail!("expected -c config.yaml"),
+    };
+    let yaml = fs::read_to_string(file).context("read config")?;
+    let servers = match config::compile(&yaml) {
+        Ok(v) => v,
+        Err(e) => {
+            let Some(go) = env::var_os("MOSDNS_GO") else {
+                return Err(e.context("native configuration rejected; set MOSDNS_GO to the original Go executable for full-config fallback"));
+            };
+            let path = PathBuf::from(go);
+            ensure!(
+                path.is_absolute() && path.canonicalize()? != env::current_exe()?.canonicalize()?,
+                "MOSDNS_GO must be an absolute path to the Go binary"
+            );
+            eprintln!("native configuration rejected; executing full configuration with MOSDNS_GO");
+            return Err(Command::new(path)
+                .args(args)
+                .env_remove("MOSDNS_GO")
+                .exec()
+                .into());
+        }
+    };
+    let workers = match env::var("MOSDNS_WORKERS") {
+        Ok(s) => s.parse()?,
+        Err(_) => std::thread::available_parallelism()?.get().min(32),
+    };
+    ensure!(
+        (1..=256).contains(&workers),
+        "MOSDNS_WORKERS must be in 1..256"
+    );
+    if check {
+        println!("configuration OK (native Rust)");
+        return Ok(());
+    }
+    run(servers, workers)
+}
+
+#[cfg(test)]
+mod tests;

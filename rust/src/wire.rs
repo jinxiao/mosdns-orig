@@ -1,0 +1,205 @@
+//! Single-question UDP codec. Only emit pointers into our literal question.
+//! Upstream data is decoded and re-encoded by Hickory before entering the cache.
+use hickory_proto::op::{Edns, Message, MessageType, OpCode};
+use std::net::IpAddr;
+
+pub fn word(b: &[u8], at: usize) -> u16 {
+    u16::from_be_bytes([b[at], b[at + 1]])
+}
+
+pub struct Query {
+    raw: Vec<u8>,
+    end: usize,
+    limit: usize,
+    edns: bool,
+    dnssec: bool,
+}
+
+fn opt(out: &mut Vec<u8>, dnssec: bool) {
+    out.extend([
+        0,
+        0,
+        41,
+        4,
+        176,
+        0,
+        0,
+        if dnssec { 128 } else { 0 },
+        0,
+        0,
+        0,
+    ]);
+    out[11] = 1;
+}
+
+impl Query {
+    pub fn parse(b: &[u8]) -> Option<Self> {
+        // Standard QUERY with RD, AD and CD allowed. A first QNAME cannot
+        // legitimately reference an earlier name in the packet.
+        if b.len() < 17
+            || word(b, 2) & !0x0130 != 0
+            || b[4..10] != [0, 1, 0, 0, 0, 0]
+            || word(b, 10) > 1
+        {
+            return None;
+        }
+        let mut p = 12;
+        loop {
+            let n = *b.get(p)? as usize;
+            if n > 63 {
+                return None;
+            }
+            p += n + 1;
+            if p > 267 {
+                return None;
+            }
+            if n == 0 {
+                break;
+            }
+        }
+        let end = p + 4;
+        let tail = b.get(end..)?;
+        let edns = b[11] != 0;
+        let mut limit = 512;
+        let mut dnssec = false;
+        if edns {
+            if tail.len() < 11
+                || tail[..3] != [0, 0, 41]
+                || tail[5..7] != [0, 0]
+                || tail.len() != 11 + word(tail, 9) as usize
+            {
+                return None;
+            }
+            limit = limit.max(word(tail, 3) as usize).min(65507);
+            dnssec = tail[7] & 128 != 0;
+            let mut options = &tail[11..];
+            while !options.is_empty() {
+                if options.len() < 4 {
+                    return None;
+                }
+                options = options.get(4 + word(options, 2) as usize..)?;
+            }
+        } else if !tail.is_empty() {
+            return None;
+        }
+        Some(Self {
+            raw: b.to_vec(),
+            end,
+            limit,
+            edns,
+            dnssec,
+        })
+    }
+    pub fn key(&self) -> &[u8] {
+        &self.raw[2..]
+    }
+    pub fn qtype(&self) -> u16 {
+        word(&self.raw, self.end - 4)
+    }
+    pub fn name(&self) -> &[u8] {
+        &self.raw[12..self.end - 4]
+    }
+    pub fn upstream(&self) -> Vec<u8> {
+        let mut out = self.raw[..self.end].to_vec();
+        out[..2].copy_from_slice(&rand::random::<u16>().to_be_bytes());
+        opt(&mut out, self.dnssec);
+        out
+    }
+    fn header(&self, code: u8) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.end + 40);
+        out.extend(&self.raw[..self.end]);
+        out[2] = 128 | (out[2] & 1);
+        out[3] = (out[3] & 16) | code;
+        out[11] = 0;
+        out
+    }
+    pub fn error(&self, code: u8) -> Vec<u8> {
+        let mut out = self.header(code);
+        if self.edns {
+            opt(&mut out, self.dnssec)
+        }
+        out
+    }
+    pub fn local(&self, ips: &[IpAddr]) -> Option<Vec<u8>> {
+        let mut out = self.header(0);
+        let mut count = 0u16;
+        for ip in ips {
+            let v4;
+            let v6;
+            let data = match (self.qtype(), ip) {
+                (1, IpAddr::V4(a)) => {
+                    v4 = a.octets();
+                    v4.as_slice()
+                }
+                (28, IpAddr::V6(a)) => {
+                    v6 = a.octets();
+                    v6.as_slice()
+                }
+                _ => continue,
+            };
+            out.extend([
+                192,
+                12,
+                0,
+                self.qtype() as u8,
+                0,
+                1,
+                0,
+                0,
+                1,
+                44,
+                0,
+                data.len() as u8,
+            ]);
+            out.extend(data);
+            count += 1;
+            if out.len() > self.limit {
+                break;
+            }
+        }
+        if count == 0 {
+            return None;
+        }
+        out[6..8].copy_from_slice(&count.to_be_bytes());
+        if self.edns {
+            opt(&mut out, self.dnssec)
+        }
+        Some(out)
+    }
+    pub fn finish(&self, mut out: Vec<u8>) -> Vec<u8> {
+        if out.len() > self.limit {
+            let mut short = self.error(out[3] & 15);
+            short[2] = out[2] | 2;
+            short[3] = out[3];
+            return short;
+        }
+        out[..2].copy_from_slice(&self.raw[..2]);
+        out
+    }
+    pub fn validate(&self, data: &[u8], sent: &[u8]) -> Option<Vec<u8>> {
+        if data.len() < 12 || sent[..2] != data[..2] || word(data, 4) != 1 || data[2] & 128 == 0 {
+            return None;
+        }
+        let mut m = Message::from_vec(data).ok()?;
+        if m.message_type() != MessageType::Response
+            || m.op_code() != OpCode::Query
+            || m.queries().len() != 1
+            || !m.signature().is_empty()
+        {
+            return None;
+        }
+        let original = Message::from_vec(sent).ok()?;
+        if m.queries() != original.queries() {
+            return None;
+        }
+        if u16::from(m.response_code()) > 15 && !self.edns {
+            return None;
+        }
+        *m.extensions_mut() = self.edns.then(|| {
+            let mut opt = Edns::new();
+            opt.set_dnssec_ok(self.dnssec).set_max_payload(1200);
+            opt
+        });
+        m.to_vec().ok()
+    }
+}

@@ -1,0 +1,257 @@
+//! Compile supported YAML to immutable, ordered rules before binding any port.
+//! Unknown fields must never silently disable policy or change the upstream.
+use crate::{
+    cache::{self, Cache},
+    forward::Forward,
+    wire::Query,
+};
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use serde_yaml_ng::{Value, from_value};
+use std::{
+    collections::{HashMap, HashSet},
+    net::{IpAddr, SocketAddr},
+    sync::Arc,
+};
+use tokio::sync::Semaphore;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    #[serde(default)]
+    log: Log,
+    plugins: Vec<Plugin>,
+}
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Log {
+    #[serde(default)]
+    level: String,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Plugin {
+    #[serde(default)]
+    tag: String,
+    #[serde(rename = "type")]
+    kind: String,
+    args: Value,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Server {
+    entry: String,
+    #[serde(default)]
+    listen: String,
+    #[serde(default)]
+    max_concurrent: usize,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Step {
+    #[serde(default)]
+    matches: Option<Conditions>,
+    exec: String,
+}
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Conditions {
+    One(String),
+    Many(Vec<String>),
+}
+
+pub struct Listener {
+    pub addr: SocketAddr,
+    pub entry: Arc<Vec<Rule>>,
+    pub permits: Semaphore,
+    pub warn: bool,
+}
+
+#[derive(Clone)]
+pub enum Action {
+    Cache(Arc<Cache>),
+    Forward(Arc<Forward>),
+    Local(Vec<IpAddr>),
+    Reject(u8),
+    Accept,
+    Call(Arc<Vec<Rule>>),
+}
+
+enum Test {
+    HasResponse,
+    Type(Vec<u16>),
+    Names(Vec<(bool, Vec<u8>)>),
+}
+pub struct Rule {
+    tests: Vec<(bool, Test)>,
+    pub action: Action,
+}
+impl Rule {
+    pub fn matches(&self, q: &Query, has: bool) -> bool {
+        self.tests.iter().all(|(invert, t)| {
+            let yes = match t {
+                Test::HasResponse => has,
+                Test::Type(values) => values.contains(&q.qtype()),
+                Test::Names(names) => names.iter().any(|(exact, suffix)| {
+                    let mut name = q.name();
+                    while !exact && name.len() > suffix.len() {
+                        name = &name[1 + name[0] as usize..];
+                    }
+                    name.eq_ignore_ascii_case(suffix)
+                }),
+            };
+            yes != *invert
+        })
+    }
+}
+
+fn domain(s: &str) -> Result<(bool, Vec<u8>)> {
+    let exact = s.starts_with("full:");
+    let s = s
+        .strip_prefix("full:")
+        .or_else(|| s.strip_prefix("domain:"))
+        .unwrap_or(s);
+    ensure!(!s.is_empty(), "empty domain");
+    let mut wire = Vec::new();
+    if s != "." {
+        for label in s.strip_suffix('.').unwrap_or(s).split('.') {
+            ensure!(
+                (1..=63).contains(&label.len())
+                    && label
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"-_".contains(&c)),
+                "unsupported domain expression"
+            );
+            wire.push(label.len() as u8);
+            wire.extend(label.as_bytes());
+        }
+    }
+    wire.push(0);
+    ensure!(wire.len() <= 255, "domain too long");
+    Ok((exact, wire))
+}
+fn condition(s: &str) -> Result<(bool, Test)> {
+    let s = s.trim();
+    let inv = s.starts_with('!');
+    let words: Vec<_> = s
+        .strip_prefix('!')
+        .unwrap_or(s)
+        .split_whitespace()
+        .collect();
+    let test = match words.as_slice() {
+        ["has_resp"] => Test::HasResponse,
+        ["qtype", v @ ..] if !v.is_empty() => {
+            Test::Type(v.iter().map(|x| x.parse()).collect::<Result<_, _>>()?)
+        }
+        ["qname", v @ ..] if !v.is_empty() => {
+            Test::Names(v.iter().map(|s| domain(s)).collect::<Result<_>>()?)
+        }
+        _ => bail!("unsupported matcher"),
+    };
+    Ok((inv, test))
+}
+
+fn step(s: Step, plugins: &HashMap<String, Action>) -> Result<Rule> {
+    let terms = match s.matches {
+        None => vec![],
+        Some(Conditions::One(t)) => vec![t],
+        Some(Conditions::Many(v)) => v,
+    };
+    let tests = terms.iter().map(|x| condition(x)).collect::<Result<_>>()?;
+    let words: Vec<_> = s.exec.split_whitespace().collect();
+    let action = match words.as_slice() {
+        [tag] if tag.starts_with('$') => plugins
+            .get(&tag[1..])
+            .context("unknown executable tag")?
+            .clone(),
+        ["accept"] | ["return"] => Action::Accept,
+        ["reject"] => Action::Reject(5),
+        ["reject", code] => {
+            let c = code.parse()?;
+            ensure!(c < 16, "unsupported extended rcode");
+            Action::Reject(c)
+        }
+        ["black_hole", ips @ ..] => {
+            Action::Local(ips.iter().map(|v| v.parse()).collect::<Result<_, _>>()?)
+        }
+        ["cache", args @ ..] if args.len() <= 1 => {
+            let size = args.first().map(|v| v.parse()).transpose()?.unwrap_or(0);
+            Action::Cache(Arc::new(Cache::new(cache::Options::with_size(size))?))
+        }
+        ["forward", ups @ ..] => Action::Forward(Arc::new(Forward::inline(ups)?)),
+        _ => bail!("unsupported sequence action"),
+    };
+    Ok(Rule { tests, action })
+}
+
+pub fn compile(yaml: &str) -> Result<Vec<Arc<Listener>>> {
+    let cfg: Config = serde_yaml_ng::from_str(yaml)?;
+    ensure!(
+        matches!(cfg.log.level.as_str(), "" | "info" | "warn" | "error"),
+        "unsupported log level"
+    );
+    let mut plugins = HashMap::new();
+    let mut tags = HashSet::new();
+    let mut servers = Vec::new();
+    let mut addresses = HashSet::new();
+    for plugin in cfg.plugins {
+        let Plugin { tag, kind, args } = plugin;
+        ensure!(
+            tag.is_empty() || tags.insert(tag.clone()),
+            "duplicate plugin tag"
+        );
+        let action = match kind.as_str() {
+            "cache" => Action::Cache(Arc::new(Cache::new(from_value(args)?)?)),
+            "forward" => Action::Forward(Arc::new(Forward::new(from_value(args)?)?)),
+            "sequence" => {
+                let steps: Vec<Step> = from_value(args)?;
+                Action::Call(Arc::new(
+                    steps
+                        .into_iter()
+                        .map(|s| step(s, &plugins))
+                        .collect::<Result<_>>()?,
+                ))
+            }
+            "udp_server" => {
+                let s: Server = from_value(args)?;
+                let addr: SocketAddr = if s.listen.is_empty() {
+                    "127.0.0.1:53".parse()?
+                } else if s.listen.starts_with(':') {
+                    format!("[::]{}", s.listen).parse()?
+                } else {
+                    s.listen.parse()?
+                };
+                ensure!(
+                    addr.port() != 0 && addresses.insert(addr),
+                    "duplicate or ephemeral UDP listener"
+                );
+                let entry = match plugins.get(&s.entry).context("unknown entry tag")? {
+                    Action::Call(rules) => rules.clone(),
+                    a => Arc::new(vec![Rule {
+                        tests: vec![],
+                        action: a.clone(),
+                    }]),
+                };
+                let max = if s.max_concurrent == 0 {
+                    4096
+                } else {
+                    s.max_concurrent
+                };
+                ensure!(max <= Semaphore::MAX_PERMITS, "max_concurrent too large");
+                servers.push(Arc::new(Listener {
+                    addr,
+                    entry,
+                    permits: Semaphore::new(max),
+                    warn: cfg.log.level != "error",
+                }));
+                continue;
+            }
+            _ => bail!("unsupported plugin {kind}"),
+        };
+        if !tag.is_empty() {
+            plugins.insert(tag, action);
+        }
+    }
+    ensure!(!servers.is_empty(), "no UDP listener");
+    Ok(servers)
+}

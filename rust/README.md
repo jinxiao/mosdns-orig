@@ -1,0 +1,61 @@
+# mosdns-rust 实验性 UDP 核心
+
+本分支在 Linux 上提供独立的 Rust 可执行程序。原有 Go CLI、插件和构建方法保持可用。要用 Rust，请显式运行 `mosdns-rust`。以下命令从仓库根目录执行，使用 stable Rust 及系统链接器。
+
+```sh
+cargo build --release --locked --manifest-path rust/Cargo.toml
+bin="$PWD/rust/target/release/mosdns-rust"
+"$bin" config check -c rust/examples/core.yaml
+MOSDNS_WORKERS=2 "$bin" start -c rust/examples/core.yaml
+```
+
+在另一终端用 `dig @127.0.0.1 -p 5353 local.test A` 检查本地应答。示例把其他域名发给回环地址的 5301 和 5302 端口，部署前需换成自己的上游。示例配置可同时用于原版 Go 和 Rust。
+
+## 原生兼容范围
+
+| 配置 | 支持范围 |
+|---|---|
+| CLI | `start`、`config check` 支持 `-c` 和 `--config`，默认 config.yaml。另有 `version`。 |
+| 顶层 | `plugins`，`log.level` 可省略或用 info、warn、error。只提供基础启动和发送错误日志。 |
+| udp_server | 多监听器，entry 引用已定义的可执行插件，listen 支持 IP 和端口、`:端口` 双栈以及默认 127.0.0.1:53。 |
+| sequence | 按顺序执行，支持引用此前定义的 `$tag`、内联 cache、forward、black_hole、reject（0–15）、accept 和 return。matches 可用字符串或列表，支持 !、has_resp、数字 qtype、qname 的普通 ASCII 域名、domain: 和 full:。 |
+| cache | size、nxdomain_ttl、servfail_ttl。命中后用 has_resp 和 accept 提前结束。 |
+| forward | 数字 IP、可选端口、udp:// 和 tcp://，upstreams 下的 addr 和 tag，strategy、concurrent、timeout_ms、retries。默认 race 每轮一个，显式并发上限 3，round_robin 每轮一个。UDP 收到有效 TC 应答时向同一上游改用 TCP。 |
+
+原生入口只处理标准单问题 UDP QUERY，问题名使用未压缩标签，可带一个 EDNS0 OPT。按原版基础路径重建 OPT，保留 DO，向上游声明 1200 字节，过滤客户端选项。超出客户端限制时返回带问题的 TC 应答。原生程序没有 TCP 入站监听器，需要下游 TCP 重试时请使用完整 Go 配置。支持的语法不代表所有报文编码和日志行为逐字节一致。
+
+### 现有完整配置
+
+原生检查会拒绝未实现的字段或插件，例如 include、API、TCP/DoH 入站、加密上游、健康检查、lazy_cache_ttl、持久化缓存、GeoSite、ECS 策略、jump 和 goto。不会跳过不认识的策略继续解析。需要这些能力时可保留现有 Go 启动方式，或显式提供原版程序的绝对路径。
+
+```sh
+go version
+export CGO_ENABLED=0
+go env CGO_ENABLED
+go build -o "$PWD/mosdns-go" .
+MOSDNS_GO="$PWD/mosdns-go" "$bin" config check -c config.yaml
+MOSDNS_GO="$PWD/mosdns-go" "$bin" start -c config.yaml
+```
+
+设置 MOSDNS_GO 后，如原生配置编译失败，启动器在绑定端口之前通过 exec 把原始 CLI 参数和整份配置交给 Go 校验或运行，终端会明确提示。此时处理请求的是 Go。未设置时直接退出。需要验证 Rust 时请清除 MOSDNS_GO，并检查启动消息中的 native UDP。监听端口绑定失败不会触发回退。
+
+## 并发、缓存和故障
+
+- 每个工作线程有一个 Tokio 事件循环，使用 SO_REUSEPORT 按流分配请求。默认按可用 CPU 数选择，最多 32。MOSDNS_WORKERS 可设为 1 至 256。单个客户端源端口可能始终落在同一线程。通配监听通过 IP_PKTINFO 或 IPV6_PKTINFO 选择回复源地址。
+- 各线程共享分片 LRU，容量为各分片之和。缓存键保留除 ID 以外的原始问题、标志和 EDNS 数据，大小写或选项不同时会分开缓存。缓存中保存验证过的编码结果及各记录 TTL 偏移。命中时更新 ID、按单调时钟扣减 TTL，保留 OPT 标志。跳过 TC、超长消息和本地产生的超时错误。默认 NXDOMAIN 保存 30 秒，收到的 SERVFAIL 保存 5 秒，设为 0 可分别禁用。
+- 每个 forward 实例只合并除 ID 外逐字节一致的在途请求。独立联网查询使用随机 ID 和连接到指定对端的套接字，验证应答方向、ID、问题和报文结构。竞速取先到的 NOERROR 或 NXDOMAIN，其他有效应答留作本轮后备。整条处理链预算 5 秒，转发预算按剩余轮数分配。结束时释放请求和套接字。
+- Rust 的 udp_server.args.max_concurrent 只限制每个监听器等待转发的请求，包括合并后的等待者。默认 4096。满额时新的转发请求快速返回 SERVFAIL，本地应答和缓存命中继续工作。zero 同名选项限制所有处理中的请求，触顶丢包。要三版共用配置，请省略该字段。
+- 每个等待中的独立上游尝试会占用文件描述符，部署时按监听器数、并发、竞速宽度设置文件描述符限制及临时端口余量。共享接收缓冲按工作线程分配。非阻塞 UDP 发送遇到内核拥塞可能丢包。不要将未设置访问控制的递归服务暴露到公网。
+
+## 验证
+
+```sh
+cd rust
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+cargo build --release --locked
+python3 tests/udp.py target/release/mosdns-rust -v
+```
+
+集成测试仅使用本机回环，覆盖来源地址、IPv6、EDNS、错包过滤、请求合并、过期重查、重试、竞速、TCP 回退、并发上限和超时恢复。
