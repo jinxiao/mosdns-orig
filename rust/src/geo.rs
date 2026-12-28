@@ -1,11 +1,9 @@
 //! Load selected V2Ray/Xray GeoSiteList and GeoIPList groups. Decode the
 //! country code first so unselected groups never allocate rule collections.
+use crate::sets::lower;
 use anyhow::{Context, Result, bail, ensure};
 use ipnet::IpNet;
-use prost::{
-    Message,
-    encoding::{DecodeContext, WireType, decode_key, skip_field},
-};
+use prost::encoding::{DecodeContext, WireType, decode_key, skip_field};
 use serde::Deserialize;
 use std::{collections::HashMap, fs::File, net::IpAddr, os::unix::fs::FileExt};
 
@@ -16,34 +14,70 @@ pub struct Source {
     pub(crate) tags: Vec<String>,
 }
 
-#[derive(Message)]
-struct Code {
-    #[prost(string, tag = "1")]
-    name: String,
+// Inspect each occurrence before accepting the last value. Using derived
+// messages here would both allocate per rule and hide invalid earlier values.
+enum Field<'a> {
+    Bytes(&'a [u8]),
+    Number(u64),
+    Other,
 }
 
-#[derive(Message)]
-struct Attribute {
-    #[prost(string, tag = "1")]
-    key: String,
+impl<'a> Field<'a> {
+    fn bytes(self) -> Result<&'a [u8]> {
+        match self {
+            Self::Bytes(value) => Ok(value),
+            _ => bail!("expected byte field"),
+        }
+    }
+
+    fn text(self) -> Result<&'a str> {
+        let value = self.bytes()?;
+        ensure!(!value.is_empty(), "empty text field");
+        Ok(std::str::from_utf8(value)?)
+    }
+
+    fn number(self) -> Result<u64> {
+        match self {
+            Self::Number(value) => Ok(value),
+            _ => bail!("expected varint field"),
+        }
+    }
 }
 
-#[derive(Message)]
-struct Site {
-    #[prost(uint64, tag = "1")]
-    kind: u64,
-    #[prost(string, tag = "2")]
-    value: String,
-    #[prost(message, repeated, tag = "3")]
-    attributes: Vec<Attribute>,
+fn fields<'a>(
+    mut data: &'a [u8],
+    mut visit: impl FnMut(u32, Field<'a>) -> Result<()>,
+) -> Result<()> {
+    while !data.is_empty() {
+        let (tag, ty) = decode_key(&mut data)?;
+        let field = match ty {
+            WireType::LengthDelimited => {
+                let n = prost::decode_length_delimiter(&mut data)?;
+                let (value, rest) = data.split_at_checked(n).context("truncated field")?;
+                data = rest;
+                Field::Bytes(value)
+            }
+            WireType::Varint => Field::Number(prost::encoding::decode_varint(&mut data)?),
+            _ => {
+                skip_field(ty, tag, &mut data, DecodeContext::default())?;
+                Field::Other
+            }
+        };
+        visit(tag, field)?;
+    }
+    Ok(())
 }
 
-#[derive(Message)]
-struct Network {
-    #[prost(bytes = "vec", tag = "1")]
-    address: Vec<u8>,
-    #[prost(uint64, tag = "2")]
-    prefix: u64,
+// Both reordered country codes and attribute keys use field 1.
+fn name(data: &[u8]) -> Result<&str> {
+    let mut name = None;
+    fields(data, |tag, field| {
+        if tag == 1 {
+            name = Some(field.text()?);
+        }
+        Ok(())
+    })?;
+    name.context("missing name")
 }
 
 struct Selector {
@@ -56,7 +90,7 @@ fn leading_code(head: &[u8]) -> Option<String> {
     let mut bytes = head.strip_prefix(&[10])?;
     let n = prost::decode_length_delimiter(&mut bytes).ok()?;
     let code = std::str::from_utf8(bytes.get(..n)?).ok()?;
-    (!code.is_empty()).then(|| code.to_lowercase())
+    (!code.is_empty()).then(|| lower(code).into_owned())
 }
 
 impl Source {
@@ -72,9 +106,9 @@ impl Source {
         let mut wanted = HashMap::<String, Vec<Selector>>::new();
         for tag in &self.tags {
             let mut parts = tag.split('@');
-            let group = parts.next().unwrap().to_lowercase();
+            let group = lower(parts.next().unwrap()).into_owned();
             ensure!(
-                !group.is_empty() && !tag.contains(char::is_whitespace),
+                !group.is_empty() && !tag.contains([' ', '\t', '\n', '\r']),
                 "invalid tag {tag}"
             );
             let mut attributes = Vec::new();
@@ -85,7 +119,7 @@ impl Source {
                     !key.is_empty() && !key.starts_with('!'),
                     "invalid attribute in {tag}"
                 );
-                attributes.push((part.starts_with('!'), key.to_lowercase()));
+                attributes.push((part.starts_with('!'), lower(key).into_owned()));
             }
             wanted.entry(group).or_default().push(Selector {
                 tag: tag.clone(),
@@ -134,7 +168,7 @@ impl Source {
             };
             let code = match code {
                 Some(code) => code,
-                None => Code::decode(entry)?.name.to_lowercase(),
+                None => lower(name(entry)?).into_owned(),
             };
             ensure!(!code.is_empty(), "missing country code");
             let Some(selectors) = wanted.get_mut(&code) else {
@@ -142,27 +176,16 @@ impl Source {
             };
             // Visit each rule in place. Avoid a Vec per record and an
             // additional copy of the entire selected group.
-            let mut fields = entry;
-            while !fields.is_empty() {
-                let (tag, ty) = decode_key(&mut fields)?;
+            fields(entry, |tag, field| {
                 match tag {
-                    2 => {
-                        ensure!(ty == WireType::LengthDelimited, "invalid rule field");
-                        let n = prost::decode_length_delimiter(&mut fields)?;
-                        let (rule, rest) = fields.split_at_checked(n).context("truncated rule")?;
-                        fields = rest;
-                        add(rule, selectors).with_context(|| format!("group {code}"))?;
-                    }
+                    2 => add(field.bytes()?, selectors).with_context(|| format!("group {code}"))?,
                     3 if !sites => {
-                        ensure!(
-                            ty == WireType::Varint
-                                && prost::encoding::decode_varint(&mut fields)? == 0,
-                            "unsupported inverse_match in {code}"
-                        );
+                        ensure!(field.number()? == 0, "unsupported inverse_match in {code}")
                     }
-                    _ => skip_field(ty, tag, &mut fields, DecodeContext::default())?,
+                    _ => {}
                 }
-            }
+                Ok(())
+            })?;
         }
         for selector in wanted.values().flatten() {
             ensure!(
@@ -177,51 +200,65 @@ impl Source {
 
     pub fn sites(&self, mut add: impl FnMut(&str, &str) -> Result<()>) -> Result<()> {
         self.visit(true, |rule, selectors| {
-            let site = Site::decode(rule)?;
-            let kind = match site.kind {
-                0 => "keyword",
-                1 => "regexp",
-                2 => "domain",
-                3 => "full",
-                _ => bail!("invalid GeoSite rule type"),
-            };
+            const KINDS: [&str; 4] = ["keyword", "regexp", "domain", "full"];
+            let mut kind = KINDS[0];
+            let mut value = "";
+            let mut attrs = Vec::new();
+            fields(rule, |tag, field| {
+                match tag {
+                    1 => {
+                        let index = usize::try_from(field.number()?)?;
+                        kind = *KINDS.get(index).context("invalid GeoSite rule type")?;
+                    }
+                    2 => value = field.text()?,
+                    3 => attrs.push(lower(name(field.bytes()?)?)),
+                    _ => {}
+                }
+                Ok(())
+            })?;
             ensure!(
-                !site.value.is_empty()
-                    && (kind == "regexp" || !site.value.trim_matches('.').is_empty()),
+                !value.is_empty() && (kind == "regexp" || !value.trim_matches('.').is_empty()),
                 "empty domain"
             );
-            let mut attrs = Vec::new();
-            for attr in site.attributes {
-                ensure!(!attr.key.is_empty(), "empty attribute key");
-                attrs.push(attr.key.to_lowercase());
-            }
             let mut selected = false;
             for sel in selectors {
                 if sel
                     .attributes
                     .iter()
-                    .all(|(neg, key)| attrs.contains(key) != *neg)
+                    .all(|(neg, key)| attrs.iter().any(|attr| attr == key) != *neg)
                 {
                     sel.matched = true;
                     selected = true;
                 }
             }
             if selected {
-                add(kind, &site.value)?;
+                add(kind, value)?;
             }
             Ok(())
         })
     }
 
-    pub fn networks(&self, nets: &mut Vec<IpNet>) -> Result<()> {
+    pub fn networks(&self, mut add: impl FnMut(IpNet)) -> Result<()> {
         self.visit(false, |rule, selectors| {
-            let net = Network::decode(rule)?;
-            let ip = match net.address.len() {
-                4 => IpAddr::from(<[u8; 4]>::try_from(net.address.as_slice())?),
-                16 => IpAddr::from(<[u8; 16]>::try_from(net.address.as_slice())?),
-                _ => bail!("invalid GeoIP address"),
-            };
-            nets.push(IpNet::new(ip, net.prefix.try_into()?)?.trunc());
+            let mut address = None;
+            let mut prefix = 0;
+            fields(rule, |tag, field| {
+                match tag {
+                    1 => {
+                        let bytes = field.bytes()?;
+                        address = Some(match bytes.len() {
+                            4 => IpAddr::from(<[u8; 4]>::try_from(bytes)?),
+                            16 => IpAddr::from(<[u8; 16]>::try_from(bytes)?),
+                            _ => bail!("invalid GeoIP address"),
+                        });
+                    }
+                    2 => prefix = field.number()?,
+                    _ => {}
+                }
+                Ok(())
+            })?;
+            let ip = address.context("missing GeoIP address")?;
+            add(IpNet::new(ip, prefix.try_into()?)?.trunc());
             for s in selectors {
                 s.matched = true;
             }

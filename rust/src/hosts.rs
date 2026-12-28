@@ -1,6 +1,6 @@
 //! Domain-to-value lookup with the precedence used by Go's MixMatcher.
 use crate::{
-    sets::{lines, suffixes},
+    sets::{domain_key, lines, normalized, suffixes},
     wire::Query,
 };
 use aho_corasick::AhoCorasick;
@@ -45,11 +45,10 @@ impl<T> Table<T> {
             let (kind, text) = expr.split_once(':').unwrap_or(("full", expr));
             ensure!(!text.is_empty(), "empty name");
             let value = parse(args)?;
-            let name = || text.strip_suffix('.').unwrap_or(text).to_ascii_lowercase();
             match kind {
-                "full" => full.insert(name(), value),
-                "domain" => domains.insert(crate::sets::domain_key(text), value),
-                "keyword" => keywords.insert(name(), value),
+                "full" => full.insert(normalized(text), value),
+                "domain" => domains.insert(domain_key(text), value),
+                "keyword" => keywords.insert(normalized(text), value),
                 "regexp" => regex.insert(text.to_owned(), value),
                 _ => bail!("invalid matcher {kind}"),
             };

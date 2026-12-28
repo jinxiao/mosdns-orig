@@ -163,6 +163,16 @@ def sequence(tag, *steps):
                 args=[dict(exec=s) if isinstance(s, str) else s for s in steps])
 
 
+def geo_field(n, data):
+    size = len(data)
+    length = bytearray()
+    while size >= 128:
+        length.append(128 | (size & 127))
+        size >>= 7
+    length.append(size)
+    return bytes([n * 8 + 2]) + length + data
+
+
 class Parity(unittest.TestCase):
     def compare(self, plugins, queries=(("local.test", 1),)):
         expected = resolve(GO, plugins, queries)
@@ -2472,15 +2482,130 @@ $GENERATE 1-2 new$ A (
         ], [(v, 1) for v in ["abc.test", "x.example.test", "*.test", "x.test"]])
         self.assertEqual([r[0] & 15 for r in results], [3, 3, 4, 5])
 
+    def test_geo_field_validation(self):
+        field = geo_field
+        code = field(1, b"test")
+        ip = field(1, bytes([192, 0, 2, 1]))
+        site = b"\x08\x02" + field(2, b"foo.test")
+        valid = field(2, site)
+        ads = field(1, b"ads")
+        extension = b"\x25" + bytes(4)
+        dotted, sigma = "İ".encode(), "ΟΣ".encode()
+        # Invalid occurrences in a repeated scalar field must still be
+        # checked. GeoIP validates the prefix only after reading the rule.
+        sites = [
+            (site, True), (b"\x08\x04" + site, False),
+            (field(2, b"") + site, False),
+            (site + field(3, field(1, b"") + ads), False),
+            (site + field(3, b""), False),
+            (site + field(2, b"other.test"), True),
+            (site + field(2, b"\xff"), False),
+            (site + extension, True),
+            (b"\x08\x01" + field(2, b"["), False),
+            (site + b"\x25\x00", False),
+        ]
+        nets = [
+            (ip, True), (field(1, b"XXX") + ip, False),
+            (ip + field(1, b"XXX"), False), (ip + b"\x10\x21", False),
+            (ip + b"\x10\x21\x10\x18", True), (ip + ip, True),
+            (ip + extension, True), (ip + b"\x12\x00", False),
+        ]
+        cases = [
+            ("geosite", valid + field(1, b"") + code, "test", False),
+            ("geosite", valid + code, "test", True),
+            ("geosite", code + valid + field(1, b""), "test", True),
+            ("geosite", field(1, dotted) + valid, "i", True),
+            ("geosite", field(1, sigma) + valid, "οσ", True),
+            ("geosite", field(1, "a\xa0b".encode()) + valid, "a\xa0b", True),
+            ("geosite", code + field(2, site + field(3, field(1, dotted))), "test@i", True),
+            ("geosite", code + field(2, site + field(3, field(1, sigma))), "test@οσ", True),
+        ]
+        for source, rules in [("geosite", sites), ("geoip", nets)]:
+            cases.extend((source, code + field(2, rule), "test", ok) for rule, ok in rules)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "rules.dat"
+            cfg = Path(folder) / "config.yaml"
+            for source, entry, tag, ok in cases:
+                path.write_bytes(field(1, entry))
+                kind = "ip_set" if source == "geoip" else "domain_set"
+                args = {source: [dict(file=str(path), tags=[tag])]}
+                cfg.write_text(json.dumps(dict(plugins=[dict(type=kind, tag="g", args=args)]),
+                                          ensure_ascii=False))
+                for binary in (GO, RUST):
+                    result = subprocess.run([binary, "config", "check", "-c", cfg],
+                                            env=ENV, timeout=5, capture_output=True)
+                    self.assertEqual(result.returncode, 0 if ok else 1,
+                                     (binary, entry, tag, result.stdout, result.stderr))
+
+    def test_geo_rule_case(self):
+        rules = [(0, "xKx"), (2, "İ.test"), (3, "K.test"), (1, "^Kr[.]test$")]
+        cases = [("xkx.test", 1), ("sub.i.test", 1), ("k.test", 1), ("kr.test", 1)]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "geosite.dat"
+            data = geo_field(1, b"test")
+            for kind, value in rules:
+                data += geo_field(2, bytes([8, kind]) + geo_field(2, value.encode()))
+            expressions = [("keyword", "regexp", "domain", "full")[kind] + ":" + value
+                           for kind, value in rules]
+            # Exercise the small and large GeoSite matchers in Go.
+            for n in (0, 500):
+                path.write_bytes(geo_field(1, data + geo_field(2, b"\x08\x02" + geo_field(2, b"other.test")) * n))
+                plugins = [
+                    dict(type="domain_set", tag="sites", args=dict(geosite=[
+                        dict(file=str(path), tags=["test"])])),
+                    sequence("main", dict(matches="qname $sites", exec="reject 3"), "reject 5"),
+                ]
+                self.assertEqual([r[0] & 15 for r in self.compare(plugins, cases)], [3, 3, 3, 5])
+            hosts = dict(type="hosts", tag="hosts", args=dict(entries=[
+                expr + " 192.0.2.1" for expr in expressions]))
+            plugins = [hosts, sequence("main", "$hosts", dict(matches="has_resp",exec="accept"), "reject 5")]
+            self.assertEqual([r[0] & 15 for r in self.compare(plugins, cases)], [0, 0, 0, 5])
+            plugins = [sequence("main", dict(matches="qname " + " ".join(expressions), exec="reject 3"), "reject 5")]
+            self.assertEqual([r[0] & 15 for r in self.compare(plugins, cases)], [3, 3, 3, 5])
+
+    def test_geo_site_reload(self):
+        def group(name, prefix=b""):
+            rule = prefix + b"\x08\x02" + geo_field(2, name) + geo_field(3, geo_field(1, "ΟΣ".encode()))
+            return geo_field(1, geo_field(1, "İ".encode()) + geo_field(2, rule))
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "geosite.dat"
+            geo = dict(file=str(path), tags=["i@οσ"])
+            plugins = [
+                dict(type="domain_set", tag="sites", args=dict(geosite=[geo], manual_reload=True)),
+                sequence("main", dict(matches="qname $sites", exec="reject 3"), "reject 5"),
+            ]
+
+            def reload_and_check(client, addr):
+                def check(name, rcode):
+                    request = struct.pack("!6H", 1, 256, 1, 0, 0, 0) + b"\x03www\x03" + name
+                    client.sendto(request + b"\x04test\x00\x00\x01\x00\x01", addr)
+                    self.assertEqual(client.recv(2048)[3] & 15, rcode)
+
+                check(b"old", 3)
+                for data, status in [(group(b"new.test", b"\x08\x04"), 500),
+                                     (group(b"new.test"), 204)]:
+                    path.write_bytes(data)
+                    api = HTTPConnection("127.0.0.1", port, timeout=3)
+                    try:
+                        api.request("POST", "/plugins/sites/reload")
+                        self.assertEqual(api.getresponse().status, status)
+                    finally:
+                        api.close()
+                    check(b"old", 3 if status == 500 else 5)
+                    check(b"new", 5 if status == 500 else 3)
+
+            def ready(api_port):
+                nonlocal port
+                port = api_port
+
+            for binary in (GO, RUST):
+                port = None
+                path.write_bytes(group(b"old.test"))
+                resolve(binary, plugins, [], before=ready, exchange=reload_and_check)
+
     def test_geo_and_ptr(self):
-        def field(n, data):
-            size = len(data)
-            length = bytearray()
-            while size >= 128:
-                length.append(128 | (size & 127))
-                size >>= 7
-            length.append(size)
-            return bytes([n * 8 + 2]) + length + data
+        field = geo_field
 
         def site(kind, value, *attrs):
             return field(2, bytes([8, kind]) + field(2, value) +

@@ -13,6 +13,7 @@ use ipnet::IpNet;
 use regex::RegexSet;
 use serde::Deserialize;
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     fs,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -64,6 +65,27 @@ struct Builder {
     regex: Vec<String>,
 }
 
+// Go lowercases each rune independently. The first scalar of Rust's
+// mapping also handles U+0130, whose full lowercase adds a combining dot.
+pub(crate) fn lower(value: &str) -> Cow<'_, str> {
+    if value
+        .bytes()
+        .all(|c| c.is_ascii() && !c.is_ascii_uppercase())
+    {
+        return Cow::Borrowed(value);
+    }
+    Cow::Owned(
+        value
+            .chars()
+            .map(|c| c.to_lowercase().next().unwrap())
+            .collect(),
+    )
+}
+
+pub fn normalized(raw: &str) -> String {
+    lower(raw.strip_suffix('.').unwrap_or(raw)).into_owned()
+}
+
 pub fn domain_key(raw: &str) -> String {
     // Go normalizes once, then the reverse label scanner trims one more
     // trailing dot. A remaining empty label must not become a wildcard.
@@ -72,21 +94,20 @@ pub fn domain_key(raw: &str) -> String {
     if name == "." {
         return name.to_owned();
     }
-    name.strip_prefix('.').unwrap_or(name).to_ascii_lowercase()
+    lower(name.strip_prefix('.').unwrap_or(name)).into_owned()
 }
 
 impl Builder {
     fn add(&mut self, kind: &str, raw: &str) -> Result<()> {
         ensure!(!raw.is_empty(), "empty domain expression");
-        let normalized = || raw.strip_suffix('.').unwrap_or(raw).to_ascii_lowercase();
         match kind {
             "domain" => {
                 self.domains.insert(domain_key(raw));
             }
             "full" => {
-                self.full.insert(normalized());
+                self.full.insert(normalized(raw));
             }
-            "keyword" => self.keywords.push(normalized()),
+            "keyword" => self.keywords.push(normalized(raw)),
             "regexp" => self.regex.push(raw.to_owned()),
             _ => bail!("unsupported domain expression {kind}"),
         }
@@ -148,6 +169,7 @@ fn contains(index: &[IpNet], ip: IpAddr) -> bool {
 
 #[derive(Default)]
 pub struct Sets {
+    check: bool,
     names: HashMap<String, Names>,
     networks: HashMap<String, Networks>,
 }
@@ -173,6 +195,13 @@ fn split(args: &[&str], values: &mut Vec<String>, files: &mut Vec<String>, sets:
 }
 
 impl Sets {
+    pub fn new(check: bool) -> Self {
+        Self {
+            check,
+            ..Self::default()
+        }
+    }
+
     fn names(&self, tag: &str, mut args: DomainOptions, registry: &mut Registry) -> Result<Names> {
         let mut group = Vec::new();
         for tag in &args.sets {
@@ -206,6 +235,7 @@ impl Sets {
             manual: args.manual_reload,
             seconds: args.reload_interval,
         };
+        let check = self.check;
         group.push(registry.register(tag, opts, files, move || {
             let mut rules = Builder::default();
             for e in &args.exps {
@@ -219,7 +249,14 @@ impl Sets {
                 rules.parse(line)
             })?;
             for src in &args.geosite {
-                src.sites(|kind, value| rules.add(kind, value))?;
+                // Offline validation still decodes every selected record
+                // and compiles regexps, but needs no lookup indexes.
+                src.sites(|kind, value| {
+                    if !check || kind == "regexp" {
+                        rules.add(kind, value)?;
+                    }
+                    Ok(())
+                })?;
             }
             Ok(Domains {
                 full: rules.full,
@@ -268,6 +305,7 @@ impl Sets {
             manual: args.manual_reload,
             seconds: args.reload_interval,
         };
+        let check = self.check;
         group.push(registry.register(tag, opts, files, move || {
             let mut nets = Vec::new();
             let mut add = |value: &str| -> Result<()> {
@@ -295,7 +333,11 @@ impl Sets {
             })?;
             let mut geo = Vec::new();
             for src in &args.geoip {
-                src.networks(&mut geo)?;
+                src.networks(|net| {
+                    if !check {
+                        geo.push(net);
+                    }
+                })?;
             }
             Ok(IpIndex {
                 text: aggregate(nets),

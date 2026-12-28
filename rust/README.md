@@ -66,6 +66,8 @@ Linux 集合写入直接使用 netfilter netlink，无需调用外部命令。�
 
 可以在 `qname`、`cname`、`client_ip`、`resp_ip` 和 `ptr_ip` 后混合使用内联规则、`$集合标签` 和 `&文本文件`。本地 GeoSite 和 GeoIP 数据源的 `file`、`tags` 及 GeoSite 属性选择见[分组文档](../docs/geodata.md)。请在启动目录下检查相对路径。示例见 [sets.yaml](examples/sets.yaml)。
 
+执行 `config check` 时仍会解码选中的 GeoSite 和 GeoIP 分组、检查属性与地址前缀，并编译匹配到的正则。这个阶段跳过 Geo 数据的域名、关键词与网络查询索引。启动或重载时会完整构建索引。用 `python3 tests/compare_geo.py ./baseline ./target/release/mosdns-rust` 可比较两个版本的离线检查时间。默认各生成 25 万条域名与地址规则，每个程序预热一次，交替测量 9 轮，输出端到端耗时中位数。
+
 ### 配置文件和工作目录
 
 `mosdns-rust config gen config.yaml` 写入与 Go 相同的模板，会覆盖目标文件。`mosdns-rust config conv -i config.yaml -o config.toml` 可在 YAML、JSON 和 TOML 之间转换，目标文件须不存在。转换不展开 include，不保留注释。离线 config check 和 Go 一样校验日志和插件，不启动监听器。api.http 地址格式有误时，Rust 会在标准错误输出警告，退出码仍由配置解码、日志和插件检查决定。start 会在绑定端口前拒绝该地址。启动时支持只启用管理 API。如果没有配置 DNS 和管理端口，start 仍会用一个工作线程运行后台任务，直到收到停止信号。只想检查配置时请用 config check。

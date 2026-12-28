@@ -616,7 +616,7 @@ fn build(mut cfg: Config, sensitive: &mut bool, check: bool) -> Result<Plan> {
         "_sleep_500ms".to_owned(),
         Action::Sleep(Duration::from_millis(500)),
     )]);
-    let mut sets = Sets::default();
+    let mut sets = Sets::new(check);
     let mut servers = Vec::new();
     let mut needs_sni = false;
     let mut addresses = HashSet::new();
