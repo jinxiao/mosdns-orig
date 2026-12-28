@@ -755,6 +755,32 @@ class Parity(unittest.TestCase):
                             with self.subTest(binary=binary, forward=forward, extra=extra, opcode=opcode):
                                 resolve(binary, plugins, [], exchange=exchange)
 
+    def test_empty_additional_debug(self):
+        samples = json.loads((Path(__file__).parent / "testdata" / "zone.json").read_text())
+        cases = [(int(kind), cls) for kind in samples if kind != "24" for cls in (1, 254, 255)]
+        cases.extend((1, cls) for cls in (0, 2, 3, 4, 65001))
+        def exchange(client, addr):
+            for kind, cls in cases:
+                header = struct.pack("!6H", kind, 256, 1, 0, 0, 1)
+                question = bytes.fromhex("0161000001") + struct.pack("!H", cls)
+                rr = struct.pack("!HHHIH", 0xc00c, kind, cls, 60, 0)
+                client.sendto(header + question + rr, addr)
+                reply = client.recv(4096)
+                self.assertEqual(reply[:8], struct.pack("!4H", kind, 0x8183, 1, 0))
+        def run(binary):
+            with tempfile.TemporaryDirectory() as folder:
+                log = Path(folder) / "debug.log"
+                plugins = [sequence("main", "debug_print packet", "reject 3")]
+                resolve(binary, plugins, [], exchange=exchange, log=log)
+                events = [json.loads(s) for s in log.read_text().splitlines()]
+                queries = [v["query"] for v in events if v["msg"] == "packet" and "query" in v]
+                self.assertEqual(len(queries), len(cases))
+                return queries
+        for case, expected, actual in zip(cases, run(GO), run(RUST)):
+            with self.subTest(case=case):
+                self.assertIn(";; ADDITIONAL SECTION:", expected)
+                self.assertEqual(expected, actual)
+
     def test_additional_inventory(self):
         # Generate RDATA through the reference service. Keep the same owner
         # and offsets until redirect. SIG may be a transaction signature.
@@ -787,19 +813,35 @@ class Parity(unittest.TestCase):
             fields = bytes.fromhex("00010001")
             target = b"\x01x\x03org\0" + fields
             opt = bytes.fromhex("00002904b0000000000000")
+            # Compare the packed form of empty records against the live
+            # Go server. Class IN, NONE and ANY can use the same RR type.
+            packed = {}
             def exchange(client, addr):
                 for opcode in (0, 4, 5):
                     flags = 256 | opcode << 11
                     reply_flags = 0x8183 if opcode == 0 else (opcode << 11) | 0x8083
-                    for kind, rr in records.items():
+                    cases = [(kind, rr, None) for kind, rr in records.items()]
+                    cases.extend((kind, struct.pack("!HHIH", kind, cls, 60, 0), cls)
+                                 for cls in (1, 254, 255) for kind in records)
+                    for kind, rr, empty_class in cases:
                         header = struct.pack("!6H", kind, flags, 1, 0, 0, 1)
                         client.sendto(header + original + fields + b"\xc0\x0c" + rr, addr)
                         try:
                             packet, peer = upstream.recvfrom(4096)
                         except socket.timeout:
                             self.fail((binary, opcode, kind, "not forwarded"))
-                        self.assertEqual(packet[2:], struct.pack("!5H", flags, 1, 0, 0, 2)
-                                         + target + original + rr + opt, (binary, opcode, kind))
+                        prefix = struct.pack("!5H", flags, 1, 0, 0, 2) + target + original
+                        if empty_class is not None:
+                            key = opcode, kind, empty_class
+                            if binary == GO:
+                                data = packet[2+len(prefix):-len(opt)]
+                                self.assertEqual(data[:8], rr[:8], key)
+                                self.assertEqual(data[8:], struct.pack("!H", len(data)-10)
+                                                 + bytes(len(data)-10), key)
+                                packed[key] = data
+                            rr = packed[key]
+                        self.assertEqual(packet[2:], prefix + rr + opt,
+                                         (binary, opcode, kind, empty_class))
                         upstream.sendto(packet[:2] + struct.pack("!5H", reply_flags, 1, 0, 0, 0) + target, peer)
                         answer = client.recv(4096)
                         self.assertTrue(answer.startswith(struct.pack("!6H", kind, reply_flags, 1, 1, 0, 0)

@@ -86,7 +86,7 @@ pub(super) fn message(
         out,
         "\n;; {question} SECTION:\n;{}\t{}\t {}",
         absolute(question_rr.qname()),
-        question_rr.qclass(),
+        class_name(question_rr.qclass().to_int()),
         type_name(question_rr.qtype().to_int())
     )
     .ok()?;
@@ -102,20 +102,27 @@ pub(super) fn message(
             if rr.rtype().to_int() == 41 {
                 return None;
             }
-            let record = rr.to_record::<ZoneRecordData<_, _>>().ok()??;
             let end = src.pos();
             let data = &wire[end - usize::from(rr.rdlen())..end];
             let kind = rr.rtype().to_int();
             if kind == 10 {
                 out.push(';');
             }
-            write!(
-                out,
-                "{}\t{}\t",
-                absolute(record.owner()),
-                record.ttl().as_secs()
-            )
-            .ok()?;
+            write!(out, "{}\t{}\t", absolute(&rr.owner()), rr.ttl().as_secs()).ok()?;
+            if !response
+                && label == "ADDITIONAL"
+                && let Some(text) = rdata::empty_extra(kind, data)
+            {
+                writeln!(
+                    out,
+                    "{}\t{}\t{text}",
+                    class_name(rr.class().to_int()),
+                    type_name(kind)
+                )
+                .ok()?;
+                continue;
+            }
+            let record = rr.to_record::<ZoneRecordData<_, _>>().ok()??;
             if matches!(kind, 34 | 103)
                 || (crate::wire::opaque_type(kind)
                     && matches!(record.data(), ZoneRecordData::Unknown(_)))
@@ -129,7 +136,13 @@ pub(super) fn message(
                 .ok()?;
                 rdata::hex(&mut out, data, false);
             } else {
-                write!(out, "{}\t{}\t", record.class(), type_name(kind)).ok()?;
+                write!(
+                    out,
+                    "{}\t{}\t",
+                    class_name(record.class().to_int()),
+                    type_name(kind)
+                )
+                .ok()?;
                 match record.data() {
                     ZoneRecordData::Srv(v) => write!(
                         out,
@@ -183,6 +196,18 @@ pub(super) fn message(
         }
     }
     Some(out)
+}
+
+// Go avoids ambiguous mnemonics such as ANY, which is also a type.
+fn class_name(class: u16) -> impl std::fmt::Display {
+    std::fmt::from_fn(move |f| match class {
+        1 => f.write_str("IN"),
+        2 => f.write_str("CS"),
+        3 => f.write_str("CH"),
+        4 => f.write_str("HS"),
+        254 => f.write_str("NONE"),
+        _ => write!(f, "CLASS{class}"),
+    })
 }
 
 fn type_name(kind: u16) -> impl std::fmt::Display {

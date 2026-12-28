@@ -5,6 +5,50 @@ use super::word;
 use octseq::parse::Parser;
 use std::borrow::Cow;
 
+// With RDLENGTH zero, Go skips unpacking the fields. Packing the
+// resulting zero-valued RR writes its fixed-width fields and length
+// octets, but no domain names or variable data. This table covers only
+// the ordinary RR types accepted by the additional-record path.
+pub(crate) fn empty_len(kind: u16) -> Option<usize> {
+    Some(match kind {
+        1..=5
+        | 7..=10
+        | 12
+        | 14
+        | 16
+        | 17
+        | 23
+        | 28
+        | 30..=32
+        | 34
+        | 39
+        | 42
+        | 47
+        | 49
+        | 56
+        | 58
+        | 61
+        | 99
+        | 103
+        | 128
+        | 258
+        | 261 => 0,
+        19 | 100 => 1,
+        13 | 15 | 18 | 20 | 21 | 26 | 36 | 44 | 64 | 65 | 105 | 107 | 257 | 260 => 2,
+        27 | 45 | 52 | 53 => 3,
+        25 | 43 | 48 | 55 | 57 | 59 | 60 | 101 | 102 | 256 | 32768 | 32769 => 4,
+        37 | 51 => 5,
+        33 | 50 | 62 | 63 | 108 => 6,
+        35 => 7,
+        109 => 8,
+        104 | 106 => 10,
+        29 => 16,
+        46 => 18,
+        6 => 20,
+        _ => return None,
+    })
+}
+
 pub(super) fn normalize(kind: u16, data: &[u8]) -> Option<Cow<'_, [u8]>> {
     let valid = match kind {
         10 => true,

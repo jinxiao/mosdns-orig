@@ -178,6 +178,17 @@ fn ordinary_additional(packet: &[u8], end: usize) -> Option<Cow<'_, [u8]>> {
     if decoder.remaining() != 0 || matches!(kind, 0 | 24 | 41 | 249 | 250 | 65535) {
         return None;
     }
+    if rr.rdlen() == 0 && !opaque_type(kind) {
+        let len = extra::empty_len(kind)?;
+        let mut out = Vec::with_capacity(end + 255 + 10 + len);
+        out.extend_from_slice(&packet[..end]);
+        rr.owner().compose(&mut out).ok()?;
+        // Preserve the original type, class and TTL even for NONE and ANY.
+        out.extend_from_slice(&packet[packet.len() - 10..packet.len() - 2]);
+        out.extend_from_slice(&(len as u16).to_be_bytes());
+        out.resize(out.len() + len, 0);
+        return Some(Cow::Owned(out));
+    }
     let record = rr.to_record::<ZoneRecordData<_, _>>().ok()??;
     // Transparent data must be a validated relocatable record or an unassigned type.
     let opaque = matches!(record.data(), ZoneRecordData::Unknown(_));
@@ -189,8 +200,6 @@ fn ordinary_additional(packet: &[u8], end: usize) -> Option<Cow<'_, [u8]>> {
         {
             normalized = Some(bytes);
         }
-    } else if rr.rdlen() == 0 {
-        return None;
     }
     // These RDATA formats have no DNS name compression. Without an
     // owner pointer the validated record is already safe to move, so
@@ -943,7 +952,7 @@ mod tests {
             (58, &[0]),
             (62, &[0, 0, 0, 0, 0, 0, 0, 32, 1]),
             (99, b"\x03abc\x01"),
-            (99, b""),
+            (99, b"\x01"),
             (108, &[0; 5]),
             (108, &[0; 7]),
             (109, &[0; 7]),
@@ -960,6 +969,23 @@ mod tests {
             packet.extend([0, 1, 0, 0, 0, 60, 0, data.len() as u8]);
             packet.extend(data);
             assert!(Query::parse(&packet).is_none(), "{kind} {data:?}");
+        }
+    }
+
+    #[test]
+    fn empty_additional_data_still_checks_type_and_frame() {
+        for kind in [
+            0u16, 11, 22, 24, 38, 40, 41, 54, 249, 250, 251, 252, 253, 254, 255, 65535, 6, 99,
+        ] {
+            let mut packet = b"\0\x01\x01\0\0\x01\0\0\0\0\0\x01\x01A\0\0\x01\0\x01\x01b\0".to_vec();
+            packet.extend(kind.to_be_bytes());
+            packet.extend([0, 1, 0, 0, 0, 60, 0, 0]);
+            assert_eq!(Query::parse(&packet).is_some(), matches!(kind, 6 | 99));
+            packet.push(0);
+            assert!(Query::parse(&packet).is_none());
+            packet.pop();
+            *packet.last_mut().unwrap() = 1;
+            assert!(Query::parse(&packet).is_none());
         }
     }
 

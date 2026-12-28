@@ -125,6 +125,27 @@ pub(super) fn binding(
     Some(())
 }
 
+// An empty additional can lack names or addresses even after packing.
+// Use Go's presentation of the default fields only for those exact
+// layouts. Other records still go through the normal typed decoders.
+pub(super) fn empty_extra(kind: u16, data: &[u8]) -> Option<&'static str> {
+    if data.len() != crate::wire::extra::empty_len(kind)? || data.iter().any(|&v| v != 0) {
+        return None;
+    }
+    Some(match kind {
+        1..=5 | 7..=9 | 12 | 16 | 23 | 28 | 30 | 39 | 47 => "",
+        6 => "  0 0 0 0 0",
+        14 | 17 | 58 => " ",
+        15 | 18 | 21 | 36 | 64 | 65 | 107 => "0 ",
+        26 => "0  ",
+        33 | 63 => "0 0 0 ",
+        35 => "0 0 \"\" \"\" \"\" ",
+        46 => "None 0 0 0 19700101000000 19700101000000 0  ",
+        105 => "0",
+        _ => return None,
+    })
+}
+
 // Return false for records where zone presentation already matches.
 pub(super) fn special(
     out: &mut String,
