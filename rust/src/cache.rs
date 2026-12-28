@@ -1,3 +1,4 @@
+pub mod api;
 mod dump;
 use crate::{
     records::{offsets, ttl},

@@ -68,6 +68,7 @@ pub struct Api {
 
 #[derive(Default)]
 pub struct Registry {
+    pub caches: crate::cache::api::Caches,
     manual: HashMap<String, Job>,
     timers: Vec<(String, Duration, Job)>,
 }
@@ -137,7 +138,10 @@ impl Registry {
     pub fn validate(&self, api: &Api) -> Result<()> {
         ensure!(api.status != Some(true), "status API not implemented");
         if !api.http.is_empty() {
-            ensure!(!self.manual.is_empty(), "only rule reload API implemented");
+            ensure!(
+                !self.manual.is_empty() || !self.caches.is_empty(),
+                "only rule reload and cache API implemented"
+            );
             let local = if let Ok(addr) = api.http.parse::<SocketAddr>() {
                 addr.ip().to_canonical().is_loopback()
             } else {
@@ -151,7 +155,7 @@ impl Registry {
             };
             ensure!(
                 !local || api.status == Some(false),
-                "loopback API defaults to status enabled; native reload-only API needs status: false"
+                "loopback API defaults to status enabled; native API needs status: false"
             );
         }
         Ok(())
@@ -225,7 +229,8 @@ impl Background {
             let listener = tokio::net::TcpListener::from_std(socket)?;
             let router = Router::new()
                 .route("/plugins/{tag}/reload", post(manual))
-                .with_state(Arc::new(self.registry.manual));
+                .with_state(Arc::new(self.registry.manual))
+                .fallback_service(crate::cache::api::router(self.registry.caches));
             tasks.spawn(async move { axum::serve(listener, router).await });
         }
         Ok(())

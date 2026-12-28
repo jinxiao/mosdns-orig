@@ -308,11 +308,16 @@ pub fn compile(yaml: &str) -> Result<Plan> {
     let mut needs_sni = false;
     let mut addresses = HashSet::new();
     for plugin in cfg.plugins {
-        let Plugin { tag, kind, args } = plugin;
-        ensure!(
-            tag.is_empty() || tags.insert(tag.clone()),
-            "duplicate plugin tag"
-        );
+        let Plugin {
+            mut tag,
+            kind,
+            args,
+        } = plugin;
+        if tag.is_empty() {
+            // Preserve the spelling and numbering used by coremain.newPlugin.
+            tag = format!("anonymouse_{kind}_{}", tags.len());
+        }
+        ensure!(tags.insert(tag.clone()), "duplicate plugin tag");
         let action = match kind.as_str() {
             "domain_set" => {
                 sets.add_domains(tag, from_value(args)?, &mut registry)?;
@@ -330,6 +335,7 @@ pub fn compile(yaml: &str) -> Result<Plan> {
                     ensure!(paths.insert(path.to_owned()), "duplicate cache dump path");
                     snapshots.push(cache.clone());
                 }
+                registry.caches.insert(tag.clone(), cache.clone());
                 Action::Cache(cache)
             }
             "forward" => Action::Forward(Arc::new(Forward::new(from_value(args)?)?)),
@@ -419,9 +425,7 @@ pub fn compile(yaml: &str) -> Result<Plan> {
             }
             _ => bail!("unsupported plugin {kind}"),
         };
-        if !tag.is_empty() {
-            plugins.insert(tag, action);
-        }
+        plugins.insert(tag, action);
     }
     ensure!(!servers.is_empty(), "no DNS listener");
     registry.validate(&cfg.api)?;

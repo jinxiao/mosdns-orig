@@ -61,7 +61,7 @@ TCP 和 DoT 配置 enable_pipeline 为 true，或使用 tcp+pipeline:// 和 tls+
 
 命名集合支持 [auto_reload、manual_reload 和 reload_interval](../docs/rule-reload.md)。定时检查默认每 60 秒执行一次。更新时会在后台构建整个集合，解析失败或文件在加载期间变化时保留原有规则。嵌套的集合引用会自动看到更新。直接写在匹配器里的 &文件名只在启动时读取。
 
-使用手动重载时，请设置顶层 `api: {http: "127.0.0.1:9091", status: false}`。启用 manual_reload 后，`POST /plugins/集合标签/reload` 成功返回 204，失败返回 500。该接口没有身份验证，建议仅监听回环地址。当前原生 API 仅提供重载，尚无状态页、指标和诊断接口。
+使用手动重载时，请设置顶层 `api: {http: "127.0.0.1:9091", status: false}`。启用 manual_reload 后，`POST /plugins/集合标签/reload` 成功返回 204，失败返回 500。该接口没有身份验证，建议仅监听回环地址。当前原生 API 提供重载和缓存管理，尚无状态页、指标和诊断接口。
 
 ### 过期缓存
 
@@ -72,6 +72,8 @@ TCP 和 DoT 配置 enable_pipeline 为 true，或使用 tcp+pipeline:// 和 tls+
 命名 cache 可设置 dump_file，例如 `args: {size: 8192, dump_file: cache.dump, dump_interval: 600}`。启动时读取 Go 的 mosdns_cache_v3 文件。损坏的文件会记录错误并以空缓存启动。每隔 dump_interval 秒（默认 600）检查一次，累计至少 1024 次写入后保存快照。在正常收到 SIGTERM 或 SIGINT 时也会保存。先写临时文件，再在同目录替换旧文件。配置检查不会读取或改写缓存文件。
 
 与 Go 互通时会跳过 ECS 分区、超过 16 KiB 的记录和问题与键不匹配的记录。恢复时会遵守新配置中更短的负缓存期限。切换版本前建议保留原文件备份。
+
+启用上面的 api 配置后，命名缓存可通过 `GET /plugins/标签/dump` 导出、`POST /plugins/标签/load_dump` 导入二进制快照，或用 `GET /plugins/标签/flush` 清空。导入会合并记录，解析失败时不修改缓存。请仅向受信任的客户端开放接口，任何能访问的人都能查看、注入或清空缓存。传输使用系统临时目录，每次最多同时处理两个缓存管理请求。上传和下载传输各限 120 秒，快照限制为压缩后 512 MiB、解压后 4 GiB。管理接口也支持多段标签，例如 `/plugins/team/store/dump`。
 
 ### 现有完整配置
 

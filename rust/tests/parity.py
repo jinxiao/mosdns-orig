@@ -1,5 +1,5 @@
 """Differential tests against the Go CLI. No network access beyond loopback."""
-from http.client import HTTPSConnection
+from http.client import HTTPConnection, HTTPSConnection
 import ipaddress
 import json
 import os
@@ -19,14 +19,20 @@ ENV = dict(os.environ, MOSDNS_WORKERS="1", MOSDNS_TEST_MODE="compare")
 ENV.pop("MOSDNS_GO", None)
 
 
-def resolve(binary, plugins, queries, env=ENV):
+def resolve(binary, plugins, queries, env=ENV, before=None, after=None):
     with socket.socket(type=socket.SOCK_DGRAM) as probe:
         probe.bind(("127.0.0.1", 0))
         addr = probe.getsockname()
     server = dict(type="udp_server", args=dict(entry="main", listen=f"127.0.0.1:{addr[1]}"))
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "test.yaml"
-        path.write_text(json.dumps(dict(plugins=[*plugins, server])))
+        config = dict(plugins=[*plugins, server])
+        if before or after:
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = probe.getsockname()[1]
+            config["api"] = dict(http=f"127.0.0.1:{port}", status=False)
+        path.write_text(json.dumps(config))
         proc = subprocess.Popen([binary, "start", "-c", path], cwd=folder, env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         try:
@@ -42,6 +48,18 @@ def resolve(binary, plugins, queries, env=ENV):
                     if not data:
                         raise AssertionError(logs)
                     logs.extend(data)
+                if before or after:
+                    until = time.monotonic() + 3
+                    while True:
+                        try:
+                            with socket.create_connection(("127.0.0.1", port), timeout=1):
+                                break
+                        except ConnectionRefusedError:
+                            if time.monotonic() >= until:
+                                raise
+                            time.sleep(.01)
+                if before:
+                    before(port)
                 s.settimeout(2)
                 results = []
                 for i, (label, qtype) in enumerate(queries):
@@ -61,6 +79,8 @@ def resolve(binary, plugins, queries, env=ENV):
                         size = 4 if qtype == 1 else 16
                         rr = struct.unpack_from("!HHIH", data, len(data)-size-10), data[-size:]
                     results.append((flags, qd, an, ns, ar, rr))
+                if after:
+                    after(port)
                 return results
         finally:
             proc.terminate()
@@ -78,6 +98,44 @@ class Parity(unittest.TestCase):
         expected = resolve(GO, plugins, queries)
         self.assertEqual(resolve(RUST, plugins, queries), expected)
         return expected
+
+    def test_cache_http_api(self):
+        def plugins(ip):
+            return [dict(type="cache", tag="team/store", args=dict(size=1024)),
+                    sequence("main", "$team/store", dict(matches="has_resp", exec="accept"),
+                             f"black_hole {ip}")]
+        def call(port, endpoint, method="GET", payload=None, status=200):
+            client = HTTPConnection("127.0.0.1", port, timeout=3)
+            try:
+                client.request(method, "/plugins/team/store/" + endpoint, payload)
+                resp = client.getresponse()
+                data = resp.read()
+                self.assertEqual(resp.status, status, data)
+                if endpoint == "dump" and status == 200:
+                    self.assertEqual(resp.getheader("Content-Type"), "application/octet-stream")
+                return data
+            finally:
+                client.close()
+        for writer, reader in [(RUST, GO), (GO, RUST)]:
+            with self.subTest(writer=writer):
+                snapshots = []
+                def export(port):
+                    if writer == RUST:
+                        call(port, "flush", "HEAD", status=405)
+                    data = call(port, "dump")
+                    self.assertEqual(data[:2], b"\x1f\x8b")
+                    snapshots.append(data)
+                    call(port, "flush")
+                    self.assertLess(len(call(port, "dump")), len(data))
+                def load(port):
+                    call(port, "load_dump", "POST", snapshots[0])
+                    if reader == RUST:
+                        call(port, "load_dump", "POST", snapshots[0][:-4], 400)
+                        call(port, "load_dump", "POST", b"invalid", 400)
+                queries = [("cached.test", 1)]
+                resolve(writer, plugins("192.0.2.1"), queries, after=export)
+                result = resolve(reader, plugins("192.0.2.2"), queries, before=load)
+                self.assertEqual(result[0][-1][-1], socket.inet_aton("192.0.2.1"))
 
     def test_cache_file_interoperability(self):
         for writer, reader in [(RUST, GO), (GO, RUST), (RUST, RUST)]:

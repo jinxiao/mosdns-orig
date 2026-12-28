@@ -325,3 +325,17 @@ fn http_config_errors() {
         assert!(config::compile(&bad).is_err());
     }
 }
+
+#[test]
+fn anonymous_tags_follow_preset_and_declaration_order() {
+    let plan = config::compile(
+        r#"
+plugins:
+  - {type: cache, args: {size: 10}}
+  - {type: sequence, args: [{exec: "$anonymouse_cache_1"}]}
+  - {type: udp_server, args: {entry: anonymouse_sequence_2}}
+"#,
+    )
+    .unwrap();
+    assert!(plan.registry.caches.contains_key("anonymouse_cache_1"));
+}

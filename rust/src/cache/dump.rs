@@ -81,6 +81,22 @@ fn dump_key(key: &[u8]) -> Vec<u8> {
     out
 }
 
+pub(super) struct Limited<W>(pub W, pub u64);
+
+impl<W: Write> Write for Limited<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() as u64 > self.1 {
+            return Err(io::Error::other("cache dump exceeds transfer limit"));
+        }
+        let n = self.0.write(buf)?;
+        self.1 -= n as u64;
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
+}
+
 fn write_block(writer: &mut impl Write, block: &mut Block) -> Result<()> {
     let bytes = block.encode_to_vec();
     ensure!(bytes.len() <= MAX_BLOCK, "oversized cache block");
@@ -100,7 +116,7 @@ impl Cache {
             return Ok(());
         };
         match File::open(path) {
-            Ok(file) => self.read_dump(BufReader::new(file)),
+            Ok(file) => self.read_dump(BufReader::new(file), u64::MAX),
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.into()),
         }
@@ -129,17 +145,18 @@ impl Cache {
         let _writer = opts.writer.lock().unwrap();
         let before = opts.changes.load(Ordering::Relaxed);
         let mut temp = NamedTempFile::new_in(opts.path.parent().unwrap_or(Path::new(".")))?;
-        self.write_dump(&mut temp)?;
+        self.write_dump(&mut temp, u64::MAX)?;
         temp.as_file().sync_all()?;
         temp.persist(&opts.path)?;
         opts.changes.fetch_sub(before, Ordering::Relaxed);
         Ok(())
     }
 
-    fn write_dump(&self, dest: impl Write) -> Result<()> {
-        let mut encoder = GzBuilder::new()
+    pub(super) fn write_dump(&self, dest: impl Write, budget: u64) -> Result<()> {
+        let encoder = GzBuilder::new()
             .filename(NAME)
             .write(dest, Compression::fast());
+        let mut encoder = Limited(encoder, budget);
         let mut block = Block::default();
         let mut size = 0;
         for shard in &self.shards {
@@ -181,7 +198,7 @@ impl Cache {
         if !block.entries.is_empty() {
             write_block(&mut encoder, &mut block)?;
         }
-        encoder.finish()?.flush()?;
+        encoder.0.finish()?.flush()?;
         Ok(())
     }
 
@@ -262,12 +279,13 @@ impl Cache {
         )))
     }
 
-    fn read_dump(&self, reader: impl Read) -> Result<()> {
-        let mut gz = MultiGzDecoder::new(reader);
+    pub(super) fn read_dump(&self, reader: impl Read, budget: u64) -> Result<()> {
+        let gz = MultiGzDecoder::new(reader);
         ensure!(
             gz.header().and_then(|h| h.filename()) == Some(NAME.as_bytes()),
             "invalid cache dump version"
         );
+        let mut gz = gz.take(budget);
         let precise = SystemTime::now().duration_since(UNIX_EPOCH)?;
         let wall = precise.as_secs().try_into()?;
         let mono = Instant::now() - Duration::from_nanos(precise.subsec_nanos().into());
@@ -297,10 +315,21 @@ impl Cache {
                 }
             }
         }
+        ensure!(gz.limit() > 0, "uncompressed cache dump exceeds budget");
+        // Validation has finished. Keep live imports from monopolizing
+        // a shard and drop evicted packets outside its critical section.
+        let mut retired = Vec::with_capacity(128);
         for (shard, mut loaded) in self.shards.iter().zip(staged) {
-            let mut shard = shard.lock().unwrap();
-            while let Some((key, entry)) = loaded.pop_lru() {
-                shard.put(key, entry);
+            while !loaded.is_empty() {
+                let mut locked = shard.lock().unwrap();
+                for _ in 0..loaded.len().min(128) {
+                    let (key, entry) = loaded.pop_lru().unwrap();
+                    if let Some(evicted) = locked.push(key, entry) {
+                        retired.push(evicted);
+                    }
+                }
+                drop(locked);
+                retired.clear();
             }
         }
         Ok(())
@@ -320,13 +349,19 @@ mod tests {
         let original = q.local(&["192.0.2.1".parse().unwrap()]).unwrap();
         cache.put(&q, &original, None);
         let mut bytes = Vec::new();
-        cache.write_dump(&mut bytes).unwrap();
+        assert!(cache.write_dump(Vec::new(), 8).is_err());
+        assert!(cache.write_dump(Limited(Vec::new(), 4), u64::MAX).is_err());
+        cache.write_dump(&mut bytes, u64::MAX).unwrap();
         let other = Cache::new(Options::default()).unwrap();
-        assert!(other.read_dump(&bytes[..bytes.len() - 2]).is_err());
+        assert!(
+            other
+                .read_dump(&bytes[..bytes.len() - 2], u64::MAX)
+                .is_err()
+        );
         assert!(other.get(&q).is_none());
         let mut corrupt = bytes.clone();
         corrupt.extend_from_slice(b"trailing junk");
-        assert!(other.read_dump(&corrupt[..]).is_err());
+        assert!(other.read_dump(&corrupt[..], u64::MAX).is_err());
         assert!(other.get(&q).is_none());
         let mut large = GzBuilder::new()
             .filename(NAME)
@@ -334,8 +369,14 @@ mod tests {
         large
             .write_all(&((MAX_BLOCK + 1) as u64).to_be_bytes())
             .unwrap();
-        assert!(other.read_dump(large.finish().unwrap().as_slice()).is_err());
-        other.read_dump(&bytes[..]).unwrap();
+        assert!(
+            other
+                .read_dump(large.finish().unwrap().as_slice(), u64::MAX)
+                .is_err()
+        );
+        assert!(other.read_dump(&bytes[..], 8).is_err());
+        assert!(other.get(&q).is_none());
+        other.read_dump(&bytes[..], u64::MAX).unwrap();
         let mut restored = other.get(&q).unwrap().data;
         let pos = offsets(&original).unwrap().0[0];
         let ttl = crate::records::ttl;
