@@ -429,6 +429,53 @@ class Parity(unittest.TestCase):
             self.maxDiff = 3000
             self.assertEqual(run(RUST), run(GO))
 
+    def test_debug_print_record_formats(self):
+        name = b"\x04test\0"
+        def param(key, data):
+            return struct.pack("!HH", key, len(data)) + data
+        binding = (b"\0\x01\0" + param(0, b"\0\x01\0\x03") + param(1, b"\x02h2\x02h3")
+                   + param(2, b"") + param(3, b"\x01\xbb") + param(4, bytes.fromhex("c0000201c0000202"))
+                   + param(5, b"test") + param(6, socket.inet_pton(socket.AF_INET6, "2001:db8::1"))
+                   + param(7, b"/dns-query{?dns}") + param(8, b"") + param(65001, b'a;" \\'))
+        cases = {
+            2: name, 6: name + name + struct.pack("!5I", 1, 2, 3, 4, 5), 12: name,
+            13: b"\x03x86\x05Linux", 16: b"\x03abc\x03def", 17: name + name,
+            28: bytes.fromhex("00000000000000000000ffffc0000201"),
+            33: struct.pack("!3H", 2, 3, 4) + name, 35: struct.pack("!HH", 1, 2) + b"\x01a\x03sip\0" + name,
+            39: name, 43: bytes.fromhex("12340802") + bytes(range(32)),
+            44: bytes.fromhex("0102") + bytes(range(32)), 52: bytes.fromhex("030101") + bytes(range(32)),
+            64: binding, 65: b"\0\x01" + name + param(1, b"\x04a,b\\"),
+            99: b'\x03a"c\x03d\x01f', 108: bytes.fromhex("00112233cdef"), 109: bytes.fromhex("001122334455cdef"),
+            256: b"\0\x01\0\x02" + br'https://host/\097\.\999\z' + b"\\", 257: b"\x00\x05issueexample.com",
+            65222: b"\x12\x34\xab\xef", 65223: b"",
+            **{kind: bytes.fromhex("12340802") + bytes(range(32)) for kind in (59, 32768, 32769)},
+        }
+        with tempfile.TemporaryDirectory() as folder, socket.socket(type=socket.SOCK_DGRAM) as upstream:
+            upstream.bind(("127.0.0.1", 0))
+            upstream.settimeout(2)
+            plugins = [sequence("main", f"forward 127.0.0.1:{upstream.getsockname()[1]}", "debug_print packet")]
+            def exchange(client, addr):
+                for i, (kind, rdata) in enumerate(cases.items()):
+                    question = name + struct.pack("!HH", kind, 1)
+                    client.sendto(struct.pack("!6H", 10+i, 256, 1, 0, 0, 0) + question, addr)
+                    packet, peer = upstream.recvfrom(4096)
+                    reply = packet[:2] + struct.pack("!5H", 0x8180, 1, 1, 0, 0) + question
+                    upstream.sendto(reply + struct.pack("!HHHIH", 0xc00c, kind, 1, 12, len(rdata)) + rdata, peer)
+                    response = client.recv(4096)
+                    self.assertEqual(response[:8], struct.pack("!4H", 10+i, 0x8180, 1, 1), kind)
+            def run(binary):
+                log = Path(folder) / ("go.log" if binary == GO else "rust.log")
+                resolve(binary, plugins, [], log=log, exchange=exchange)
+                events = [json.loads(line) for line in log.read_text().splitlines()]
+                texts = [v.get("response", v.get("query")) for v in events if v["msg"] == "packet"]
+                self.assertEqual(len(texts), 2 * len(cases))
+                return texts
+            expected, actual = run(GO), run(RUST)
+            for i, kind in enumerate(cases):
+                with self.subTest(kind=kind):
+                    self.assertIn(";; ANSWER SECTION:", expected[i*2+1])
+                    self.assertEqual(actual[i*2:i*2+2], expected[i*2:i*2+2])
+
     def test_debug_print_messages(self):
         plugins = [
             dict(type="arbitrary", tag="records", args=dict(rules=[
@@ -594,6 +641,34 @@ class Parity(unittest.TestCase):
                     ask(c, a, 3, False)
                 resolve(reader, plugins, [], exchange=restore)
 
+    def test_uri_additional_packing(self):
+        with socket.socket(type=socket.SOCK_DGRAM) as upstream:
+            upstream.bind(("127.0.0.1", 0))
+            upstream.settimeout(2)
+            plugins = [sequence("main", f"forward 127.0.0.1:{upstream.getsockname()[1]}")]
+            def exchange(client, addr):
+                name = b"\x04test\0"
+                question = name + b"\0\x01\0\x01"
+                def extra(target):
+                    return struct.pack("!HHIHHH", 256, 1, 60, 4 + len(target), 1, 2) + target
+                for i, (raw, expected) in enumerate([
+                    (br"https://host/\097\.\999\z" + b"\\", b"https://host/a.\xe7z"),
+                    (b"", b""), (b"x"*1025, b"x"*1025), (b"x"*1026, None),
+                ]):
+                    packet = struct.pack("!6H", 42+i, 256, 1, 0, 0, 1) + question + b"\xc0\x0c" + extra(raw)
+                    client.sendto(packet, addr)
+                    if expected is not None:
+                        data, peer = upstream.recvfrom(4096)
+                        self.assertEqual(data[12:], question + name + extra(expected)
+                                         + bytes.fromhex("00002904b0000000000000"))
+                        upstream.sendto(data[:2] + struct.pack("!5H", 0x8180, 1, 0, 0, 0) + question, peer)
+                    response = client.recv(4096)
+                    self.assertEqual(response[:4], struct.pack("!HH", 42+i, 0x8182 if expected is None else 0x8180))
+                self.assertFalse(select.select([upstream], [], [], .05)[0])
+            for binary in (GO, RUST):
+                with self.subTest(binary=binary):
+                    resolve(binary, plugins, [], exchange=exchange)
+
     def test_single_additional_record(self):
         original = b"\x05LoCal\x04TeSt\0"
         fields = bytes.fromhex("00010001")
@@ -601,7 +676,9 @@ class Parity(unittest.TestCase):
         cname = b"\x01b\0" + struct.pack("!HHI", 5, 1, 60)
         cases = [(b"\xc0\x0c" + additional, original + additional),
                  (cname + b"\0\x02\xc0\x0c", cname + struct.pack("!H", len(original)) + original)]
-        for kind, payload in [(66,b"\xc0\x0c"),(98,b""),(110,b"unknown"),(127,b""),
+        for kind, payload in [(66,b"\xc0\x0c"),(98,b""),(99,b"\x03spf\x02ok"),
+                              (108,bytes(range(6))),(109,bytes(range(8))),
+                              (256,b"\0\x01\0\x02https://example.com"),(110,b"unknown"),(127,b""),
                               (129,b"test"),(248,b"\xff"),(259,b""),(262,b"\xc0\x0c"),
                               (32767,b"opaque"),(32770,b""),(65000,b"\xc0\x0c"),
                               (65280,b"\xc0\x0c"),(65432,b"abc"),(65534,b"")]:

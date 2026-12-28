@@ -1,5 +1,6 @@
 //! The debug_print action reports the message at the current rule. An OPT
 //! on an internal response holds the extended RCODE, not the client OPT.
+mod rdata;
 use crate::{records, wire::word};
 use domain::{
     base::{ParsedRecord, Question},
@@ -79,8 +80,8 @@ pub(super) fn message(wire: &[u8], id: u16) -> Option<String> {
     let question_rr = Question::parse(&mut src).ok()?;
     writeln!(
         out,
-        "\n;; {question} SECTION:\n;{}.\t{}\t {}",
-        question_rr.qname(),
+        "\n;; {question} SECTION:\n;{}\t{}\t {}",
+        absolute(question_rr.qname()),
         question_rr.qclass(),
         question_rr.qtype()
     )
@@ -96,16 +97,52 @@ pub(super) fn message(wire: &[u8], id: u16) -> Option<String> {
                 return None;
             }
             let record = rr.to_record::<ZoneRecordData<_, _>>().ok()??;
-            writeln!(
+            let end = src.pos();
+            let data = &wire[end - usize::from(rr.rdlen())..end];
+            let kind = rr.rtype().to_int();
+            write!(
                 out,
-                "{}.\t{}\t{}\t{}\t{}",
-                record.owner(),
-                record.ttl().as_secs(),
-                record.class(),
-                record.rtype(),
-                record.data()
+                "{}\t{}\t",
+                absolute(record.owner()),
+                record.ttl().as_secs()
             )
             .ok()?;
+            if crate::wire::opaque_type(kind) && matches!(record.data(), ZoneRecordData::Unknown(_))
+            {
+                write!(
+                    out,
+                    "CLASS{}\tTYPE{kind}\t\\# {} ",
+                    rr.class().to_int(),
+                    data.len()
+                )
+                .ok()?;
+                rdata::hex(&mut out, data, false);
+            } else {
+                write!(out, "{}\t{}\t", record.class(), record.rtype()).ok()?;
+                match record.data() {
+                    ZoneRecordData::Srv(v) => write!(
+                        out,
+                        "{} {} {} {}",
+                        v.priority(),
+                        v.weight(),
+                        v.port(),
+                        absolute(v.target())
+                    )
+                    .ok()?,
+                    ZoneRecordData::Svcb(v) => {
+                        rdata::binding(&mut out, v.priority(), v.target(), v.params().as_slice())?
+                    }
+                    ZoneRecordData::Https(v) => {
+                        rdata::binding(&mut out, v.priority(), v.target(), v.params().as_slice())?
+                    }
+                    v => {
+                        if !rdata::special(&mut out, kind, data)? {
+                            write!(out, "{v}").ok()?;
+                        }
+                    }
+                }
+            }
+            out.push('\n');
         }
     }
     Some(out)

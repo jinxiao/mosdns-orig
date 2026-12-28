@@ -81,8 +81,90 @@ pub fn push_literal(name: &mut String, label: &[u8]) {
 
 // Keep legacy RDATA out of the transparent path even if unregistered.
 // The remaining gaps in the Go type registry use RFC 3597 encoding.
-fn opaque_type(kind: u16) -> bool {
+pub(crate) fn opaque_type(kind: u16) -> bool {
     matches!(kind, 66..=98 | 110..=127 | 129..=248 | 259 | 262..=32767 | 32770..=65534)
+}
+
+// Additional structured types without embedded names that the current
+// domain crate stores as Unknown. Validate their framing before forwarding.
+fn flat_record(kind: u16, mut data: &[u8]) -> bool {
+    match kind {
+        99 if !data.is_empty() => {
+            while let Some(&len) = data.first() {
+                let Some(rest) = data.get(1 + usize::from(len)..) else {
+                    return false;
+                };
+                data = rest;
+            }
+            true
+        }
+        108 => data.len() == 6,
+        109 => data.len() == 8,
+        256 => data.len() >= 4,
+        _ => false,
+    }
+}
+
+// Go's URI field is unpacked as a raw octet string, but its writer
+// interprets DNS escapes. Only the presentation form retains an escaped dot.
+pub fn uri_octets(mut data: &[u8]) -> impl Iterator<Item = (u8, bool)> {
+    std::iter::from_fn(move || {
+        let (&first, tail) = data.split_first()?;
+        data = tail;
+        if first != b'\\' {
+            return Some((first, false));
+        }
+        if let Some(digits) = data.get(..3).filter(|v| v.iter().all(u8::is_ascii_digit)) {
+            let n = digits
+                .iter()
+                .fold(0u16, |n, b| n * 10 + u16::from(b - b'0'));
+            data = &data[3..];
+            return Some((n as u8, false));
+        }
+        let (&next, tail) = data.split_first()?;
+        data = tail;
+        Some((next, next == b'.'))
+    })
+}
+
+impl Query<'static> {
+    pub fn forwarded_uri(&self) -> Result<Option<Self>, &'static str> {
+        if !self.has_extra() {
+            return Ok(None);
+        }
+        self.repack_uri()
+    }
+
+    // The sole additional has already been validated, with its owner
+    // expanded. Repack once before racing the transports. Keep the original
+    // question for debug_print, local replies and subsequent rule calls.
+    #[cold]
+    fn repack_uri(&self) -> Result<Option<Self>, &'static str> {
+        use domain::base::ParsedRecord;
+        use octseq::parse::Parser;
+        let mut src = Parser::from_ref(self.raw.as_ref());
+        src.advance(self.end)
+            .map_err(|_| "missing additional record")?;
+        let rr = ParsedRecord::parse(&mut src).map_err(|_| "invalid additional record")?;
+        if rr.rtype().to_int() != 256 {
+            return Ok(None);
+        }
+        let offset = src.pos() - usize::from(rr.rdlen());
+        let target = &self.raw[offset + 4..];
+        if target.len() > 1025 {
+            return Err("URI target exceeds packing limit");
+        }
+        if !target.contains(&b'\\') {
+            return Ok(None);
+        }
+        let mut q = self.clone();
+        let packet = q.raw.to_mut();
+        packet.truncate(offset + 4);
+        packet.extend(uri_octets(target).map(|(byte, _)| byte));
+        let len = (packet.len() - offset) as u16;
+        packet[offset - 2..offset].copy_from_slice(&len.to_be_bytes());
+        Ok(Some(q))
+    }
 }
 
 // Decode a single ordinary additional RR with the original compression
@@ -104,12 +186,11 @@ fn ordinary_additional(packet: &[u8], end: usize) -> Option<Cow<'_, [u8]>> {
         return None;
     }
     let record = rr.to_record::<ZoneRecordData<_, _>>().ok()??;
-    // Only treat data as opaque if neither the Rust parser nor the Go
-    // reference registers a structured type. Exclude legacy types and
-    // the entire meta/QTYPE block, even if no parser is available.
+    // Transparent data must be a validated flat record or an unassigned type.
     let opaque = matches!(record.data(), ZoneRecordData::Unknown(_));
     if opaque {
-        if !opaque_type(kind) {
+        let data = &packet[packet.len() - usize::from(rr.rdlen())..];
+        if !opaque_type(kind) && !flat_record(kind, data) {
             return None;
         }
     } else if rr.rdlen() == 0 {
@@ -797,6 +878,26 @@ mod tests {
         for kind in 0..=u16::MAX {
             let expected = (66..65535).contains(&kind) && known.binary_search(&kind).is_err();
             assert_eq!(opaque_type(kind), expected, "type {kind}");
+        }
+    }
+
+    #[test]
+    fn flat_additional_requires_complete_fields() {
+        for (kind, data) in [
+            (99u16, b"\x03abc\x01".as_slice()),
+            (99, b""),
+            (108, &[0; 5]),
+            (108, &[0; 7]),
+            (109, &[0; 7]),
+            (109, &[0; 9]),
+            (256, &[0; 3]),
+        ] {
+            let mut packet =
+                b"\0\x01\x01\0\0\x01\0\0\0\0\0\x01\x01A\0\0\x01\0\x01\xc0\x0c".to_vec();
+            packet.extend(kind.to_be_bytes());
+            packet.extend([0, 1, 0, 0, 0, 60, 0, data.len() as u8]);
+            packet.extend(data);
+            assert!(Query::parse(&packet).is_none(), "{kind} {data:?}");
         }
     }
 
