@@ -80,9 +80,9 @@ Linux 集合写入直接使用 netfilter netlink，无需调用外部命令。�
 
 `mosdns-rust config gen config.yaml` 写入与 Go 相同的模板，会覆盖目标文件。`mosdns-rust config conv -i config.yaml -o config.toml` 可在 YAML、JSON 和 TOML 之间转换，目标文件须不存在。转换不展开 include，不保留注释。离线 config check 和 Go 一样校验日志和插件，不启动监听器。api.http 地址格式有误时，Rust 会在标准错误输出警告，退出码仍由配置解码、日志和插件检查决定。start 会在绑定端口前拒绝该地址。启动时支持只启用管理 API。如果没有配置 DNS 和管理端口，start 仍会用一个工作线程运行后台任务，直到收到停止信号。只想检查配置时请用 config check。
 
-也支持 `.env` 和 `.dotenv`。例如 `log.level=info` 和 `api.status=false` 使用点号分层。双引号或未加引号的值中，`$NAME` 和 `${NAME}` 优先引用进程环境，再查找文件中已定义的变量。单引号保留原文。请只读取可信配置，环境变量可能包含敏感值。从 dotenv 转换时新建的文件仅属主可读写。输入和展开后的值分别限制为 16 MiB，键最多 64 层，所有赋值累计不超过 100,000 个路径片段。
+也支持 `.env` 和 `.dotenv`。例如 `log.level=info` 和 `api.status=false` 使用点号分层。双引号或未加引号的值中，`$NAME` 和 `${NAME}` 优先引用进程环境，再查找文件中已定义的变量。双引号和未加引号的值用 `\$` 表示字面量美元符号，单引号保留原文。请只读取可信配置，环境变量可能包含敏感值。从 dotenv 转换时新建的文件仅属主可读写。输入和展开后的值分别限制为 16 MiB。解码为 UTF-8 后，每个物理行最多 65,535 字节，不计换行符。多行引号内的续行也受此限制。键最多 64 层，所有赋值累计不超过 100,000 个路径片段。
 
-与 Go 的 Viper 一样，dotenv 输出把嵌套键用下划线连接并大写，把列表格式化为字符串。输出不带 Shell 转义，不应当作为命令脚本执行。`config gen config.env` 的插件列表无法直接重新载入，完整服务配置应使用 YAML、JSON 或 TOML。
+与 Go 的 Viper 一样，dotenv 输出把嵌套键用下划线连接并大写，把列表格式化为字符串。从 JSON 转为 dotenv 时，数字按双精度浮点数格式化，过大的整数可能舍入。需精确保留的长编号请写成字符串。输出不带 Shell 转义，不应当作为命令脚本执行。`config gen config.env` 的插件列表无法直接重新载入，完整服务配置应使用 YAML、JSON 或 TOML。
 
 `mosdns-rust start -d /etc/mosdns -c config.yaml --cpu 2` 先切换目录，再读配置。正数 --cpu 优先于 MOSDNS_WORKERS，表示 Rust 工作线程数量。配置内可用 `include: [sets.yaml, rules.yaml]`，先递归加载子文件里的插件，再按顺序加载本文件里的插件。也支持单个文件名或英文逗号分隔的字符串。最多嵌套 8 层，所有相对路径都以工作目录为基准。log 和 api 采用根配置的设置。
 

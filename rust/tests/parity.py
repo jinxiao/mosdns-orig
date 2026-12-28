@@ -2006,6 +2006,53 @@ class Parity(unittest.TestCase):
                         integer = b"1e+06" if ext == "json" else b"1000000"
                         self.assertIn(b"map[ttl:" + integer + b"]", actual)
 
+    def test_dotenv_escapes_and_limits(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            env = dict(ENV)
+            env.pop("MOSDNS_SAMPLE_X", None)
+            def compare(raw, ok=True):
+                src = root / "in.env"
+                src.write_bytes(raw)
+                values = []
+                for i, binary in enumerate((GO, RUST)):
+                    out = root / f"out-{i}.json"
+                    ret = subprocess.run([binary, "config", "conv", "-i", src, "-o", out],
+                                         env=env, capture_output=True, timeout=5)
+                    self.assertEqual(ret.returncode == 0, ok, (binary, len(raw)))
+                    self.assertEqual(out.exists(), ok)
+                    if ok:
+                        values.append(json.loads(out.read_bytes()))
+                        out.unlink()
+                if ok:
+                    self.assertEqual(*values)
+                    return values[0]
+
+            rows = ["MOSDNS_SAMPLE_X=world", r"A=pre\$lower\$-2\$\$",
+                    r'B="\@{lower}\@{}\$\$MOSDNS_SAMPLE_X $MOSDNS_SAMPLE_X"',
+                    r"C='\$lower\@{MOSDNS_SAMPLE_X}'", 'D="one" "two" # end',
+                    'E="one"tail', "F='a#b' 'c#d'", 'G="first', '  second"',
+                    'H="a\tb"', "I\f=value", r'J=\$😀', r'K=\\$lower', 'L="$MOSDNS_SAMPLE_X"']
+            for ending in ("\n", "\r", "\r\n"):
+                with self.subTest(ending=ending):
+                    data = compare(ending.join(rows).encode())
+                    self.assertEqual(data["a"], "pre$lower$-2$$")
+                    self.assertEqual(data["b"], "@{lower}@{}$$MOSDNS_SAMPLE_X world")
+                    self.assertEqual(data["c"], r"\$lower\@{MOSDNS_SAMPLE_X}")
+                    self.assertEqual(data["g"], "first\n  second")
+                    self.assertEqual(data["j"], "$😀")
+                    self.assertEqual(data["l"], "world")
+                    self.assertEqual(data["k"], r"\$lower")
+            compare(b'K: "a=a\nb"', ok=False)
+            for ending in (b"", b"\n", b"\r", b"\r\n"):
+                with self.subTest(ending=ending):
+                    compare(b"K=" + b"X" * 65533 + ending)
+                    compare(b"K=" + b"X" * 65534 + ending, ok=False)
+            compare(b'K="first\n' + b"x" * 65535 + b'\nend"')
+            compare(b'K="first\n' + b"x" * 65536 + b'\nend"', ok=False)
+            for n in (32766, 32767):
+                compare(("K=" + "é"*n).encode("utf-16"), ok=(n == 32766))
+
     def test_dotenv_runtime(self):
         for binary in (GO, RUST):
             result = resolve(binary, [sequence("main", "black_hole 192.0.2.71")],

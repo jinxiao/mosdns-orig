@@ -7,11 +7,13 @@ use std::{borrow::Cow, collections::BTreeMap, fmt::Write, sync::LazyLock};
 
 const MAX_BYTES: usize = 16 << 20;
 const MAX_DEPTH: usize = 64;
+// Go's scanner limits each decoded physical line, before trimming.
+const MAX_LINE: usize = 65535;
+// gotenv accepts embedded quotes up to the last closing delimiter that
+// leaves only whitespace or a comment. Unquoted values stop at '#'.
 static ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:export[ \t]+)?([a-zA-Z0-9_.]+)(?:[ \t]*=[ \t]*|:[ \t]+)(.*)$").unwrap()
+    Regex::new(r#"\A(?:export[ \t\f\n]+)?([a-zA-Z0-9_.]+)(?:[ \t\f\n]*=[ \t\f\n]*|:[ \t\f\n]+?)('(?s:.*)'|"(?s:.*)"|[^#\n]*)[ \t\f\n]*(?:#.*)?\z"#).unwrap()
 });
-static VARIABLE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(\\)?\$\{?([A-Z0-9_]+)\}?").unwrap());
 static UNESCAPE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\([^$])").unwrap());
 
 fn append(out: &mut String, s: &str, budget: &mut usize) -> Result<()> {
@@ -24,21 +26,36 @@ fn append(out: &mut String, s: &str, budget: &mut usize) -> Result<()> {
 
 fn expand(value: &str, previous: &BTreeMap<String, String>, budget: &mut usize) -> Result<String> {
     let mut result = String::new();
-    let mut start = 0;
-    for capture in VARIABLE.captures_iter(value) {
-        let full = capture.get(0).unwrap();
-        append(&mut result, &value[start..full.start()], budget)?;
-        let key = &capture[2];
-        if capture.get(1).is_some() {
-            append(&mut result, &full.as_str()[1..], budget)?;
-        } else if let Ok(env) = std::env::var(key) {
+    let mut tail = value;
+    while let Some(dollar) = tail.find('$') {
+        let before = &tail[..dollar];
+        tail = &tail[dollar + 1..];
+        // A backslash quotes the dollar sign even without a variable
+        // name. Single-quoted values never reach this function.
+        if let Some(prefix) = before.strip_suffix('\\') {
+            append(&mut result, prefix, budget)?;
+            append(&mut result, "$", budget)?;
+            continue;
+        }
+        append(&mut result, before, budget)?;
+        let name = tail.strip_prefix('{').unwrap_or(tail);
+        let len = name
+            .bytes()
+            .take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
+            .count();
+        if len == 0 {
+            append(&mut result, "$", budget)?;
+            continue;
+        }
+        let (key, rest) = name.split_at(len);
+        tail = rest.strip_prefix('}').unwrap_or(rest);
+        if let Ok(env) = std::env::var(key) {
             append(&mut result, &env, budget)?;
         } else if let Some(local) = previous.get(key) {
             append(&mut result, local, budget)?;
         }
-        start = full.end();
     }
-    append(&mut result, &value[start..], budget)?;
+    append(&mut result, tail, budget)?;
     Ok(result)
 }
 
@@ -70,57 +87,90 @@ pub(super) fn read(path: &str) -> Result<Value> {
     decode(&bytes)
 }
 
+// gotenv detects a multiline assignment before parsing the actual key.
+// It looks for '=' anywhere on the first line, falling back to ':'.
+fn open_quote(line: &str) -> Option<char> {
+    let delimiter = line.find('=').or_else(|| line.find(':'))?;
+    let value = line[delimiter + 1..].trim();
+    let quote = value.chars().next()?;
+    if !matches!(quote, '\'' | '"') {
+        return None;
+    }
+    let body = value[1..].trim();
+    if let Some(i) = body.rfind(quote)
+        && value.as_bytes()[i] != b'\\'
+    {
+        return None;
+    }
+    Some(quote)
+}
+
+fn physical_lines(mut source: &str) -> impl Iterator<Item = Result<&str>> {
+    std::iter::from_fn(move || {
+        if source.is_empty() {
+            return None;
+        }
+        let end = source.find(['\r', '\n']).unwrap_or(source.len());
+        let (line, rest) = source.split_at(end);
+        source = match rest.as_bytes() {
+            [] => "",
+            [b'\r', b'\n', ..] => &rest[2..],
+            _ => &rest[1..],
+        };
+        Some(
+            (line.len() <= MAX_LINE)
+                .then_some(line)
+                .context("dotenv line too long"),
+        )
+    })
+}
+
 fn decode(bytes: &[u8]) -> Result<Value> {
     ensure!(bytes.len() <= MAX_BYTES, "dotenv file too large");
-    let source = text(bytes)?.replace("\r\n", "\n").replace('\r', "\n");
-    let mut lines = source.split('\n').enumerate();
+    let source = text(bytes)?;
+    let mut lines = physical_lines(&source).enumerate();
     let mut env = BTreeMap::new();
     let mut budget = MAX_BYTES;
     let mut paths = 0;
     while let Some((idx, line)) = lines.next() {
-        let line = line.trim();
+        let line = line?.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        let mut line = Cow::Borrowed(line);
+        if let Some(quote) = open_quote(&line) {
+            loop {
+                let part = lines.next().context("unclosed dotenv quote")?.1?;
+                line.to_mut().push('\n');
+                line.to_mut().push_str(part);
+                if let Some(i) = part.rfind(quote)
+                    && !part[..i].ends_with('\\')
+                {
+                    break;
+                }
+            }
+        }
         let fields = ASSIGN
-            .captures(line)
+            .captures(&line)
             .with_context(|| format!("invalid dotenv line {}", idx + 1))?;
         let key = &fields[1];
         paths += key.split('.').count();
         ensure!(paths <= 100_000, "too many dotenv keys");
         let raw = fields[2].trim();
-        let value = if let Some(quote @ ('\'' | '"')) = raw.chars().next() {
-            let mut inner = String::new();
-            let mut part = &raw[1..];
-            loop {
-                let end = part
-                    .match_indices(quote)
-                    .find(|(i, _)| !part[..*i].ends_with('\\'));
-                if let Some((i, _)) = end {
-                    inner.push_str(&part[..i]);
-                    let rest = part[i + 1..].trim_start();
-                    ensure!(
-                        rest.is_empty() || rest.starts_with('#'),
-                        "invalid quoted value on line {}",
-                        idx + 1
-                    );
-                    break;
-                }
-                inner.push_str(part);
-                inner.push('\n');
-                part = lines.next().context("unclosed dotenv quote")?.1;
-            }
-            if quote == '\'' {
-                budget = budget
-                    .checked_sub(inner.len())
-                    .context("dotenv expansion too large")?;
-                inner
-            } else {
+        let value = if let Some(inner) = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+            budget = budget
+                .checked_sub(inner.len())
+                .context("dotenv expansion too large")?;
+            inner.to_owned()
+        } else if let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            if inner.contains('\\') {
                 let unquoted = inner.replace(r"\n", "\n").replace(r"\r", "\r");
                 expand(&UNESCAPE.replace_all(&unquoted, "$1"), &env, &mut budget)?
+            } else {
+                expand(inner, &env, &mut budget)?
             }
         } else {
-            expand(raw.split('#').next().unwrap().trim_end(), &env, &mut budget)?
+            expand(raw, &env, &mut budget)?
         };
         env.insert(key.to_owned(), value);
     }
