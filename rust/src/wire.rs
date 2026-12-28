@@ -79,6 +79,51 @@ pub fn push_literal(name: &mut String, label: &[u8]) {
     }
 }
 
+// Decode a single ordinary additional RR with the original compression
+// context. Store it without pointers so a later redirect can move it safely.
+// Opaque and transaction-specific records cannot be rewritten this way.
+#[cold]
+fn ordinary_additional(packet: &[u8], end: usize) -> Option<Vec<u8>> {
+    use domain::{
+        base::{ParsedRecord, ToName, rdata::ComposeRecordData},
+        rdata::ZoneRecordData,
+    };
+    use octseq::parse::Parser;
+    if packet[2] & 0x78 != 0 {
+        return None;
+    }
+    let mut decoder = Parser::from_ref(packet);
+    decoder.advance(end).ok()?;
+    let rr = ParsedRecord::parse(&mut decoder).ok()?;
+    if decoder.remaining() != 0
+        || rr.rdlen() == 0
+        || matches!(rr.rtype().to_int(), 24 | 41 | 249 | 250)
+    {
+        return None;
+    }
+    let record = rr.to_record::<ZoneRecordData<_, _>>().ok()??;
+    if matches!(record.data(), ZoneRecordData::Unknown(_)) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(packet.len());
+    out.extend_from_slice(&packet[..end]);
+    rr.owner().compose(&mut out).ok()?;
+    rr.rtype().compose(&mut out).ok()?;
+    rr.class().compose(&mut out).ok()?;
+    rr.ttl().compose(&mut out).ok()?;
+    // Compression expansion can overflow the 16-bit RDLENGTH. Check
+    // the actual emitted length before storing it in the RR header.
+    let offset = out.len();
+    out.extend_from_slice(&[0, 0]);
+    record.data().compose_rdata(&mut out).ok()?;
+    if out.len() + 11 > usize::from(u16::MAX) {
+        return None;
+    }
+    let len = (out.len() - offset - 2) as u16;
+    out[offset..offset + 2].copy_from_slice(&len.to_be_bytes());
+    Some(out)
+}
+
 impl<'a> Query<'a> {
     pub fn parse(b: &'a [u8]) -> Option<Self> {
         // Like the Go entry handler, accept single-question requests,
@@ -103,14 +148,12 @@ impl<'a> Query<'a> {
         }
         let end = p + 4;
         let tail = b.get(end..)?;
-        let edns = b[11] != 0;
+        let edns = b[11] != 0 && tail.starts_with(&[0, 0, 41]);
+        let mut raw = Cow::Borrowed(b);
         let mut limit = 512;
         let mut dnssec = false;
         if edns {
-            if tail.len() < 11
-                || tail[..3] != [0, 0, 41]
-                || tail.len() != 11 + word(tail, 9) as usize
-            {
+            if tail.len() < 11 || tail.len() != 11 + word(tail, 9) as usize {
                 return None;
             }
             limit = limit.max(word(tail, 3) as usize).min(65507);
@@ -118,11 +161,13 @@ impl<'a> Query<'a> {
             if !crate::edns::valid(&tail[11..]) {
                 return None;
             }
+        } else if b[11] != 0 {
+            raw = Cow::Owned(ordinary_additional(b, end)?);
         } else if !tail.is_empty() {
             return None;
         }
         Some(Self {
-            raw: Cow::Borrowed(b),
+            raw,
             end,
             limit,
             edns,
@@ -160,7 +205,7 @@ impl<'a> Query<'a> {
         packet.extend_from_slice(&self.raw[..12]);
         packet.extend_from_slice(name);
         packet.extend_from_slice(&self.raw[self.end - 4..]);
-        if packet.len() > usize::from(u16::MAX) {
+        if packet.len() + usize::from(self.has_extra()) * 11 > usize::from(u16::MAX) {
             return None;
         }
         Some(Query {
@@ -227,7 +272,7 @@ impl<'a> Query<'a> {
     }
 
     pub fn sending(&self, options: &std::sync::Arc<Vec<u8>>) -> Option<Query<'static>> {
-        if self.end + 11 + options.len() > u16::MAX as usize {
+        if self.upstream_end() + 11 + options.len() > u16::MAX as usize {
             return None;
         }
         let mut q = self.clone().into_owned();
@@ -250,6 +295,7 @@ impl<'a> Query<'a> {
         // The v3 key has no space for other flags or extended RCODEs.
         // Never mix those upstream requests with ordinary cached queries.
         if self.spelling.is_some()
+            || self.has_extra()
             || word(&self.raw, 2) & !0x0130 != 0
             || (self.edns && self.raw[self.end + 5] != 0)
         {
@@ -288,8 +334,14 @@ impl<'a> Query<'a> {
         q.raw.to_mut()[self.end - 4..self.end - 2].copy_from_slice(&kind.to_be_bytes());
         q
     }
-    pub fn is_query(&self) -> bool {
-        self.raw[2] & 0x78 == 0
+    fn has_extra(&self) -> bool {
+        !self.edns && self.raw.len() > self.end
+    }
+    fn upstream_end(&self) -> usize {
+        if self.edns { self.end } else { self.raw.len() }
+    }
+    pub fn uses_address_state(&self) -> bool {
+        self.raw[2] & 0x78 == 0 && !self.has_extra()
     }
 
     pub fn qtype(&self) -> u16 {
@@ -357,19 +409,20 @@ impl<'a> Query<'a> {
         packet
     }
     pub fn upstream(&self) -> Vec<u8> {
-        let mut out =
-            Vec::with_capacity(self.end + 11 + self.outgoing.as_ref().map_or(0, |v| v.len()));
-        out.extend_from_slice(&self.raw[..self.end]);
+        let end = self.upstream_end();
+        let mut out = Vec::with_capacity(end + 11 + self.outgoing.as_ref().map_or(0, |v| v.len()));
+        out.extend_from_slice(&self.raw[..end]);
         out[..2].copy_from_slice(&rand::random::<u16>().to_be_bytes());
         if !self.probe {
             opt(&mut out, self.dnssec);
+            out[11] += u8::from(end != self.end);
             // Go replaces the client OPT with a version-zero OPT. The high
             // RCODE bits belong to the message, so packing restores them.
             if self.edns {
-                out[self.end + 5] = self.raw[self.end + 5];
+                out[end + 5] = self.raw[end + 5];
             }
             if let Some(options) = &self.outgoing {
-                out[self.end + 9..].copy_from_slice(&(options.len() as u16).to_be_bytes());
+                out[end + 9..].copy_from_slice(&(options.len() as u16).to_be_bytes());
                 out.extend_from_slice(options);
             }
         }
@@ -667,6 +720,41 @@ impl<'a> Query<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extra_rr_redirect_and_bounds() {
+        let question = b"\0\x01\x01\0\0\x01\0\0\0\0\0\x01\x01A\0\0\x01\0\x01";
+        // CNAME owner and target both point into the original question.
+        let rr = b"\xc0\x0c\0\x05\0\x01\0\0\0\x3c\0\x02\xc0\x0c";
+        let packet = [question.as_slice(), rr].concat();
+        for n in question.len()..packet.len() {
+            assert!(Query::parse(&packet[..n]).is_none());
+        }
+        let q = Query::parse(&packet).unwrap();
+        assert!(!q.edns() && !q.uses_address_state());
+        assert!(q.cache_key(&mut [0; 278], Default::default()).is_none());
+        let next = q.renamed(b"\x03new\0").unwrap();
+        let options = std::sync::Arc::new(vec![0, 3, 0, 0]);
+        let sent = next.sending(&options).unwrap().upstream();
+        assert_eq!(word(&sent, 10), 2);
+        assert_eq!(&sent[21..37], b"\x01A\0\0\x05\0\x01\0\0\0\x3c\0\x03\x01A\0");
+        assert_eq!(&sent[37..], b"\0\0\x29\x04\xb0\0\0\0\0\0\x04\0\x03\0\0");
+        assert!(
+            next.sending(&std::sync::Arc::new(vec![0; 65535 - 32]))
+                .is_none()
+        );
+        let mut bad = packet.clone();
+        bad.push(0);
+        assert!(Query::parse(&bad).is_none());
+        for kind in [24, 41, 249, 250, 65280] {
+            let mut bad = packet.clone();
+            bad[21..23].copy_from_slice(&u16::to_be_bytes(kind));
+            assert!(Query::parse(&bad).is_none());
+        }
+        let mut bad = packet;
+        bad[20] = 19;
+        assert!(Query::parse(&bad).is_none());
+    }
 
     #[test]
     fn opcode_must_match_and_never_reuse_cache() {

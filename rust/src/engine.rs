@@ -183,10 +183,10 @@ impl Request {
                     continue;
                 }
                 match &rule.action {
-                    // Keep other opcodes out of the shared address state and
-                    // never issue address-family probes on their behalf.
+                    // Isolate non-QUERY opcodes and ordinary additional RRs.
+                    // Do not issue address-family probes on their behalf.
                     Action::Netfilter(_) | Action::Reverse(_) | Action::Prefer(_)
-                        if !q.is_query() =>
+                        if !q.uses_address_state() =>
                     {
                         continue;
                     }
