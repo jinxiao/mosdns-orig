@@ -1,5 +1,6 @@
 //! Encrypted DNS transports. The physical dial target is independent of the
 //! certificate identity, HTTP authority and DoH endpoint path.
+use crate::forward::{Exchange, Fault};
 use crate::{
     pool::{Lease, Pool},
     wire::{Query, word},
@@ -96,24 +97,22 @@ impl Dot {
         self.tls.connect(self.name.clone(), stream).await
     }
 
-    pub async fn exchange(&self, q: &Query<'_>) -> Option<crate::wire::Reply> {
+    pub async fn exchange(&self, q: &Query<'_>) -> Exchange {
         let mut sent = q.upstream();
         let mut id = word(&sent, 0);
         if let Some(mut lease) = self.streams.take(&mut id) {
             sent[..2].copy_from_slice(&id.to_be_bytes());
             if let Ok(buf) = crate::forward::tcp_exchange(&mut lease.socket, &sent).await {
-                let reply = q.validate(&buf, &sent)?;
+                let reply = q.validate(&buf, &sent).ok_or(Fault::Invalid)?;
                 self.streams.put(lease);
-                return Some(reply);
+                return Ok(reply);
             }
         }
-        let mut stream = self.connect().await.ok()?;
-        let buf = crate::forward::tcp_exchange(&mut stream, &sent)
-            .await
-            .ok()?;
-        let reply = q.validate(&buf, &sent)?;
+        let mut stream = self.connect().await?;
+        let buf = crate::forward::tcp_exchange(&mut stream, &sent).await?;
+        let reply = q.validate(&buf, &sent).ok_or(Fault::Invalid)?;
         self.streams.put(Lease::new(stream, id));
-        Some(reply)
+        Ok(reply)
     }
 }
 
@@ -191,7 +190,7 @@ impl Doh {
         Ok(Self { prefix, client })
     }
 
-    pub async fn exchange(&self, q: &Query<'_>) -> Option<crate::wire::Reply> {
+    pub async fn exchange(&self, q: &Query<'_>) -> Exchange {
         let mut sent = q.upstream();
         sent[..2].fill(0);
         let mut url = String::with_capacity(self.prefix.len() + sent.len().div_ceil(3) * 4);
@@ -200,19 +199,24 @@ impl Doh {
         let request = Request::get(url)
             .header("accept", "application/dns-message")
             .body(Empty::new())
-            .ok()?;
-        let response = self.client.request(request).await.ok()?;
+            .map_err(|_| Fault::Other)?;
+        let response = self
+            .client
+            .request(request)
+            .await
+            .map_err(|e| Fault::from_source(&e))?;
         if response.status() != 200 {
+            let status = response.status().as_u16();
             // Let HTTP/1.1 reuse the connection for small error responses.
             // The outer exchange deadline also bounds this drain.
             let _ = Limited::new(response.into_body(), 1024).collect().await;
-            return None;
+            return Err(Fault::Http(status));
         }
         let body = Limited::new(response.into_body(), 65535)
             .collect()
             .await
-            .ok()?
+            .map_err(|e| Fault::from_source(e.as_ref()))?
             .to_bytes();
-        q.validate(&body, &sent)
+        q.validate(&body, &sent).ok_or(Fault::Invalid)
     }
 }

@@ -690,7 +690,9 @@ class UDP(unittest.TestCase):
           dial_addr: "{dial}" """
                 def ask(i):
                     s.sendto(query(i), ("127.0.0.1", port))
-                with running("      - exec: $up", provider, ca=cert) as port:
+                logfile = Path(folder) / (scheme + ".log")
+                log = dict(file=str(logfile), format="json")
+                with running("      - exec: $up", provider, ca=cert, log=log) as port:
                     ask(1)
                     with server.accept()[0] as raw:
                         raw.settimeout(3)
@@ -729,13 +731,35 @@ class UDP(unittest.TestCase):
                                 self.assertEqual((data[1], data[3] & 15), (i, 2 if i == 3 else 0))
                 # The physical IP is reachable, but the certificate must still
                 # be valid for the logical upstream hostname.
-                with running("      - exec: $up", provider.replace("resolver.test", "wrong.test"), ca=cert) as port:
+                with running("      - exec: $up", provider.replace("resolver.test", "wrong.test"), ca=cert, log=log) as port:
                     ask(4)
                     with server.accept()[0] as raw:
                         raw.settimeout(3)
                         with self.assertRaises(ssl.SSLError):
                             ctx.wrap_socket(raw, server_side=True)
                     self.assertEqual(s.recv(2048)[3] & 15, 2)
+
+                text = logfile.read_text()
+                self.assertNotIn("a%26b", text)
+                self.assertNotIn("busy", text)
+                self.assertNotIn("dns-query", text)
+                errors = [v["error"] for v in map(json.loads, text.splitlines()) if v["msg"] == "upstream error"]
+                self.assertIn("TLS certificate verification failed", errors, scheme)
+                self.assertIn("invalid DNS message", errors)
+                if scheme == "https":
+                    self.assertIn("HTTP status 503", errors)
+
+    def test_forwards_report_refused_connection(self):
+        for scheme in ("tcp", "tcp+pipeline"):
+            with self.subTest(scheme=scheme), tempfile.TemporaryDirectory() as folder, \
+                    socket.socket() as closed, local_socket() as client:
+                closed.bind(("127.0.0.1", 0))
+                logfile = Path(folder) / "tcp.log"
+                provider = forward(closed).replace('addr: "', f'addr: "{scheme}://')
+                with running("      - exec: $up", provider, log=dict(file=str(logfile), format="json")) as port:
+                    client.sendto(query(55), ("127.0.0.1", port))
+                    self.assertEqual(client.recv(2048)[3] & 15, 2)
+                self.assertIn("connection refused", logfile.read_text())
 
     def test_dns_label_boundaries(self):
         provider = """  - type: domain_set

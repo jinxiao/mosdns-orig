@@ -1,5 +1,6 @@
 //! Bounded DNS-over-stream multiplexing. One connection task owns framing,
 //! dispatches replies by ID and retires before any ID can be used twice.
+use crate::forward::Fault;
 use crate::{
     secure::Dot,
     wire::{Query, word},
@@ -26,7 +27,7 @@ pub enum Dialer {
     Tls(Box<Dot>),
 }
 
-type Exchange = (Vec<u8>, Vec<u8>);
+type Exchange = Result<(Vec<u8>, Vec<u8>), Fault>;
 
 struct Job {
     data: Vec<u8>,
@@ -136,24 +137,27 @@ impl Pipeline {
         }
     }
 
-    pub async fn exchange(&self, q: &Query<'_>, deadline: Instant) -> Option<crate::wire::Reply> {
+    pub async fn exchange(&self, q: &Query<'_>, deadline: Instant) -> crate::forward::Exchange {
+        let mut failure = Fault::Other;
         for _ in 0..3 {
             if Instant::now() >= deadline {
-                return None;
+                return Err(Fault::Timeout);
             }
             let mut reservation = self.reserve(q.upstream(), deadline);
             let result = (&mut reservation.receiver).await;
             if Instant::now() >= deadline {
-                return None;
+                return Err(Fault::Timeout);
             }
             reservation.complete = true;
             match result {
-                Ok((sent, data)) => return q.validate(&data, &sent),
-                Err(_) if reservation.fresh => return None,
+                Ok(Ok((sent, data))) => return q.validate(&data, &sent).ok_or(Fault::Invalid),
+                Ok(Err(fault)) if reservation.fresh => return Err(fault),
+                Err(_) if reservation.fresh => return Err(Fault::Other),
+                Ok(Err(fault)) => failure = fault,
                 Err(_) => continue,
             }
         }
-        None
+        Err(failure)
     }
 }
 
@@ -180,40 +184,72 @@ async fn connect<T>(
 impl Dialer {
     async fn run(
         &self,
-        rx: mpsc::Receiver<Job>,
+        mut rx: mpsc::Receiver<Job>,
         idle: Duration,
         state: (Arc<Semaphore>, Arc<Notify>),
     ) -> io::Result<()> {
-        match self {
-            Self::Tcp(addr) => {
-                let socket = connect(TcpStream::connect(addr), &state).await?;
-                socket.set_nodelay(true)?;
-                serve(socket, rx, idle, state).await
-            }
-            Self::Tls(tls) => serve(connect(tls.connect(), &state).await?, rx, idle, state).await,
-        }
+        let error = match self {
+            Self::Tcp(addr) => match connect(TcpStream::connect(addr), &state).await {
+                Ok(socket) => {
+                    socket.set_nodelay(true)?;
+                    return serve(socket, rx, idle, state).await;
+                }
+                Err(e) => e,
+            },
+            Self::Tls(tls) => match connect(tls.connect(), &state).await {
+                Ok(socket) => return serve(socket, rx, idle, state).await,
+                Err(e) => e,
+            },
+        };
+        // Deliver only sanitized dial diagnostics to waiting requests.
+        fail_queued(&mut rx, Fault::from(error)).await;
+        Ok(())
     }
 }
 
-async fn frame(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
+async fn frame(reader: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>, Fault> {
     let len = reader.read_u16().await? as usize;
     if len < 12 {
-        return Err(io::ErrorKind::InvalidData.into());
+        return Err(Fault::Invalid);
     }
     let mut buf = vec![0; len];
     reader.read_exact(&mut buf).await?;
     Ok(buf)
 }
 
+async fn fail_queued(rx: &mut mpsc::Receiver<Job>, fault: Fault) {
+    rx.close();
+    while let Some(job) = rx.recv().await {
+        let _ = job.reply.send(Err(fault));
+    }
+}
+
 async fn serve(
     stream: impl AsyncRead + AsyncWrite + Unpin,
     mut rx: mpsc::Receiver<Job>,
     idle: Duration,
-    (permits, notify): (Arc<Semaphore>, Arc<Notify>),
+    state: (Arc<Semaphore>, Arc<Notify>),
 ) -> io::Result<()> {
+    let mut pending = HashMap::new();
+    if let Err(fault) = pump(stream, &mut rx, idle, state, &mut pending).await {
+        rx.close();
+        for job in pending.into_values() {
+            let _ = job.reply.send(Err(fault));
+        }
+        fail_queued(&mut rx, fault).await;
+    }
+    Ok(())
+}
+
+async fn pump(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    rx: &mut mpsc::Receiver<Job>,
+    idle: Duration,
+    (permits, notify): (Arc<Semaphore>, Arc<Notify>),
+    pending: &mut HashMap<u16, Job>,
+) -> Result<(), Fault> {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut reader = BufReader::new(reader);
-    let mut pending = HashMap::<u16, Job>::new();
     let mut draining = false;
     let mut idle_until = Instant::now() + idle;
     let mut frame_buf = Vec::new();
@@ -249,7 +285,7 @@ async fn serve(
                     let data = result?;
                     if let Some(job) = pending.remove(&word(&data, 0)) {
                         if Instant::now() < job.deadline {
-                            let _ = job.reply.send((job.data, data));
+                            let _ = job.reply.send(Ok((job.data, data)));
                         } else if !job.reply.is_closed() {
                             permits.close();
                         }
@@ -265,11 +301,12 @@ async fn serve(
                     frame_buf.clear();
                     frame_buf.extend_from_slice(&(job.data.len() as u16).to_be_bytes());
                     frame_buf.extend_from_slice(&job.data);
-                    timeout_at(job.deadline, async {
+                    let deadline = job.deadline;
+                    pending.insert(word(&job.data, 0), job);
+                    timeout_at(deadline, async {
                         writer.write_all(&frame_buf).await?;
                         writer.flush().await
-                    }).await??;
-                    pending.insert(word(&job.data, 0), job);
+                    }).await.map_err(|_| Fault::Timeout)??;
                     idle_until = Instant::now() + idle;
                 }
                 _ = sleep_until(wake) => {
@@ -291,6 +328,50 @@ async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_short_frames_are_invalid_dns() {
+        assert!(matches!(
+            frame(&mut &[0u8, 11][..]).await,
+            Err(Fault::Invalid)
+        ));
+        assert!(matches!(
+            Fault::from(io::Error::from(io::ErrorKind::InvalidData)),
+            Fault::Connection(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn report_incomplete_frame_to_all_waiters() {
+        let (stream, mut remote) = tokio::io::duplex(128);
+        let (tx, rx) = mpsc::channel(4);
+        let mut waiters = Vec::new();
+        for id in 1..=2 {
+            let (reply, receiver) = oneshot::channel();
+            waiters.push(receiver);
+            let mut data = vec![0; 12];
+            data[1] = id;
+            tx.send(Job {
+                data,
+                reply,
+                deadline: Instant::now() + Duration::from_secs(2),
+            })
+            .await
+            .unwrap();
+        }
+        let state = (Arc::new(Semaphore::new(0)), Arc::new(Notify::new()));
+        let worker = tokio::spawn(serve(stream, rx, Duration::from_secs(1), state));
+        remote.read_exact(&mut [0; 28]).await.unwrap();
+        remote.write_all(&[0, 12, 0, 1]).await.unwrap();
+        remote.shutdown().await.unwrap();
+        for rx in waiters {
+            assert!(matches!(
+                rx.await.unwrap(),
+                Err(Fault::Connection(io::ErrorKind::UnexpectedEof))
+            ));
+        }
+        worker.await.unwrap().unwrap();
+    }
 
     #[tokio::test]
     async fn retire_after_last_id_and_release_canceled_slots() {

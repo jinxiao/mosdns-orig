@@ -1,4 +1,7 @@
+mod fault;
 mod health;
+pub(crate) use fault::Fault;
+pub(crate) type Exchange = Result<crate::wire::Reply, Fault>;
 type Trace<'a> = Option<(&'a crate::logging::query::Trace, &'a str)>;
 use crate::{
     pipeline::{Dialer, Pipeline},
@@ -195,52 +198,46 @@ impl Target {
         self.health.as_ref().is_none_or(health::Health::healthy)
     }
 
-    async fn ask(self: &Arc<Self>, q: &Query<'_>, deadline: Instant) -> Outcome {
+    async fn ask(self: &Arc<Self>, q: &Query<'_>, deadline: Instant) -> Exchange {
         if Instant::now() >= deadline {
-            return Err(TIMEOUT);
+            return Err(Fault::Timeout);
         }
-        let result = timeout_at(deadline, self.exchange(q, deadline))
-            .await
-            .ok()
-            .flatten()
-            .filter(|_| Instant::now() < deadline);
+        let result = match timeout_at(deadline, self.exchange(q, deadline)).await {
+            Ok(outcome) if Instant::now() < deadline => outcome,
+            _ => Err(Fault::Timeout),
+        };
         if let Some(health) = &self.health {
-            health.record(self, result.is_some());
+            health.record(self, result.is_ok());
         }
-        result.ok_or_else(|| {
-            if Instant::now() >= deadline {
-                TIMEOUT
-            } else {
-                FAILED
-            }
-        })
+        result
     }
 
-    async fn exchange(&self, q: &Query<'_>, deadline: Instant) -> Option<crate::wire::Reply> {
+    async fn exchange(&self, q: &Query<'_>, deadline: Instant) -> Exchange {
         let n = self.endpoints.len();
         if n == 1 {
             return self.endpoints[0].exchange(q, deadline).await;
         }
         let start = self.next.fetch_add(1, Ordering::Relaxed) % n;
+        let mut error = Fault::Timeout;
         for i in 0..n {
             let now = Instant::now();
             if now >= deadline {
-                break;
+                return Err(Fault::Timeout);
             }
             let until = now + (deadline - now) / (n - i) as u32;
             let endpoint = &self.endpoints[(start + i) % n];
-            if let Ok(Some(reply)) = timeout_at(until, endpoint.exchange(q, until)).await
-                && Instant::now() < until
-            {
-                return Some(reply);
-            }
+            error = match timeout_at(until, endpoint.exchange(q, until)).await {
+                Ok(Ok(reply)) if Instant::now() < until => return Ok(reply),
+                Ok(Err(kind)) => kind,
+                _ => Fault::Timeout,
+            };
         }
-        None
+        Err(error)
     }
 }
 
 impl Endpoint {
-    async fn exchange(&self, q: &Query<'_>, deadline: Instant) -> Option<crate::wire::Reply> {
+    async fn exchange(&self, q: &Query<'_>, deadline: Instant) -> Exchange {
         match self {
             Self::Pipeline(pipeline) => Box::pin(pipeline.exchange(q, deadline)).await,
             Self::Plain(plain) => plain.exchange(q).await,
@@ -275,7 +272,7 @@ impl Plain {
         }
     }
 
-    async fn exchange(&self, q: &Query<'_>) -> Option<crate::wire::Reply> {
+    async fn exchange(&self, q: &Query<'_>) -> Exchange {
         let mut sent = q.upstream();
         let mut id = word(&sent, 0);
         if !self.tcp {
@@ -287,33 +284,33 @@ impl Plain {
                     } else {
                         "[::]:0"
                     };
-                    let socket = UdpSocket::bind(bind).await.ok()?;
-                    socket.connect(self.addr).await.ok()?;
+                    let socket = UdpSocket::bind(bind).await?;
+                    socket.connect(self.addr).await?;
                     Lease::new(socket, id)
                 }
             };
             sent[..2].copy_from_slice(&id.to_be_bytes());
             let socket = &lease.socket;
-            socket.send(&sent).await.ok()?;
+            socket.send(&sent).await?;
             // A slow resolver may keep thousands of queries in flight. Share
             // one full-size receive buffer per worker, never across an await.
             thread_local! {
                 static UDP_BUF: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0;65535]);
             }
             loop {
-                socket.readable().await.ok()?;
+                socket.readable().await?;
                 let packet = UDP_BUF.with_borrow_mut(|buf| {
                     socket.try_recv(buf).map(|n| q.validate(&buf[..n], &sent))
                 });
                 let reply = match packet {
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
-                    Err(_) => return None,
+                    Err(e) => return Err(e.into()),
                     Ok(reply) => reply,
                 };
                 if let Some(out) = reply {
                     if out.data[2] & 2 == 0 {
                         self.datagrams.put(lease);
-                        return Some(out);
+                        return Ok(out);
                     }
                     break;
                 }
@@ -324,17 +321,17 @@ impl Plain {
         if let Some(mut lease) = self.streams.take(&mut id) {
             sent[..2].copy_from_slice(&id.to_be_bytes());
             if let Ok(buf) = tcp_exchange(&mut lease.socket, &sent).await {
-                let reply = q.validate(&buf, &sent)?;
+                let reply = q.validate(&buf, &sent).ok_or(Fault::Invalid)?;
                 self.streams.put(lease);
-                return Some(reply);
+                return Ok(reply);
             }
         }
-        let mut stream = TcpStream::connect(self.addr).await.ok()?;
-        stream.set_nodelay(true).ok()?;
-        let buf = tcp_exchange(&mut stream, &sent).await.ok()?;
-        let reply = q.validate(&buf, &sent)?;
+        let mut stream = TcpStream::connect(self.addr).await?;
+        stream.set_nodelay(true)?;
+        let buf = tcp_exchange(&mut stream, &sent).await?;
+        let reply = q.validate(&buf, &sent).ok_or(Fault::Invalid)?;
         self.streams.put(Lease::new(stream, id));
-        Some(reply)
+        Ok(reply)
     }
 }
 
@@ -533,7 +530,7 @@ impl Forward {
     ) -> Outcome {
         let since = end - Duration::from_secs(5);
         let trace = log.as_ref().and_then(|ctx| ctx.trace.clone());
-        let mut warn = |up: &Target, kind: &'static str| {
+        let mut warn = |up: &Target, kind: Fault| {
             logger.event(
                 crate::logging::Level::Warn,
                 plugin,
@@ -546,11 +543,7 @@ impl Forward {
                     fields.as_object_mut().unwrap().remove("client");
                     fields["upstream_index"] = serde_json::json!(up.index);
                     fields["upstream_tag"] = serde_json::json!(up.tag);
-                    fields["error"] = serde_json::json!(if kind == TIMEOUT {
-                        "timeout"
-                    } else {
-                        "upstream transport failure"
-                    });
+                    fields["error"] = serde_json::json!(kind.description());
                     fields
                 },
             );
@@ -604,7 +597,7 @@ impl Forward {
         q: &Arc<Query<'static>>,
         end: Instant,
         trace: Trace<'_>,
-        warn: &mut impl FnMut(&Target, &'static str),
+        warn: &mut impl FnMut(&Target, Fault),
     ) -> Outcome {
         let selected = |i: usize, reply: crate::wire::Reply| {
             if let Some((trace, tag)) = trace {
@@ -652,7 +645,7 @@ impl Forward {
                 match target.ask(q, deadline).await {
                     Ok(reply) => return Ok(selected(group[0], reply)),
                     Err(kind) => {
-                        error = kind;
+                        error = kind.category();
                         warn(target, kind);
                     }
                 }
@@ -673,8 +666,8 @@ impl Forward {
                     let reply = match reply {
                         Ok(answer) => answer,
                         Err(kind) => {
-                            if kind != TIMEOUT {
-                                error = kind;
+                            if kind.category() != TIMEOUT {
+                                error = kind.category();
                             }
                             warn(&self.targets[i], kind);
                             continue;
