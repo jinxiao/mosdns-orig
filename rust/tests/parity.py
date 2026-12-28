@@ -588,15 +588,19 @@ class Parity(unittest.TestCase):
     def test_single_additional_record(self):
         original = b"\x05LoCal\x04TeSt\0"
         fields = bytes.fromhex("00010001")
-        header = struct.pack("!6H", 42, 256, 1, 0, 0, 1)
         additional = struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton("192.0.2.23")
         cname = b"\x01b\0" + struct.pack("!HHI", 5, 1, 60)
         cases = [(b"\xc0\x0c" + additional, original + additional),
                  (cname + b"\0\x02\xc0\x0c", cname + struct.pack("!H", len(original)) + original)]
+        for kind, payload in [(65280,b"\xc0\x0c"),(65432,b"abc"),(65534,b"")]:
+            opaque = struct.pack("!HHIH",kind,1,60,len(payload)) + payload
+            cases.append((b"\xc0\x0c"+opaque, original+opaque))
         with socket.socket(type=socket.SOCK_DGRAM) as upstream:
             upstream.bind(("127.0.0.1", 0))
             upstream.settimeout(2)
             def exchange(client, addr):
+                header = struct.pack("!6H",42,256 | opcode << 11,1,0,0,1)
+                flags = 0x8183 if opcode==0 else (opcode << 11) | 0x8083
                 client.sendto(header + original + fields + extra, addr)
                 if forward:
                     packet, peer = upstream.recvfrom(2048)
@@ -604,9 +608,9 @@ class Parity(unittest.TestCase):
                     self.assertEqual(packet[10:12], b"\0\2")
                     self.assertEqual(packet[12:], target + expected
                                      + bytes.fromhex("00002904b0000000000000"))
-                    upstream.sendto(packet[:2] + struct.pack("!5H", 0x8183, 1, 0, 0, 0) + target, peer)
+                    upstream.sendto(packet[:2] + struct.pack("!5H", flags, 1, 0, 0, 0) + target, peer)
                 answer = client.recv(2048)
-                self.assertEqual(struct.unpack("!6H", answer[:12]), (42, 0x8183, 1, int(forward), 0, 0))
+                self.assertEqual(struct.unpack("!6H", answer[:12]), (42, flags, 1, int(forward), 0, 0))
                 self.assertEqual(answer[12:12+len(original)+4], original + fields)
             for binary in (GO, RUST):
                 for forward in (False, True):
@@ -614,9 +618,10 @@ class Parity(unittest.TestCase):
                     if forward:
                         plugins = [dict(type="redirect",tag="alias",args=dict(rules=["local.test x.org"])),
                                    sequence("main", "$alias", f"forward 127.0.0.1:{upstream.getsockname()[1]}")]
-                    for extra, expected in cases:
-                        with self.subTest(binary=binary, forward=forward, extra=extra):
-                            resolve(binary, plugins, [], exchange=exchange)
+                    for opcode in (0,4,5):
+                        for extra, expected in cases:
+                            with self.subTest(binary=binary, forward=forward, extra=extra, opcode=opcode):
+                                resolve(binary, plugins, [], exchange=exchange)
 
     def test_single_question_opcodes(self):
         with socket.socket(type=socket.SOCK_DGRAM) as upstream:
