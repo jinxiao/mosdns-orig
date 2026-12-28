@@ -101,7 +101,7 @@ listen 可指定 IP、主机名或带作用域的 IPv6 地址，例如 `localhos
 
 ### 命令补全与系统服务
 
-使用 `mosdns-rust help` 或 `mosdns-rust help service install` 查看命令。用 `mosdns-rust completion bash` 输出补全脚本，也支持 zsh、fish 和 powershell。可加 `--no-descriptions` 省略说明。
+使用 `mosdns-rust help` 或 `mosdns-rust help service install` 查看命令。用 `mosdns-rust completion bash` 输出补全脚本，也支持 zsh、fish 和 powershell。可加 `--no-descriptions` 省略说明。差分测试会在可用时调用 Bash 和 Zsh 检查语法，并通过 Fish 和 PowerShell（`pwsh`）验证实际补全结果。
 
 在运行 systemd 的 Linux 上，`mosdns-rust service install -d /etc/mosdns -c config.yaml` 创建并启用 mosdns.service，默认工作目录为可执行文件所在目录。安装需要系统服务管理权限，只应使用受信任的程序、目录和配置。如已有同名服务或覆盖配置，安装会失败。用 `service start` 启动服务，另有 stop、restart、status。卸载时先停止服务，再用 `service uninstall` 禁用并移除由本程序安装的单元文件。命令操作的服务名和 Go 版相同。
 

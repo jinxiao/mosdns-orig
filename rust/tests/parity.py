@@ -764,6 +764,66 @@ class Parity(unittest.TestCase):
                                      env=ENV, capture_output=True, timeout=3)
             self.assertNotEqual(invalid.returncode, 0)
 
+    def test_fish_and_powershell_completions(self):
+        fish, pwsh = shutil.which("fish"), shutil.which("pwsh")
+        if not (fish or pwsh):
+            self.skipTest("requires fish or pwsh")
+        with tempfile.TemporaryDirectory() as folder:
+            env = dict(ENV, PATH=folder + os.pathsep + ENV["PATH"],
+                       POWERSHELL_TELEMETRY_OPTOUT="1", POWERSHELL_UPDATECHECK="Off")
+            for name, binary in [("mosdns", GO), ("mosdns-rust", RUST)]:
+                (Path(folder) / name).symlink_to(binary)
+                env["TEST_CMD"] = name
+                for shell, program in [("fish", fish), ("powershell", pwsh)]:
+                    if not program:
+                        continue
+                    # Load the actual generated completions with user profiles
+                    # disabled. Cobra resolves candidates by invoking the CLI.
+                    if shell == "fish":
+                        # Also support relocatable Fish installations.
+                        env["FISH_FUNCTIONS"] = str(Path(program).resolve().parents[1]
+                                                    / "share/fish/functions")
+                        script = Path(folder) / "completion.fish"
+                        command = [program, "--no-config", "-c", """
+                            if test -d "$FISH_FUNCTIONS"
+                                set -p fish_function_path "$FISH_FUNCTIONS"
+                            end
+                            source ./completion.fish; or exit 1
+                            complete -C "$TEST_CMD ser"
+                            complete -C "$TEST_CMD config ch"
+                            complete -C "$TEST_CMD start --c"
+                        """]
+                    else:
+                        script = Path(folder) / "completion.ps1"
+                        command = [program, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", """
+                            $ErrorActionPreference = 'Stop'
+                            . ./completion.ps1
+                            foreach ($suffix in ' ser',' config ch',' start --c') {
+                                $line = $env:TEST_CMD + $suffix
+                                $matches = [System.Management.Automation.CommandCompletion]::CompleteInput(
+                                    $line, $line.Length, $null)
+                                foreach ($item in $matches.CompletionMatches) {
+                                    $item.CompletionText.Trim() + [char]9 + $item.ToolTip.Trim()
+                                }
+                            }
+                        """]
+                    for flags in [[], ["--no-descriptions"]]:
+                        with self.subTest(name=name, shell=shell, flags=flags):
+                            script.write_bytes(subprocess.check_output(
+                                [binary, "completion", shell, *flags], env=env, timeout=4))
+                            proc = subprocess.run(command, capture_output=True, text=True,
+                                                  env=env, cwd=folder, timeout=15)
+                            self.assertEqual(proc.returncode, 0, proc.stderr)
+                            lines = [line for line in proc.stdout.splitlines() if line.strip()]
+                            results = [line.split()[0] for line in lines]
+                            self.assertEqual(results[:2], ["service", "check"], (proc.stdout, proc.stderr))
+                            # PowerShell requires a tooltip. Clap falls back
+                            # to the literal candidate when help is disabled.
+                            description = lines[0].partition("\t")[2].strip()
+                            self.assertEqual(description in ("", "service"), bool(flags), lines[0])
+                            self.assertTrue({"--config", "--cpu"} <= set(results[2:]),
+                                            (proc.stdout, proc.stderr))
+
     def test_weak_config_types(self):
         plugins = [
             dict(type="sleep", tag="wait", args=dict(Duration="0x1")),
