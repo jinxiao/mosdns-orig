@@ -192,6 +192,12 @@ impl Request {
                         self.callers.push(std::mem::replace(&mut self.frame, child));
                         continue;
                     }
+                    Action::Arbitrary(zone) => {
+                        if let Some(reply) = zone.answer(q) {
+                            self.set_answer(reply);
+                        }
+                        continue;
+                    }
                     Action::Hosts(hosts) => {
                         if let Some(reply) = hosts.answer(q) {
                             self.set_answer(reply);

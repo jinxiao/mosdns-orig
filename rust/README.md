@@ -22,6 +22,7 @@ MOSDNS_WORKERS=2 "$bin" start -c rust/examples/core.yaml
 | tcp_server | 与 UDP 共用规则和缓存，可用同一端口。支持 idle_timeout（秒，默认 10）和 cert、key（PEM，须同时指定，启用 DoT）。每个监听器最多 4096 条连接，每条连接最多 32 个并行转发。 |
 | sequence | 按顺序执行，支持引用此前定义的 `$tag`、内联 cache、forward、black_hole、reject（0–4095）、accept、return、jump、goto、mark、drop_resp、ttl、sleep。matches 可用字符串或列表，支持 !、_true、_false、has_resp、has_wanted_ans、env、random、mark、数字 qtype、qclass、rcode 以及 qname、cname、client_ip、resp_ip、ptr_ip、string_exp。 |
 | rate_limiter | 命名匹配器，默认每个客户端网段 qps 为 20，burst 为 40，mask4 为 32，mask6 为 48。可用 `matches: "!$limit"` 匹配超额查询，配合 `exec: reject 5` 拒绝。不同协议和工作线程共享同一插件的限额。 |
+| arbitrary | 从 rules 和 files 加载 DNS 区域记录，按完整域名、类型和类别查找。支持 $ORIGIN、$TTL、$GENERATE 和多行记录。每个输入展开的记录文本最多为 64 MiB。默认 TTL 为 3600，不加载 $INCLUDE。示例为 `args: {rules: ["local.test. 60 IN A 192.0.2.1"]}`。 |
 | hosts | entries 和 files，默认完整匹配，可用 full:、domain:、regexp: 和 keyword:。地址记录 TTL 为 10 秒。已配置的主机缺少请求的地址族时，返回带 SOA 的空应答。 |
 | sleep | 可用 duration 配置毫秒数，或在序列中使用 sleep 50 和 $_sleep_500ms。 |
 | string_exp | 支持 $环境变量、server_name 和 url_path。可用 zl、eq、prefix、suffix、contains、regexp。DoT 提供 TLS SNI，UDP 和普通 TCP 的 server_name 为空。 |

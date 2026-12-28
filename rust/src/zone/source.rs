@@ -1,0 +1,263 @@
+//! Normalize Go zone syntax before handing complete records to the parser.
+//! Only rewrite TTL fields, including the four SOA timers.
+use anyhow::{Context, Result, bail, ensure};
+use domain::zonefile::inplace::Zonefile;
+use std::io::BufRead;
+
+fn ttl(token: &str) -> Result<u32> {
+    let mut total = 0u32;
+    let mut part = 0u32;
+    for c in token.bytes() {
+        if c.is_ascii_digit() {
+            part = part
+                .checked_mul(10)
+                .and_then(|v| v.checked_add((c - b'0') as u32))
+                .context("TTL overflow")?;
+        } else {
+            let scale = match c.to_ascii_lowercase() {
+                b'w' => 604800,
+                b'd' => 86400,
+                b'h' => 3600,
+                b'm' => 60,
+                b's' => 1,
+                _ => bail!("invalid TTL"),
+            };
+            total = total
+                .checked_add(part.checked_mul(scale).context("TTL overflow")?)
+                .context("TTL overflow")?;
+            part = 0;
+        }
+    }
+    total.checked_add(part).context("TTL overflow")
+}
+
+fn expand(template: &str, n: i64) -> Result<String> {
+    let mut output = String::new();
+    let mut chars = template.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' && matches!(chars.peek(), Some('$' | '\\')) {
+            output.push(chars.next().unwrap());
+        } else if c != '$' || chars.next_if_eq(&'$').is_some() {
+            output.push(c);
+        } else if chars.next_if_eq(&'{').is_some() {
+            let mut spec = String::new();
+            loop {
+                let next = chars.next().context("unterminated modifier")?;
+                if next == '}' {
+                    break;
+                }
+                spec.push(next);
+            }
+            let mut args = spec.split(',');
+            let offset = args.next().unwrap().parse::<i64>()?;
+            let width = usize::from(args.next().unwrap_or("0").parse::<u8>()?);
+            let base = args.next().unwrap_or("d");
+            ensure!(args.next().is_none(), "invalid modifier");
+            let value = n.checked_add(offset).context("offset overflow")?;
+            ensure!((0..=i64::from(i32::MAX)).contains(&value), "invalid offset");
+            output.push_str(&match base {
+                "d" => format!("{value:0width$}"),
+                "o" => format!("{value:0width$o}"),
+                "x" => format!("{value:0width$x}"),
+                "X" => format!("{value:0width$X}"),
+                _ => bail!("invalid modifier base"),
+            });
+        } else {
+            output.push_str(&n.to_string());
+        }
+    }
+    Ok(output)
+}
+
+fn range(s: &str) -> Result<impl Iterator<Item = i64>> {
+    let (range, step) = s.split_once('/').unwrap_or((s, "1"));
+    let (first, last) = range.split_once('-').context("invalid range")?;
+    let (a, b, step) = (
+        first.parse::<i64>()?,
+        last.parse::<i64>()?,
+        step.parse::<i64>()?,
+    );
+    ensure!(
+        a >= 0 && b >= a && step > 0 && (b - a) / step <= 65535,
+        "invalid range"
+    );
+    Ok((0..=(b - a) / step).map(move |i| a + i * step))
+}
+
+// Scan unquoted header fields and SOA names. Escaped spaces and
+// parentheses belong to their names. Stop before any other record data.
+fn next_field<'a>(input: &mut &'a str) -> Option<&'a str> {
+    let separator = |c: char| c.is_ascii_whitespace() || matches!(c, '(' | ')');
+    let token = input.trim_start_matches(separator);
+    if token.is_empty() {
+        return None;
+    }
+    let mut chars = token.char_indices();
+    while let Some((i, c)) = chars.next() {
+        if c == '\\' {
+            chars.next();
+        } else if separator(c) {
+            *input = &token[i..];
+            return Some(&token[..i]);
+        }
+    }
+    *input = "";
+    Some(token)
+}
+
+fn header(line: &str, parser: &mut Zonefile) -> Result<()> {
+    let mut input = line;
+    let mut written = 0;
+    let mut emit_ttl = |field: &str, remaining: usize| -> Result<()> {
+        if !field.bytes().all(|b| b.is_ascii_digit()) {
+            ensure!(field.as_bytes()[0].is_ascii_digit(), "invalid TTL");
+            let end = line.len() - remaining;
+            parser.extend_from_slice(&line.as_bytes()[written..end - field.len()]);
+            parser.extend_from_slice(ttl(field)?.to_string().as_bytes());
+            written = end;
+        }
+        Ok(())
+    };
+    let mut soa = false;
+    if !line.starts_with(char::is_whitespace) {
+        next_field(&mut input);
+    }
+    if line.starts_with('$') {
+        if line
+            .split_ascii_whitespace()
+            .next()
+            .is_some_and(|f| f.eq_ignore_ascii_case("$TTL"))
+            && let Some(field) = next_field(&mut input)
+        {
+            emit_ttl(field, input.len())?;
+        }
+    } else {
+        while let Some(field) = next_field(&mut input) {
+            if field.as_bytes()[0].is_ascii_digit() {
+                emit_ttl(field, input.len())?;
+            } else if !["IN", "CH", "HS"]
+                .iter()
+                .any(|c| field.eq_ignore_ascii_case(c))
+            {
+                if field.eq_ignore_ascii_case("SOA") {
+                    soa = true;
+                }
+                break;
+            }
+        }
+    }
+    if soa {
+        for index in 0..7 {
+            let Some(field) = next_field(&mut input) else {
+                break;
+            };
+            if index == 0 && field == r"\#" {
+                break;
+            }
+            if index >= 3 {
+                emit_ttl(field, input.len())?;
+            }
+        }
+    }
+    parser.extend_from_slice(&line.as_bytes()[written..]);
+    parser.extend_from_slice(b"\n");
+    Ok(())
+}
+
+#[derive(Default)]
+struct LogicalLine {
+    data: String,
+    quoted: bool,
+    depth: usize,
+}
+
+impl LogicalLine {
+    fn append(&mut self, line: &str) -> Result<bool> {
+        let mut chars = line.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '\\' => {
+                    self.data.push(c);
+                    if let Some(next) = chars.next() {
+                        self.data.push(next);
+                    }
+                    continue;
+                }
+                '"' => self.quoted = !self.quoted,
+                ';' if !self.quoted => break,
+                '(' if !self.quoted => self.depth += 1,
+                ')' if !self.quoted => {
+                    self.depth = self
+                        .depth
+                        .checked_sub(1)
+                        .context("unmatched zone parenthesis")?
+                }
+                _ => (),
+            }
+            self.data.push(c);
+        }
+        if self.quoted {
+            self.data.push_str(r"\010");
+        } else if self.depth != 0 {
+            self.data.push(' ');
+        } else {
+            return Ok(true);
+        }
+        Ok(false)
+    }
+}
+
+fn zonefile() -> Zonefile {
+    let mut parser = Zonefile::new().allow_invalid();
+    parser.set_default_class(domain::base::iana::Class::IN);
+    parser
+}
+
+pub(super) fn parse(
+    input: impl BufRead,
+    mut load: impl FnMut(&mut Zonefile) -> Result<()>,
+) -> Result<()> {
+    let mut parser = zonefile();
+    let mut record = LogicalLine::default();
+    let mut generated = 0usize;
+    for raw in input.lines() {
+        if !record.append(&raw?)? {
+            continue;
+        }
+        let line = &record.data;
+        if line
+            .split_ascii_whitespace()
+            .next()
+            .is_some_and(|s| s.eq_ignore_ascii_case("$GENERATE"))
+        {
+            // A nested generator inherits the current origin, but has its
+            // own default TTL and does not change the parent's last owner.
+            load(&mut parser)?;
+            let mut child = zonefile();
+            if let Ok(origin) = parser.origin() {
+                child.set_origin(origin);
+            }
+            let rest = line
+                .trim_start()
+                .split_once(char::is_whitespace)
+                .context("missing range")?
+                .1
+                .trim_start();
+            let (spec, template) = rest
+                .split_once(char::is_whitespace)
+                .context("missing template")?;
+            for n in range(spec)? {
+                let rr = expand(template.trim_start(), n)?;
+                generated = generated.saturating_add(rr.len() + 1);
+                ensure!(generated <= 64 << 20, "$GENERATE exceeds 64 MiB");
+                header(&rr, &mut child)?;
+            }
+            load(&mut child)?;
+        } else {
+            header(line, &mut parser)?;
+        }
+        record.data.clear();
+    }
+    ensure!(record.data.is_empty(), "unterminated zone record");
+    load(&mut parser)
+}

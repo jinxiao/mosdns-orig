@@ -183,6 +183,48 @@ class Parity(unittest.TestCase):
             (root / "duplicate.yml").write_text("include: [data.json, data.json]\n")
             run(RUST, "check", "-c", "duplicate.yml", ok=False)
 
+    def test_arbitrary_zone(self):
+        with tempfile.TemporaryDirectory() as folder:
+            zone = Path(folder) / "data.zone"
+            zone.write_text("$ORIGIN example.\n$TTL 90\nlocal IN A 192.0.2.1\n  60 IN AAAA 2001:db8::1\n")
+            plugins = [
+                dict(type="arbitrary", tag="records",
+                     args=dict(rules=["other.example. IN A 192.0.2.2"], files=[str(zone)])),
+                sequence("main", "$records", dict(matches="!has_resp", exec="reject 3"))
+            ]
+            answers = self.compare(plugins, [("LOCAL.example", 1), ("local.example", 28),
+                                             ("other.example", 1), ("other.example", 28)])
+            self.assertEqual([item[-1][0][2] for item in answers[:3]], [90, 60, 3600])
+            self.assertEqual(answers[3][0] & 15, 3)
+
+    def test_arbitrary_directives(self):
+        with tempfile.TemporaryDirectory() as folder:
+            f = Path(folder) / "local.zone"
+            f.write_text("$TTL 1h\nlocal.example. A 192.0.2.1\nnext.example. IN 1h30m A 192.0.2.2")
+            plugins = [
+                dict(type="arbitrary", tag="zone", args=dict(
+                    files=str(f), rules="$GENERATE 3-7/2 node${1,2,d}.example. 15m A 192.0.2.$")),
+                sequence("main", "$zone", dict(matches="!has_resp", exec="reject 3"))
+            ]
+            answers = self.compare(plugins, [(s+".example", 1) for s in
+                                              ("local","next","node04","node05","node08")])
+            self.assertEqual([a[-1][0][2] if a[-1] else None for a in answers],
+                             [3600,5400,900,None,900])
+
+    def test_arbitrary_generation_scope(self):
+        rules = """; 192.0.2.1 note
+$ORIGIN 168.192.in-addr.arpa.
+$TTL 90;comment
+old A 192.0.2.1
+$GENERATE 1-2 new$ A (
+  192.0.2.$ )
+    AAAA 2001:db8::1"""
+        plugins = [dict(type="arbitrary", tag="zone", args=dict(rules=rules)),
+                   sequence("main", "$zone", dict(matches="!has_resp", exec="reject 3"))]
+        result = self.compare(plugins, [("new1.168.192.in-addr.arpa",1),
+                                        ("old.168.192.in-addr.arpa",28)])
+        self.assertEqual([r[-1][0][2] for r in result], [3600,90])
+
     def test_client_limit(self):
         for mask in (24, 32):
             plugins = [

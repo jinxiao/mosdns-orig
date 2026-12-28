@@ -257,6 +257,17 @@ impl<'a> Query<'a> {
         }
         out
     }
+    pub fn records(&self, count: u16, records: &[u8]) -> Vec<u8> {
+        let mut out = self.header(0);
+        out[6..8].copy_from_slice(&count.to_be_bytes());
+        out.reserve(records.len() + 11);
+        out.extend_from_slice(records);
+        if self.edns {
+            opt(&mut out, self.dnssec);
+        }
+        out
+    }
+
     pub fn no_data(&self) -> Vec<u8> {
         // Same synthetic authority record as dnsutils.FakeSOA.
         let mut out = self.header(0);

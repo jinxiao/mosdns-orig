@@ -19,6 +19,7 @@ mod string_exp;
 mod tcp;
 mod udp;
 mod wire;
+mod zone;
 
 use anyhow::{Context, Result, bail, ensure};
 use std::{env, os::unix::process::CommandExt, path::PathBuf, process::Command};

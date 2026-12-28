@@ -94,6 +94,7 @@ pub struct Listener {
 
 #[derive(Clone)]
 pub enum Action {
+    Arbitrary(Arc<crate::zone::Zone>),
     Cache(Arc<Cache>),
     Forward(Arc<Forward>),
     Local(Vec<IpAddr>),
@@ -404,6 +405,7 @@ fn build(mut cfg: Config) -> Result<Plan> {
                 sets.add_ips(tag, from_value(args)?, &mut registry)?;
                 continue;
             }
+            "arbitrary" => Action::Arbitrary(Arc::new(crate::zone::Zone::new(from_value(args)?)?)),
             "hosts" => Action::Hosts(Arc::new(crate::hosts::Hosts::new(from_value(args)?)?)),
             "sleep" => Action::Sleep(from_value::<Sleep>(args)?.duration),
             "cache" => {
