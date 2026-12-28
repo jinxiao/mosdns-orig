@@ -59,6 +59,7 @@ pub fn lines(paths: &[String], mut add: impl FnMut(&str) -> Result<()>) -> Resul
 
 #[derive(Default)]
 struct Builder {
+    check: bool,
     full: HashSet<String>,
     domains: HashSet<String>,
     keywords: Vec<String>,
@@ -101,6 +102,9 @@ impl Builder {
     fn add(&mut self, kind: &str, raw: &str) -> Result<()> {
         ensure!(!raw.is_empty(), "empty domain expression");
         match kind {
+            // A nonempty literal needs no further validation. Offline
+            // checks never query it. Still compile keywords and regexps.
+            "domain" | "full" if self.check => {}
             "domain" => {
                 self.domains.insert(domain_key(raw));
             }
@@ -236,7 +240,10 @@ impl Sets {
         };
         let check = self.check;
         group.push(registry.register(tag, opts, files, move || {
-            let mut rules = Builder::default();
+            let mut rules = Builder {
+                check,
+                ..Builder::default()
+            };
             for e in &args.exps {
                 rules.parse(e)?;
             }
@@ -460,4 +467,43 @@ fn reverse(name: &str) -> Option<IpAddr> {
         ip = (ip << 4) | u128::from_str_radix(nibble, 16).ok()?;
     }
     Some(Ipv6Addr::from(ip).into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offline_rules_validate_literals_without_indexing_them() {
+        for check in [false, true] {
+            let mut rules = Builder {
+                check,
+                ..Builder::default()
+            };
+            for bad in ["", "domain:", "full:", "keyword:", "regexp:", "unknown:x"] {
+                assert!(rules.parse(bad).is_err(), "{bad}");
+            }
+            for good in [
+                "Example.",
+                "domain:Example.",
+                "full:DNS.",
+                "keyword:WORD",
+                "regexp:abc",
+            ] {
+                rules.parse(good).unwrap();
+            }
+            assert_eq!(rules.full.is_empty(), check);
+            assert_eq!(rules.domains.is_empty(), check);
+            if !check {
+                assert!(rules.full.contains("dns"));
+                assert!(rules.domains.contains("example"));
+            }
+            assert_eq!(rules.keywords, ["word"]);
+            assert_eq!(rules.regex, ["abc"]);
+            let names = Sets::new(check).domains(&["full:x", "domain:y"]).unwrap();
+            assert_eq!(names.matches("x"), !check);
+            assert_eq!(names.matches("a.y"), !check);
+            assert!(Sets::new(check).domains(&["full:x", "regexp:("]).is_err());
+        }
+    }
 }
