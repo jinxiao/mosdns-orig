@@ -26,8 +26,9 @@ func must(err error) {
 }
 
 func main() {
-	if len(os.Args) != 3 || os.Args[1] == os.Args[2] {
-		panic("usage: netfilter <go binary> <rust binary>")
+	routes := len(os.Args) == 4 && os.Args[3] == "--routes"
+	if (!routes && len(os.Args) != 3) || os.Args[1] == os.Args[2] {
+		panic("usage: netfilter <go binary> <rust binary> [--routes]")
 	}
 	mode := os.Getenv("MOSDNS_TEST_ISOLATED")
 	if mode == "" {
@@ -70,6 +71,10 @@ func main() {
 	lo, err := netlink.LinkByName("lo")
 	must(err)
 	must(netlink.LinkSetUp(lo))
+	if routes {
+		routeTest(parent)
+		return
+	}
 	for name, family := range map[string]uint8{"ips4": syscall.AF_INET, "ips6": syscall.AF_INET6} {
 		must(netlink.IpsetCreate(name, "hash:net", netlink.IpsetCreateOptions{Family: family}))
 	}

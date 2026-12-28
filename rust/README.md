@@ -198,10 +198,11 @@ python3 tests/parity.py ../mosdns-go target/release/mosdns-rust -v
 
 集成测试仅使用本机回环，覆盖来源地址、IPv6、EDNS、错包过滤、请求合并、过期重查、重试、竞速、TCP 回退、DoT 证书验证、TCP 流水线与半帧、并发上限和超时恢复。
 
-在支持非特权用户命名空间、网络命名空间、ipset 和 nftables 的 Linux 上，可从 `rust/` 执行额外的内核测试。驱动为每个程序单独创建新命名空间，核对与原网络隔离后只启用回环网卡。测试创建临时集合并读取写入结果，不添加防火墙链或过滤规则。内核不支持 SO_RCVMARK 时跳过接收端标记检查。若系统禁用用户命名空间，测试会退出。
+在支持非特权用户命名空间、网络命名空间、ipset 和 nftables 的 Linux 上，可从 `rust/` 执行额外的内核测试。驱动为每个程序单独创建新命名空间，核对与原网络隔离后启用回环网卡。第一项测试创建临时集合并读取写入结果，不添加防火墙链或过滤规则。内核不支持 SO_RCVMARK 时跳过接收端标记检查。第二项测试另建隔离的上游网络命名空间，以两对 veth 验证 UDP 和 TCP 的默认路由、全局网卡绑定与上游覆盖，不依赖 ipset 或 nftables。若系统禁用用户命名空间，测试会退出。
 
 ```sh
 CGO_ENABLED=0 go run -mod=readonly ./tests/testdata/netfilter ../mosdns-go target/release/mosdns-rust
+CGO_ENABLED=0 go run -mod=readonly ./tests/testdata/netfilter ../mosdns-go target/release/mosdns-rust --routes
 ```
 
 ## 本机 UDP 吞吐量复测

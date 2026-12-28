@@ -8,13 +8,25 @@ import sys
 from parity import GO, RUST, resolve, sequence
 
 mode = os.environ.get("MOSDNS_TEST_ISOLATED")
+routes = len(sys.argv) == 4 and sys.argv[1] == "--routes"
+expected = {"lo", "uplink0", "uplink1"} if routes else {"lo"}
 if (not __debug__ or mode not in ("go", "rust") or GO == RUST
         or not os.readlink("/proc/self/fd/3").startswith("net:[")
         or os.path.samestat(os.fstat(3), os.stat("/proc/self/ns/net"))
-        or socket.if_nameindex() != [(1, "lo")]):
+        or {name for _, name in socket.if_nameindex()} != expected):
     raise SystemExit("Run the netfilter test driver, not this file directly.")
 
 binary = GO if mode == "go" else RUST
+if routes:
+    for protocol, port in zip(("udp", "tcp"), sys.argv[2:]):
+        for device, override in [("", ""), ("uplink1", ""), ("uplink1", "uplink0"), ("uplink0", "uplink1")]:
+            dest = dict(addr=f"{protocol}://198.51.100.53:{int(port)}", bind_to_device=override)
+            target = dict(type="forward", tag="up", args=dict(timeout_ms=1000,
+                          bind_to_device=device, upstreams=[dest]))
+            answer = resolve(binary, [target, sequence("main", "$up")], [("test", 1)])
+            assert answer[0][0] == 0x8183, (mode, protocol, device, override, answer)
+    sys.exit(0)
+
 rules = sequence("main", "black_hole 192.0.2.44 2001:db8:1::44",
                  "ipset ips4,inet,24 ips6,inet6,64",
                  "nftset inet,dns,host4,ipv4_addr,32 inet,dns,host6,ipv6_addr,128",
