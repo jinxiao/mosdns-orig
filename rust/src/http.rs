@@ -1,5 +1,6 @@
 //! RFC 8484 service. Use the same resolver, concurrency budget and cache
 //! as the DNS listeners, and keep path and client metadata per request.
+mod pattern;
 use crate::{
     config::{Listener, Rule},
     engine,
@@ -16,6 +17,7 @@ use hyper::{
     service::service_fn,
 };
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use pattern::Choice;
 use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 use std::{
@@ -41,6 +43,7 @@ pub struct Entry {
 pub struct Routes {
     header: Option<HeaderName>,
     entries: HashMap<String, Arc<Vec<Rule>>>,
+    patterns: pattern::Index,
     subtrees: std::collections::HashSet<String>,
     uploads: tokio::sync::Semaphore,
 }
@@ -55,26 +58,28 @@ impl Routes {
             .then(|| HeaderName::from_bytes(header.as_bytes()))
             .transpose()?;
         let mut routes = HashMap::new();
-        for entry in entries {
-            let path = entry.path;
-            ensure!(
-                path.starts_with('/')
-                    && !path.contains(['{', '}', '?', '#', '%'])
-                    && !path.contains(char::is_whitespace)
-                    && !path.contains("//")
-                    && !path.split('/').any(|s| matches!(s, "." | "..")),
-                "invalid or unsupported HTTP path"
-            );
-            ensure!(
-                routes.insert(path, resolve(&entry.exec)?).is_none(),
-                "duplicate HTTP path"
-            );
-        }
+        let patterns = if entries.iter().all(|e| {
+            e.path.starts_with('/')
+                && !e.path.contains("//")
+                && !e.path.contains(['{', '%', ' ', '\t'])
+        }) {
+            // Preserve direct lookup for common literal paths and subtrees.
+            for entry in entries {
+                ensure!(
+                    routes.insert(entry.path, resolve(&entry.exec)?).is_none(),
+                    "duplicate HTTP path"
+                );
+            }
+            pattern::Index::default()
+        } else {
+            pattern::compile(entries, resolve)?
+        };
         let subtrees = routes
             .keys()
             .filter_map(|p| p.strip_suffix('/').map(str::to_owned))
             .collect();
         Ok(Self {
+            patterns,
             subtrees,
             uploads: tokio::sync::Semaphore::new(512),
             header,
@@ -127,9 +132,6 @@ fn route_key(path: &str) -> Result<std::borrow::Cow<'_, str>, StatusCode> {
     }
     let mut key = String::with_capacity(path.len());
     for part in path.split('/').skip(1) {
-        if !valid_encoding(part) {
-            return Err(StatusCode::BAD_REQUEST);
-        }
         key.push('/');
         let decoded = percent_decode_str(part)
             .decode_utf8()
@@ -158,6 +160,65 @@ fn get_wire(query: &str) -> Option<Vec<u8>> {
     None
 }
 
+fn route_host(req: &Request<Incoming>) -> Result<&str, StatusCode> {
+    const BAD: StatusCode = StatusCode::BAD_REQUEST;
+    let mut hosts = req.headers().get_all("host").iter();
+    let host = hosts.next();
+    if hosts.next().is_some()
+        || (host.is_none()
+            && req.version() == hyper::Version::HTTP_11
+            && req.method() != Method::CONNECT)
+    {
+        return Err(BAD);
+    }
+    let host = host
+        .map(|h| h.to_str())
+        .transpose()
+        .map_err(|_| BAD)?
+        .unwrap_or("");
+    if !host
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || b"!$%&'()*+,-.:;=[]_~".contains(&c))
+    {
+        return Err(BAD);
+    }
+    let authority = req.uri().authority().map(|a| a.as_str()).unwrap_or(host);
+    if req.method() == Method::CONNECT {
+        return Ok(authority);
+    }
+    let Some((host, port)) = authority.rsplit_once(':') else {
+        return Ok(authority);
+    };
+    if port.contains(['[', ']']) {
+        return Ok(authority);
+    }
+    if let Some(ip) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'))
+        && !ip.contains(['[', ']'])
+    {
+        return Ok(ip);
+    }
+    Ok(if host.contains(['[', ']', ':']) {
+        authority
+    } else {
+        host
+    })
+}
+
+// Keep escaped separators in the same segment when building a redirect.
+// In particular, a raw backslash must not become a URL authority separator.
+fn redirect_path(path: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(path.len());
+    for c in path.bytes() {
+        if c.is_ascii_alphanumeric() || b"/-._~%:@!$&'()*+,;=[]".contains(&c) {
+            out.push(char::from(c));
+        } else {
+            write!(&mut out, "%{c:02X}").unwrap();
+        }
+    }
+    out
+}
+
 async fn handle(
     req: Request<Incoming>,
     deadline: Instant,
@@ -167,13 +228,40 @@ async fn handle(
 ) -> Result<Response<Full<Bytes>>, StatusCode> {
     const BAD: StatusCode = StatusCode::BAD_REQUEST;
     let routes = listener.http.as_ref().unwrap();
+    let host = route_host(&req)?;
     let raw = req.uri().path();
-    let cleaned = clean(raw);
-    let key = route_key(&cleaned)?;
-    let slash =
-        !routes.entries.contains_key(key.as_ref()) && routes.subtrees.contains(key.as_ref());
+    if raw == "*" {
+        if req.method() == Method::OPTIONS {
+            return Response::builder()
+                .header("content-length", "0")
+                .body(Full::default())
+                .map_err(|_| BAD);
+        }
+        return Err(BAD);
+    }
+    if !valid_encoding(raw) {
+        return Err(BAD);
+    }
+    let cleaned = if req.method() == Method::CONNECT {
+        raw.into()
+    } else {
+        clean(raw)
+    };
+    let choice = if routes.patterns.is_empty() {
+        let key = route_key(&cleaned)?;
+        if !routes.entries.contains_key(key.as_ref()) && routes.subtrees.contains(key.as_ref()) {
+            Choice::Redirect
+        } else if let Some(rules) = routes.lookup(&key) {
+            Choice::Rules(rules)
+        } else {
+            Choice::Missing(String::new())
+        }
+    } else {
+        pattern::select(&routes.patterns, req.method(), host, &cleaned)?
+    };
+    let slash = matches!(choice, Choice::Redirect);
     if slash || cleaned != raw {
-        let mut location = cleaned.into_owned();
+        let mut location = redirect_path(&cleaned);
         if slash {
             location.push('/');
         }
@@ -187,7 +275,17 @@ async fn handle(
             .body(Full::default())
             .map_err(|_| BAD);
     }
-    let rules = routes.lookup(&key).ok_or(StatusCode::NOT_FOUND)?;
+    let rules = match choice {
+        Choice::Rules(rules) => rules,
+        Choice::Missing(allow) if !allow.is_empty() => {
+            return Response::builder()
+                .status(StatusCode::METHOD_NOT_ALLOWED)
+                .header("allow", allow)
+                .body(Full::default())
+                .map_err(|_| BAD);
+        }
+        _ => return Err(StatusCode::NOT_FOUND),
+    };
     let path = percent_decode_str(raw)
         .decode_utf8()
         .map_err(|_| BAD)?

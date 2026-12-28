@@ -1,5 +1,6 @@
 """Differential tests against the Go CLI. No network access beyond loopback."""
 from http.client import HTTPConnection, HTTPSConnection
+import base64
 import errno
 import ipaddress
 import json
@@ -1413,6 +1414,110 @@ $GENERATE 1-2 new$ A (
                     self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                     if binary == RUST or reuse:
                         resolve(binary, plugins, [], env=dict(ENV, MOSDNS_WORKERS="2"), exchange=check)
+
+    def test_serve_mux(self):
+        wire = struct.pack("!6H", 13, 256, 1, 0, 0, 0) + b"\4test\0\0\1\0\1"
+        def check(_, __):
+            for host in [b"", b"Host: x\r\nHost: y\r\n", b"Host: x/y\r\n"]:
+                with socket.create_connection(("127.0.0.1", port), timeout=2) as stream:
+                    stream.sendall(b"GET /miss HTTP/1.1\r\n" + host + b"Connection: close\r\n\r\n")
+                    with stream.makefile("rb") as src:
+                        self.assertEqual(src.readline().split()[1], b"400")
+            for method, path, host, expected in [
+                ("OPTIONS", "*", "", (200, None, None)),
+                ("POST", "/api/dns", "", 1),
+                ("POST", "/api/other", "", 2),
+                ("POST", "/api/a%2Fb", "", 2),
+                ("GET", "/api/other", "", 3),
+                ("POST", "/api/dns", "resolver.test:443", 4),
+                ("POST", "/api/dns", "resolver.test]:443", 1),
+                ("POST", "/api/dns", "[resolver.test:443", 1),
+                ("POST", "/api/", "", 5),
+                ("POST", "/api/nested/extra", "", 6),
+                ("GET", "/legacy", "", (307, None, "/legacy/")),
+                ("GET", "/legacy/", "", 7),
+                ("POST", "/legacy", "", (405, "GET, HEAD", None)),
+                ("PUT", "/api/other", "", (405, "GET, HEAD, POST", None)),
+                ("GET", "/encoded/%7Btag%7D", "", 8),
+                ("GET", "/miss", "", (404, None, None)),
+                ("GET", "/bad%zz/../api", "", (400, None, None)),
+                ("GET", "/a|b//dns?k=%2F", "", (307, None, "/a%7Cb/dns?k=%2F")),
+                ("POST", "/empty/y/b", "", 9),
+                ("POST", "/empty/x/b", "", 12),
+                ("GET", "/forward/x/part", "", 14),
+                ("GET", "/reverse/x/part", "", 16),
+                ("GET", "/some/dyn", "", 10),
+                ("GET", "/some/dyn", "other.test", 11),
+                ("HEAD", "/api/other", "", (400, None, None)),
+                ("POST", "/api", "", (307, None, "/api/")),
+            ]:
+                with self.subTest(method=method, path=path, host=host):
+                    c = HTTPConnection("127.0.0.1", port, timeout=2)
+                    headers = {"Content-Type":"application/dns-message", "Accept":"application/dns-message"}
+                    if host:
+                        headers["Host"] = host
+                    if method == "GET" and isinstance(expected, int):
+                        path += "?dns=" + base64.urlsafe_b64encode(wire).rstrip(b"=").decode()
+                    try:
+                        c.request(method, path, wire if method == "POST" else None, headers)
+                        r = c.getresponse()
+                        body = r.read()
+                        if isinstance(expected, int):
+                            self.assertEqual(r.status, 200)
+                            self.assertEqual(body[-4:], bytes([192, 0, 2, expected]))
+                        else:
+                            self.assertEqual((r.status, r.getheader("Allow"), r.getheader("Location")), expected)
+                    finally:
+                        c.close()
+
+        paths = ["POST /api/dns", "POST /api/{name}", "GET /api/{name}",
+                 "resolver.test/api/{name}", "POST /api/{$}", "POST /api/{rest...}",
+                 "GET /legacy/", "GET /encoded/%7Btag%7D", "/empty//b",
+                 "GET /some/dyn", "other.test/{x}/dyn", "/empty/x/{y}",
+                 "/forward//", "/forward/{x}/", "/reverse/{x}/", "/reverse//"]
+        for binary in [GO, RUST]:
+            with self.subTest(binary=binary):
+                with socket.socket() as peer:
+                    peer.bind(("127.0.0.1", 0))
+                    port = peer.getsockname()[1]
+                plugins = [sequence("main", "reject 3")]
+                entries = []
+                for i, path in enumerate(paths, 1):
+                    plugins.append(sequence(f"entry{i}", f"black_hole 192.0.2.{i}"))
+                    entries.append(dict(path=path, exec=f"entry{i}"))
+                plugins.append(dict(type="http_server", args=dict(listen=f"127.0.0.1:{port}", entries=entries)))
+                resolve(binary, plugins, [], exchange=check)
+
+    def test_serve_mux_check(self):
+        cases = [
+            (False, ["/{x}/dns", "/dns/{x}"]),
+            (False, ["/{x}", "/{y}"]),
+            (False, ["/api/{name}/{name}"]),
+            (False, ["/api/{bad-label}"]),
+            (False, ["/a/{tail...}/b"]),
+            (False, ["/a/{$}/b"]),
+            (False, ["GET /a//b"]),
+            (False, ["GET /{name}", "/a"]),
+            (False, ["/a", "/%61"]),
+            (False, ["/a//b", "/a/{x}/b"]),
+            (True, ["/a//b", "/a/x/{y}"]),
+            (True, ["/a//", "/a/{x}/"]),
+            (True, ["/a/{x}/", "/a//"]),
+            (True, ["GET /a", "HEAD /a", "POST /a"]),
+            (True, ["/{路径}", "host.test/{x}", "/{rest...}"]),
+            (True, ["/a/", "/a/{$}", "/a/{one}", "/a/b/"]),
+        ]
+        for valid, paths in cases:
+            entries = [dict(path=p, exec="main") for p in paths]
+            http = dict(type="http_server", args=dict(listen="127.0.0.1:5353", entries=entries))
+            cfg = dict(plugins=[sequence("main", "reject 3"), http])
+            with tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "config.json"
+                path.write_text(json.dumps(cfg))
+                for binary in (GO, RUST):
+                    proc = subprocess.run([binary, "config", "check", "-c", path],
+                                          capture_output=True, env=ENV, timeout=3)
+                    self.assertEqual(proc.returncode == 0, valid, (binary, paths, proc.stderr))
 
     def test_tls_servers(self):
         for binary in (GO, RUST):
