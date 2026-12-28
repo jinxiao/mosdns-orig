@@ -10,10 +10,17 @@ const BATCH: u16 = 64;
 const BATCHES: u32 = 4000;
 const WARMUP: u32 = 160;
 
-fn run(sockets: &[UdpSocket], start: u32, batches: u32, forward: bool) -> io::Result<()> {
+fn run(
+    sockets: &[UdpSocket],
+    start: u32,
+    batches: u32,
+    forward: bool,
+    mut timings: Option<&mut Vec<u128>>,
+) -> io::Result<()> {
     let mut query = *b"\0\0\x01\0\0\x01\0\0\0\0\0\0\x05local\x04test\0\0\x01\0\x01";
     let mut reply = [0; 512];
     for batch in 0..batches {
+        let started = timings.is_some().then(Instant::now);
         let base = (batch as u16).wrapping_mul(BATCH);
         for i in 0..BATCH {
             query[..2].copy_from_slice(&(base + i).to_be_bytes());
@@ -64,6 +71,9 @@ fn run(sockets: &[UdpSocket], start: u32, batches: u32, forward: bool) -> io::Re
             );
             assert_eq!(&reply[n - 6..n], &[0, 4, 192, 0, 2, 1]);
         }
+        if let (Some(t), Some(samples)) = (started, timings.as_deref_mut()) {
+            samples.push(t.elapsed().as_nanos());
+        }
     }
     Ok(())
 }
@@ -106,6 +116,21 @@ fn upstream(socket: UdpSocket, count: u32) -> io::Result<()> {
     Ok(())
 }
 
+fn endpoint(key: &str, default: u16) -> io::Result<std::net::SocketAddrV4> {
+    let port = match std::env::var(key) {
+        Err(std::env::VarError::NotPresent) => default,
+        value => value
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .filter(|&n| n != 0)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid {key}")))?,
+    };
+    Ok(std::net::SocketAddrV4::new(
+        std::net::Ipv4Addr::LOCALHOST,
+        port,
+    ))
+}
+
 fn main() -> io::Result<()> {
     let (forward, flows) = match std::env::args().nth(1).as_deref() {
         None => (false, 1),
@@ -115,7 +140,7 @@ fn main() -> io::Result<()> {
     };
     let batches = if forward { 1000 } else { BATCHES };
     let responder = if forward {
-        let up = UdpSocket::bind("127.0.0.1:5301")?;
+        let up = UdpSocket::bind(endpoint("MOSDNS_BENCH_UPSTREAM", 5301)?)?;
         up.set_read_timeout(Some(Duration::from_secs(3)))?;
         Some(std::thread::spawn(move || {
             upstream(up, (batches + WARMUP) * u32::from(BATCH))
@@ -123,21 +148,42 @@ fn main() -> io::Result<()> {
     } else {
         None
     };
+    let server = endpoint("MOSDNS_BENCH_PORT", 5353)?;
     let mut sockets = Vec::with_capacity(flows);
     for _ in 0..flows {
         let socket = UdpSocket::bind("127.0.0.1:0")?;
-        socket.connect("127.0.0.1:5353")?;
+        socket.connect(server)?;
         socket.set_read_timeout(Some(Duration::from_secs(2)))?;
         sockets.push(socket);
     }
-    run(&sockets, 0, WARMUP, forward)?;
+    run(&sockets, 0, WARMUP, forward, None)?;
+    let mut timings = (std::env::var_os("MOSDNS_BENCH_JSON").is_some_and(|v| v == "1"))
+        .then(|| Vec::with_capacity(batches as usize));
     let start = Instant::now();
-    run(&sockets, WARMUP, batches, forward)?;
+    run(&sockets, WARMUP, batches, forward, timings.as_mut())?;
     let count = batches * u32::from(BATCH);
     let qps = f64::from(count) / start.elapsed().as_secs_f64();
     if let Some(thread) = responder {
         thread.join().unwrap()?;
     }
-    println!("{count} replies, {qps:.0} QPS");
+    for socket in sockets {
+        socket.set_nonblocking(true)?;
+        match socket.recv(&mut [0]) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
+            Ok(_) => panic!("extra queued reply"),
+        }
+    }
+    if let Some(mut samples) = timings {
+        samples.sort_unstable();
+        let us =
+            |percent: usize| samples[(samples.len() * percent).div_ceil(100) - 1] as f64 / 1000.;
+        println!(
+            "{}",
+            serde_json::json!({"replies":count,"qps":qps.round() as u64,"batch_size":BATCH,"batch_p50_us":us(50),"batch_p99_us":us(99)})
+        );
+    } else {
+        println!("{count} replies, {qps:.0} QPS");
+    }
     Ok(())
 }

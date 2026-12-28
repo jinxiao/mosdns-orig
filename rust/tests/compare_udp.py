@@ -1,0 +1,103 @@
+"""Compare two release binaries with the same UDP workload on Linux."""
+import argparse
+import json
+import os
+from pathlib import Path
+import socket
+import statistics
+import subprocess
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+CASES = {"cached": [], "local": [], "forward": ["--forward"], "multi": ["--forward-multi"]}
+
+
+def pin(cores):
+    return ["taskset", "-c", ",".join(map(str, cores))]
+
+
+def wait_ready(proc, marker, log):
+    deadline = time.monotonic() + 5
+    while proc.poll() is None and time.monotonic() < deadline:
+        if marker in os.pread(log.fileno(), 65536, 0):
+            return
+        time.sleep(0.01)
+    raise RuntimeError(os.pread(log.fileno(), 65536, 0).decode(errors="replace"))
+
+
+def trial(case, engine, binary, client, cores):
+    source = "forward.yaml" if CASES[case] else "core.yaml"
+    cfg = (ROOT / "examples" / source).read_text().replace("level: warn", "level: info")
+    if case == "local":
+        cached = "      - exec: $local_cache\n      - matches: has_resp\n        exec: accept\n"
+        if cfg.count(cached) != 1:
+            raise ValueError("unexpected cache rules in core.yaml")
+        cfg = cfg.replace(cached, "")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("MOSDNS_")}
+    env["MOSDNS_BENCH_JSON"] = "1"
+    with socket.socket(type=socket.SOCK_DGRAM) as dns, socket.socket(type=socket.SOCK_DGRAM) as up:
+        for sock, default, key in ((dns, 5353, "PORT"), (up, 5301, "UPSTREAM")):
+            sock.bind(("127.0.0.1", 0))
+            port = str(sock.getsockname()[1])
+            env["MOSDNS_BENCH_" + key] = port
+            addr = f"127.0.0.1:{default}"
+            if cfg.count(addr) != 1:
+                raise ValueError(f"unexpected address in {source}")
+            cfg = cfg.replace(addr, "127.0.0.1:" + port)
+    workers = 2 if case == "multi" else 1
+    with tempfile.NamedTemporaryFile(suffix=".yaml") as config, tempfile.TemporaryFile() as log:
+        config.write(cfg.encode())
+        config.flush()
+        server = pin(cores[2-workers:2]) + [binary, "start", "--cpu", str(workers), "-c", config.name]
+        with subprocess.Popen(server, stdout=log, stderr=subprocess.STDOUT, env=env) as proc:
+            try:
+                wait_ready(proc, b"native UDP" if engine == "rust" else b"udp server started", log)
+                out = subprocess.check_output(pin(cores[2:4]) + [client] + CASES[case], env=env,
+                                              timeout=30)
+                result = json.loads(out)
+                fields = Path(f"/proc/{proc.pid}/stat").read_text().rsplit(")", 1)[1].split()
+                result["server_cpu_s"] = sum(map(int, fields[11:13])) / os.sysconf("SC_CLK_TCK")
+                if proc.poll() is not None:
+                    raise RuntimeError("server quit during benchmark")
+                return result
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    raise
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("go")
+    parser.add_argument("rust")
+    parser.add_argument("--client", default=str(ROOT / "target/release/examples/udp_bench"))
+    parser.add_argument("--rounds", type=int, default=5)
+    parser.add_argument("--cases", nargs="+", choices=CASES, default=list(CASES))
+    args = parser.parse_args()
+    cores = sorted(os.sched_getaffinity(0))
+    if len(cores) < 4 or args.rounds < 1:
+        parser.error("requires four available logical CPUs and at least one round")
+    for case in args.cases:
+        runs = {"go": [], "rust": []}
+        for index in range(args.rounds):
+            for engine in (reversed(runs) if index % 2 else runs):
+                result = trial(case, engine, getattr(args, engine), args.client, cores)
+                runs[engine].append(result)
+                print(json.dumps(dict(case=case, engine=engine, trial=index+1, **result)), flush=True)
+        summary = {}
+        for engine, rows in runs.items():
+            summary[engine] = {
+                "median_" + key: statistics.median(row[key] for row in rows)
+                for key in ("qps", "batch_p50_us", "batch_p99_us")
+            }
+            summary[engine]["mean_cpu_s"] = statistics.mean(row["server_cpu_s"] for row in rows)
+        ratio = summary["rust"]["median_qps"] / summary["go"]["median_qps"]
+        print(json.dumps(dict(case=case, summary=summary, rust_over_go=ratio)), flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -256,6 +256,14 @@ env -u MOSDNS_GO MOSDNS_WORKERS=1 target/release/mosdns-rust start -c examples/c
 
 示例配置预热后测量缓存命中。要测本地规则，在配置副本中删除 resolve 序列开头的 `$local_cache` 和对应的 `has_resp` / `accept` 两步，再重启服务。两种测量均不经过上游。
 
+在有至少 4 个可用逻辑 CPU 和 `taskset` 的 Linux 上，可以运行[自动对比](tests/compare_udp.py)。先构建两端服务与上述客户端。脚本自动选择回环端口，每轮为两端各启动一个新进程，逐轮交替顺序。默认跑 5 轮，可用 `--rounds` 和 `--cases cached local forward multi` 选择次数与场景。
+
+```sh
+python3 tests/compare_udp.py ../mosdns-go target/release/mosdns-rust
+```
+
+每行 JSON 给出单轮结果或场景汇总。QPS 和 P50、P99 各取多轮中位数。延迟从一批 64 条请求开始发送算起，到最后一个应答校验完成为止，单位为微秒。服务进程 CPU 秒数取算术平均值，来自 /proc，包括启动与预热，精度受系统时钟节拍限制。
+
 ## 无缓存 UDP 转发基准
 
 在 `rust/` 下使用同一套 release 构建，第一终端执行 `MOSDNS_WORKERS=1 target/release/mosdns-rust start -c examples/forward.yaml`。第二终端执行 `target/release/examples/udp_bench --forward`。客户端在本机 UDP 5301 启动测试上游，向本机 UDP 5353 分批发起不同域名的查询，预热后统计 64,000 次转发。程序核对应答 ID、问题、地址和上游收到的请求数。结果仅反映本机转发开销，不包含公网延迟。
