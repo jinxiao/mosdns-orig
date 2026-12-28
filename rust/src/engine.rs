@@ -1,5 +1,5 @@
 use crate::{
-    cache::Cache,
+    cache::{Cache, Ticket},
     config::{Action, Listener, Rule},
     forward::Forward,
     wire::Query,
@@ -11,12 +11,18 @@ use std::{
 };
 use tokio::time::Instant;
 
+struct Store {
+    cache: Arc<Cache>,
+    when: usize,
+    ticket: Option<Arc<Ticket>>,
+}
+
 // A call resumes at the next rule. Each sequence commits its own caches
 // on return, before its caller can replace the answer.
 struct Frame {
     rules: Arc<Vec<Rule>>,
     next: usize,
-    stores: Vec<(Arc<Cache>, usize)>,
+    stores: Vec<Store>,
     // Jump targets share the caller's cache scope. Only a $tag call
     // establishes an independent frame.
     jumps: Vec<(Arc<Vec<Rule>>, usize)>,
@@ -53,9 +59,49 @@ impl Request {
         self.generation += 1;
     }
 
+    fn refresh(
+        &self,
+        listener: &Arc<Listener>,
+        q: &Query,
+        cache: &Arc<Cache>,
+        ticket: Arc<Ticket>,
+    ) {
+        static UPDATES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(256);
+        let Ok(slot) = UPDATES.try_acquire() else {
+            return;
+        };
+        // Resume at the rule after this cache, before installing the stale
+        // answer. Jumps continue, but a $tag caller is outside this scope.
+        let request = Request {
+            frame: Frame {
+                rules: self.frame.rules.clone(),
+                next: self.frame.next,
+                jumps: self.frame.jumps.clone(),
+                stores: vec![Store {
+                    cache: cache.clone(),
+                    when: 0,
+                    ticket: Some(ticket),
+                }],
+            },
+            callers: Vec::new(),
+            fuel: self.fuel,
+            marks: self.marks.clone(),
+            answer: self.answer.clone(),
+            generation: self.generation,
+        };
+        let listener = listener.clone();
+        let q = q.clone().into_owned();
+        tokio::spawn(async move {
+            let _slot = slot;
+            if let Continue(future) = drive(&listener, q, request, true) {
+                future.await;
+            }
+        });
+    }
+
     // Run until completion or the next network operation. Never replay a
     // prefix after a cache miss: it may already have changed the answer.
-    fn advance(&mut self, q: &Query) -> ControlFlow<Vec<u8>, Pending> {
+    fn advance(&mut self, listener: &Arc<Listener>, q: &Query) -> ControlFlow<Vec<u8>, Pending> {
         loop {
             if let Some(rule) = self.frame.rules.get(self.frame.next) {
                 if self.fuel == 0 {
@@ -122,9 +168,16 @@ impl Request {
                         } else {
                             0
                         };
-                        self.frame.stores.push((cache.clone(), when));
-                        if let Some(reply) = hit {
-                            self.set_answer(reply);
+                        self.frame.stores.push(Store {
+                            cache: cache.clone(),
+                            when,
+                            ticket: None,
+                        });
+                        if let Some(hit) = hit {
+                            if let Some(ticket) = hit.refresh {
+                                self.refresh(listener, q, cache, ticket);
+                            }
+                            self.set_answer(hit.data);
                         }
                         continue;
                     }
@@ -154,9 +207,9 @@ impl Request {
                 continue;
             }
             if let Some(answer) = &self.answer {
-                for (cache, when) in self.frame.stores.drain(..).rev() {
-                    if self.generation > when {
-                        cache.put(q.key(), answer);
+                for store in self.frame.stores.drain(..).rev() {
+                    if self.generation > store.when {
+                        store.cache.put(q.key(), answer, store.ticket.as_ref());
                     }
                 }
             }
@@ -180,8 +233,7 @@ pub fn resolve_at(
     query: Query<'_>,
     rules: &Arc<Vec<Rule>>,
 ) -> ControlFlow<Vec<u8>, impl Future<Output = Vec<u8>> + use<>> {
-    let deadline = Instant::now() + Duration::from_secs(5);
-    let mut req = Request {
+    let req = Request {
         frame: Frame::new(rules),
         callers: Vec::new(),
         fuel: 65536,
@@ -189,13 +241,27 @@ pub fn resolve_at(
         generation: 0,
         marks: Vec::new(),
     };
-    let mut pending = req.advance(&query)?;
+    drive(listener, query, req, false)
+}
+
+fn drive(
+    listener: &Arc<Listener>,
+    query: Query<'_>,
+    mut req: Request,
+    background: bool,
+) -> ControlFlow<Vec<u8>, impl Future<Output = Vec<u8>> + Send + use<>> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut pending = req.advance(listener, &query)?;
     // Only suspended queries outlive the receive buffer and need a task and a permit.
     let q = Arc::new(query.into_owned());
     let listener = listener.clone();
     Continue(async move {
         loop {
-            let Ok(_slot) = listener.permits.try_acquire() else {
+            // Lazy refreshes already hold a separate bounded background slot.
+            let Ok(slot) = (!background)
+                .then(|| listener.permits.try_acquire())
+                .transpose()
+            else {
                 return q.error(2);
             };
             match pending {
@@ -213,8 +279,8 @@ pub fn resolve_at(
                     tokio::time::sleep(delay).await;
                 }
             }
-            drop(_slot);
-            match req.advance(&q) {
+            drop(slot);
+            match req.advance(&listener, &q) {
                 Break(reply) => return reply,
                 Continue(next) => pending = next,
             }

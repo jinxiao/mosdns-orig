@@ -12,6 +12,7 @@ pub struct Meta {
     pub url_path: String,
 }
 
+#[derive(Clone)]
 pub struct Query<'a> {
     raw: Cow<'a, [u8]>,
     end: usize,

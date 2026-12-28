@@ -26,7 +26,7 @@ MOSDNS_WORKERS=2 "$bin" start -c rust/examples/core.yaml
 | string_exp | 支持 $环境变量、server_name 和 url_path。可用 zl、eq、prefix、suffix、contains、regexp。DoT 提供 TLS SNI，UDP 和普通 TCP 的 server_name 为空。 |
 | domain_set | exps、files、sets、geosite。匹配普通 ASCII 域名、domain:、full:、keyword: 和 regexp:。正则使用 Rust regex 语法。后缀匹配按 DNS 标签划分，单个标签内的字面点不作为分隔符，这一点与 Go 文本匹配器有差异。 |
 | ip_set | ips、files、sets、geoip，支持 IPv4 和 IPv6 单地址与 CIDR。 |
-| cache | size、nxdomain_ttl、servfail_ttl。命中后用 has_resp 和 accept 提前结束。 |
+| cache | size、lazy_cache_ttl、nxdomain_ttl、servfail_ttl。命中后用 has_resp 和 accept 提前结束。 |
 | forward | udp://、tcp://、tls:// 和 https://，upstreams 下的 addr、tag、dial_addr、enable_pipeline 和 idle_timeout（秒），strategy、concurrent、timeout_ms、retries。默认 race 每轮一个，显式并发上限 3，round_robin 每轮一个。UDP 收到有效 TC 应答时向同一上游改用 TCP。 |
 
 原生入口只处理标准单问题 QUERY，问题名使用未压缩标签，可带一个 EDNS0 OPT。按原版基础路径重建 OPT，保留 DO，向上游声明 1200 字节，过滤客户端选项。UDP 超出客户端限制时返回带问题的 TC 应答，TCP 回复按 16 位帧长限制，不受 EDNS 声明的 UDP 长度影响。支持的语法不代表所有报文编码和日志行为逐字节一致。
@@ -63,9 +63,13 @@ TCP 和 DoT 配置 enable_pipeline 为 true，或使用 tcp+pipeline:// 和 tls+
 
 使用手动重载时，请设置顶层 `api: {http: "127.0.0.1:9091", status: false}`。启用 manual_reload 后，`POST /plugins/集合标签/reload` 成功返回 204，失败返回 500。该接口没有身份验证，建议仅监听回环地址。当前原生 API 仅提供重载，尚无状态页、指标和诊断接口。
 
+### 过期缓存
+
+在命名 cache 的 args 里设置 lazy_cache_ttl（秒），控制非空成功应答自写入起的总保留时间。省略、零或负值时关闭。原 TTL 用尽但仍在保留期内时，立即返回 TTL 为 5 秒的记录，后台从缓存后的规则继续刷新。相同键一次只运行一个刷新任务，全进程同时最多运行 256 个，独立于监听器的前台并发上限。刷新失败后下次命中可重试。空应答、NXDOMAIN 和 SERVFAIL 不延长保留时间。
+
 ### 现有完整配置
 
-原生检查会拒绝未实现的字段或插件，例如 include、状态页、DoQ 入站、DoQ/HTTP3 上游、健康检查、lazy_cache_ttl、持久化缓存和 ECS 策略。不会跳过不认识的策略继续解析。需要这些能力时可保留现有 Go 启动方式，或显式提供原版程序的绝对路径。
+原生检查会拒绝未实现的字段或插件，例如 include、状态页、DoQ 入站、DoQ/HTTP3 上游、健康检查、持久化缓存和 ECS 策略。不会跳过不认识的策略继续解析。需要这些能力时可保留现有 Go 启动方式，或显式提供原版程序的绝对路径。
 
 ```sh
 go version

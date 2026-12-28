@@ -660,6 +660,64 @@ class UDP(unittest.TestCase):
                 s.send(query(78, b"nottest", edns=False))
                 self.assertEqual(s.recv(512)[3] & 15, 3)
 
+    def test_lazy_refresh_after_jump(self):
+        rules = """      - exec: mark 7
+      - exec: jump checked
+      - matches: mark 7
+        exec: $up
+      - exec: ttl 1-25"""
+        cache = """  - tag: store
+    type: cache
+    args: {size: 1024, lazy_cache_ttl: 15}
+  - tag: checked
+    type: sequence
+    args:
+      - exec: $store
+      - matches: has_resp
+        exec: accept
+"""
+        with local_socket() as up, running(rules, cache+forward(up, timeout=450), limit=1) as port, local_socket() as s:
+            s.connect(("127.0.0.1", port))
+            s.send(query(1))
+            packet, peer = up.recvfrom(2048)
+            up.sendto(response(packet, ttl=1), peer)
+            self.assertEqual(s.recv(2048)[-15:-11], bytes([192, 0, 2, 2]))
+            time.sleep(1.1)
+            for i in range(2, 18):
+                s.send(query(i))
+            ids = set()
+            for _ in range(16):
+                reply = s.recv(2048)
+                ids.add(reply[1])
+                self.assertEqual(reply[-15:-11], bytes([192, 0, 2, 2]))
+                self.assertEqual(struct.unpack("!I", reply[-21:-17])[0], 5)
+            self.assertEqual(ids, set(range(2, 18)))
+            up.recvfrom(2048)  # simulate failed refresh
+            # A blocked refresh cannot occupy the only foreground slot.
+            s.send(query(20, b"another"))
+            packet, peer = up.recvfrom(2048)
+            self.assertIn(b"another", packet)
+            up.sendto(response(packet), peer)
+            self.assertEqual(s.recv(2048)[3] & 15, 0)
+            up.settimeout(.12)
+            with self.assertRaises(socket.timeout):
+                up.recv(2048)
+            time.sleep(.45)
+            up.settimeout(2)
+            s.send(query(21))
+            self.assertEqual(s.recv(2048)[-15:-11], bytes([192, 0, 2, 2]))
+            packet, peer = up.recvfrom(2048)
+            up.sendto(response(packet, ttl=60)[:-1] + b"\x09", peer)
+            end = time.monotonic() + 2
+            while True:
+                s.send(query(22))
+                reply = s.recv(2048)
+                if reply[-15:-11] == bytes([192, 0, 2, 9]):
+                    break
+                self.assertLess(time.monotonic(), end)
+                time.sleep(.01)
+            self.assertEqual(struct.unpack("!I", reply[-21:-17])[0], 25)
+
     def test_coalesce_validate_cache_and_expire(self):
         rules = """      - exec: cache 100
       - matches: has_resp

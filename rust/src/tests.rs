@@ -61,7 +61,7 @@ fn config_errors_are_explicit() {
         ("!has_resp", "!unsupported"),
         ("retries: 1", "retries: 4"),
         ("entry: resolve", "entry: missing"),
-        ("size: 8192", "lazy_cache_ttl: 30"),
+        ("size: 8192", "lazy_cache_ttl: invalid"),
         ("servfail_ttl: 0", "servfail_ttl: 301"),
         ("timeout_ms: 1500", "timeout_ms: 60001"),
     ] {
