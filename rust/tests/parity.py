@@ -2688,6 +2688,22 @@ $GENERATE 1-2 new$ A (
                 [(name, qt) for name in names for qt in (1, 28)])
             self.assertEqual([r[0] & 15 for r in results], [0] * 10 + [3] * 8)
 
+    def test_large_exact_domain_regexps(self):
+        # Compiling these as one RegexSet exceeded its 10 MiB limit.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sites.txt"
+            path.write_text("".join(f"regexp:^name{i:05}[.]test$\n" for i in range(30000)))
+            sites = dict(type="domain_set", tag="sites", args=dict(files=[str(path)], exps=[
+                r"regexp:^UPPER[.]test$", r"regexp:^end[.]test\.$", r"regexp:\Aother\.test\z",
+                r"regexp:^(?i:MIXED)[.]test$", r"regexp:^wild.[.]test$", "full:local.test"]))
+            names = ["name00000.test", "NAME12345.test", "name29999.test", "other.test",
+                     "mixed.test", "wildc.test", "local.test", "name30000.test", "x.name00000.test",
+                     "name29999.test.x", "upper.test", "end.test"]
+            results = self.compare([sites, sequence("main",
+                dict(matches="qname $sites", exec="reject 3"), "reject 5")],
+                [(name, 1) for name in names])
+            self.assertEqual([r[0] & 15 for r in results], [3] * 7 + [5] * 5)
+
     def test_go_regexp_escapes(self):
         plugins = [
             dict(type="domain_set", tag="sites", args=dict(exps=[

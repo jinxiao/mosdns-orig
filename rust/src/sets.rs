@@ -258,15 +258,14 @@ impl Sets {
                     Ok(())
                 })?;
             }
+            let regex = crate::regexp::compile_domains(rules.regex, &mut rules.full)?;
             Ok(Domains {
                 full: rules.full,
                 domains: rules.domains,
                 keywords: (!rules.keywords.is_empty())
                     .then(|| AhoCorasick::new(rules.keywords))
                     .transpose()?,
-                regex: (!rules.regex.is_empty())
-                    .then(|| crate::regexp::compile(rules.regex))
-                    .transpose()?,
+                regex,
             })
         })?);
         Ok(Names(group))

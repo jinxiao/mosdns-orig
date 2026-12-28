@@ -2,6 +2,8 @@
 //! Search and capture-free set matching still use Rust's regex automata.
 use anyhow::{Result, ensure};
 use regex::RegexSet;
+use regex_syntax::hir::{HirKind, Look};
+use std::collections::HashSet;
 mod prefix;
 #[cfg(test)]
 mod reference;
@@ -12,6 +14,54 @@ mod unicode;
 const MAX_EXPANSION: usize = 4 << 20;
 
 pub fn compile(patterns: impl IntoIterator<Item = impl AsRef<str>>) -> Result<RegexSet> {
+    Ok(RegexSet::new(expressions(patterns)?)?)
+}
+
+// Only boolean domain matchers can merge regexps into their full-name
+// index. For value lookups (hosts, redirect) this would change precedence.
+pub fn compile_domains(
+    patterns: Vec<String>,
+    full: &mut HashSet<String>,
+) -> Result<Option<RegexSet>> {
+    let mut remaining = expressions(patterns)?;
+    remaining.retain(|pattern| {
+        if let Some(name) = exact_name(pattern) {
+            full.insert(name);
+            false
+        } else {
+            true
+        }
+    });
+    Ok((!remaining.is_empty())
+        .then(|| RegexSet::new(remaining))
+        .transpose()?)
+}
+
+fn exact_name(pattern: &str) -> Option<String> {
+    // A cheap prefilter only. HIR distinguishes text anchors from line
+    // anchors and checks escapes, alternatives and flags before indexing.
+    if !(pattern.starts_with('^') || pattern.starts_with(r"\A"))
+        || !(pattern.ends_with('$') || pattern.ends_with(r"\z"))
+    {
+        return None;
+    }
+    let hir = regex_syntax::parse(pattern).ok()?;
+    let HirKind::Concat(parts) = hir.kind() else {
+        return None;
+    };
+    let [start, text, end] = parts.as_slice() else {
+        return None;
+    };
+    match (start.kind(), text.kind(), end.kind()) {
+        (HirKind::Look(Look::Start), HirKind::Literal(bytes), HirKind::Look(Look::End)) => {
+            // Never lowercase a case-sensitive literal or trim a final dot.
+            Some(std::str::from_utf8(&bytes.0).ok()?.to_owned())
+        }
+        _ => None,
+    }
+}
+
+fn expressions(patterns: impl IntoIterator<Item = impl AsRef<str>>) -> Result<Vec<String>> {
     let mut budget = MAX_EXPANSION;
     let mut expressions = Vec::new();
     for s in patterns {
@@ -22,7 +72,7 @@ pub fn compile(patterns: impl IntoIterator<Item = impl AsRef<str>>) -> Result<Re
             .ok_or_else(|| anyhow::anyhow!("regexp expansion too large"))?;
         expressions.push(pattern);
     }
-    Ok(RegexSet::new(expressions)?)
+    Ok(expressions)
 }
 
 fn translate(pattern: &str, limit: usize) -> Result<String> {
@@ -544,6 +594,58 @@ fn escape(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_domains_preserve_regexp_semantics() {
+        let patterns = [
+            r"^A\.test$",
+            r"\Aq[.]test\z",
+            r"^\Qx+y.test\E$",
+            r"^end\.$",
+            r"^one|two$",
+            r"^foo(?m)$",
+            r"^(?i:fold)$",
+            r"^x.y$",
+            r"^cost\$",
+            r"^$",
+        ];
+        let original = compile(patterns).unwrap();
+        let mut full = HashSet::new();
+        let rest = compile_domains(patterns.map(String::from).into(), &mut full)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            full,
+            ["A.test", "q.test", "x+y.test", "end."]
+                .map(String::from)
+                .into()
+        );
+        for name in [
+            "A.test",
+            "a.test",
+            "q.test",
+            "x+y.test",
+            "xxxy.test",
+            "end",
+            "end.",
+            "one.test",
+            "atwo",
+            "foo\nbar",
+            "FoLd",
+            "xay",
+            "cost$ly",
+            "",
+            "miss",
+        ] {
+            assert_eq!(
+                original.is_match(name),
+                full.contains(name) || rest.is_match(name),
+                "{name:?}"
+            );
+        }
+        assert!(compile_domains(vec![r"^bad[$".into()], &mut full).is_err());
+    }
+
     #[test]
     fn go_groups_and_counts() {
         for (pattern, text) in [
