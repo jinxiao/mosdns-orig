@@ -1,5 +1,6 @@
 //! Opt-in, loopback-only diagnostics. SIGPROF and ITIMER_PROF are process
 //! resources. Hold the permit until the guard is dropped, even on disconnect.
+use crate::metrics::Workers;
 use axum::{
     Router,
     extract::{Request, State},
@@ -22,11 +23,15 @@ use tokio::sync::Semaphore;
 type Symbols = Arc<RwLock<HashMap<usize, String>>>;
 static AVAILABLE: Semaphore = Semaphore::const_new(1);
 
-pub(super) fn router() -> Router {
+pub(super) fn router(workers: Workers) -> Router {
     Router::new()
         .route("/debug/pprof", get(index))
         .route("/debug/pprof/", get(index))
         .route("/debug/pprof/profile", get(cpu))
+        .route(
+            "/debug/pprof/trace",
+            get(trace).layer(axum::Extension(workers)),
+        )
         .route("/debug/pprof/symbol", get(symbol))
         .route("/debug/pprof/cmdline", get(cmdline))
         .route_layer(middleware::from_fn(protect))
@@ -72,6 +77,7 @@ async fn index() -> Html<&'static str> {
         r#"<!doctype html><title>mosdns-rust profiles</title>
 <h1>mosdns-rust profiles</h1>
 <p><a href="/debug/pprof/profile?seconds=30">CPU profile</a> (gzip pprof, 30 seconds)</p>
+<p><a href="/debug/pprof/trace?seconds=1">Tokio worker trace</a> (Chrome trace JSON, 1 second)</p>
 <p><a href="/debug/pprof/cmdline">Command line</a> · <a href="/debug/pprof/symbol">Sampled symbols</a></p>"#,
     )
 }
@@ -104,29 +110,115 @@ async fn symbol(State(symbols): State<Symbols>, uri: Uri) -> String {
     body
 }
 
-async fn cpu(State(symbols): State<Symbols>, uri: Uri) -> Result<Response, StatusCode> {
-    let seconds = uri
-        .query()
+fn seconds(uri: &Uri) -> Option<&str> {
+    uri.query()
         .unwrap_or_default()
         .split('&')
         .find_map(|pair| pair.strip_prefix("seconds="))
+}
+
+async fn capture(
+    collect: impl FnOnce(mpsc::Receiver<()>) -> anyhow::Result<Vec<u8>> + Send + 'static,
+) -> Result<Vec<u8>, StatusCode> {
+    let permit = AVAILABLE.try_acquire().map_err(|_| StatusCode::CONFLICT)?;
+    let (connected, cancel) = mpsc::channel::<()>();
+    let job = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        collect(cancel)
+    });
+    let result = job.await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    drop(connected);
+    result.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+async fn trace(
+    axum::Extension(workers): axum::Extension<Workers>,
+    uri: Uri,
+) -> Result<Response, StatusCode> {
+    let duration = seconds(&uri)
+        .unwrap_or("1")
+        .parse::<f64>()
+        .ok()
+        .filter(|&s| s > 0.0 && s <= 60.0)
+        .map(Duration::from_secs_f64)
+        .filter(|d| !d.is_zero())
+        .ok_or(StatusCode::BAD_REQUEST)?;
+    let bytes = capture(move |cancel| worker_trace(duration, cancel, workers)).await?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"trace.json\"",
+            ),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+// Chrome counter events expose measured scheduling activity without
+// manufacturing task spans or installing hooks on every poll.
+fn worker_trace(
+    duration: Duration,
+    cancel: mpsc::Receiver<()>,
+    workers: Workers,
+) -> anyhow::Result<Vec<u8>> {
+    use std::time::Instant;
+    let mut bytes = br#"{"traceEvents":["#.to_vec();
+    let start = Instant::now();
+    let pid = std::process::id();
+    // Limit output to about 24k samples even with 256 workers.
+    let period = Duration::from_millis(50).max(duration * workers.len() as u32 / 24000);
+    let mut first = true;
+    loop {
+        let elapsed = start.elapsed();
+        let ts = elapsed.as_micros();
+        for (tid, slot) in workers.iter().enumerate() {
+            let Some(m) = slot.get() else { continue };
+            for (name, value) in [
+                ("alive_tasks", m.num_alive_tasks() as u128),
+                ("global_queue_depth", m.global_queue_depth() as u128),
+                ("busy_us", m.worker_total_busy_duration(0).as_micros()),
+                ("parks", m.worker_park_count(0) as u128),
+            ] {
+                if !first {
+                    bytes.push(b',');
+                }
+                first = false;
+                write!(
+                    bytes,
+                    r#"{{"name":"worker {tid} {name}","cat":"tokio","ph":"C","pid":{pid},"tid":{tid},"ts":{ts},"args":{{"value":{value}}}}}"#
+                )?;
+            }
+        }
+        if elapsed >= duration {
+            break;
+        }
+        let wait = period.min(duration - elapsed);
+        if !matches!(
+            cancel.recv_timeout(wait),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ) {
+            return Ok(Vec::new());
+        }
+    }
+    bytes.extend_from_slice(b"]}");
+    Ok(bytes)
+}
+
+async fn cpu(State(symbols): State<Symbols>, uri: Uri) -> Result<Response, StatusCode> {
+    let duration = seconds(&uri)
         .unwrap_or("30")
         .parse::<u64>()
         .ok()
         .filter(|s| (1..=60).contains(s))
+        .map(Duration::from_secs)
         .ok_or(StatusCode::BAD_REQUEST)?;
-    let permit = AVAILABLE.try_acquire().map_err(|_| StatusCode::CONFLICT)?;
     if !signal_available() {
         return Err(StatusCode::CONFLICT);
     }
-    let (connected, cancel) = mpsc::channel::<()>();
-    let job = tokio::task::spawn_blocking(move || {
-        let _permit = permit;
-        collect(Duration::from_secs(seconds), cancel, symbols)
-    });
-    let result = job.await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    drop(connected);
-    let bytes = result.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let bytes = capture(move |cancel| collect(duration, cancel, symbols)).await?;
     Ok((
         [
             (header::CONTENT_TYPE, "application/octet-stream"),

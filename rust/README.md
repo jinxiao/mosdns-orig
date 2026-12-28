@@ -135,7 +135,7 @@ TCP 和 DoT 配置 enable_pipeline 为 true，或使用 tcp+pipeline:// 和 tls+
 
 启用 API 后访问 `GET /`，可查看当前可用的请求方法和接口路径。回环监听列出已配置的插件标签，其他地址显示 `{tag}` 占位符。
 
-用 `GET /metrics` 抓取指标。命名缓存按 tag 统计，forward 为插件统计整体失败次数，并为有标签的上游按 tag 和 upstream 统计连接、请求、超时、取消、健康状态与延迟。把 `metrics_collector incoming` 放在序列开头，可按 name 统计后续规则的请求量、处理中的请求数、失败数和有应答请求的毫秒延迟分布。Linux 还提供进程指标。Rust 进程没有 Go 运行时指标。
+用 `GET /metrics` 抓取指标。命名缓存按 tag 统计，forward 为插件统计整体失败次数，并为有标签的上游按 tag 和 upstream 统计连接、请求、超时、取消、健康状态与延迟。把 `metrics_collector incoming` 放在序列开头，可按 name 统计后续规则的请求量、处理中的请求数、失败数和有应答请求的毫秒延迟分布。Linux 还提供进程指标。Tokio 运行时按 worker 暴露 tokio_alive_tasks 和 tokio_global_queue_depth，支持 64 位原子操作的平台还提供 tokio_worker_busy_seconds_total 和 tokio_worker_parks_total。
 
 在 Linux GNU 的 x86-64 和 AArch64 上，设置 `MOSDNS_PPROF=1` 并将 `api.http` 绑定到回环地址，可从本机打开 `/debug/pprof/`。它会暴露启动参数、函数名称和地址，请只在可信的本地环境按需开启，避免通过代理公开。CPU 采样独占 SIGPROF 和 ITIMER_PROF，请勿与使用同一信号或计时器的其他分析器同时运行。
 
@@ -144,6 +144,8 @@ go tool pprof -top 'http://127.0.0.1:9091/debug/pprof/profile?seconds=10'
 ```
 
 采样频率为 100 Hz，默认 30 秒，允许 1 到 60 秒。同一时间只接受一个请求。生成的 gzip 压缩文件含 Rust 符号，可用 pprof 离线分析。为降低信号处理期间死锁的风险，跳过 libc 等库内的采样，结果可能低估系统调用和分配器的开销。`/debug/pprof/symbol` 查询最近一次采样中的函数地址，`/debug/pprof/cmdline` 返回以零字节分隔的命令行。
+
+通过 `GET /debug/pprof/trace?seconds=1` 下载 Chrome Trace JSON，可用 Perfetto 查看各工作线程的活动任务数、全局队列长度、累计忙碌时间（微秒）和累计休眠次数。常规采样间隔至少 50 毫秒，结束时补采一次。长时间、多线程采集会降低频率。时长默认为 1 秒，允许正小数，最长 60 秒。该接口与 CPU 采样共用一个名额。它记录计数器变化，不包含单个任务的调用栈，不能用 `go tool trace` 打开。
 
 ### 过期缓存
 

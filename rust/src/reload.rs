@@ -236,7 +236,7 @@ impl Registry {
             paths.push(("/status/trace".to_owned(), "POST"));
         }
         if profiling {
-            for path in ["", "/", "/cmdline", "/profile", "/symbol"] {
+            for path in ["", "/", "/cmdline", "/profile", "/symbol", "/trace"] {
                 paths.push((format!("/debug/pprof{path}"), "GET"));
             }
         }
@@ -311,7 +311,11 @@ impl Background {
             .transpose()
     }
 
-    pub fn start(self, tasks: &mut JoinSet<std::io::Result<()>>) -> std::io::Result<()> {
+    pub fn start(
+        self,
+        tasks: &mut JoinSet<std::io::Result<()>>,
+        workers: crate::metrics::Workers,
+    ) -> std::io::Result<()> {
         let local = self
             .local_addr()?
             .is_some_and(|addr| addr.ip().to_canonical().is_loopback());
@@ -357,6 +361,7 @@ impl Background {
             let scraper = Arc::new(crate::metrics::Scraper::new(
                 self.registry.metrics,
                 self.registry.caches.clone(),
+                workers.clone(),
             ));
             let router = Router::new()
                 .route(
@@ -390,7 +395,7 @@ impl Background {
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
             let router = if profiling {
-                router.merge(profile::router())
+                router.merge(profile::router(workers))
             } else {
                 router
             };

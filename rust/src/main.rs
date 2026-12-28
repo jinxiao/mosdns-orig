@@ -145,7 +145,9 @@ fn run(plan: config::Plan, workers: usize, as_service: bool) -> Result<()> {
     let (stop, _) = tokio::sync::watch::channel(false);
     let (tx, rx) = std::sync::mpsc::channel();
     let (ready, started) = std::sync::mpsc::channel();
-    for group in groups {
+    let metrics: metrics::Workers = (0..workers).map(|_| std::sync::OnceLock::new()).collect();
+    for (index, group) in groups.into_iter().enumerate() {
+        let metrics = metrics.clone();
         let ready = ready.clone();
         let background = background.take();
         let handle_signals = background.is_some() && (logger.file || as_service);
@@ -160,10 +162,11 @@ fn run(plan: config::Plan, workers: usize, as_service: bool) -> Result<()> {
                     let rt = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()?;
+                    metrics[index].get_or_init(|| rt.metrics());
                     rt.block_on(async move {
                         let mut listeners = tokio::task::JoinSet::new();
                         if let Some(background) = background {
-                            background.start(&mut listeners)?;
+                            background.start(&mut listeners, metrics)?;
                         }
                         for (socket, s) in group {
                             match socket {

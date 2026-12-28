@@ -272,13 +272,58 @@ impl Drop for Connection {
     }
 }
 
+// Each DNS worker owns a current-thread runtime. Read the built-in
+// counters only when diagnostics are requested, never per packet.
+pub type Workers = Arc<[std::sync::OnceLock<tokio::runtime::RuntimeMetrics>]>;
+
+fn worker_metrics(workers: &Workers, body: &mut String) {
+    use std::fmt::Write;
+    let mut series =
+        |name: &str, kind: &str, help: &str, get: fn(&tokio::runtime::RuntimeMetrics) -> f64| {
+            writeln!(body, "# HELP {name} {help}\n# TYPE {name} {kind}").unwrap();
+            for (index, worker) in workers.iter().enumerate() {
+                if let Some(metrics) = worker.get() {
+                    writeln!(body, "{name}{{worker=\"{index}\"}} {}", get(metrics)).unwrap();
+                }
+            }
+        };
+    series(
+        "tokio_alive_tasks",
+        "gauge",
+        "Live tasks on the runtime.",
+        |m| m.num_alive_tasks() as f64,
+    );
+    series(
+        "tokio_global_queue_depth",
+        "gauge",
+        "Tasks in the global scheduling queue.",
+        |m| m.global_queue_depth() as f64,
+    );
+    #[cfg(target_has_atomic = "64")]
+    {
+        series(
+            "tokio_worker_busy_seconds_total",
+            "counter",
+            "Time processing scheduled tasks.",
+            |m| m.worker_total_busy_duration(0).as_secs_f64(),
+        );
+        series(
+            "tokio_worker_parks_total",
+            "counter",
+            "Times the worker has parked.",
+            |m| m.worker_park_count(0) as f64,
+        );
+    }
+}
+
 pub struct Scraper {
+    workers: Workers,
     registry: Registry,
     caches: Caches,
     slots: Arc<tokio::sync::Semaphore>,
 }
 impl Scraper {
-    pub fn new(registry: Registry, caches: Caches) -> Self {
+    pub fn new(registry: Registry, caches: Caches, workers: Workers) -> Self {
         #[cfg(target_os = "linux")]
         registry
             .register(Box::new(
@@ -288,6 +333,7 @@ impl Scraper {
         Self {
             registry,
             caches,
+            workers,
             slots: Arc::new(tokio::sync::Semaphore::new(2)),
         }
     }
@@ -303,9 +349,10 @@ impl Scraper {
                 cache.sample_size();
             }
             let encoder = TextEncoder::new();
-            let body = encoder
+            let mut body = encoder
                 .encode_to_string(&self.registry.gather())
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            worker_metrics(&self.workers, &mut body);
             Ok((
                 [(header::CONTENT_TYPE, encoder.format_type().to_owned())],
                 body,

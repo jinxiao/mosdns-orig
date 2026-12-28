@@ -1771,6 +1771,82 @@ $GENERATE 1-2 new$ A (
 
     @unittest.skipUnless(sys.platform == "linux" and platform.libc_ver()[0] == "glibc"
                          and platform.machine() in ("x86_64", "aarch64"), "GNU/Linux profiler")
+    def test_native_worker_trace(self):
+        ports = []
+        def check(client, addr):
+            port = ports[0]
+            def get(path, status, headers=None):
+                conn = HTTPConnection("127.0.0.1", port, timeout=3)
+                try:
+                    conn.request("GET", path, headers=headers or {})
+                    r = conn.getresponse()
+                    self.assertEqual(r.status, status)
+                    return r.read()
+                finally:
+                    conn.close()
+            path = "/debug/pprof/trace"
+            get(path, 403, {"Host": "other.test"})
+            for invalid in ("nan", "0", "-1", "60.1"):
+                get(path + "?seconds=" + invalid, 400)
+            c = HTTPConnection("127.0.0.1", port, timeout=3)
+            try:
+                c.request("GET", path + "?seconds=0.5")
+                wire = bytes.fromhex("12340100000100000000000001610000010001")
+                for _ in range(20):
+                    client.sendto(wire, addr)
+                    self.assertEqual(client.recv(512)[3] & 15, 3)
+                    time.sleep(.01)
+                r = c.getresponse()
+                self.assertEqual(r.status, 200)
+                self.assertEqual(r.getheader("Content-Type"), "application/json")
+                self.assertEqual(r.getheader("Cache-Control"), "no-store")
+                events = json.loads(r.read())["traceEvents"]
+            finally:
+                c.close()
+            metrics = get("/metrics", 200).decode()
+            busy = 0
+            for worker in (0, 1):
+                for name, metric in [("busy_us", "worker_busy_seconds_total"),
+                                     ("parks", "worker_parks_total"),
+                                     ("alive_tasks", "alive_tasks"),
+                                     ("global_queue_depth", "global_queue_depth")]:
+                    key = 'tokio_%s{worker="%d"} ' % (metric, worker)
+                    self.assertEqual(metrics.count(key), 1)
+                    track = [e for e in events if e["name"] == f"worker {worker} {name}"]
+                    self.assertGreaterEqual(len(track), 2)
+                    self.assertTrue(all(e["tid"] == worker and e["ph"] == "C" for e in track))
+                    self.assertGreaterEqual(track[-1]["ts"], 500000)
+                    values = [e["args"]["value"] for e in track]
+                    if name in ("busy_us", "parks"):
+                        self.assertEqual(sorted(values), values)
+                    if name == "busy_us":
+                        busy += values[-1] - values[0]
+            self.assertGreater(busy, 0)
+            c = HTTPConnection("127.0.0.1", port, timeout=3)
+            try:
+                c.request("GET", path + "?seconds=30")
+                time.sleep(.1)
+                get(path, 409)
+            finally:
+                c.close()
+            end = time.monotonic() + 3
+            while True:
+                conn = HTTPConnection("127.0.0.1", port, timeout=3)
+                try:
+                    conn.request("GET", path + "?seconds=0.01")
+                    r = conn.getresponse()
+                    if r.status != 409:
+                        self.assertEqual(r.status, 200)
+                        break
+                finally:
+                    conn.close()
+                self.assertLess(time.monotonic(), end)
+                time.sleep(.03)
+        resolve(RUST, [sequence("main", "reject 3")], [], env=dict(ENV, MOSDNS_WORKERS="2",
+                MOSDNS_PPROF="1"), before=ports.append, exchange=check)
+
+    @unittest.skipUnless(sys.platform == "linux" and platform.libc_ver()[0] == "glibc"
+                         and platform.machine() in ("x86_64", "aarch64"), "GNU/Linux profiler")
     def test_native_cpu_profile(self):
         plugins = [sequence("main", "reject 3")]
         def request(port, path, code, method="GET", headers=None):
@@ -1809,6 +1885,7 @@ $GENERATE 1-2 new$ A (
                 c.request("GET", "/debug/pprof/profile?seconds=30")
                 time.sleep(.1)
                 request(port, "profile?seconds=1", 409)
+                request(port, "trace?seconds=0.1", 409)
             finally:
                 c.close()
             # Disconnect cancels the 30s profile and releases the only slot.
@@ -1873,6 +1950,7 @@ $GENERATE 1-2 new$ A (
                 self.assertEqual("POST /status/trace" in entries, status)
                 if binary == RUST:
                     self.assertEqual("GET /debug/pprof/profile" in lines, profile)
+                    self.assertEqual("GET /debug/pprof/trace" in lines, profile)
                 results.append(entries)
             finally:
                 conn.close()
