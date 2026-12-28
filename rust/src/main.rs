@@ -64,7 +64,9 @@ fn run(plan: config::Plan, workers: usize, as_service: bool) -> Result<()> {
     } else {
         workers
     };
-    let mut background = Some(plan.registry.bind(plan.api)?);
+    let background = plan.registry.bind(plan.api)?;
+    let api_addr = background.local_addr()?;
+    let mut background = Some(background);
     let mut protocols = Vec::new();
     if servers.iter().any(|s| s.tcp.is_none() && s.quic.is_none()) {
         protocols.push("UDP");
@@ -98,7 +100,7 @@ fn run(plan: config::Plan, workers: usize, as_service: bool) -> Result<()> {
             let socket = match (&s.addr, *endpoint) {
                 (Address::Abstract(name), _) => tcp::bind_unix(name).map(Bound::Unix),
                 (_, Some(addr)) if s.quic.is_some() => quic::bind(addr).map(Bound::Quic),
-                (_, Some(addr)) if s.tcp.is_some() => tcp::bind(addr).map(Bound::Tcp),
+                (_, Some(addr)) if s.tcp.is_some() => tcp::bind(addr, true).map(Bound::Tcp),
                 (_, Some(addr)) => udp::bind(addr).map(Bound::Udp),
                 _ => unreachable!("resolved Internet listener"),
             }
@@ -208,6 +210,14 @@ fn run(plan: config::Plan, workers: usize, as_service: bool) -> Result<()> {
         }
     }
     diagnostic!("mosdns-rust native {protocol}, {workers} workers");
+    if let Some(addr) = api_addr {
+        logger.event(
+            Level::Info,
+            "",
+            "starting api http server",
+            || serde_json::json!({"addr":addr.to_string()}),
+        );
+    }
     for (s, endpoint) in servers.iter().zip(actual) {
         let msg = if s.quic.is_some() {
             "quic server started"

@@ -68,19 +68,26 @@ pub struct Api {
 }
 
 impl Api {
+    fn address(&self) -> Result<crate::config::Address> {
+        ensure!(!self.http.starts_with('@'), "API requires a TCP address");
+        crate::config::Address::parse(&self.http, true)
+    }
+
     pub fn status_builder(&self) -> Result<Option<crate::status::Builder>> {
-        if !self.http.is_empty() {
-            let local = if let Ok(addr) = self.http.parse::<SocketAddr>() {
-                addr.ip().to_canonical().is_loopback()
-            } else {
-                let (host, port) = self.http.rsplit_once(':').context("missing API port")?;
-                ensure!(
-                    !host.contains([':', '[', ']', '/']) && !host.contains(char::is_whitespace),
-                    "invalid API host"
-                );
-                port.parse::<u16>().context("invalid API port")?;
-                host == "localhost"
+        if self.enabled() {
+            let crate::config::Address::Inet { host, .. } = self.address()? else {
+                unreachable!("validated TCP address")
             };
+            // Decide before DNS resolution, just like APIConfig.statusEnabled.
+            // Address normalizes host case, so check the original spelling too.
+            let original = self.http.rsplit_once(':').unwrap().0;
+            let local = matches!(original, "localhost" | "[localhost]")
+                || host
+                    .split('%')
+                    .next()
+                    .unwrap()
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.to_canonical().is_loopback());
             if self.status.unwrap_or(local) {
                 return Ok(Some(crate::status::Builder::new(self.status_details)));
             }
@@ -182,13 +189,18 @@ impl Registry {
             }
             None
         } else {
-            let addr = if api.http.starts_with(':') {
-                format!("[::]{}", api.http)
-            } else {
-                api.http
-            };
-            let listener = TcpListener::bind(&addr).with_context(|| format!("bind API {addr}"))?;
-            listener.set_nonblocking(true)?;
+            let addr = api
+                .address()?
+                .resolve(true)?
+                .context("API requires a TCP address")?;
+            if api.status.is_none() && self.status.is_some() {
+                ensure!(
+                    addr.ip().to_canonical().is_loopback(),
+                    "API status requires loopback or explicit status option"
+                );
+            }
+            let listener =
+                crate::tcp::bind(addr, false).with_context(|| format!("bind API {addr}"))?;
             Some(listener)
         };
         Ok(Background {
@@ -225,6 +237,13 @@ pub struct Background {
 }
 
 impl Background {
+    pub fn local_addr(&self) -> std::io::Result<Option<SocketAddr>> {
+        self.socket
+            .as_ref()
+            .map(TcpListener::local_addr)
+            .transpose()
+    }
+
     pub fn start(self, tasks: &mut JoinSet<std::io::Result<()>>) -> std::io::Result<()> {
         let mut caches = self.registry.inline_caches;
         caches.extend(self.registry.caches.values().cloned());
@@ -363,9 +382,30 @@ mod tests {
     }
 
     #[test]
+    fn wildcard_api_keeps_ipv4_and_exclusive_port() {
+        use std::net::TcpStream;
+        let api = Api {
+            http: "0.0.0.0:0".into(),
+            ..Default::default()
+        };
+        let background = Registry::new(&api).unwrap().bind(api).unwrap();
+        let addr = background.local_addr().unwrap().unwrap();
+        let listener = background.socket.unwrap();
+        // No handlers run on this socket.
+        assert!(!socket2::SockRef::from(&listener).reuse_port().unwrap());
+        TcpStream::connect(("127.0.0.1", addr.port())).unwrap();
+        if addr.is_ipv6() {
+            assert!(!socket2::SockRef::from(&listener).only_v6().unwrap());
+        }
+    }
+
+    #[test]
     fn respect_implicit_loopback_status() {
         for addr in [
             "localhost:8080",
+            "127.0.0.1:http",
+            "[::1%lo]:0",
+            "[localhost]:",
             "127.0.0.2:8080",
             "[::1]:8080",
             "[::ffff:127.0.0.1]:8080",
@@ -385,7 +425,19 @@ mod tests {
         assert!(public.status_builder().unwrap().is_none());
         public.status = Some(true);
         assert!(public.status_builder().unwrap().is_some());
-        for addr in ["localhost", "127.0.0.1:99999", "[::1]:bad"] {
+        for addr in [
+            "LOCALHOST:8080",
+            "localhost.example:http",
+            ":0",
+            "[::]:http",
+        ] {
+            let api = Api {
+                http: addr.into(),
+                ..Default::default()
+            };
+            assert!(api.status_builder().unwrap().is_none());
+        }
+        for addr in ["localhost", "127.0.0.1:99999", "[::1]:bad?", "@abstract"] {
             assert!(
                 Api {
                     http: addr.into(),

@@ -1585,6 +1585,47 @@ $GENERATE 1-2 new$ A (
                     if binary == RUST or reuse:
                         resolve(binary, plugins, [], env=dict(ENV, MOSDNS_WORKERS="2"), exchange=check)
 
+    def test_api_listeners(self):
+        with tempfile.TemporaryDirectory() as folder:
+            config = Path(folder) / "api.yaml"
+            for address in ["127.0.0.1:http", "[::1%lo]:0", "localhost:"]:
+                config.write_text(json.dumps(dict(api=dict(http=address))))
+                for binary in (GO, RUST):
+                    subprocess.run([binary, "config", "check", "-c", config],
+                                   env=ENV, capture_output=True, timeout=5, check=True)
+            # Only the Rust startup event includes the OS-assigned port.
+            for index, (address, status) in enumerate([
+                ("[127.0.0.1]:0", True), ("localhost:", True), ("LOCALHOST:0", False)
+            ]):
+                log = Path(folder) / f"{index}.log"
+                config.write_text(json.dumps(dict(api=dict(http=address),
+                    log=dict(format="json", file=str(log)))))
+                proc = subprocess.Popen([RUST, "start", "-c", config], env=ENV,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                try:
+                    end = time.monotonic()+5
+                    while not log.exists() or b"starting api http server" not in log.read_bytes():
+                        self.assertIsNone(proc.poll())
+                        self.assertLess(time.monotonic(), end)
+                        time.sleep(.01)
+                    row = next(json.loads(line) for line in log.read_text().splitlines()
+                               if "starting api http server" in line)
+                    host, port = row["addr"].rsplit(":", 1)
+                    self.assertTrue(ipaddress.ip_address(host.strip("[]")).is_loopback)
+                    self.assertNotEqual(port, "0")
+                    conn = HTTPConnection(host.strip("[]"), int(port), timeout=2)
+                    try:
+                        conn.request("GET", "/status/graph")
+                        response = conn.getresponse()
+                        self.assertEqual(response.status, 200 if status else 404)
+                        response.read()
+                    finally:
+                        conn.close()
+                finally:
+                    proc.terminate()
+                    proc.wait(timeout=3)
+                    proc.stdout.close()
+
     def test_dynamic_listeners(self):
         def check(_, __):
             until = time.monotonic()+2
