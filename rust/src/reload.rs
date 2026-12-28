@@ -164,6 +164,49 @@ pub struct Options {
     pub seconds: u64,
 }
 
+const STATUS_GET: &[&str] = &[
+    "/status",
+    "/status/",
+    "/status/app.js",
+    "/status/style.css",
+    "/status/flow.js",
+    "/status/graph",
+    "/status/upstreams",
+];
+
+// Go returns its API directory when the status page isn't mounted.
+// Use fixed paths so query strings and request bodies are never echoed.
+fn help_routes(directory: bytes::Bytes, disabled_local: bool) -> Router {
+    use axum::routing::{MethodFilter, on};
+    use bytes::{Buf, Bytes};
+
+    let route = |path: &'static str, method: &'static str, filter| {
+        let header = Bytes::from(format!("Invalid request {method} {path}\n\n"));
+        let entries = directory.clone();
+        on(filter, move || async move {
+            (
+                [
+                    ("content-type", "text/plain; charset=utf-8"),
+                    ("cache-control", "no-store"),
+                    ("x-content-type-options", "nosniff"),
+                ],
+                header.chain(entries),
+            )
+        })
+    };
+    let mut router = Router::new().route("/", route("/", "GET", MethodFilter::GET));
+    if disabled_local {
+        for &path in STATUS_GET {
+            router = router.route(path, route(path, "GET", MethodFilter::GET));
+        }
+        router = router.route(
+            "/status/trace",
+            route("/status/trace", "POST", MethodFilter::POST),
+        );
+    }
+    router
+}
+
 impl Registry {
     pub fn new(api: &Api) -> Result<Self> {
         Ok(Self {
@@ -270,16 +313,8 @@ impl Registry {
             paths.push((format!("/plugins/{}/reload", tag(key)), "POST"));
         }
         if self.status.is_some() {
-            for path in [
-                "",
-                "/",
-                "/app.js",
-                "/style.css",
-                "/flow.js",
-                "/graph",
-                "/upstreams",
-            ] {
-                paths.push((format!("/status{path}"), "GET"));
+            for &path in STATUS_GET {
+                paths.push((path.to_owned(), "GET"));
             }
             paths.push(("/status/trace".to_owned(), "POST"));
         }
@@ -306,7 +341,7 @@ impl Registry {
         }
         paths.sort_unstable();
         paths.dedup();
-        let mut body = String::from("Invalid request GET /\n\nAvailable api urls:\n");
+        let mut body = String::from("Available api urls:\n");
         for (path, method) in paths {
             writeln!(body, "{method} {path}").unwrap();
         }
@@ -423,22 +458,13 @@ impl Background {
                 workers.clone(),
             ));
             let router = Router::new()
-                .route(
-                    "/",
-                    axum::routing::get(move || async move {
-                        (
-                            [
-                                ("content-type", "text/plain; charset=utf-8"),
-                                ("cache-control", "no-store"),
-                                ("x-content-type-options", "nosniff"),
-                            ],
-                            directory,
-                        )
-                    }),
-                )
                 .route("/metrics", axum::routing::get(move || scraper.scrape()))
                 .route("/plugins/{tag}/reload", post(manual))
                 .with_state(Arc::new(self.registry.manual))
+                .merge(help_routes(
+                    directory,
+                    local && self.registry.status.is_none(),
+                ))
                 .fallback_service(crate::cache::api::router(
                     self.registry.caches,
                     self.registry.reverse,
@@ -559,6 +585,34 @@ mod tests {
         let local = std::str::from_utf8(&local).unwrap();
         assert!(local.contains("POST /plugins/private%20name%5C%25%25%3F/reload"));
         assert!(local.contains("POST /plugins/a%23b%0A/reload"));
+    }
+
+    #[tokio::test]
+    async fn nonlocal_directory_does_not_handle_disabled_status_paths() {
+        use axum::{body::Body, http::Request};
+        use tower_service::Service;
+
+        let registry = Registry::default();
+        let mut router = help_routes(registry.directory(false, None), false);
+        for path in STATUS_GET.iter().copied().chain(["/status/trace", "/"]) {
+            let method = if path == "/status/trace" {
+                "POST"
+            } else {
+                "GET"
+            };
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .body(Body::empty())
+                .unwrap();
+            let response = router.call(request).await.unwrap();
+            let expected = if path == "/" {
+                StatusCode::OK
+            } else {
+                StatusCode::NOT_FOUND
+            };
+            assert_eq!(response.status(), expected, "{path}");
+        }
     }
 
     #[test]

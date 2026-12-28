@@ -80,6 +80,8 @@ Linux 集合写入直接使用 netfilter netlink，无需调用外部命令。�
 
 `mosdns-rust config gen config.yaml` 写入与 Go 相同的模板，会覆盖目标文件。`mosdns-rust config conv -i config.yaml -o config.toml` 可在 YAML、JSON 和 TOML 之间转换，目标文件须不存在。转换不展开 include，不保留注释。离线 config check 和 Go 一样校验日志和插件，不启动监听器。api.http 地址格式有误时，Rust 会在标准错误输出警告，退出码仍由配置解码、日志和插件检查决定。start 会在绑定端口前拒绝该地址。启动时支持只启用管理 API。如果没有配置 DNS 和管理端口，start 仍会用一个工作线程运行后台任务，直到收到停止信号。只想检查配置时请用 config check。
 
+配置键忽略大小写。列表以外可混用点分路径和嵌套映射。例如 YAML 的 `log.level: info` 与 `log: {level: info}` 等效。插件列表内的键按字段名处理，不能把 args 和 size 合写为 args.size。避免在同一配置中重复指定相同路径。JSON 转 TOML 时数字按双精度浮点数处理，需要精确保留的长编号请使用字符串。
+
 也支持 `.env` 和 `.dotenv`。例如 `log.level=info` 和 `api.status=false` 使用点号分层。双引号或未加引号的值中，`$NAME` 和 `${NAME}` 优先引用进程环境，再查找文件中已定义的变量。双引号和未加引号的值用 `\$` 表示字面量美元符号，单引号保留原文。请只读取可信配置，环境变量可能包含敏感值。从 dotenv 转换时新建的文件仅属主可读写。输入和展开后的值分别限制为 16 MiB。解码为 UTF-8 后，每个物理行最多 65,535 字节，不计换行符。多行引号内的续行也受此限制。键最多 64 层，所有赋值累计不超过 100,000 个路径片段。
 
 与 Go 的 Viper 一样，dotenv 输出把嵌套键用下划线连接并大写，把列表格式化为字符串。从 JSON 转为 dotenv 时，数字按双精度浮点数格式化，过大的整数可能舍入。需精确保留的长编号请写成字符串。输出不带 Shell 转义，不应当作为命令脚本执行。`config gen config.env` 的插件列表无法直接重新载入，完整服务配置应使用 YAML、JSON 或 TOML。
@@ -158,6 +160,8 @@ TCP 和 DoT 配置 enable_pipeline 为 true，或使用 tcp+pipeline:// 和 tls+
 命名集合支持 [auto_reload、manual_reload 和 reload_interval](../docs/rule-reload.md)。定时检查默认每 60 秒执行一次。更新时会在后台构建整个集合，解析失败或文件在加载期间变化时保留原有规则。嵌套的集合引用会自动看到更新。直接写在匹配器里的 &文件名只在启动时读取。
 
 使用手动重载时，请设置顶层 `api: {http: "127.0.0.1:9091", status: false}`。启用 manual_reload 后，`POST /plugins/集合标签/reload` 成功返回 204，失败返回 500。该接口没有身份验证，建议仅监听回环地址。双栈系统上的通配地址（包括 `0.0.0.0`）会同时向 IPv4 和 IPv6 开放未鉴权的管理接口。端口设为 0 时，可从启动日志的 `starting api http server` 事件查看实际端口。当前原生 API 提供重载、反向查询、缓存管理、Prometheus 指标和状态页。
+
+关闭状态页时，回环 API 对状态页的七个 GET 路径和 POST /status/trace 返回 HTTP 200 及纯文本接口目录，省略查询参数。此时不执行追踪，不提供流程图、脚本或样式。非回环监听器关闭状态页时，这些路径仍返回 404。
 
 如需[状态页](../docs/status.md)，在回环地址监听时省略 `status: false`，然后打开 `/status/`。其他地址默认关闭，显式设置 `status: true` 才启用。页面通过 `/status/graph`、`/status/upstreams` 获取流程图与上游统计，向 `/status/trace` 提交真实查询，会影响缓存、计数和上游流量。最多同时追踪 4 次，每次保留 1024 条事件和 32 条应答记录。`status_details: true` 会显示部分规则、IP 和上游地址，请只在受信任的网络启用。
 

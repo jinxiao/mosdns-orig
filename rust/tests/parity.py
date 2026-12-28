@@ -2156,8 +2156,9 @@ class Parity(unittest.TestCase):
             def check(port):
                 status, _, body = self.status_request(port, "/graph")
                 self.assertEqual(b'"plugins"' in body, enabled)
-                if enabled:
-                    self.assertEqual(status, 200)
+                self.assertEqual(status, 200)
+                if not enabled:
+                    self.assertTrue(body.startswith(b"Invalid request GET /status/graph\n"))
             for binary in (GO, RUST):
                 with self.subTest(binary=binary, status=enabled):
                     settings = {"API.Status": enabled, "Log.level": "info", "LOG.format": "json"}
@@ -4947,6 +4948,40 @@ $GENERATE 1-2 new$ A (
                         env=dict(ENV, MOSDNS_PPROF=str(int(status))))
             self.assertEqual(*results)
 
+    def test_disabled_status_directory(self):
+        plugins = [dict(type="cache", tag="store"),
+                   sequence("main", "debug_print traced", "black_hole 192.0.2.65")]
+        def run(binary):
+            rows = []
+            def check(port):
+                for path in ("", "/", "/app.js", "/style.css", "/flow.js", "/graph", "/upstreams", "/trace"):
+                    payload = dict(entry=0, name="private.test") if path=="/trace" else None
+                    code, headers, data = self.status_request(port, path, payload)
+                    self.assertEqual(code, 200)
+                    self.assertEqual(headers["content-type"], "text/plain; charset=utf-8")
+                    lines = data.decode().splitlines()
+                    method = "POST" if payload else "GET"
+                    self.assertEqual(lines[:3], [f"Invalid request {method} /status{path}", "", "Available api urls:"])
+                    self.assertIn("GET /plugins/store/dump", lines)
+                    self.assertNotIn(b"private.test", data)
+                    self.assertFalse(any("/status" in row for row in lines[3:]))
+                    rows.append([line for line in lines if "/debug/pprof" not in line])
+                    if binary == RUST:
+                        self.assertEqual(headers["cache-control"], "no-store")
+                        self.assertEqual(headers["x-content-type-options"], "nosniff")
+                        query = self.status_request(port, path+"?secret=private", payload)
+                        self.assertEqual(query[0], 200)
+                        self.assertEqual(query[2], data)
+            with tempfile.TemporaryDirectory() as folder:
+                log = Path(folder) / "disabled.log"
+                resolve(binary, plugins, [("live.test",1)], after=check, log=log, api_options=dict(status=False))
+                logs = [json.loads(line) for line in log.read_text().splitlines()]
+                queries = [x["query"] for x in logs if x["msg"]=="traced" and "query" in x]
+                self.assertEqual(len(queries),1)
+                self.assertIn("live.test.", queries[0])
+            return rows
+        self.assertEqual(run(GO), run(RUST))
+
     def test_api_directory_nested_tags(self):
         plugins = [dict(tag="team", type="cache"), dict(tag="team/flush", type="reverse_lookup"),
                    dict(tag="sub/cache", type="cache"), sequence("main", "$team/flush",
@@ -5033,8 +5068,10 @@ $GENERATE 1-2 new$ A (
                     try:
                         conn.request("GET", "/status/graph")
                         response = conn.getresponse()
-                        self.assertEqual(response.status, 200 if status else 404)
-                        response.read()
+                        self.assertEqual(response.status, 200)
+                        body = response.read()
+                        self.assertEqual(b'"plugins"' in body, status)
+                        self.assertEqual(body.startswith(b"Invalid request GET /status/graph"), not status)
                     finally:
                         conn.close()
                 finally:
