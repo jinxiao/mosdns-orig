@@ -425,7 +425,7 @@ mod tests {
                 state.leave(&rule).unwrap();
                 assert_eq!(&state.response()[4..], expected);
             }
-            let oversized = q.finish_with_options(q.error(0), &vec![0; 65520]);
+            let oversized = q.finish_with_options(q.error(0), &vec![0; 65520], None);
             assert_eq!(oversized[3] & 15, 2);
             assert_eq!(oversized[2] & 2, 0);
         }

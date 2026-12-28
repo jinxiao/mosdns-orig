@@ -48,9 +48,48 @@ impl Cursor {
     }
 }
 
+// Go's UDP truncation estimate uses the escaped spelling produced by
+// unpackString. Only character strings contribute these extra bytes.
+// In particular, NAPTR's trailing domain is not a fourth string.
+fn string_overhead(kind: u16, data: &[u8]) -> usize {
+    let (mut fields, count) = match kind {
+        13 | 16 | 19 | 20 | 27 | 56 | 99 | 100 | 258 | 261 => (data, usize::MAX),
+        35 if data.len() >= 4 => (&data[4..], 3),
+        _ => return 0,
+    };
+    let mut extra = usize::from(
+        kind == 20
+            && data
+                .first()
+                .is_some_and(|&n| usize::from(n) + 1 == data.len()),
+    );
+    for _ in 0..count {
+        let Some((&len, rest)) = fields.split_first() else {
+            break;
+        };
+        let Some((text, rest)) = rest.split_at_checked(usize::from(len)) else {
+            break;
+        };
+        for &byte in text {
+            extra += match byte {
+                b'"' | b'\\' => 1,
+                32..=126 => 0,
+                _ => 3,
+            };
+        }
+        fields = rest;
+    }
+    extra
+}
+
 // The native writer and Hickory only emit backward compression pointers.
 // Keep a prefix of complete records and the final response OPT, if present.
-pub fn truncate(data: &mut Vec<u8>, limit: usize, edns: bool) -> Option<()> {
+pub fn truncate(
+    data: &mut Vec<u8>,
+    limit: usize,
+    edns: bool,
+    spellings: Option<&crate::zone::Spellings>,
+) -> Option<()> {
     let mut cursor = Cursor::new(data, false)?;
     let opt_len = if edns { 11 } else { 0 };
     let end = data.len().checked_sub(opt_len)?;
@@ -58,16 +97,37 @@ pub fn truncate(data: &mut Vec<u8>, limit: usize, edns: bool) -> Option<()> {
         return None;
     }
     let mut keep = cursor.pos;
+    let mut extra = 0;
+    let mut saved = spellings.into_iter().flatten().peekable();
+    let mut ordinal = 0;
     let mut counts = [0u16; 3];
     'records: for (idx, n) in counts.iter_mut().enumerate() {
         for _ in 0..word(data, 6 + idx * 2) {
             let rr = cursor.next(data)?;
-            if rr.kind == 41 || cursor.pos + opt_len > limit {
+            if rr.kind == 41 || cursor.pos + opt_len + extra > limit {
+                break 'records;
+            }
+            // A redirect may prepend CNAMEs to a local RRset.
+            let spelling = if idx == 0 && rr.kind != 5 {
+                let hint = saved.next_if(|(i, _)| *i == ordinal);
+                ordinal += 1;
+                hint
+            } else {
+                None
+            };
+            extra += match spelling {
+                Some((_, crate::zone::Spelling::StringOverhead(n))) => *n,
+                _ => string_overhead(rr.kind, &data[rr.ttl + 6..cursor.pos]),
+            };
+            if cursor.pos + opt_len + extra > limit {
                 break 'records;
             }
             *n += 1;
             keep = cursor.pos;
         }
+    }
+    if keep == end {
+        return Some(());
     }
     if edns {
         data.copy_within(end.., keep);

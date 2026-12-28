@@ -93,7 +93,12 @@ impl Redirect {
     }
 }
 
-pub fn restore(reply: &[u8], original: &Query, redirected: &Query) -> Option<Vec<u8>> {
+pub fn restore(
+    reply: &[u8],
+    original: &Query,
+    redirected: &Query,
+    spellings: Option<&crate::zone::Spellings>,
+) -> Option<Vec<u8>> {
     let mut message = crate::wire::decode_message(reply).ok()?;
     let name = Name::from_bytes(original.name()).ok()?;
     let target = Name::from_bytes(redirected.name()).ok()?;
@@ -105,7 +110,7 @@ pub fn restore(reply: &[u8], original: &Query, redirected: &Query) -> Option<Vec
     message
         .answers_mut()
         .insert(0, Record::from_rdata(name, 1, RData::CNAME(CNAME(target))));
-    original.encode_restored(message)
+    original.encode_restored(message, spellings)
 }
 
 #[cfg(test)]
@@ -152,11 +157,11 @@ mod tests {
         let x = q.renamed(b"\x01x\0").unwrap();
         let rr = [192, 12, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 192, 0, 2, 1];
         let packet = x.records(4093, &rr.repeat(4093));
-        let data = q.finish(restore(&packet, &q, &x).unwrap());
+        let data = q.finish(restore(&packet, &q, &x, None).unwrap());
         assert!(data.len() <= 1232);
         let msg = hickory_proto::op::Message::from_vec(&data).unwrap();
         assert!(msg.truncated() && msg.answers().len() > 1 && msg.extensions().is_some());
         let stream = Query::parse_stream(raw).unwrap();
-        assert!(restore(&packet, &stream, &x).is_none());
+        assert!(restore(&packet, &stream, &x, None).is_none());
     }
 }

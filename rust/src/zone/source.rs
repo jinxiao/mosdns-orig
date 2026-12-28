@@ -185,6 +185,51 @@ fn expand_origin<'a>(line: &'a str, parser: &Zonefile) -> Result<std::borrow::Co
     Ok(Cow::Owned(out))
 }
 
+// Go keeps zone tokens in their original spelling. Compute the difference
+// from the packed length once, including zero for unescaped UTF-8. RFC 3597
+// data, like upstream data, is unpacked from wire instead.
+fn string_spelling(kind: &str, mut fields: &str) -> Option<super::Spelling> {
+    if !fields
+        .bytes()
+        .any(|b| b == b'\\' || !(32..=126).contains(&b))
+    {
+        return None;
+    }
+    let (skip, take) = match kind.to_ascii_uppercase().as_str() {
+        "TXT" | "NINFO" | "SPF" | "AVC" | "RESINFO" | "ISDN" => (0, usize::MAX),
+        "X25" | "UINFO" => (0, 1),
+        "HINFO" => (0, 2),
+        "GPOS" => (0, 3),
+        "NAPTR" => (2, 3),
+        _ => return None,
+    };
+    let mut peek = fields;
+    if next_field(&mut peek) == Some(r"\#") {
+        return None;
+    }
+    let mut extra = 0;
+    for token in std::iter::from_fn(|| next_field(&mut fields))
+        .skip(skip)
+        .take(take)
+    {
+        if kind.eq_ignore_ascii_case("UINFO") {
+            // UINFO discards even later chunks of the first token.
+            let raw = token
+                .strip_prefix('"')
+                .and_then(|v| v.strip_suffix('"'))
+                .unwrap_or(token);
+            let mut rest = raw.as_bytes();
+            let n = std::iter::from_fn(|| crate::wire::next_octet(&mut rest))
+                .take(255)
+                .count();
+            extra = raw.len() - rest.len() - n;
+        } else {
+            extra += token.len() - crate::wire::escaped_octets(token.as_bytes()).count();
+        }
+    }
+    Some(super::Spelling::StringOverhead(extra))
+}
+
 fn header(line: &str, parser: &mut Zonefile) -> Result<(usize, Option<super::Spelling>)> {
     let original = line.len() + 1;
     let expanded = expand_origin(line, parser)?;
@@ -248,18 +293,22 @@ fn header(line: &str, parser: &mut Zonefile) -> Result<(usize, Option<super::Spe
             }
         }
     }
-    let mut spelling = None;
+    let mut spelling = extra.and_then(|(kind, fields)| string_spelling(kind, fields));
     if let Some((kind, fields)) = extra
         && let Some(super::extra::Encoded {
             text,
             spelling: saved,
         }) = super::extra::encode(parser, kind, fields)?
     {
-        spelling = saved;
+        spelling = saved.or(spelling);
         let pos = line.len() - fields.len() - kind.len();
         parser.extend_from_slice(&line.as_bytes()[written..pos]);
         length = length - fields.len() - kind.len() + text.len();
         parser.extend_from_slice(text.as_bytes());
+    } else if line[written..].contains('\n') {
+        let escaped = line[written..].replace('\n', r"\010");
+        length += escaped.len() - line[written..].len();
+        parser.extend_from_slice(escaped.as_bytes());
     } else {
         parser.extend_from_slice(&line.as_bytes()[written..]);
     }
@@ -304,7 +353,7 @@ impl LogicalLine {
             self.data.push(c);
         }
         if self.quoted {
-            self.data.push_str(r"\010");
+            self.data.push('\n');
         } else if self.depth != 0 {
             self.data.push(' ');
         } else {
@@ -391,6 +440,11 @@ mod tests {
     #[test]
     fn charge_expanded_bitmap_and_original_line() {
         let mut zone = zonefile();
+        let multiline = "test. TXT \"a\nb\"";
+        assert_eq!(
+            header(multiline, &mut zone).unwrap().0,
+            multiline.len() + 1 + 3
+        );
         let line = "s. CSYNC 1 0 TYPE255 TYPE511 TYPE767 TYPE1023";
         // Four 32-byte blocks, two header bytes each and six fixed bytes.
         assert!(header(line, &mut zone).unwrap().0 >= 2 * (4 * 34 + 6));

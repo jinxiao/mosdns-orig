@@ -444,7 +444,12 @@ impl Request {
                     After::Restore(previous) => {
                         if let Some(answer) = &mut self.answer {
                             let before = previous.as_deref().unwrap_or(original);
-                            let Some(restored) = crate::redirect::restore(answer, before, q) else {
+                            let Some(restored) = crate::redirect::restore(
+                                answer,
+                                before,
+                                q,
+                                self.spellings.as_deref(),
+                            ) else {
                                 return Break(Err(()));
                             };
                             *answer = restored;
@@ -507,7 +512,7 @@ pub fn resolve_at(
                 after_entry_cache(listener, rules)
                     .refresh(listener, &query, cache, ticket, partition);
             }
-            return Break(query.finish(hit.data));
+            return Break(query.finish_with_options(hit.data, &[], hit.spellings.as_deref()));
         }
         // Resume *after* the lookup. Repeating it can double-count metrics
         // or race a concurrent insertion.
@@ -588,7 +593,7 @@ pub async fn diagnose(
     match req.answer {
         None => (q.error(5), json!({"kind":"entry"})),
         Some(answer) => (
-            q.finish_diagnostic(answer),
+            q.finish_diagnostic(answer, req.spellings.as_deref()),
             req.log
                 .and_then(|l| l.source)
                 .map_or_else(|| json!({"kind":"local"}), |s| *s),
@@ -710,6 +715,7 @@ impl Request {
             Ok(()) => q.finish_with_options(
                 self.answer.unwrap_or_else(|| q.error(5)),
                 self.edns.response(),
+                self.spellings.as_deref(),
             ),
             Err(()) => q.error(2),
         }

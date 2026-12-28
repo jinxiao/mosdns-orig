@@ -461,7 +461,7 @@ fn truncated_redirect_keeps_original_rrset_indices() {
     records[31] = 0xbb;
     *records.last_mut().unwrap() = 0xcc;
     let packet = target.records(4093, &records);
-    let restored = redirect::restore(&packet, &q, &target).unwrap();
+    let restored = redirect::restore(&packet, &q, &target, None).unwrap();
     assert!((3..4094).contains(&word(&restored, 6)));
     let spellings = vec![
         (0, Spelling::Smimea("Aa".into())),

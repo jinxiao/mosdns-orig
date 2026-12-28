@@ -651,6 +651,178 @@ class Parity(unittest.TestCase):
     def test_srv_target_case(self):
         self.check_target_case(33, struct.pack("!3H", 1, 2, 443))
 
+    def test_udp_string_budget(self):
+        def string(raw):
+            return bytes([len(raw)]) + raw
+
+        def record(kind, raw):
+            text = string(raw)
+            if kind in (13, 20):
+                return text + b"\0"
+            if kind == 27:
+                return text + b"\0\0"
+            if kind == 35:
+                return struct.pack("!HH", 11, 22) + b"\x01s" + text + b"\0\0"
+            return text
+
+        # Escapes cost two bytes for a quote or backslash, four for a
+        # nonprintable octet. Use a compressed owner in the length estimate.
+        cases = []
+        for kind in (13, 16, 19, 20, 27, 35, 56, 99, 100, 258, 261):
+            for opt in (b"", bytes.fromhex("0000290200000000000000")):
+                for count in (1, 2):
+                    first = [record(kind, b"abc")] if count == 2 else []
+                    fixed = 22 + 12*count + sum(map(len, first)) + len(record(kind, b"")) + len(opt)
+                    for delta in (-1, 0, 1):
+                        remaining = 512 - fixed + delta - 4
+                        raw = b'"\\' + b"\x80"*(remaining//4) + b"x"*(remaining%4)
+                        cases.append((kind, first + [record(kind, raw)], opt, count - (delta > 0)))
+
+        # Go budgets one length octet even if the ISDN subaddress is omitted.
+        for delta in (-1, 0, 1):
+            size = 512 - 22 - 12 - 2 + delta
+            cases.append((20, [string(b"\x80"*(size//4) + b"x"*(size%4))], b"", int(delta <= 0)))
+
+        def run(binary):
+            with socket.socket(type=socket.SOCK_DGRAM) as up:
+                up.bind(("127.0.0.1", 0))
+                up.settimeout(2)
+                plugins = [sequence("main", f"forward 127.0.0.1:{up.getsockname()[1]}")]
+                def exchange(client, addr):
+                    for i, (kind, records, opt, keep) in enumerate(cases):
+                        with self.subTest(binary=binary, kind=kind, index=i):
+                            q = b"\x04test\0" + struct.pack("!HH", kind, 1)
+                            client.sendto(struct.pack("!6H", i, 256, 1, 0, 0, bool(opt)) + q + opt, addr)
+                            req, peer = up.recvfrom(4096)
+                            reply = req[:2] + struct.pack("!5H", 0x8180, 1, len(records), 0, 0) + q
+                            for data in records:
+                                reply += struct.pack("!HHHIH", 0xc00c, kind, 1, 120, len(data)) + data
+                            up.sendto(reply, peer)
+                            response = client.recv(4096)
+                            flags = 0x8180 if keep == len(records) else 0x8380
+                            self.assertEqual(response[:22], struct.pack("!6H", i, flags, 1, keep, 0, bool(opt)) + q)
+                            self.assertLessEqual(len(response), 512)
+                            pos = 22
+                            for data in records[:keep]:
+                                if kind == 20 and data[0] + 1 == len(data) and binary == GO:
+                                    data += b"\0"
+                                owner = b"\xc0\x0c" if response[pos] == 192 else q[:-4]
+                                rr = owner + struct.pack("!HHIH", kind, 1, 120, len(data)) + data
+                                self.assertEqual(response[pos:pos+len(rr)], rr)
+                                pos += len(rr)
+                            self.assertEqual(response[pos:], bytes.fromhex("00002904b0000000000000") if opt else b"")
+                resolve(binary, plugins, [], exchange=exchange)
+        for binary in (GO, RUST):
+            run(binary)
+
+    def test_local_string_budget(self):
+        cases = [
+            ("中"*90, b"\xff" + "中".encode()*85 + b"\x0f" + "中".encode()*5, False),
+            (r"\065"*120, b"\x78" + b"A"*120, True),
+            (r"\065"*119 + "x", b"\x78" + b"A"*119 + b"x", False),
+            (r"\065"*119 + "xx", b"\x79" + b"A"*119 + b"xx", True),
+        ]
+        for binary in (GO, RUST):
+            for i, (text, data, truncated) in enumerate(cases):
+                with self.subTest(binary=binary, case=i):
+                    plugins = [
+                        dict(type="cache", tag="store", args=dict(size=1024)),
+                        dict(type="arbitrary", tag="zone", args=dict(rules=[f'test. 120 IN TXT "{text}"'])),
+                        sequence("main", "$store", dict(matches="has_resp", exec="accept"), "$zone"),
+                    ]
+                    def exchange(client, addr):
+                        q = b"\x04test\0" + struct.pack("!HH", 16, 1)
+                        for seq, size in enumerate((0, 0, 1200, 0)):
+                            opt = struct.pack("!BHHIH", 0, 41, size, 0, 0) if size else b""
+                            client.sendto(struct.pack("!6H", seq, 256, 1, 0, 0, bool(opt)) + q + opt, addr)
+                            response = client.recv(4096)
+                            tc = truncated and not size
+                            header = struct.pack("!6H", seq, 0x8380 if tc else 0x8180, 1, not tc, 0, bool(opt))
+                            self.assertEqual(response[:22], header + q)
+                            if tc:
+                                self.assertEqual(len(response), 22)
+                            else:
+                                self.assertTrue(response.endswith(struct.pack("!H", len(data)) + data + opt))
+                    resolve(binary, plugins, [], exchange=exchange)
+
+    def test_zone_string_segments(self):
+        cases = [
+            (100, 'UINFO "' + 'a'*255 + r'\065'*75 + '"', b"\xff" + b"a"*255),
+            (20, 'ISDN "1" "2" "' + r'\065'*119 + '"', None),
+            (16, 'TXT "' + 'a'*237 + '\n' + 'b'*237 + '"',
+             b"\xff" + b"a"*237 + b"\n" + b"b"*17 + b"\xdc" + b"b"*220),
+        ]
+        for binary in (GO, RUST):
+            for kind, rule, expected in cases:
+                with self.subTest(binary=binary, kind=kind):
+                    plugins = [dict(type="arbitrary", tag="zone", args=dict(rules=["test. IN " + rule])),
+                               sequence("main", "$zone")]
+                    def exchange(client, addr):
+                        q = b"\x04test\0" + struct.pack("!HH", kind, 1)
+                        client.sendto(struct.pack("!6H", 13, 256, 1, 0, 0, 0) + q, addr)
+                        reply = client.recv(4096)
+                        tc = expected is None
+                        header = struct.pack("!6H", 13, 0x8380 if tc else 0x8180, 1, not tc, 0, 0)
+                        self.assertEqual(reply[:22], header + q)
+                        if tc:
+                            self.assertEqual(len(reply), 22)
+                        else:
+                            self.assertTrue(reply.endswith(struct.pack("!H", len(expected)) + expected))
+                    resolve(binary, plugins, [], exchange=exchange)
+
+    def test_udp_budget_cache_and_tcp(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        question = b"\x04test\0" + struct.pack("!HH", 35, 1)
+        opt = bytes.fromhex("00002904b0000000000000")
+        data = struct.pack("!HH", 11, 22) + b"\xff" + bytes(range(255)) + b"\x07SIP+D2U\0\x02Mx\x07example\0"
+
+        def packet(edns):
+            return struct.pack("!6H", 55, 256, 1, 0, 0, edns) + question + (opt if edns else b"")
+
+        def check(response, truncated, edns):
+            header = struct.pack("!6H", 55, 0x8380 if truncated else 0x8180, 1, not truncated, 0, edns)
+            self.assertEqual(response[:22], header + question)
+            pos = 22
+            if not truncated:
+                owner = b"\xc0\x0c" if response[pos] == 192 else question[:-4]
+                self.assertTrue(response[pos:].startswith(owner))
+                pos += len(owner)
+                kind, cls, ttl, size = struct.unpack_from("!HHIH", response, pos)
+                self.assertEqual((kind, cls, size), (35, 1, len(data)))
+                self.assertTrue(0 < ttl <= 120)
+                self.assertEqual(response[pos+10:pos+10+size], data)
+                pos += 10 + size
+            self.assertEqual(response[pos:], opt if edns else b"")
+
+        for binary in (GO, RUST):
+            with self.subTest(binary=binary), socket.socket(type=socket.SOCK_DGRAM) as up:
+                up.bind(("127.0.0.1", 0))
+                up.settimeout(2)
+                plugins = [
+                    dict(type="cache", tag="store", args=dict(size=1024)),
+                    sequence("main", "$store", dict(matches="has_resp", exec="accept"),
+                             f"forward 127.0.0.1:{up.getsockname()[1]}"),
+                    dict(type="tcp_server", args=dict(listen=f"127.0.0.1:{port}", entry="main")),
+                ]
+                def exchange(client, addr):
+                    client.sendto(packet(False), addr)
+                    req, peer = up.recvfrom(4096)
+                    reply = req[:2] + struct.pack("!5H", 0x8180, 1, 1, 0, 0) + question
+                    up.sendto(reply + struct.pack("!HHHIH", 0xc00c, 35, 1, 120, len(data)) + data, peer)
+                    check(client.recv(4096), True, False)
+                    for edns in (False, True, False):
+                        client.sendto(packet(edns), addr)
+                        check(client.recv(4096), not edns, edns)
+                    with socket.create_connection(("127.0.0.1", port), timeout=2) as tcp:
+                        buf = packet(False)
+                        tcp.sendall(struct.pack("!H", len(buf)) + buf)
+                        with tcp.makefile("rb") as stream:
+                            check(stream.read(struct.unpack("!H", stream.read(2))[0]), False, False)
+                    self.assertFalse(select.select([up], [], [], .05)[0])
+                resolve(binary, plugins, [], exchange=exchange)
+
     def test_naptr_flags(self):
         # The resolver relays the character strings without interpreting
         # application-specific flags or executing the replacement expression.

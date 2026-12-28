@@ -170,23 +170,25 @@ pub(crate) fn type_mnemonic(kind: u16) -> Option<&'static str> {
 // Decode DNS escapes in zone text and Go URI and CAA octet fields. Only
 // presentation text needs to retain the distinction of an escaped dot.
 pub fn escaped_octets(mut data: &[u8]) -> impl Iterator<Item = (u8, bool)> {
-    std::iter::from_fn(move || {
-        let (&first, tail) = data.split_first()?;
-        data = tail;
-        if first != b'\\' {
-            return Some((first, false));
-        }
-        if let Some(digits) = data.get(..3).filter(|v| v.iter().all(u8::is_ascii_digit)) {
-            let n = digits
-                .iter()
-                .fold(0u16, |n, b| n * 10 + u16::from(b - b'0'));
-            data = &data[3..];
-            return Some((n as u8, false));
-        }
-        let (&next, tail) = data.split_first()?;
-        data = tail;
-        Some((next, next == b'.'))
-    })
+    std::iter::from_fn(move || next_octet(&mut data))
+}
+
+pub(crate) fn next_octet(data: &mut &[u8]) -> Option<(u8, bool)> {
+    let (&first, tail) = data.split_first()?;
+    *data = tail;
+    if first != b'\\' {
+        return Some((first, false));
+    }
+    if let Some(digits) = data.get(..3).filter(|v| v.iter().all(u8::is_ascii_digit)) {
+        let n = digits
+            .iter()
+            .fold(0u16, |n, b| n * 10 + u16::from(b - b'0'));
+        *data = &data[3..];
+        return Some((n as u8, false));
+    }
+    let (&next, tail) = data.split_first()?;
+    *data = tail;
+    Some((next, next == b'.'))
 }
 
 impl Query<'static> {
@@ -427,7 +429,11 @@ impl<'a> Query<'a> {
         }) && word(reply, 4) == 1
     }
 
-    pub fn encode_restored(&self, mut message: Message) -> Option<Vec<u8>> {
+    pub fn encode_restored(
+        &self,
+        mut message: Message,
+        spellings: Option<&crate::zone::Spellings>,
+    ) -> Option<Vec<u8>> {
         let data = encode_reply(&mut message).ok()?;
         let has_opt = message.extensions().is_some();
         if word(&data, 6) as usize == message.answers().len()
@@ -447,7 +453,7 @@ impl<'a> Query<'a> {
         *message.extensions_mut() = None;
         message.set_truncated(true);
         let mut data = message.to_vec().ok()?;
-        crate::records::truncate(&mut data, self.limit - 11, false)?;
+        crate::records::truncate(&mut data, self.limit - 11, false, spellings)?;
         let count = word(&data, 10) + 1;
         opt(&mut data, self.dnssec);
         data[10..12].copy_from_slice(&count.to_be_bytes());
@@ -739,23 +745,25 @@ impl<'a> Query<'a> {
         }
         Some(out)
     }
-    pub fn finish_with_options(&self, out: Vec<u8>, options: &[u8]) -> Vec<u8> {
-        let mut out = self.finish(out);
-        if options.is_empty() || !self.edns || out.is_empty() {
+    pub fn finish_with_options(
+        &self,
+        out: Vec<u8>,
+        options: &[u8],
+        spellings: Option<&crate::zone::Spellings>,
+    ) -> Vec<u8> {
+        if options.is_empty() || !self.edns {
+            return self.finish_limit(out, self.limit, spellings);
+        }
+        if self.limit == usize::from(u16::MAX) && out.len() + options.len() > self.limit {
+            return self.error(2);
+        }
+        if self.end + 11 + options.len() > self.limit {
+            let mut out = self.finish_limit(out, self.limit, spellings);
+            out[2] |= 2;
             return out;
         }
-        if out.len() + options.len() > self.limit {
-            if self.limit == usize::from(u16::MAX) {
-                return self.error(2);
-            }
-            if self.end + 11 + options.len() > self.limit {
-                out[2] |= 2;
-                return out;
-            }
-            if crate::records::truncate(&mut out, self.limit - options.len(), true).is_none() {
-                return self.error(2);
-            }
-        }
+        // Reserve the client-facing options once, before walking any records.
+        let mut out = self.finish_limit(out, self.limit - options.len(), spellings);
         let end = out.len();
         if end < 11 || out[end - 11..end - 8] != [0, 0, 41] || word(&out, end - 2) != 0 {
             return self.error(2);
@@ -765,21 +773,41 @@ impl<'a> Query<'a> {
         out
     }
 
-    pub fn finish_diagnostic(&self, mut out: Vec<u8>) -> Vec<u8> {
+    pub fn finish_diagnostic(
+        &self,
+        mut out: Vec<u8>,
+        spellings: Option<&crate::zone::Spellings>,
+    ) -> Vec<u8> {
         if crate::records::rcode(&out) <= 15 {
-            return self.finish(out);
+            return self.finish_limit(out, self.limit, spellings);
         }
         // The diagnostic entry has no client OPT. Its synthetic 11-byte
         // OPT carries the in-memory extended rcode, outside the UDP budget.
-        if out.len() > self.limit + 11
-            && crate::records::truncate(&mut out, self.limit + 11, true).is_none()
+        if self.needs_budget(out.len(), self.limit + 11)
+            && crate::records::truncate(&mut out, self.limit + 11, true, spellings).is_none()
         {
             return self.error(2);
         }
         out
     }
 
-    pub fn finish(&self, mut out: Vec<u8>) -> Vec<u8> {
+    // The longest DNS character-string escape uses four bytes. Small
+    // answers need no record walk and stream transports use wire size only.
+    fn needs_budget(&self, size: usize, limit: usize) -> bool {
+        size > limit || (self.limit != usize::from(u16::MAX) && size > limit / 4)
+    }
+
+    #[cfg(test)]
+    pub fn finish(&self, out: Vec<u8>) -> Vec<u8> {
+        self.finish_limit(out, self.limit, None)
+    }
+
+    fn finish_limit(
+        &self,
+        mut out: Vec<u8>,
+        limit: usize,
+        spellings: Option<&crate::zone::Spellings>,
+    ) -> Vec<u8> {
         // Match the Go entry handler: this server provides recursion even
         // when the selected upstream omits RA.
         // Keep extended errors available to matchers and health checks.
@@ -789,8 +817,8 @@ impl<'a> Query<'a> {
             return Vec::new();
         }
         out[3] |= 128;
-        if out.len() > self.limit
-            && crate::records::truncate(&mut out, self.limit, self.edns).is_none()
+        if self.needs_budget(out.len(), limit)
+            && crate::records::truncate(&mut out, limit, self.edns, spellings).is_none()
         {
             let mut short = self.error((out[3] & 15).into());
             short[2] = out[2] | 2;
@@ -1203,6 +1231,36 @@ mod tests {
         assert_eq!(out.len(), 482);
         assert_eq!(word(&out, 6), 31);
         assert_eq!(out[2] & 2, 0);
+    }
+
+    #[test]
+    fn reserve_response_options_before_budgeting_strings() {
+        let mut raw = b"\0\x01\x01\0\0\x01\0\0\0\0\0\0\x04test\0\0\x10\0\x01".to_vec();
+        opt(&mut raw, false);
+        raw[25..27].copy_from_slice(&512u16.to_be_bytes());
+        let query = Query::parse(&raw).unwrap();
+        // 22 bytes of header and question + 12-byte answer header +
+        // one length octet + 115 four-byte escapes + an 11-byte OPT = 506.
+        let mut rr = vec![192, 12, 0, 16, 0, 1, 0, 0, 0, 60, 0, 116, 115];
+        rr.extend([0; 115]);
+        let answer = query.records(1, &rr);
+        for (option, count) in [
+            (&[0, 12, 0, 2, 0, 0][..], 1),
+            (&[0, 12, 0, 3, 0, 0, 0][..], 0),
+        ] {
+            let reply = query.finish_with_options(answer.clone(), option, None);
+            assert_eq!(word(&reply, 6), count);
+            assert_eq!(reply[2] & 2 != 0, count == 0);
+            assert_eq!(&reply[crate::records::options(&reply).unwrap()], option);
+        }
+        let stream = Query::parse_stream(&raw).unwrap();
+        assert_eq!(
+            word(
+                &stream.finish_with_options(answer, &[0, 12, 0, 3, 0, 0, 0], None),
+                6
+            ),
+            1
+        );
     }
 
     #[test]

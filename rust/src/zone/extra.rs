@@ -174,6 +174,9 @@ pub(super) struct Encoded {
 }
 
 pub(super) fn encode(parser: &Zonefile, kind: &str, mut input: &str) -> Result<Option<Encoded>> {
+    if input.contains('\n') {
+        return encode(parser, kind, &input.replace('\n', r"\010"));
+    }
     // Avoid allocating a temporary string for every ordinary A or AAAA.
     let mut buf = [0; 8];
     let Some(name) = buf.get_mut(..kind.len()) else {

@@ -23,6 +23,7 @@ pub struct Options {
 }
 
 pub enum Spelling {
+    StringOverhead(usize),
     Smimea(Box<str>),
     Uri(Box<str>),
 }
