@@ -1,9 +1,9 @@
 //! Shared log sink. Configuration checking never opens an output file.
 mod buffer;
+mod format;
 pub mod query;
 mod rotation;
 use anyhow::{Result, ensure};
-use jiff::Timestamp;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -301,6 +301,7 @@ impl Logger {
     pub fn elapsed(&self, duration: Duration) -> Value {
         match self.format {
             Format::Json => json!(duration.as_secs_f64()),
+            _ if duration.is_zero() => json!("0s"),
             _ => json!(format!("{duration:?}")),
         }
     }
@@ -338,14 +339,13 @@ impl Logger {
         self.emit(level, tag, msg, fields());
     }
 
-    pub fn emit(&self, level: Level, tag: &str, msg: &str, mut fields: Value) {
+    pub fn emit(&self, level: Level, tag: &str, msg: &str, fields: Value) {
         if !self.enabled(level) {
             return;
         }
         let Some(output) = self.output.get() else {
             return;
         };
-        let now = Timestamp::now();
         let level = match level {
             Level::Debug => "debug",
             Level::Info => "info",
@@ -353,52 +353,7 @@ impl Logger {
             Level::Error => "error",
             Level::Off => return,
         };
-        let mut line = match self.format {
-            Format::Json => {
-                fields["level"] = json!(level);
-                fields["ts"] = json!(now.as_nanosecond() as f64 / 1e9);
-                fields["msg"] = json!(msg);
-                if !tag.is_empty() {
-                    fields["logger"] = json!(tag);
-                }
-                fields.to_string()
-            }
-            Format::Console => format!(
-                "{}\t{}\t{}\t{}\t{}",
-                now.to_zoned_datetime(self.zone.clone())
-                    .strftime("%Y-%m-%dT%H:%M:%S%.3f%:z"),
-                level.to_ascii_uppercase(),
-                text(tag, true),
-                text(msg, true),
-                fields
-            ),
-            Format::Pretty => {
-                let mut line = format!(
-                    "{} [{}]",
-                    self.zone.to_datetime(now).strftime("%Y-%m-%d %H:%M:%S%.3f"),
-                    level.to_ascii_uppercase()
-                );
-                if !tag.is_empty() {
-                    line.push_str(&format!(" [{}]", text(tag, false)));
-                }
-                line.push(' ');
-                line.push_str(&text(msg, true));
-                if let Some(map) = fields.as_object() {
-                    for (key, value) in map {
-                        let label = match key.as_str() {
-                            "qname" => "domain",
-                            "qtype" => "type",
-                            "qclass" => "class",
-                            "rcode" => "status",
-                            "upstream_tag" => "upstream",
-                            _ => key,
-                        };
-                        line.push_str(&format!(" {label}={}", pretty(key, value)));
-                    }
-                }
-                line
-            }
-        };
+        let mut line = self.render(level, tag, msg, &fields);
         line.push('\n');
         let mut out = output.lock().unwrap();
         match &mut *out {
@@ -411,38 +366,6 @@ impl Logger {
             Output::Closed => (),
         }
     }
-}
-
-fn text(value: &str, message: bool) -> String {
-    if value.is_empty()
-        || value.chars().any(|c| {
-            c.is_control()
-                || (!message && matches!(c, ' ' | '=' | '"'))
-                || (!message && c == char::from(92))
-        })
-    {
-        json!(value).to_string()
-    } else {
-        value.to_string()
-    }
-}
-
-fn pretty(key: &str, value: &Value) -> String {
-    if let Some(s) = value.as_str() {
-        return text(s, false);
-    }
-    if let Some(n) = value.as_u64().and_then(|v| u16::try_from(v).ok()) {
-        let mnemonic = match key {
-            "qtype" => domain::base::iana::Rtype::from_int(n).to_mnemonic_str(),
-            "qclass" => domain::base::iana::Class::from_int(n).to_mnemonic_str(),
-            "rcode" => domain::base::iana::OptRcode::masked_from_int(n).to_mnemonic_str(),
-            _ => None,
-        };
-        if let Some(name) = mnemonic {
-            return name.into();
-        }
-    }
-    value.to_string()
 }
 
 #[cfg(test)]
@@ -459,9 +382,9 @@ mod tests {
         assert_eq!(duration("500ms500ms").unwrap(), Duration::from_secs(1));
         assert_eq!(duration("1s1m").unwrap(), Duration::from_secs(61));
         assert!(duration("9223372036854775807ns1ns").is_err());
-        assert_eq!(pretty("qtype", &json!(65400)), "65400");
-        assert_eq!(pretty("qclass", &json!(65400)), "65400");
-        assert_eq!(pretty("rcode", &json!(0)), "NOERROR");
+        assert_eq!(format::pretty("qtype", &json!(65400)), "65400");
+        assert_eq!(format::pretty("qclass", &json!(65400)), "65400");
+        assert_eq!(format::pretty("rcode", &json!(0)), "NOERROR");
         for bad in [
             "buffer: {flush_interval: PT1S}",
             "format: unknown",

@@ -224,3 +224,30 @@ impl Ttl {
         }
     }
 }
+
+// Keep the same mnemonic as miekg/dns for shared codes (16 is BADSIG).
+pub fn rcode_text(code: u16) -> std::borrow::Cow<'static, str> {
+    std::borrow::Cow::Borrowed(match code {
+        0 => "NOERROR",
+        1 => "FORMERR",
+        2 => "SERVFAIL",
+        3 => "NXDOMAIN",
+        4 => "NOTIMP",
+        5 => "REFUSED",
+        6 => "YXDOMAIN",
+        7 => "YXRRSET",
+        8 => "NXRRSET",
+        9 => "NOTAUTH",
+        10 => "NOTZONE",
+        11 => "DSOTYPENI",
+        16 => "BADSIG",
+        17 => "BADKEY",
+        18 => "BADTIME",
+        19 => "BADMODE",
+        20 => "BADNAME",
+        21 => "BADALG",
+        22 => "BADTRUNC",
+        23 => "BADCOOKIE",
+        _ => return std::borrow::Cow::Owned(code.to_string()),
+    })
+}

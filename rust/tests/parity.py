@@ -24,7 +24,7 @@ ENV = dict(os.environ, MOSDNS_WORKERS="1", MOSDNS_TEST_MODE="compare")
 ENV.pop("MOSDNS_GO", None)
 
 
-def resolve(binary, plugins, queries, env=ENV, before=None, after=None, exchange=None, log=None, api_options=None):
+def resolve(binary, plugins, queries, env=ENV, before=None, after=None, exchange=None, log=None, api_options=None, log_options=None):
     with socket.socket(type=socket.SOCK_DGRAM) as probe:
         probe.bind(("127.0.0.1", 0))
         addr = probe.getsockname()
@@ -33,7 +33,7 @@ def resolve(binary, plugins, queries, env=ENV, before=None, after=None, exchange
         path = Path(folder) / "test.yaml"
         config = dict(plugins=[*plugins, server])
         if log:
-            config["log"] = dict(file=str(log), format="json")
+            config["log"] = dict(file=str(log), **(dict(format="json") if log_options is None else log_options))
         if before or after:
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1", 0))
@@ -342,10 +342,51 @@ class Parity(unittest.TestCase):
         self.maxDiff = 3000
         self.assertEqual(run(GO), run(RUST))
 
+    def test_log_encodings(self):
+        with tempfile.TemporaryDirectory() as folder, socket.socket(type=socket.SOCK_DGRAM) as up:
+            up.bind(("127.0.0.1", 0))
+            plugins = [
+                dict(type="forward", tag="resolver", args=dict(timeout_ms=90, upstreams=[
+                    dict(addr="127.0.0.1:%d" % up.getsockname()[1], tag="primary")])),
+                sequence("main", "query_summary completed", "query_trace",
+                         dict(matches="qtype 28", exec="reject 3"), "$resolver"),
+            ]
+            def run(binary, opts, zone):
+                log = Path(folder) / f"{case}-{'go' if binary == GO else 'rust'}.log"
+                results = resolve(binary, plugins, [("LoCaL.test",28), ("timeout.test",1)],
+                                  env=dict(ENV, TZ=zone), log=log, log_options=opts)
+                self.assertEqual([r[0] & 15 for r in results], [3, 2])
+                lines = []
+                for line in log.read_text().splitlines():
+                    if "uqid" not in line:
+                        continue
+                    if line.startswith("{"):
+                        record = json.loads(line)
+                        record["ts"] = 0
+                        if "elapsed" in record:
+                            self.assertGreaterEqual(record["elapsed"], 0)
+                            record["elapsed"] = 0
+                        lines.append(list(record.items()))
+                    else:
+                        if "\t" in line:
+                            timestamp, tail = line.split("\t", 1)
+                            self.assertTrue(timestamp.endswith("Z" if zone == "UTC" else "+0800"))
+                        else:
+                            tail = line.split(" ", 2)[2]
+                        lines.append(re.sub(r'(elapsed(?:=|": "))\d+(?:\.\d+)?(?:ns|µs|ms|s)',
+                                            r'\1<time>', tail))
+                self.assertGreaterEqual(len(lines), 9)
+                return lines
+            cases = [({}, "UTC"), (dict(format="pretty"), "UTC"), (dict(production=False), "UTC"),
+                     (dict(format="console"), "Asia/Shanghai"), (dict(production=True), "UTC")]
+            for case, (opts, zone) in enumerate(cases):
+                with self.subTest(opts=opts, zone=zone):
+                    self.assertEqual(run(GO, opts, zone), run(RUST, opts, zone))
+
     def test_query_trace_summary_debug(self):
         with tempfile.TemporaryDirectory() as folder:
             def run(binary):
-                log = Path(folder) / (Path(binary).name + ".log")
+                log = Path(folder) / ("go.log" if binary == GO else "rust.log")
                 plugins = [
                     dict(type="cache", tag="store", args=dict(size=1024)),
                     sequence("local", "black_hole 192.0.2.9"),
@@ -384,7 +425,7 @@ class Parity(unittest.TestCase):
             up.bind(("127.0.0.1", 0))
             for binary in (GO, RUST):
                 with self.subTest(binary=binary):
-                    log = Path(folder) / (Path(binary).name + ".log")
+                    log = Path(folder) / ("go.log" if binary == GO else "rust.log")
                     plugins = [
                         dict(type="forward", tag="bad", args=dict(timeout_ms=80,
                              upstreams=[dict(addr="127.0.0.1:%d" % up.getsockname()[1])])),
@@ -404,7 +445,7 @@ class Parity(unittest.TestCase):
             upstream.bind(("127.0.0.1", 0))
             upstream.settimeout(2)
             def run(binary):
-                log = Path(folder) / (Path(binary).name + ".log")
+                log = Path(folder) / ("go.log" if binary == GO else "rust.log")
                 plugins = [
                     dict(type="forward", tag="resolver", args=dict(timeout_ms=200, upstreams=[
                         dict(addr="127.0.0.1:1", tag="unused"),
@@ -2370,7 +2411,7 @@ $GENERATE 1-2 new$ A (
                 dict(type="udp_server", args=dict(listen="localhost:0", entry="main")),
             ]
             for binary in (GO, RUST):
-                log = Path(folder) / (Path(binary).name + ".log")
+                log = Path(folder) / ("go.log" if binary == GO else "rust.log")
                 with self.subTest(binary=binary):
                     resolve(binary, plugins, [], log=log, exchange=check, env=dict(ENV, MOSDNS_WORKERS="3"))
 
