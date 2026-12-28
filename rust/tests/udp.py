@@ -188,6 +188,134 @@ class UDP(unittest.TestCase):
                 with self.assertRaises(socket.timeout):
                     up.recv(2048)
 
+    def test_upstream_pipeline(self):
+        with socket.socket() as server, local_socket() as client:
+            server.bind(("127.0.0.1", 0))
+            server.settimeout(3)
+            server.listen()
+            provider = f"""  - tag: up
+    type: forward
+    args:
+      timeout_ms: 2000
+      upstreams:
+        - addr: "tcp://127.0.0.1:{server.getsockname()[1]}"
+          enable_pipeline: true
+          idle_timeout: 1"""
+            with running("      - exec: $up", provider, limit=128) as port:
+                for i in range(65):
+                    client.sendto(query(i, f"q{i}".encode()), ("127.0.0.1", port))
+                with contextlib.ExitStack() as stack:
+                    conns = [stack.enter_context(server.accept()[0]) for _ in range(2)]
+                    for conn in conns:
+                        conn.settimeout(3)
+                    readers = [stack.enter_context(c.makefile("rb", buffering=0)) for c in conns]
+                    # A later TCP connect may complete first.
+                    import select
+                    received = [[], []]
+                    for _ in range(65):
+                        active = readers.index(select.select(readers, [], [], 3)[0][0])
+                        received[active].append(read_reply(readers[active]))
+                    self.assertEqual(sorted(map(len, received)), [1, 64])
+                    for conn, packets in zip(conns, received):
+                        self.assertEqual(len(set(p[:2] for p in packets)), len(packets))
+                        for packet in reversed(packets):
+                            conn.sendall(frame(response(packet)))
+                        conn.sendall(frame(response(packets[0])))  # duplicate
+                    ids = set()
+                    for _ in range(65):
+                        data = client.recv(2048)
+                        i = data[1]
+                        ids.add(i)
+                        self.assertEqual((data[3] & 15, data[7]), (0, 1))
+                        self.assertEqual(data[12:12+data[12]+1], bytes([len(str(i))+1])+f"q{i}".encode())
+                    self.assertEqual(ids, set(range(65)))
+                    for r in readers:
+                        self.assertEqual(r.read(1), b"")
+
+    def test_pipeline_stalled_tls_dial(self):
+        with socket.socket() as server, local_socket() as client:
+            server.bind(("127.0.0.1", 0))
+            server.settimeout(3)
+            server.listen()
+            provider = f"""  - tag: up
+    type: forward
+    args:
+      timeout_ms: 250
+      upstreams:
+        - addr: "tls+pipeline://127.0.0.1:{server.getsockname()[1]}" """
+            with running("      - exec: $up", provider, limit=1) as port:
+                client.sendto(query(10), ("127.0.0.1", port))
+                with server.accept()[0] as conn:
+                    conn.settimeout(1)
+                    self.assertTrue(conn.recv(8192))
+                    self.assertEqual(client.recv(2048)[3] & 15, 2)
+                    while conn.recv(8192):
+                        pass  # EOF before the independent 5-second dial timeout
+
+    def test_pipeline_late_and_partial(self):
+        with socket.socket() as server, local_socket() as client:
+            server.bind(("127.0.0.1", 0))
+            server.settimeout(3)
+            server.listen()
+            provider = f"""  - tag: up
+    type: forward
+    args:
+      timeout_ms: 500
+      upstreams:
+        - addr: "tcp+pipeline://127.0.0.1:{server.getsockname()[1]}" """
+            with running("      - exec: $up", provider) as port:
+                dest = ("127.0.0.1", port)
+                client.sendto(query(4, b"late"), dest)
+                with server.accept()[0] as conn, conn.makefile("rb") as reader:
+                    conn.settimeout(3)
+                    late = read_reply(reader)
+                    time.sleep(.2)
+                    client.sendto(query(5, b"original"), dest)
+                    first = read_reply(reader)
+                    self.assertNotEqual(first[:2], late[:2])
+                    conn.sendall(frame(response(late))[:1])
+                    self.assertEqual(client.recv(2048)[3] & 15, 2)
+                    client.sendto(query(6, b"next"), dest)
+                    with server.accept()[0] as new, new.makefile("rb") as new_reader:
+                        new.settimeout(3)
+                        second = read_reply(new_reader)
+                        conn.sendall(frame(response(late))[1:] + frame(response(first)))
+                        new.sendall(frame(response(second)))
+                        results = [client.recv(2048) for _ in range(2)]
+                        self.assertEqual({(r[1], r[3] & 15) for r in results}, {(5, 0), (6, 0)})
+                        self.assertEqual(reader.read(1), b"")
+
+    def test_pipeline_canceled_race_reuses_connection(self):
+        with socket.socket() as server, local_socket() as up, local_socket() as client:
+            server.bind(("127.0.0.1", 0))
+            server.settimeout(3)
+            server.listen()
+            provider = f"""  - tag: up
+    type: forward
+    args:
+      concurrent: 2
+      timeout_ms: 2000
+      upstreams:
+        - addr: "tcp+pipeline://127.0.0.1:{server.getsockname()[1]}"
+        - addr: "127.0.0.1:{up.getsockname()[1]}" """
+            with running("      - exec: $up", provider) as port:
+                dest = ("127.0.0.1", port)
+                client.sendto(query(1, b"race"), dest)
+                with server.accept()[0] as conn, conn.makefile("rb") as reader:
+                    conn.settimeout(3)
+                    losing = read_reply(reader)
+                    packet, addr = up.recvfrom(2048)
+                    up.sendto(response(packet), addr)
+                    self.assertEqual(client.recv(2048)[1], 1)
+                    client.sendto(query(2, b"next"), dest)
+                    first = read_reply(reader)
+                    conn.sendall(frame(response(losing)) + frame(response(first))[:1])
+                    client.sendto(query(3, b"last"), dest)
+                    second = read_reply(reader)
+                    conn.sendall(frame(response(first))[1:] + frame(response(second)))
+                    results = [client.recv(2048) for _ in range(2)]
+                    self.assertEqual({(r[1], r[3] & 15) for r in results}, {(2, 0), (3, 0)})
+
     def test_upstream_addresses(self):
         with local_socket() as first, local_socket() as second, local_socket() as s:
             a, b = [f"127.0.0.1:{sock.getsockname()[1]}" for sock in (first, second)]
@@ -713,11 +841,16 @@ def frame(data):
 
 
 def read_reply(reader):
-    n, = struct.unpack("!H", reader.read(2))
-    data = reader.read(n)
-    if len(data) != n:
-        raise AssertionError("partial response")
-    return data
+    def exact(size):
+        data = bytearray()
+        while len(data) < size:
+            chunk = reader.read(size - len(data))
+            if not chunk:
+                raise AssertionError("partial response")
+            data.extend(chunk)
+        return bytes(data)
+    n, = struct.unpack("!H", exact(2))
+    return exact(n)
 
 
 class TCP(unittest.TestCase):

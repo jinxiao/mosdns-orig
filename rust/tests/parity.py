@@ -223,7 +223,8 @@ class Parity(unittest.TestCase):
                 finally:
                     c.close()
                 queries = [("local.test", 1), ("other.test", 28)] * 2
-                for addr, port in [("tls://resolver.test", dot), ("https://resolver.test/dns-query", doh)]:
+                for addr, port in [("tls://resolver.test", dot), ("tls+pipeline://resolver.test", dot),
+                                   ("https://resolver.test/dns-query", doh)]:
                     with self.subTest(addr=addr):
                         up = dict(addr=addr, dial_addr=f"127.0.0.1:{port}")
                         plugins = [dict(type="forward", tag="main", args=dict(upstreams=[up]))]

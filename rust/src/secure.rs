@@ -91,6 +91,11 @@ impl Dot {
         })
     }
 
+    pub async fn connect(&self) -> io::Result<TlsStream<TcpStream>> {
+        let stream = self.dial.connect().await?;
+        self.tls.connect(self.name.clone(), stream).await
+    }
+
     pub async fn exchange(&self, q: &Query<'_>) -> Option<Vec<u8>> {
         let mut sent = q.upstream();
         let mut id = word(&sent, 0);
@@ -102,8 +107,7 @@ impl Dot {
                 return Some(reply);
             }
         }
-        let stream = self.dial.connect().await.ok()?;
-        let mut stream = self.tls.connect(self.name.clone(), stream).await.ok()?;
+        let mut stream = self.connect().await.ok()?;
         let buf = crate::forward::tcp_exchange(&mut stream, &sent)
             .await
             .ok()?;

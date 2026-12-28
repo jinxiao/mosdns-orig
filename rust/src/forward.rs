@@ -1,4 +1,5 @@
 use crate::{
+    pipeline::{Dialer, Pipeline},
     pool::{Lease, Pool},
     secure::{Dial, Doh, Dot},
     wire::{Query, word},
@@ -32,6 +33,8 @@ pub struct Upstream {
     idle_timeout: u32,
     #[serde(default)]
     dial_addr: Option<Addresses>,
+    #[serde(default)]
+    enable_pipeline: bool,
 }
 
 #[derive(Default, Deserialize)]
@@ -53,6 +56,7 @@ enum Addresses {
 
 enum Endpoint {
     Plain(Plain),
+    Pipeline(Pipeline),
     Tls(Box<Dot>),
     Https(Box<Doh>),
 }
@@ -93,8 +97,19 @@ fn host_port(input: &str, default: u16) -> Result<(&str, u16)> {
 }
 
 impl Target {
-    fn parse(value: &str, idle: u32, addresses: Option<Addresses>) -> Result<Self> {
+    fn parse(
+        value: &str,
+        idle: u32,
+        addresses: Option<Addresses>,
+        enable_pipeline: bool,
+    ) -> Result<Self> {
         let (scheme, rest) = value.split_once("://").unwrap_or(("udp", value));
+        let pipeline = enable_pipeline || scheme.ends_with("+pipeline");
+        let scheme = match scheme {
+            "tcp+pipeline" => "tcp",
+            "tls+pipeline" => "tls",
+            _ => scheme,
+        };
         let default = match scheme {
             "udp" | "tcp" => 53,
             "tls" => 853,
@@ -134,7 +149,19 @@ impl Target {
                 }
             }
             let endpoint = match scheme {
-                "tls" => Endpoint::Tls(Box::new(Dot::new(host, Dial(dest.into(), port), idle)?)),
+                "tls" => {
+                    let tls = Box::new(Dot::new(host, Dial(dest.into(), port), idle)?);
+                    if pipeline {
+                        Endpoint::Pipeline(Pipeline::new(Dialer::Tls(tls), idle))
+                    } else {
+                        Endpoint::Tls(tls)
+                    }
+                }
+                "tcp" if pipeline => {
+                    let addr =
+                        SocketAddr::new(ip.context("expected numeric TCP destination")?, port);
+                    Endpoint::Pipeline(Pipeline::new(Dialer::Tcp(addr), idle))
+                }
                 "https" => {
                     Endpoint::Https(Box::new(Doh::new(value, Dial(dest.into(), port), idle)?))
                 }
@@ -155,7 +182,7 @@ impl Target {
     async fn exchange(&self, q: &Query<'_>, deadline: Instant) -> Option<Vec<u8>> {
         let n = self.endpoints.len();
         if n == 1 {
-            return self.endpoints[0].exchange(q).await;
+            return self.endpoints[0].exchange(q, deadline).await;
         }
         let start = self.next.fetch_add(1, Ordering::Relaxed) % n;
         for i in 0..n {
@@ -165,7 +192,7 @@ impl Target {
             }
             let until = now + (deadline - now) / (n - i) as u32;
             let endpoint = &self.endpoints[(start + i) % n];
-            if let Ok(Some(reply)) = timeout_at(until, endpoint.exchange(q)).await {
+            if let Ok(Some(reply)) = timeout_at(until, endpoint.exchange(q, until)).await {
                 return Some(reply);
             }
         }
@@ -174,8 +201,9 @@ impl Target {
 }
 
 impl Endpoint {
-    async fn exchange(&self, q: &Query<'_>) -> Option<Vec<u8>> {
+    async fn exchange(&self, q: &Query<'_>, deadline: Instant) -> Option<Vec<u8>> {
         match self {
+            Self::Pipeline(pipeline) => Box::pin(pipeline.exchange(q, deadline)).await,
             Self::Plain(plain) => plain.exchange(q).await,
             Self::Tls(tls) => Box::pin(tls.exchange(q)).await,
             Self::Https(https) => Box::pin(https.exchange(q)).await,
@@ -332,6 +360,7 @@ impl Forward {
                     tag: String::new(),
                     idle_timeout: 0,
                     dial_addr: None,
+                    enable_pipeline: false,
                     addr: addr.to_owned(),
                 });
             }
@@ -363,6 +392,7 @@ impl Forward {
                 &up.addr,
                 up.idle_timeout,
                 up.dial_addr,
+                up.enable_pipeline,
             )?));
         }
         let width = (o.concurrent.clamp(1, 3) as usize).min(targets.len());
