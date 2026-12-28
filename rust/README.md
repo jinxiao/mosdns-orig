@@ -59,3 +59,18 @@ python3 tests/udp.py target/release/mosdns-rust -v
 ```
 
 集成测试仅使用本机回环，覆盖来源地址、IPv6、EDNS、错包过滤、请求合并、过期重查、重试、竞速、TCP 回退、并发上限和超时恢复。
+
+## 本机 UDP 吞吐量复测
+
+本地应答和缓存命中直接在接收循环中执行，查询借用接收缓冲。只有规则实际走到 forward 时才复制查询、创建异步任务。转发完成后从下一条规则继续，子序列返回时写入该层缓存。
+
+在 `rust/` 目录用 release 模式构建服务和压测客户端。确保回环 UDP 5353 端口空闲，第一终端启动单工作线程服务。
+
+```sh
+cargo build --release --locked --bins --example udp_bench
+env -u MOSDNS_GO MOSDNS_WORKERS=1 target/release/mosdns-rust start -c examples/core.yaml
+```
+
+确认启动日志显示 `native UDP`，在第二终端的同一目录运行 `target/release/examples/udp_bench`。客户端使用同一源端口，分批发送 `local.test A`，每批 64 个。预热 10,240 次后统计 256,000 个应答，超时、ID 重复或应答校验失败会中止。比较版本时使用同一客户端，交替启动两个服务版本，取多轮 QPS 的中位数。
+
+示例配置预热后测量缓存命中。要测本地规则，在配置副本中删除 resolve 序列开头的 `$local_cache` 和对应的 `has_resp` / `accept` 两步，再重启服务。两种测量均不经过上游。

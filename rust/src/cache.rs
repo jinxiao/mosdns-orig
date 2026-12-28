@@ -156,7 +156,7 @@ mod tests {
         let mut wire = vec![
             0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 41, 4, 208, 0, 0, 128, 0, 0, 0,
         ];
-        let q = Query::parse(&wire).unwrap();
+        let q = Query::parse(&wire).unwrap().into_owned();
         let cache = Cache::new(Options::default()).unwrap();
         let reply = q.local(&["192.0.2.1".parse().unwrap()]).unwrap();
         cache.put(q.key(), &reply);

@@ -1,14 +1,14 @@
 //! Single-question UDP codec. Only emit pointers into our literal question.
 //! Upstream data is decoded and re-encoded by Hickory before entering the cache.
 use hickory_proto::op::{Edns, Message, MessageType, OpCode};
-use std::net::IpAddr;
+use std::{borrow::Cow, net::IpAddr};
 
 pub fn word(b: &[u8], at: usize) -> u16 {
     u16::from_be_bytes([b[at], b[at + 1]])
 }
 
-pub struct Query {
-    raw: Vec<u8>,
+pub struct Query<'a> {
+    raw: Cow<'a, [u8]>,
     end: usize,
     limit: usize,
     edns: bool,
@@ -32,8 +32,8 @@ fn opt(out: &mut Vec<u8>, dnssec: bool) {
     out[11] = 1;
 }
 
-impl Query {
-    pub fn parse(b: &[u8]) -> Option<Self> {
+impl<'a> Query<'a> {
+    pub fn parse(b: &'a [u8]) -> Option<Self> {
         // Standard QUERY with RD, AD and CD allowed. A first QNAME cannot
         // legitimately reference an earlier name in the packet.
         if b.len() < 17
@@ -83,12 +83,18 @@ impl Query {
             return None;
         }
         Some(Self {
-            raw: b.to_vec(),
+            raw: Cow::Borrowed(b),
             end,
             limit,
             edns,
             dnssec,
         })
+    }
+    pub fn into_owned(self) -> Query<'static> {
+        Query {
+            raw: Cow::Owned(self.raw.into_owned()),
+            ..self
+        }
     }
     pub fn key(&self) -> &[u8] {
         &self.raw[2..]

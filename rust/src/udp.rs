@@ -9,6 +9,7 @@ use socket2::{Domain, Socket, Type};
 use std::{
     io::{self, IoSlice, IoSliceMut},
     net::SocketAddr,
+    ops::ControlFlow,
     os::fd::AsRawFd,
     sync::Arc,
 };
@@ -113,15 +114,20 @@ pub async fn serve(sock: std::net::UdpSocket, listener: Arc<Listener>) -> io::Re
         let Some(q) = Query::parse(&buf[..n]) else {
             continue;
         };
-        let socket = sock.clone();
-        let server = listener.clone();
-        tokio::spawn(async move {
-            let reply = engine::resolve(&server, q).await;
-            if let Err(e) = peer.send(&socket, &reply)
-                && server.warn
+        let warn = listener.warn;
+        let send = move |socket: &UdpSocket, reply: &[u8]| {
+            if let Err(e) = peer.send(socket, reply)
+                && warn
             {
                 eprintln!("UDP send failed: {e}");
             }
-        });
+        };
+        match engine::resolve(&listener, q) {
+            ControlFlow::Break(reply) => send(&sock, &reply),
+            ControlFlow::Continue(pending) => {
+                let socket = sock.clone();
+                tokio::spawn(async move { send(&socket, &pending.await) });
+            }
+        }
     }
 }

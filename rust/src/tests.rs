@@ -73,20 +73,47 @@ fn config_errors_are_explicit() {
     assert!(config::compile(&format!("{yaml}\napi: {{http: '127.0.0.1:9091'}}")).is_err());
 }
 
-#[tokio::test]
-async fn execute_example() {
+#[test]
+fn execute_example() {
     let listener = config::compile(include_str!("../examples/core.yaml"))
         .unwrap()
         .remove(0);
     let mut pkt = packet();
     for id in [0, 1, 254] {
         pkt[1] = id;
-        let wire = engine::resolve(&listener, Query::parse(&pkt).unwrap()).await;
+        let std::ops::ControlFlow::Break(wire) =
+            engine::resolve(&listener, Query::parse(&pkt).unwrap())
+        else {
+            panic!("local and cached answers must complete inline");
+        };
         assert_eq!(word(&wire, 0), u16::from(id));
         let msg = Message::from_vec(&wire).unwrap();
         assert_eq!(msg.answers().len(), 1);
         assert!(
             matches!(msg.answers()[0].data(), hickory_proto::rr::RData::A(a) if a.0.octets()==[192,0,2,1])
         );
+    }
+}
+
+#[test]
+fn depth_limit_counts_the_entry_sequence() {
+    let mut yaml =
+        String::from("plugins:\n  - {type: sequence, tag: s1, args: [{exec: reject 3}]}\n");
+    for i in 2..=33 {
+        yaml.push_str(&format!(
+            "  - {{type: sequence, tag: s{i}, args: [{{exec: $s{}}}]}}\n",
+            i - 1
+        ));
+    }
+    for (depth, code) in [(32, 3), (33, 2)] {
+        let config = format!("{yaml}  - {{type: udp_server, args: {{entry: s{depth}}}}}");
+        let listener = config::compile(&config).unwrap().remove(0);
+        let pkt = packet();
+        let std::ops::ControlFlow::Break(reply) =
+            engine::resolve(&listener, Query::parse(&pkt).unwrap())
+        else {
+            panic!("unexpected forward");
+        };
+        assert_eq!(reply[3] & 15, code);
     }
 }

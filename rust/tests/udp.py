@@ -127,6 +127,31 @@ class UDP(unittest.TestCase):
             up.sendto(response(packet), addr)
             self.assertEqual(s.recv(2048)[:2], b"\x00X")
 
+    def test_resume_nested_sequence_with_one_permit(self):
+        # The child caches its own answer before the parent forwards again.
+        child = """  - tag: child
+    type: sequence
+    args:
+      - exec: cache 100
+      - matches: has_resp
+        exec: accept
+      - exec: $up
+"""
+        rules = """      - exec: $child
+      - matches: has_resp
+        exec: $up"""
+        with local_socket() as up, running(rules, forward(up) + child, limit=1) as port, local_socket() as s:
+            s.connect(("127.0.0.1", port))
+            for i in (1, 2):
+                s.send(query(i))
+                if i == 1:
+                    packet, addr = up.recvfrom(2048)
+                    up.sendto(response(packet), addr)
+                packet, addr = up.recvfrom(2048)
+                up.sendto(response(packet, flags=0x8183), addr)
+                reply = s.recv(2048)
+                self.assertEqual((reply[1], reply[3] & 15), (i, 3))
+
     def test_saturated_recovery(self):
         rules = """      - matches: qname full:slow
         exec: $up

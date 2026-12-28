@@ -59,7 +59,7 @@ impl Target {
         Ok(Self { addr, tcp })
     }
 
-    async fn exchange(self, q: &Query) -> Option<Vec<u8>> {
+    async fn exchange(self, q: &Query<'_>) -> Option<Vec<u8>> {
         let sent = q.upstream();
         if !self.tcp {
             // A connected socket pins the peer and isolates delayed replies.
@@ -184,7 +184,7 @@ impl Forward {
         })
     }
 
-    pub async fn resolve(&self, q: Arc<Query>, end: Instant) -> Option<Vec<u8>> {
+    pub async fn resolve(&self, q: Arc<Query<'static>>, end: Instant) -> Option<Vec<u8>> {
         let end = end.min(Instant::now() + self.budget);
         let (tx, _keep) = watch::channel(None);
         let waiter = {
@@ -212,7 +212,7 @@ impl Forward {
         out.as_deref().cloned()
     }
 
-    async fn race(&self, q: Arc<Query>, end: Instant) -> Option<Vec<u8>> {
+    async fn race(&self, q: Arc<Query<'static>>, end: Instant) -> Option<Vec<u8>> {
         let n = self.targets.len();
         let mut pos = if self.round_robin {
             self.next.fetch_add(1, Ordering::Relaxed) % n
