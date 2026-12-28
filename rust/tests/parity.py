@@ -51,7 +51,7 @@ def wait_go_shutdown_handler(port):
     raise AssertionError("Go writer did not enter its signal wait in coremain/run.go")
 
 
-def resolve(binary, plugins, queries, env=ENV, before=None, after=None, exchange=None, log=None, api_options=None, log_options=None, dotenv=False, dump_path=None):
+def resolve(binary, plugins, queries, env=ENV, before=None, after=None, exchange=None, log=None, api_options=None, log_options=None, dotenv=False, dump_path=None, settings=None):
     with socket.socket(type=socket.SOCK_DGRAM) as probe:
         probe.bind(("127.0.0.1", 0))
         addr = probe.getsockname()
@@ -67,6 +67,8 @@ def resolve(binary, plugins, queries, env=ENV, before=None, after=None, exchange
                 probe.bind(("127.0.0.1", 0))
                 port = probe.getsockname()[1]
             config["api"] = dict(http=f"127.0.0.1:{port}", **({"status": False} if api_options is None else api_options))
+        if settings:
+            config.update(settings)
         path.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
         if dotenv:
             path = Path(folder) / "config.env"
@@ -2148,6 +2150,83 @@ class Parity(unittest.TestCase):
                     self.assertNotEqual(proc.returncode, 0)
                     self.assertIn(b"dotenv", proc.stderr)
                     self.assertNotIn(sentinel.encode(), proc.stdout + proc.stderr)
+
+    def test_dotted_configuration(self):
+        for enabled in (True, False):
+            def check(port):
+                status, _, body = self.status_request(port, "/graph")
+                self.assertEqual(b'"plugins"' in body, enabled)
+                if enabled:
+                    self.assertEqual(status, 200)
+            for binary in (GO, RUST):
+                with self.subTest(binary=binary, status=enabled):
+                    settings = {"API.Status": enabled, "Log.level": "info", "LOG.format": "json"}
+                    result = resolve(binary, [sequence("main", "black_hole 192.0.2.94")],
+                                     [("dotted.test", 1)], after=check, api_options={}, settings=settings)
+                    self.assertEqual(result[0][-1][1], socket.inet_aton("192.0.2.94"))
+
+    def test_settings_conversion(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            def convert(binary, source, suffix):
+                out = root / f"converted.{suffix}"
+                subprocess.run([binary, "config", "conv", "-i", source, "-o", out],
+                               capture_output=True, check=True, env=ENV, timeout=5)
+                data = out.read_bytes()
+                out.unlink()
+                return data
+
+            for ext, raw in [
+                ("json", '{"Log.Level":"info","Log":{"Buffer.Enabled":false},'
+                         '"Data":[{"Tag":"Name","A.B":123,"nil":null,"nested":{}}],'
+                         '"ignore":null,"Map":{"empty":{}},"Empty":[],"Zero":-0.0,"Text":"-0.0"}'),
+                ("yaml", 'Log.Level: info\nLog: {Buffer.Enabled: false}\n'
+                         'Data: [{Tag: Name, A.B: 123, nil: null, nested: {}}]\n'
+                         'ignore: null\nMap: {empty: {}}\nEmpty: []\nZero: -0.0\nText: "-0.0"\n'),
+                ("toml", '"Log.Level"="info"\nLog."Buffer.Enabled"=false\n'
+                         'Data=[{Tag="Name","A.B"=123,nested={}}]\n'
+                         'Empty=[]\nZero=-0.0\nText="-0.0"\n'),
+            ]:
+                source = root / f"src.{ext}"
+                source.write_text(raw)
+                for target in ("json", "yaml", "yml", "toml", "env", "dotenv"):
+                    with self.subTest(src=ext, dest=target):
+                        results = []
+                        for writer in (GO, RUST):
+                            data = convert(writer, source, target)
+                            if target in ("env", "dotenv"):
+                                results.append(data)
+                                continue
+                            intermediate = root / f"result.{target}"
+                            intermediate.write_bytes(data)
+                            for reader in (GO, RUST):
+                                obj = json.loads(convert(reader, intermediate, "json"), parse_int=float)
+                                self.assertEqual(obj["log"], {"level":"info", "buffer":{"enabled":False}})
+                                self.assertEqual(obj["data"][0]["a.b"], 123)
+                                self.assertEqual(obj["text"], "-0.0")
+                                self.assertEqual(obj["empty"], [])
+                                self.assertNotIn("ignore", obj)
+                                self.assertNotIn("map", obj)
+                                if target in ("yaml", "yml"):
+                                    self.assertEqual(obj["zero"].hex(), "0x0.0p+0")
+                                results.append(obj)
+                        for result in results[1:]:
+                            self.assertEqual(results[0], result)
+            for raw in ("", "null", "{}", "log: null", "log: {rotation: {}}", "include: null"):
+                source = root / "empty.yaml"
+                source.write_text(raw)
+                for binary in (GO, RUST):
+                    self.assertEqual(json.loads(convert(binary, source, "json")), {})
+                    subprocess.run([binary, "config", "check", "-c", source], env=ENV,
+                                   capture_output=True, check=True, timeout=5)
+            source = root / "numbers.json"
+            source.write_text('{"Numbers":[9007199254740993,18446744073709551615,"9007199254740993"]}')
+            for writer in (GO, RUST):
+                converted = root / "numbers.toml"
+                converted.write_bytes(convert(writer, source, "toml"))
+                for reader in (GO, RUST):
+                    values = json.loads(convert(reader, converted, "json"), parse_int=float)
+                    self.assertEqual(values["numbers"], [float(2**53),float(2**64),"9007199254740993"])
 
     def test_config_formats_and_includes(self):
         with tempfile.TemporaryDirectory() as folder:

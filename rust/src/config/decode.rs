@@ -1,10 +1,11 @@
 //! Apply mapstructure's weak scalar and singleton-list conversions before
 //! serde checks field names, required fields and each destination's bounds.
-//! Only config loading uses this pass. Config conversion preserves raw values.
+//! Only config loading uses this pass. Config conversion skips weak typing.
 use super::{Config, Value, from_value};
 use anyhow::{Context, Result, ensure};
 
 pub(super) fn decode(mut raw: Value) -> Result<Config> {
+    crate::cli::settings::prepare(&mut raw, crate::cli::settings::Target::Load, false)?;
     normalize("", &mut raw, 0)?;
     Ok(from_value(raw)?)
 }
@@ -125,20 +126,15 @@ fn coerce(field: &str, value: &mut Value) -> Result<()> {
 }
 
 fn normalize(field: &str, value: &mut Value, depth: usize) -> Result<()> {
-    ensure!(depth < 32, "configuration nesting too deep");
+    ensure!(
+        depth < crate::cli::settings::LOAD_DEPTH,
+        "configuration nesting too deep"
+    );
     coerce(field, value)?;
     match value {
-        Value::Mapping(map) => {
-            let mut fields = serde_yaml_ng::Mapping::with_capacity(map.len());
-            for (key, item) in std::mem::take(map) {
-                let key = key
-                    .as_str()
-                    .context("expected a configuration key")?
-                    .to_ascii_lowercase();
-                ensure!(
-                    fields.insert(key.into(), item).is_none(),
-                    "duplicate configuration key"
-                );
+        Value::Mapping(fields) => {
+            if depth == 0 && fields.get("include").is_some_and(Value::is_null) {
+                fields.remove("include");
             }
             // Let serde supply struct-specific defaults for null. In
             // particular, sampling defaults to enabled, health checks do not.
@@ -156,10 +152,13 @@ fn normalize(field: &str, value: &mut Value, depth: usize) -> Result<()> {
             {
                 singleton(args);
             }
-            for (k, v) in &mut fields {
-                normalize(k.as_str().unwrap(), v, depth + 1)?;
+            for (k, v) in fields {
+                normalize(
+                    k.as_str().context("expected a configuration key")?,
+                    v,
+                    depth + 1,
+                )?;
             }
-            *map = fields;
         }
         Value::Sequence(items) => {
             for v in items {

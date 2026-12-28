@@ -5,6 +5,7 @@ use std::{fs, io::Write, path::Path};
 
 mod dotenv;
 mod service;
+pub(crate) mod settings;
 use clap::{Arg, ArgMatches, Command, ValueHint};
 
 fn format(path: &str) -> String {
@@ -36,17 +37,25 @@ pub fn read(path: &str) -> Result<Value> {
     }
 }
 
-fn write(path: &str, value: Value, source: Option<&str>) -> Result<()> {
+fn write(path: &str, mut value: Value, source: Option<&str>) -> Result<()> {
     let replace = source.is_none();
+    let ext = format(path);
+    let json = source.is_some_and(|path| format(path) == "json");
+    if !replace {
+        let target = match ext.as_str() {
+            "yaml" | "yml" => settings::Target::Yaml,
+            "toml" => settings::Target::Toml,
+            _ => settings::Target::Other,
+        };
+        settings::prepare(&mut value, target, json)?;
+    }
     ensure!(value.is_mapping(), "expected a configuration map");
-    let data = match format(path).as_str() {
+    let data = match ext.as_str() {
         "" if replace => serde_yaml_ng::to_string(&value)?,
         "yaml" | "yml" => serde_yaml_ng::to_string(&value)?,
         "toml" => toml::to_string_pretty(&value)?,
         "json" => serde_json::to_string_pretty(&value)?,
-        "env" | "dotenv" => {
-            dotenv::encode(&value, source.is_some_and(|path| format(path) == "json"))?
-        }
+        "env" | "dotenv" => dotenv::encode(&value, json)?,
         _ => bail!("expected a YAML, TOML, JSON or dotenv output file"),
     };
     // Converted files may contain values expanded from the environment.
