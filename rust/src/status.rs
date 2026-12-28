@@ -54,7 +54,7 @@ fn json_response(value: Value) -> Response {
     )
         .into_response()
 }
-fn same_origin(h: &HeaderMap) -> bool {
+pub(crate) fn same_origin(h: &HeaderMap) -> bool {
     if let Some(site) = h.get("sec-fetch-site") {
         return site == "same-origin" || site == "none";
     }

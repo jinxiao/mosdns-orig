@@ -135,6 +135,14 @@ TCP 和 DoT 配置 enable_pipeline 为 true，或使用 tcp+pipeline:// 和 tls+
 
 启用 API 后用 `GET /metrics` 抓取指标。命名缓存按 tag 统计，forward 为插件统计整体失败次数，并为有标签的上游按 tag 和 upstream 统计连接、请求、超时、取消、健康状态与延迟。把 `metrics_collector incoming` 放在序列开头，可按 name 统计后续规则的请求量、处理中的请求数、失败数和有应答请求的毫秒延迟分布。Linux 还提供进程指标。Rust 进程没有 Go 运行时指标。
 
+在 Linux GNU 的 x86-64 和 AArch64 上，设置 `MOSDNS_PPROF=1` 并将 `api.http` 绑定到回环地址，可从本机打开 `/debug/pprof/`。它会暴露启动参数、函数名称和地址，请只在可信的本地环境按需开启，避免通过代理公开。CPU 采样独占 SIGPROF 和 ITIMER_PROF，请勿与使用同一信号或计时器的其他分析器同时运行。
+
+```sh
+go tool pprof -top 'http://127.0.0.1:9091/debug/pprof/profile?seconds=10'
+```
+
+采样频率为 100 Hz，默认 30 秒，允许 1 到 60 秒。同一时间只接受一个请求。生成的 gzip 压缩文件含 Rust 符号，可用 pprof 离线分析。为降低信号处理期间死锁的风险，跳过 libc 等库内的采样，结果可能低估系统调用和分配器的开销。`/debug/pprof/symbol` 查询最近一次采样中的函数地址，`/debug/pprof/cmdline` 返回以零字节分隔的命令行。
+
 ### 过期缓存
 
 在命名 cache 的 args 里设置 lazy_cache_ttl（秒），控制非空成功应答自写入起的总保留时间。省略、零或负值时关闭。原 TTL 用尽但仍在保留期内时，立即返回 TTL 为 5 秒的记录，后台从缓存后的规则继续刷新。相同键一次只运行一个刷新任务，全进程同时最多运行 256 个，独立于监听器的前台并发上限。刷新失败后下次命中可重试。空应答、NXDOMAIN 和 SERVFAIL 不延长保留时间。

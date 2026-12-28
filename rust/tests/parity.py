@@ -3,6 +3,7 @@ from http.client import HTTPConnection, HTTPSConnection
 import base64
 import errno
 import ipaddress
+import platform
 import json
 import os
 import re
@@ -1613,6 +1614,86 @@ $GENERATE 1-2 new$ A (
                     self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
                     if binary == RUST or reuse:
                         resolve(binary, plugins, [], env=dict(ENV, MOSDNS_WORKERS="2"), exchange=check)
+
+    @unittest.skipUnless(sys.platform == "linux" and platform.libc_ver()[0] == "glibc"
+                         and platform.machine() in ("x86_64", "aarch64"), "GNU/Linux profiler")
+    def test_native_cpu_profile(self):
+        plugins = [sequence("main", "reject 3")]
+        def request(port, path, code, method="GET", headers=None):
+            conn = HTTPConnection("127.0.0.1", port, timeout=15)
+            try:
+                conn.request(method, "/debug/pprof/" + path, headers=headers or {})
+                r = conn.getresponse()
+                self.assertEqual(r.status, code, path)
+                if code == 200:
+                    self.assertEqual(r.getheader("Cache-Control"), "no-store")
+                return r.read()
+            finally:
+                conn.close()
+
+        resolve(RUST, plugins, [], env=dict(ENV, MOSDNS_PPROF="0"),
+                before=lambda port: request(port, "", 404))
+        ports = []
+        def check(client, addr):
+            port = ports[0]
+            self.assertIn(b"profile?", request(port, "", 200))
+            self.assertIn(b"\x00start\x00", request(port, "cmdline", 200))
+            request(port, "cmdline", 403, headers={"Host": "other.test"})
+            request(port, "cmdline", 403, headers={"Origin": "https://other.test"})
+            request(port, "profile", 405, method="HEAD")
+            request(port, "profile?seconds=0", 400)
+            request(port, "profile?seconds=61", 400)
+            self.assertIn(b"num_symbols:", request(port, "symbol", 200))
+            c = HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                c.request("GET", "/debug/pprof/profile?seconds=30")
+                time.sleep(.1)
+                request(port, "profile?seconds=1", 409)
+            finally:
+                c.close()
+            # Disconnect cancels the 30s profile and releases the only slot.
+            end = time.monotonic()+8
+            while True:
+                c = HTTPConnection("127.0.0.1", port, timeout=15)
+                try:
+                    c.request("GET", "/debug/pprof/profile?seconds=1")
+                    if not select.select([c.sock], [], [], .05)[0]:
+                        # Keep a DNS worker busy to verify that this is a real
+                        # sampled profile, not an empty protobuf container.
+                        wire = bytes.fromhex("12340100000100000000000001610000010001")
+                        until = time.monotonic()+1.2
+                        while time.monotonic() < until:
+                            client.sendto(wire, addr)
+                            self.assertEqual(client.recv(512)[3] & 15, 3)
+                    r = c.getresponse()
+                    if r.status != 409:
+                        self.assertEqual(r.status, 200)
+                        data = r.read()
+                        self.assertEqual(data[:2], bytes.fromhex("1f8b"))
+                        break
+                finally:
+                    c.close()
+                self.assertLess(time.monotonic(), end)
+                time.sleep(.03)
+            with tempfile.NamedTemporaryFile(suffix=".pb.gz") as profile:
+                profile.write(data)
+                profile.flush()
+                result = subprocess.run(["go", "tool", "pprof", "-raw", profile.name],
+                                        capture_output=True, env=ENV, timeout=30, check=True)
+                self.assertIn(b"cpu/nanoseconds", result.stdout)
+                self.assertIn(b"mosdns_rust::", result.stdout)
+                self.assertNotIn(b"backtrace::backtrace::libunwind::trace", result.stdout)
+                pc = re.search(rb"\d+: (0x[1-9a-f][a-f0-9]*) M=\d+ ", result.stdout)
+                self.assertIsNotNone(pc, result.stdout[:400])
+                address = pc.group(1)
+                symbols = request(port, "symbol?" + address.decode(), 200)
+                self.assertIn(address + b" ", symbols)
+                name = symbols.split(address + b" ", 1)[1].splitlines()[0]
+                self.assertIn(name, result.stdout)
+        step = dict(matches="qname full:sample.test", exec="accept")
+        plugins = [sequence("main", *([step]*512), "reject 3")]
+        resolve(RUST, plugins, [("local.test", 1)], before=ports.append,
+                exchange=check, env=dict(ENV, MOSDNS_PPROF="1"))
 
     def test_api_listeners(self):
         with tempfile.TemporaryDirectory() as folder:

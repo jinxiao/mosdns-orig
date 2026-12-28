@@ -19,6 +19,13 @@ use std::{
 };
 use tokio::{sync::Mutex, task::JoinSet};
 
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod profile;
+
 pub enum Snapshot<T> {
     Fixed(T),
     Live(ArcSwap<T>),
@@ -288,6 +295,18 @@ impl Background {
                 ));
             let router = if let Some(status) = self.registry.status {
                 router.merge(status.build().router())
+            } else {
+                router
+            };
+            #[cfg(all(
+                target_os = "linux",
+                target_env = "gnu",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ))]
+            let router = if listener.local_addr()?.ip().to_canonical().is_loopback()
+                && std::env::var_os("MOSDNS_PPROF").is_some_and(|v| v == "1")
+            {
+                router.merge(profile::router())
             } else {
                 router
             };
