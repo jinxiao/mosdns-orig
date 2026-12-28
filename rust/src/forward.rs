@@ -36,7 +36,7 @@ pub struct Upstream {
     tag: String,
     addr: String,
     #[serde(default)]
-    idle_timeout: u32,
+    idle_timeout: i64,
     #[serde(default)]
     dial_addr: Option<Addresses>,
     #[serde(default)]
@@ -187,6 +187,7 @@ impl Target {
             insecure_skip_verify,
             network,
         } = up;
+        let idle = u32::try_from(idle.max(0)).context("idle_timeout out of range")?;
         ensure!(
             !addr.bytes().any(|b| b.is_ascii_control()),
             "invalid upstream URL"
@@ -363,7 +364,7 @@ impl Endpoint {
         match self {
             Self::Quic(client) => Box::pin(client.exchange(q, deadline)).await,
             Self::Pipeline(pipeline) => Box::pin(pipeline.exchange(q, deadline)).await,
-            Self::Plain(plain) => plain.exchange(q).await,
+            Self::Plain(plain) => plain.exchange(q, deadline).await,
             Self::Tls(tls) => Box::pin(tls.exchange(q)).await,
             Self::Https(https) => Box::pin(https.exchange(q)).await,
         }
@@ -382,12 +383,10 @@ impl Plain {
         Self {
             dial,
             tcp,
-            datagrams: Pool::new(Duration::from_secs(if idle == 0 {
-                300
-            } else {
-                idle.into()
-            })),
-            streams: Pool::new(Duration::from_secs(if idle == 0 {
+            // Go fixes both idle periods for a UDP upstream, including
+            // its TCP fallback. Only explicit TCP honors idle_timeout.
+            datagrams: Pool::new(Duration::from_secs(300)),
+            streams: Pool::new(Duration::from_secs(if !tcp || idle == 0 {
                 10
             } else {
                 idle.into()
@@ -395,7 +394,7 @@ impl Plain {
         }
     }
 
-    async fn exchange(&self, q: &Query<'_>) -> Exchange {
+    async fn exchange(&self, q: &Query<'_>, deadline: Instant) -> Exchange {
         let mut sent = q.upstream();
         let mut id = word(&sent, 0);
         if !self.tcp {
@@ -406,13 +405,31 @@ impl Plain {
             sent[..2].copy_from_slice(&id.to_be_bytes());
             let socket = &lease.socket.inner;
             socket.send(&sent).await?;
+            let mut resend = Instant::now() + Duration::from_secs(1);
             // A slow resolver may keep thousands of queries in flight. Share
             // one full-size receive buffer per worker, never across an await.
             thread_local! {
                 static UDP_BUF: std::cell::RefCell<Vec<u8>> = std::cell::RefCell::new(vec![0;65535]);
             }
             loop {
-                socket.readable().await?;
+                // A lost UDP packet is retried within this attempt. Keep
+                // the socket, DNS ID and original deadline across retries.
+                if resend < deadline {
+                    tokio::select! {
+                        biased;
+                        _ = tokio::time::sleep_until(resend) => {
+                            if Instant::now() >= deadline {
+                                return Err(Fault::Timeout);
+                            }
+                            socket.send(&sent).await?;
+                            resend = Instant::now() + Duration::from_secs(1);
+                            continue;
+                        }
+                        ready = socket.readable() => ready?,
+                    }
+                } else {
+                    socket.readable().await?;
+                }
                 let packet = UDP_BUF.with_borrow_mut(|buf| {
                     socket.try_recv(buf).map(|n| q.validate(&buf[..n], &sent))
                 });
@@ -422,8 +439,8 @@ impl Plain {
                     Ok(reply) => reply,
                 };
                 if let Some(out) = reply {
+                    self.datagrams.put(lease);
                     if out.data[2] & 2 == 0 {
-                        self.datagrams.put(lease);
                         return Ok(out);
                     }
                     break;

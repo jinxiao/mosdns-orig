@@ -1264,6 +1264,9 @@ class Parity(unittest.TestCase):
                     (dict(type="sequence", args=[dict(matches=None, exec="reject")]), True),
                     (dict(type="forward", args=dict(health_check=dict(enabled=None),
                          upstreams=[dict(addr="127.0.0.1:1", dial_addr=None, idle_timeout=None)])), True),
+                    (dict(type="forward", args=dict(upstreams=[
+                        dict(addr="tcp://127.0.0.1:53", idle_timeout=-1),
+                        dict(addr="tls://resolver.test", idle_timeout="-2")])), True),
                     (dict(type="hosts", args=dict(entries=None)), True),
                     (dict(type="sleep", args=dict(duration=None)), True),
                     (dict(type="sleep", args=dict(duration="+1")), False),
@@ -2258,6 +2261,68 @@ $GENERATE 1-2 new$ A (
                                 if proc.poll() is None:
                                     proc.kill()
                                     proc.communicate()
+
+    def test_udp_retransmit_and_fallback_reuse(self):
+        query = struct.pack("!6H", 42, 256, 1, 0, 0, 0) + b"\x04test\0\0\1\0\1"
+        answer = b"\x81\x83" + query[4:]
+        tc = b"\x83\x80" + query[4:]
+
+        def exercise(client, dest):
+            start = time.monotonic()
+            client.sendto(query, dest)
+            first, peer = udp.recvfrom(2048)
+            # Drop two packets and compare the entire retransmissions.
+            for tick in (1, 2):
+                self.assertEqual(udp.recvfrom(2048), (first, peer))
+                self.assertGreater(time.monotonic() - start, tick - .3)
+            udp.sendto(first[:2] + tc, peer)
+            with listener.accept()[0] as stream, stream.makefile("rb") as reader:
+                stream.settimeout(2)
+                for i in range(2):
+                    if i:
+                        # UDP and its TCP fallback have fixed idle timeouts,
+                        # even when idle_timeout is set on the UDP upstream.
+                        time.sleep(1.15)
+                        client.sendto(query, dest)
+                        packet, other = udp.recvfrom(2048)
+                        self.assertEqual(other, peer)
+                        self.assertNotEqual(first[:2], packet[:2])
+                        self.assertEqual(first[2:], packet[2:])
+                        udp.sendto(packet[:2] + tc, peer)
+                    size = int.from_bytes(reader.read(2), "big")
+                    self.assertEqual(size, len(first))
+                    req = reader.read(size)
+                    self.assertEqual(req[2:], first[2:])
+                    stream.sendall(struct.pack("!H", len(query)) + req[:2] + answer)
+                    self.assertEqual(client.recv(2048), query[:2] + answer)
+                self.assertFalse(select.select([udp, listener], [], [], 0)[0])
+
+        def short(client, dest):
+            client.sendto(query, dest)
+            udp.recvfrom(2048)
+            self.assertEqual(client.recv(2048)[3] & 15, 2)
+            self.assertFalse(select.select([udp], [], [], 1)[0])
+
+        for binary in (GO, RUST):
+            for timeout, check in [(3400, exercise), (250, short)]:
+                with self.subTest(binary=binary, timeout=timeout):
+                    for attempt in range(32):
+                        with socket.socket() as listener, socket.socket(type=socket.SOCK_DGRAM) as udp:
+                            listener.bind(("127.0.0.1", 0))
+                            try:
+                                udp.bind(listener.getsockname())
+                            except OSError as error:
+                                if error.errno != errno.EADDRINUSE or attempt == 31:
+                                    raise
+                                continue
+                            listener.listen()
+                            listener.settimeout(2)
+                            udp.settimeout(1.9)
+                            up = dict(addr=f"127.0.0.1:{udp.getsockname()[1]}", idle_timeout=1)
+                            opts = dict(upstreams=[up], timeout_ms=timeout)
+                            plugins = [dict(type="forward", tag="up", args=opts), sequence("main", "$up")]
+                            resolve(binary, plugins, [], exchange=check)
+                            break
 
     def test_upstream_serial_reuse(self):
         def exercise(client, dest):
