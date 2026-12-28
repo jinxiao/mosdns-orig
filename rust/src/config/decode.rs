@@ -182,10 +182,66 @@ fn qps(text: &str) -> Result<f64> {
     }
     let clean = text.replace('_', "");
     if hex {
-        Ok(hexf_parse::parse_hexf64(&clean, false)?)
+        hex_float(&clean).context("invalid hexadecimal qps")
     } else {
         Ok(clean.parse()?)
     }
+}
+
+// Keep 16 significant hex digits and a sticky bit. Round exactly once,
+// including when the leading bit is below the normal exponent range.
+fn hex_float(text: &str) -> Option<f64> {
+    let sign = u64::from(text.starts_with('-')) << 63;
+    let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let hex = unsigned
+        .strip_prefix("0x")
+        .or_else(|| unsigned.strip_prefix("0X"))?;
+    let (number, power) = hex.split_once(['p', 'P'])?;
+    let digits = power.strip_prefix(['-', '+']).unwrap_or(power);
+    if digits.is_empty() || number.is_empty() || number == "." {
+        return None;
+    }
+    let mut exp = 0i64;
+    for ch in digits.chars() {
+        let digit = i64::from(ch.to_digit(10)?);
+        // Match strconv's limit on excessively long exponents.
+        if exp < 10000 {
+            exp = exp * 10 + digit;
+        }
+    }
+    if power.starts_with('-') {
+        exp = -exp;
+    }
+    let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+    exp -= 4 * fraction.len() as i64;
+    let mut mantissa = 0u64;
+    for ch in whole.chars().chain(fraction.chars()) {
+        let digit = u64::from(ch.to_digit(16)?);
+        if mantissa < 1 << 60 {
+            mantissa = (mantissa << 4) | digit;
+        } else {
+            mantissa |= u64::from(digit != 0);
+            exp += 4;
+        }
+    }
+    let zeros = mantissa.leading_zeros();
+    exp += 63 - i64::from(zeros);
+    if mantissa == 0 || exp < -1075 {
+        return Some(f64::from_bits(sign));
+    }
+    if exp > 1023 {
+        return None;
+    }
+    let normalized = u128::from(mantissa << zeros);
+    let shift = 11 + (-1022 - exp).max(0);
+    let keep = (normalized >> shift) as u64;
+    let remainder = normalized & ((1 << shift) - 1);
+    let half = 1 << (shift - 1);
+    let round = remainder > half || (remainder == half && keep & 1 == 1);
+    // The implicit leading one contributes one to the biased exponent.
+    let bits = (((exp + 1022).max(0) as u64) << 52) + keep + u64::from(round);
+    let value = f64::from_bits(sign | bits);
+    value.is_finite().then_some(value)
 }
 
 // strconv.ParseInt with base 0 recognizes signed hex, octal and binary.
@@ -217,5 +273,41 @@ fn integer(text: &str) -> Option<Value> {
         Some(i64::try_from(-number).ok()?.into())
     } else {
         Some(u64::try_from(number).ok()?.into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::qps;
+
+    #[test]
+    fn rounded_hex_rates() {
+        for (s, expected) in [
+            ("+0X_1.00000000000008P+0", 1.0_f64),
+            ("0x1.00000000000008000000001p0", 1.0 + f64::EPSILON),
+            ("-0x1.00000000000018p0", -1.0 - 2.0 * f64::EPSILON),
+            ("0x1.fffffffffffff8p-1", 1.0),
+            ("0x1.fffffffffffff7p1023", f64::MAX),
+            ("0x.fffffffffffff8p-1022", f64::MIN_POSITIVE),
+            ("0x1.8p-1074", f64::from_bits(2)),
+            ("0x1.0000000000000001p-1075", f64::from_bits(1)),
+            ("0x1p-1075", 0.0),
+            ("-0x1p-9999999999999999", -0.0),
+        ] {
+            assert_eq!(qps(s).unwrap().to_bits(), expected.to_bits(), "{s}");
+        }
+        for s in [
+            "0x1.fffffffffffff8p1023",
+            "0x1p99999999999999999",
+            "0x.p0",
+            "0x1.2.3p0",
+            "0x1p+",
+            "0x_1p_0",
+            "0x1p0z",
+            "0x1p",
+            "0x1",
+        ] {
+            assert!(qps(s).is_err(), "{s}");
+        }
     }
 }
