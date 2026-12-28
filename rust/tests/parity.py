@@ -222,6 +222,37 @@ class Parity(unittest.TestCase):
                     self.assertNotIn(b'"plugins"', self.status_request(port, "/graph")[2])
                 resolve(binary, plugins, [], after=disabled)
 
+    def test_status_trace_json_fields(self):
+        cases = [
+            (200, dict(Entry=0, NAME="local.test", tyPe="AAAA")),
+            (200, dict(entry=0, name="local.test", type=None)),
+            (200, b'{"entry":1,"entry":0,"name":"hi","type":"NS","Type":null}'),
+            (200, b'{"entry":-1,"ENTRY":0,"name":"a","Name":"b","NAME":null}'),
+            (200, b'{"entry":-0,"name":"ok","type":"bad","type":"CNAME"}'),
+            (200, b'{"entry":0,"Entry":null,"name":"ok"}'),
+            (400, dict(entry=0, name=None)), (400, dict(entry=0)),
+            (400, dict(entry=None, name="local.test")),
+            (400, dict(entry=0, name="local.test", other=None)),
+            (400, b'{"entry":0,"entry":-1,"name":"ok"}'),
+            (400, b'{"entry":-0.0,"name":"ok"}'),
+            (400, b'{"entry":0e0,"name":"ok"}'),
+            (400, b'{"entry":"0","entry":0,"name":"ok"}'),
+            (400, b'{"entry":0,"name":false,"NAME":"ok"}'),
+        ]
+        def run(binary):
+            results = []
+            def check(port):
+                for expected, payload in cases:
+                    code, _, body = self.status_request(port, "/trace", payload)
+                    self.assertEqual(code, expected, (binary, payload, body))
+                    if code == 200:
+                        body = json.loads(body)
+                        body.pop("elapsedMs")
+                    results.append(body)
+            resolve(binary, [sequence("main", "reject 3")], [], after=check, api_options=dict(status=True))
+            return results
+        self.assertEqual(run(GO), run(RUST))
+
     def test_status_transport_truncation(self):
         def run(binary):
             results = []

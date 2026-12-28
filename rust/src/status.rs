@@ -230,13 +230,60 @@ impl Service {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct Input {
     entry: usize,
     name: String,
-    #[serde(default, rename = "type")]
     kind: String,
+}
+
+// The Go trace handler decodes a JSON object into scalar fields. Process
+// them in source order: a later value replaces an earlier one, while null
+// leaves it unchanged. Unknown fields and type errors still reject the body.
+impl<'de> Deserialize<'de> for Input {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, Visitor};
+
+        struct Fields;
+        impl<'de> Visitor<'de> for Fields {
+            type Value = Input;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a trace request object")
+            }
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Input, M::Error> {
+                let mut entry = -1isize;
+                let mut name = String::new();
+                let mut kind = String::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key.eq_ignore_ascii_case("entry") {
+                        // Preserve -0 as an integer and reject floating-point
+                        // tokens such as -0.0 or 0e0, as encoding/json does.
+                        if let Some(raw) =
+                            map.next_value::<Option<&serde_json::value::RawValue>>()?
+                        {
+                            entry = raw.get().parse().map_err(M::Error::custom)?;
+                        }
+                    } else {
+                        let target = if key.eq_ignore_ascii_case("name") {
+                            &mut name
+                        } else if key.eq_ignore_ascii_case("type") {
+                            &mut kind
+                        } else {
+                            return Err(M::Error::unknown_field(&key, &["entry", "name", "type"]));
+                        };
+                        if let Some(value) = map.next_value::<Option<String>>()? {
+                            *target = value;
+                        }
+                    }
+                }
+                Ok(Input {
+                    entry: entry.try_into().map_err(M::Error::custom)?,
+                    name,
+                    kind,
+                })
+            }
+        }
+        decoder.deserialize_map(Fields)
+    }
 }
 impl Input {
     fn packet(&self) -> Option<(String, &str, Vec<u8>)> {

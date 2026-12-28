@@ -55,6 +55,10 @@
 
 [Rust CI](../.github/workflows/rust.yml) 对 GNU 和 musl 两种目标分别执行单测、Go 参考测试、启动检查与两组集成测试。Go 源码和依赖、Rust 代码与共享状态页资源变更都会触发。Linux 上可以用 `cargo test --locked systemd_offline -- --ignored` 独立复测生成的 systemd 单元，所有 systemctl 调用都使用临时根目录。
 
+### 状态页请求
+
+通过两端的 `POST /status/trace` 对照 15 条 JSON 请求，检查字段名大小写、重复字段、空值、负零整数、浮点数、非法字段和错误类型。成功时除耗时外比较完整 JSON，失败时比较 HTTP 状态码和错误正文。请求仍限制为 2,048 字节，只接受 A、AAAA、CNAME 和 NS。
+
 ### arbitrary 区域记录
 
 Go DNS 库注册的 88 个类型码中，去掉 0、65535、OPT、TKEY、TSIG 和五个仅用于提问的类型，剩余 78 个类型各有一条[配置和应答样例](tests/testdata/zone.json)。其中 NULL、ATMA、UNSPEC、NXNAME 使用 RFC 3597 通用写法，其余 74 个使用对应类型的文本写法。Rust 测试直接读取 Go 类型清单并核对样例编号。两端启动后逐条比较实际应答和 debug_print 完整查询、应答文本，允许记录属主名使用压缩指针。另对照多个记录类型中引用当前域的 `@`、转义后的 `\@` 和 IPv4 映射地址。SOA 与 MINFO 的两个域名解压后再做比较。单条样例通过不代表全部字段组合都一致。
