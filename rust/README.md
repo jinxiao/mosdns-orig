@@ -15,6 +15,10 @@ MOSDNS_WORKERS=2 "$bin" start -c rust/examples/core.yaml
 
 [兼容性验证记录](PARITY.md)列出 Go 插件入口清单、差分测试范围、性能数据和未验证项。
 
+CAA 值默认按收到的字节返回。需要复现 Go 对含反斜线的值再次解码的行为时，可在启动前显式设置 `MOSDNS_GO_CAA=1`。这会改变证书签发策略文本，例如把字面量 `\097` 转成 `a`。用于证书授权判断时请保留默认设置。
+
+兼容处理仅适用于成功、完整的 IN CAA 应答，所有答案必须直接指向问题名，权威区为空，附加区仅允许标准空 OPT 或留空。请求带 DO、应答带 AD 或含签名时保留原文。任一 CAA 值超过 Go 的 1,025 字节上限时也保留整组原文。转换发生在发给客户端前，内存缓存保存原字节。本地 arbitrary 文本已在加载时解码，内存中保留来源标记。缓存文件不保存此标记，重新加载后按上游应答处理。
+
 | 配置 | 支持范围 |
 |---|---|
 | CLI | `start`、`config check` 支持 `-c` 和 `--config`，自动查找 config.json、config.toml、config.yaml、config.yml、config.dotenv、config.env。支持 `version`、`config gen`、`config conv`。 |

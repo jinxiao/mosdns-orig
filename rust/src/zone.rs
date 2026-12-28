@@ -24,6 +24,7 @@ pub struct Options {
 
 pub enum Spelling {
     StringOverhead(usize),
+    LocalCaa,
     Smimea(Box<str>),
     Uri(Box<str>),
 }

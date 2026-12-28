@@ -2,6 +2,7 @@
 //! Validate simple answer sets in place. Decode other replies with Hickory.
 pub(crate) mod extra;
 mod naptr;
+mod octet_reply;
 use hickory_proto::op::{Edns, Message, MessageType, OpCode};
 pub(crate) use naptr::decode_message;
 use std::{borrow::Cow, net::IpAddr};
@@ -752,7 +753,15 @@ impl<'a> Query<'a> {
         spellings: Option<&crate::zone::Spellings>,
     ) -> Vec<u8> {
         if options.is_empty() || !self.edns {
-            return self.finish_limit(out, self.limit, spellings);
+            let out = self.finish_limit(out, self.limit, spellings);
+            if (self.qtype() == 20
+                || (self.qtype() == 257 && spellings.is_none() && *octet_reply::GO_CAA))
+                && !out.is_empty()
+                && let Some(repacked) = self.pack_octets(&out, self.limit)
+            {
+                return repacked;
+            }
+            return out;
         }
         if self.limit == usize::from(u16::MAX) && out.len() + options.len() > self.limit {
             return self.error(2);

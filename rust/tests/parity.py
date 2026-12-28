@@ -648,6 +648,82 @@ class Parity(unittest.TestCase):
                     self.assertIn(";; ANSWER SECTION:", expected[i*2+1])
                     self.assertEqual(actual[i*2:i*2+2], expected[i*2:i*2+2])
 
+    def test_caa_response_octets(self):
+        opt = bytes.fromhex("00002904b0000000000000")
+        dnssec = bytes.fromhex("00002904b0000080000000")
+        cases = [
+            (br"ca.example; foo=a\097", b"ca.example; foo=aa"),
+            (br"ca.example; foo=a\\b", br"ca.example; foo=a\b"),
+            (br"ca.example; foo=a\\097", br"ca.example; foo=a\097"),
+            (b"ca.example; foo=a\\", b"ca.example; foo=a"),
+            (b"ca.example", b"ca.example"),
+        ]
+        for binary, mode, ad, do in [(GO, "", False, False), (RUST, "", False, False),
+                                     (RUST, "0", False, False), (RUST, "1", False, False),
+                                     (RUST, "1", True, False), (RUST, "1", False, True)]:
+            with self.subTest(binary=binary, mode=mode, ad=ad, do=do), socket.socket(type=socket.SOCK_DGRAM) as up:
+                up.bind(("127.0.0.1", 0))
+                up.settimeout(2)
+                plugins = [
+                    dict(type="cache", tag="store", args=dict(size=1024)),
+                    sequence("main", "$store", dict(matches="has_resp", exec="accept"),
+                             f"forward 127.0.0.1:{up.getsockname()[1]}"),
+                ]
+                env = ENV.copy()
+                env.pop("MOSDNS_GO_CAA", None)
+                if mode:
+                    env["MOSDNS_GO_CAA"] = mode
+                def exchange(client, addr):
+                    for i, (raw, decoded) in enumerate(cases):
+                        name = b"\x01" + bytes([97+i]) + b"\x04test\0"
+                        q = name + struct.pack("!HH", 257, 1)
+                        flags = 0x81a0 if ad else 0x8180
+                        prefixes = [b"\x80\x05issue", b"\0\x09IssueWild"]
+                        for seq, extra in enumerate([dnssec]*3 if do else [b"", opt, b""]):
+                            packet = struct.pack("!6H", seq, 256, 1, 0, 0, bool(extra)) + q + extra
+                            client.sendto(packet, addr)
+                            if seq == 0:
+                                req, peer = up.recvfrom(4096)
+                                self.assertEqual(req[12:12+len(q)], q)
+                                reply = req[:2] + struct.pack("!5H", flags, 1, 2, 0, 0) + q
+                                for prefix in prefixes:
+                                    data = prefix + raw
+                                    reply += struct.pack("!HHHIH", 0xc00c, 257, 1, 120, len(data)) + data
+                                up.sendto(reply, peer)
+                            response = client.recv(4096)
+                            header = struct.pack("!6H", seq, flags, 1, 2, 0, bool(extra))
+                            self.assertEqual(response[:12+len(q)], header + q)
+                            pos = 12 + len(q)
+                            for prefix in prefixes:
+                                owner = b"\xc0\x0c" if response[pos] == 192 else name
+                                self.assertEqual(response[pos:pos+len(owner)], owner)
+                                pos += len(owner)
+                                kind, cls, ttl, size = struct.unpack_from("!HHIH", response, pos)
+                                self.assertEqual((kind, cls), (257, 1))
+                                self.assertTrue(0 < ttl <= 120)
+                                repack = binary == GO or (mode == "1" and not ad and not do)
+                                self.assertEqual(response[pos+10:pos+10+size], prefix + (decoded if repack else raw))
+                                pos += 10 + size
+                            self.assertEqual(response[pos:], extra)
+                    self.assertFalse(select.select([up], [], [], .05)[0])
+                resolve(binary, plugins, [], env=env, exchange=exchange)
+
+    def test_local_caa_octets(self):
+        rule = r'test. 120 IN CAA 0 issue "ca.example; foo=a\\097"'
+        plugins = [dict(type="arbitrary", tag="zone", args=dict(rules=[rule])),
+                   dict(type="cache", tag="store", args=dict(size=1024)),
+                   sequence("main", "$store", dict(matches="has_resp", exec="accept"), "$zone")]
+        for binary in (GO, RUST):
+            with self.subTest(binary=binary):
+                def exchange(client, addr):
+                    q = b"\x04test\0" + struct.pack("!HH", 257, 1)
+                    for i in range(2):
+                        client.sendto(struct.pack("!6H", i, 256, 1, 0, 0, 0) + q, addr)
+                        response = client.recv(4096)
+                        self.assertEqual(response[:22], struct.pack("!6H", i, 0x8180, 1, 1, 0, 0) + q)
+                        self.assertTrue(response.endswith(b"\0\x05issue" + br"ca.example; foo=a\097"))
+                resolve(binary, plugins, [], env=dict(ENV, MOSDNS_GO_CAA="1"), exchange=exchange)
+
     def test_srv_target_case(self):
         self.check_target_case(33, struct.pack("!3H", 1, 2, 443))
 
@@ -704,7 +780,7 @@ class Parity(unittest.TestCase):
                             self.assertLessEqual(len(response), 512)
                             pos = 22
                             for data in records[:keep]:
-                                if kind == 20 and data[0] + 1 == len(data) and binary == GO:
+                                if kind == 20 and data[0] + 1 == len(data):
                                     data += b"\0"
                                 owner = b"\xc0\x0c" if response[pos] == 192 else q[:-4]
                                 rr = owner + struct.pack("!HHIH", kind, 1, 120, len(data)) + data
