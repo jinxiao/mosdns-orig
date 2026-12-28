@@ -404,10 +404,8 @@ impl Request {
                         self.set_answer(q.blocked());
                     }
                     Action::Fallback(f) => return Continue(Pending::Fallback(f.clone())),
-                    Action::Sleep(0) => continue,
-                    Action::Sleep(ms) => {
-                        return Continue(Pending::Sleep(Duration::from_millis(*ms)));
-                    }
+                    Action::Sleep(Duration::ZERO) => continue,
+                    Action::Sleep(delay) => return Continue(Pending::Sleep(*delay)),
                     Action::Forward(up) => return Continue(Pending::Forward(up.clone())),
                 }
             } else if let Some((rules, next)) = self.frame.jumps.pop() {

@@ -14,6 +14,7 @@ use std::{
     collections::{HashMap, HashSet},
     net::IpAddr,
     sync::Arc,
+    time::Duration,
 };
 use tokio::sync::Semaphore;
 
@@ -70,6 +71,28 @@ enum Conditions {
     Many(Vec<String>),
 }
 
+// Go multiplies in signed nanoseconds before deciding whether to use
+// the plugin default. Keep fractional milliseconds after an overflow.
+fn plugin_delay(ms: i64) -> Option<Duration> {
+    let ns = ms.wrapping_mul(1_000_000);
+    (ns > 0).then(|| Duration::from_nanos(ns as u64))
+}
+
+#[test]
+fn plugin_delay_wraps_before_applying_defaults() {
+    for (ms, ns) in [
+        (500, 500_000_000),
+        (9_223_372_036_854, 9_223_372_036_854_000_000),
+        (18_446_744_073_710, 448_384),
+        (-18_446_744_073_670, 39_551_616),
+    ] {
+        assert_eq!(plugin_delay(ms), Some(Duration::from_nanos(ns)));
+    }
+    for ms in [0, -1, 9_223_372_036_855, i64::MIN, i64::MAX] {
+        assert_eq!(plugin_delay(ms), None);
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Sleep {
@@ -90,7 +113,7 @@ struct FallbackOptions {
 pub struct Fallback {
     pub primary: Arc<Vec<Rule>>,
     pub secondary: Arc<Vec<Rule>>,
-    pub threshold_ms: u64,
+    pub threshold: Duration,
     pub always_standby: bool,
 }
 
@@ -127,7 +150,7 @@ pub enum Action {
     Forward(Arc<Forward>),
     Local(Vec<IpAddr>),
     Hosts(Arc<crate::hosts::Hosts>),
-    Sleep(u64),
+    Sleep(Duration),
     Reject(u16),
     Accept,
     Return,
@@ -394,7 +417,7 @@ fn step(
                 })),
             }
         }
-        ["sleep", ms] => Action::Sleep(ms.parse::<i64>()?.max(0) as u64),
+        ["sleep", ms] => Action::Sleep(plugin_delay(ms.parse::<i64>()?).unwrap_or_default()),
         ["forward_edns0opt", args @ ..] => {
             let mut codes = numbers(args)?;
             codes.sort_unstable();
@@ -565,7 +588,10 @@ fn build(mut cfg: Config, sensitive: &mut bool, check: bool) -> Result<Plan> {
         crate::reload::Registry::new(&cfg.api)?
     };
     let logger = Arc::new(cfg.log.prepare()?);
-    let mut plugins = HashMap::from([("_sleep_500ms".to_owned(), Action::Sleep(500))]);
+    let mut plugins = HashMap::from([(
+        "_sleep_500ms".to_owned(),
+        Action::Sleep(Duration::from_millis(500)),
+    )]);
     let mut sets = Sets::default();
     let mut servers = Vec::new();
     let mut needs_sni = false;
@@ -611,7 +637,9 @@ fn build(mut cfg: Config, sensitive: &mut bool, check: bool) -> Result<Plan> {
             }
             "arbitrary" => Action::Arbitrary(Arc::new(crate::zone::Zone::new(from_value(args)?)?)),
             "hosts" => Action::Hosts(Arc::new(crate::hosts::Hosts::new(from_value(args)?)?)),
-            "sleep" => Action::Sleep(from_value::<Sleep>(args)?.duration),
+            "sleep" => Action::Sleep(
+                plugin_delay(from_value::<Sleep>(args)?.duration as i64).unwrap_or_default(),
+            ),
             "redirect" => {
                 Action::Redirect(Arc::new(crate::redirect::Redirect::new(from_value(args)?)?))
             }
@@ -650,11 +678,7 @@ fn build(mut cfg: Config, sensitive: &mut bool, check: bool) -> Result<Plan> {
                 let fallback = Fallback {
                     primary: resolve(&f.primary)?,
                     secondary: resolve(&f.secondary)?,
-                    threshold_ms: if f.threshold > 0 {
-                        f.threshold as u64
-                    } else {
-                        500
-                    },
+                    threshold: plugin_delay(f.threshold).unwrap_or(Duration::from_millis(500)),
                     always_standby: f.always_standby,
                 };
                 if let Some(status) = &mut registry.status {

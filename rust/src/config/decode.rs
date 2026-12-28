@@ -114,10 +114,12 @@ fn coerce(field: &str, value: &mut Value) -> Result<()> {
             _ => {}
         },
     }
-    // Signed strings are invalid for Go's unsigned sleep duration, but
-    // negative numeric milliseconds result in a no-op sleep on 64-bit Go.
-    if field == "duration" && value.as_i64().is_some_and(|n| n < 0) {
-        *value = 0.into();
+    // mapstructure converts numeric inputs to uint before the sleep
+    // plugin multiplies by time.Millisecond. Signed strings fail above.
+    if field == "duration"
+        && let Some(n) = value.as_i64().filter(|&n| n < 0)
+    {
+        *value = Value::from(n as u64);
     }
     Ok(())
 }

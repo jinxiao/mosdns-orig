@@ -128,7 +128,7 @@ impl Builder {
         node["secondary"] = json!(secondary);
         if self.details {
             node["fallback"] =
-                json!({"thresholdMs":f.threshold_ms,"alwaysStandby":f.always_standby});
+                json!({"thresholdMs":f.threshold.as_millis(),"alwaysStandby":f.always_standby});
         }
     }
     pub fn forward(&mut self, tag: &str, forward: Arc<Forward>) {

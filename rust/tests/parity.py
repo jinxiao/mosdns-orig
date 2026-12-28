@@ -1066,6 +1066,44 @@ class Parity(unittest.TestCase):
                 ])
                 self.assertEqual(result[0][0] & 15, expected)
 
+    @unittest.skipUnless(sys.maxsize > 2**32, "64-bit Go int and uint")
+    def test_plugin_duration_overflow(self):
+        # A signed nanosecond duration can change sign during multiplication.
+        # Exercise plugin and quick setup, including the fallback race, and
+        # independently verify the whole-millisecond value in the status API.
+        for duration, threshold, displayed, expected in [
+            (9_223_372_036_855, 9_223_372_036_855, 500, 1),
+            (-18_446_744_073_510, -18_446_744_073_670, 39, 3),
+            ("18446744073709551615", 18_446_744_073_750, 40, 1),
+            (180, 18_446_744_073_710, 0, 3),
+        ]:
+            for inline in [False, True]:
+                if inline and isinstance(duration, str):
+                    continue
+                plugins = [] if inline else [dict(type="sleep", tag="delay", args=dict(duration=duration))]
+                wait = f"sleep {duration}" if inline else "$delay"
+                plugins.extend([
+                    sequence("p", wait, "reject 1"), sequence("s", "reject 3"),
+                    dict(type="fallback", tag="choose", args=dict(
+                        primary="p", secondary="s", threshold=threshold)),
+                    sequence("main", "$choose"),
+                ])
+                def graph(port):
+                    conn = HTTPConnection("127.0.0.1", port, timeout=2)
+                    try:
+                        conn.request("GET", "/status/graph")
+                        response = conn.getresponse()
+                        self.assertEqual(response.status, 200)
+                        settings = json.load(response)["plugins"]["choose"]["fallback"]
+                        self.assertEqual(settings["thresholdMs"], displayed)
+                    finally:
+                        conn.close()
+                for binary in (GO, RUST):
+                    with self.subTest(binary=binary, duration=duration, inline=inline):
+                        result = resolve(binary, plugins, [("test", 1)], after=graph,
+                                         api_options=dict(status=True, status_details=True))
+                        self.assertEqual(result[0][0] & 15, expected)
+
     def test_nested_fallback_keeps_marks_local(self):
         result = self.compare([
             sequence("empty", "mark 10"),

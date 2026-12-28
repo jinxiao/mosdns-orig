@@ -122,7 +122,8 @@ impl Request {
         let primary = start(&f.primary, "primary");
         tokio::pin!(primary);
         let standby = f.always_standby.then(|| start(&f.secondary, "secondary"));
-        let delay = Duration::from_millis(f.threshold_ms)
+        let delay = f
+            .threshold
             .min(deadline.saturating_duration_since(Instant::now()));
         let (branch, winner) = tokio::select! {
             result = &mut primary => match result {
