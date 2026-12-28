@@ -11,7 +11,7 @@ use domain::{
 };
 use octseq::parse::Parser;
 use serde::Deserialize;
-use std::{collections::HashMap, fs::File};
+use std::{collections::HashMap, fs::File, sync::Arc};
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -22,11 +22,25 @@ pub struct Options {
     files: Vec<String>,
 }
 
-type Builders = HashMap<Vec<u8>, (StaticCompressor<Vec<u8>>, u16)>;
+pub enum Spelling {
+    Smimea(Box<str>),
+    Uri(Box<str>),
+}
+// Sparse, ordered indices within a single arbitrary RRset.
+pub type Spellings = Vec<(u16, Spelling)>;
+
+struct Builder {
+    wire: StaticCompressor<Vec<u8>>,
+    count: u16,
+    spellings: Spellings,
+}
+
+type Builders = HashMap<Vec<u8>, Builder>;
 
 struct Records {
-    data: Vec<u8>,
+    data: Box<[u8]>,
     count: u16,
+    spellings: Option<Arc<Spellings>>,
 }
 
 #[derive(Default)]
@@ -36,27 +50,37 @@ impl Zone {
     pub fn new(opts: Options) -> Result<Self> {
         let mut zone = Builders::new();
         for (i, rule) in opts.rules.iter().enumerate() {
-            source::parse(rule.as_bytes(), |parser| Self::load(&mut zone, parser))
-                .with_context(|| format!("read arbitrary rule {i}"))?;
+            source::parse(rule.as_bytes(), |parser, spelling| {
+                Self::load(&mut zone, parser, spelling)
+            })
+            .with_context(|| format!("read arbitrary rule {i}"))?;
         }
         for file in opts.files {
             let input = File::open(&file).with_context(|| format!("open {file}"))?;
-            source::parse(std::io::BufReader::new(input), |parser| {
-                Self::load(&mut zone, parser)
+            source::parse(std::io::BufReader::new(input), |parser, spelling| {
+                Self::load(&mut zone, parser, spelling)
             })
             .with_context(|| format!("parse {file}"))?;
         }
         Ok(Self(
             zone.into_iter()
-                .map(|(key, (builder, count))| {
-                    let data = builder.as_target()[12 + key.len()..].to_vec();
-                    (key, Records { data, count })
+                .map(|(key, builder)| {
+                    let data = builder.wire.as_target()[12 + key.len()..].into();
+                    (
+                        key,
+                        Records {
+                            data,
+                            count: builder.count,
+                            spellings: (!builder.spellings.is_empty())
+                                .then(|| Arc::new(builder.spellings)),
+                        },
+                    )
                 })
                 .collect(),
         ))
     }
 
-    fn load(zone: &mut Builders, parser: &mut Zonefile) -> Result<()> {
+    fn load(zone: &mut Builders, parser: &mut Zonefile, spelling: Option<Spelling>) -> Result<()> {
         let mut wire = Vec::new();
         while let Some(entry) = parser.next_entry()? {
             let Entry::Record(record) = entry else {
@@ -85,25 +109,33 @@ impl Zone {
                     "invalid raw record"
                 );
             }
-            let (builder, count) = match zone.entry(wire.clone()) {
+            let builder = match zone.entry(wire.clone()) {
                 std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
                 std::collections::hash_map::Entry::Vacant(v) => {
                     let mut builder = StaticCompressor::new(vec![0; 12]);
                     question.compose(&mut builder)?;
-                    v.insert((builder, 0))
+                    v.insert(Builder {
+                        wire: builder,
+                        count: 0,
+                        spellings: vec![],
+                    })
                 }
             };
-            record.compose(builder)?;
+            record.compose(&mut builder.wire)?;
             ensure!(
-                builder.as_target().len() + 11 <= usize::from(u16::MAX),
+                builder.wire.as_target().len() + 11 <= usize::from(u16::MAX),
                 "zone response exceeds DNS frame limit"
             );
-            *count += 1;
+            builder.count += 1;
+        }
+        if let Some(spelling) = spelling {
+            let rr = zone.get_mut(&wire).context("missing zone record")?;
+            rr.spellings.push((rr.count - 1, spelling));
         }
         Ok(())
     }
 
-    pub fn answer(&self, q: &Query) -> Option<Vec<u8>> {
+    pub fn answer(&self, q: &Query) -> Option<(Vec<u8>, Option<Arc<Spellings>>)> {
         let mut key = [0; 259];
         let n = q.name().len();
         key[..n].copy_from_slice(q.name());
@@ -111,7 +143,7 @@ impl Zone {
         key[n..n + 2].copy_from_slice(&q.qtype().to_be_bytes());
         key[n + 2..n + 4].copy_from_slice(&q.qclass().to_be_bytes());
         let rr = self.0.get(&key[..n + 4])?;
-        Some(q.records(rr.count, &rr.data))
+        Some((q.records(rr.count, &rr.data), rr.spellings.clone()))
     }
 }
 
@@ -135,7 +167,7 @@ mod tests {
         for (kind, ttls) in [(1, vec![90, 60]), (15, vec![3600]), (16, vec![90])] {
             question[pos] = kind;
             let q = Query::parse(&question).unwrap();
-            let data = zone.answer(&q).unwrap();
+            let data = zone.answer(&q).unwrap().0;
             let response = Message::from_vec(&data).unwrap();
             let records = response.answers();
             assert_eq!(records.iter().map(|r| r.ttl()).collect::<Vec<_>>(), ttls);
@@ -159,7 +191,7 @@ mod tests {
             b"\x00\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x00\x00\x10\x00\x01",
         )
         .unwrap();
-        assert!(zone.answer(&q).unwrap().ends_with(b"first\nsecond;third"));
+        assert!(zone.answer(&q).unwrap().0.ends_with(b"first\nsecond;third"));
     }
 
     #[test]
@@ -172,7 +204,7 @@ mod tests {
             b"\x00\x01\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x07example\x00\x00\x06\x00\x01",
         )
         .unwrap();
-        let data = zone.answer(&q).unwrap();
+        let data = zone.answer(&q).unwrap().0;
         let msg = Message::from_vec(&data).unwrap();
         assert_eq!(msg.answers()[0].ttl(), 3600);
         let expected = [42u32, 3600, 900, 604800, 300]
@@ -204,7 +236,7 @@ mod tests {
             raw.extend_from_slice(qname);
             raw.extend_from_slice(&[0, kind, 0, 1]);
             let q = Query::parse(&raw).unwrap();
-            let reply = q.finish(zone.answer(&q).unwrap());
+            let reply = q.finish(zone.answer(&q).unwrap().0);
             let msg = Message::from_vec(&reply).unwrap();
             assert_eq!(msg.answers().len(), count);
             assert!(!msg.truncated());

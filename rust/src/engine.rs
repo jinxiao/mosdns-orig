@@ -95,6 +95,7 @@ struct Request {
     callers: Vec<Frame>,
     fuel: usize,
     answer: Option<Vec<u8>>,
+    spellings: Option<Arc<crate::zone::Spellings>>,
     cacheable: bool,
     generation: usize,
     marks: Vec<u32>,
@@ -112,6 +113,7 @@ impl Request {
     }
 
     fn install(&mut self, answer: Vec<u8>) {
+        self.spellings = None;
         self.edns.set_upstream(None);
         self.answer = Some(answer);
         self.aliases = Default::default();
@@ -153,6 +155,7 @@ impl Request {
             fuel: self.fuel,
             marks: self.marks.clone(),
             answer: self.answer.clone(),
+            spellings: self.spellings.clone(),
             generation: self.generation,
             cacheable: self.cacheable,
         };
@@ -236,6 +239,7 @@ impl Request {
                                 q,
                                 &q.debug_packet(self.edns.outgoing()),
                                 self.answer.as_deref(),
+                                self.spellings.as_deref(),
                             );
                         }
                         continue;
@@ -269,6 +273,7 @@ impl Request {
                         continue;
                     }
                     Action::DropResponse => {
+                        self.spellings = None;
                         self.edns.set_upstream(None);
                         self.answer = None;
                         continue;
@@ -366,6 +371,7 @@ impl Request {
                                 ));
                             }
                             self.install(hit.data);
+                            self.spellings = hit.spellings;
                             self.edns.set_upstream(hit.scope);
                         }
                         continue;
@@ -379,8 +385,9 @@ impl Request {
                         continue;
                     }
                     Action::Arbitrary(zone) => {
-                        if let Some(reply) = zone.answer(q) {
+                        if let Some((reply, spellings)) = zone.answer(q) {
                             self.set_answer(reply);
+                            self.spellings = spellings;
                         }
                         continue;
                     }
@@ -461,6 +468,7 @@ impl Request {
                                 store.ticket.as_ref(),
                                 store.partition,
                                 self.edns.upstream(),
+                                self.spellings.as_ref(),
                             );
                         }
                     }
@@ -552,6 +560,7 @@ fn request(listener: &Listener, rules: &Arc<Vec<Rule>>) -> Request {
         callers: Vec::new(),
         fuel: 65536,
         answer: None,
+        spellings: None,
         generation: 0,
         cacheable: true,
         marks: Vec::new(),

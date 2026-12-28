@@ -48,6 +48,7 @@ impl Request {
             callers: Vec::new(),
             fuel: self.fuel,
             answer: self.answer.clone(),
+            spellings: self.spellings.clone(),
             cacheable: self.cacheable,
             generation: self.generation,
             marks: self.marks.clone(),
@@ -152,6 +153,7 @@ impl Request {
             log.source = winner_log.source;
         }
         self.answer = winner.answer;
+        self.spellings = winner.spellings;
         self.aliases = winner.aliases;
         self.cacheable = self.edns.adopt(winner.edns) && winner.cacheable;
         self.generation += 1;
@@ -212,6 +214,7 @@ impl Request {
             self.log = passed.log;
             self.edns = passed.edns;
             self.answer = passed.answer;
+            self.spellings = passed.spellings;
             self.aliases = passed.aliases;
             self.marks = passed.marks;
             self.fuel = passed.fuel;

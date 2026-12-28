@@ -132,13 +132,25 @@ impl Context {
         data
     }
 
-    pub fn debug(&self, label: &Label, msg: &str, q: &Query, request: &[u8], reply: Option<&[u8]>) {
-        for (key, wire) in [("query", Some(request)), ("response", reply)] {
+    pub fn debug(
+        &self,
+        label: &Label,
+        msg: &str,
+        q: &Query,
+        request: &[u8],
+        reply: Option<&[u8]>,
+        spellings: Option<&crate::zone::Spellings>,
+    ) {
+        for (key, wire, spellings) in [
+            ("query", Some(request), None),
+            ("response", reply, spellings),
+        ] {
             let Some(wire) = wire else { continue };
             let mut fields = self.summary(q, reply, None);
             let id = q.id();
             fields[key] = Value::String(
-                super::dns::message(wire, id).unwrap_or_else(|| "invalid DNS message".into()),
+                super::dns::message(wire, id, spellings)
+                    .unwrap_or_else(|| "invalid DNS message".into()),
             );
             self.logger.emit(Level::Info, &label.logger, msg, fields);
         }

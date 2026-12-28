@@ -46,6 +46,7 @@ pub struct Hit {
     pub stale: bool,
     pub scope: Option<Arc<[u8]>>,
     pub data: Vec<u8>,
+    pub spellings: Option<Arc<crate::zone::Spellings>>,
     pub refresh: Option<Arc<Ticket>>,
 }
 
@@ -56,7 +57,8 @@ struct Entry {
     retain: u32,
     refresh: Weak<Ticket>,
     wire: Arc<Vec<u8>>,
-    ttls: Vec<usize>,
+    ttls: Box<[usize]>,
+    spellings: Option<Arc<crate::zone::Spellings>>,
 }
 
 pub async fn cleanup(mut caches: Vec<Arc<Cache>>) -> std::io::Result<()> {
@@ -223,11 +225,12 @@ impl Cache {
             data: out,
             refresh,
             scope: entry.scope.clone(),
+            spellings: entry.spellings.clone(),
         })
     }
     #[cfg(test)]
     pub fn put(&self, q: &Query, wire: &[u8], ticket: Option<&Arc<Ticket>>) {
-        self.store(q, wire, ticket, Partition::default(), &[]);
+        self.store(q, wire, ticket, Partition::default(), &[], None);
     }
     pub fn store(
         &self,
@@ -236,6 +239,7 @@ impl Cache {
         ticket: Option<&Arc<Ticket>>,
         partition: Partition,
         upstream: &[u8],
+        spellings: Option<&Arc<crate::zone::Spellings>>,
     ) {
         let mut buf = [0; 278];
         let Some(key) = q.cache_key(&mut buf, partition) else {
@@ -286,7 +290,8 @@ impl Cache {
             retain,
             refresh: Weak::new(),
             wire: Arc::new(data),
-            ttls,
+            ttls: ttls.into_boxed_slice(),
+            spellings: spellings.cloned(),
             lifetime,
             saved: Instant::now(),
         };

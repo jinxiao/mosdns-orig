@@ -9,7 +9,11 @@ use domain::{
 use octseq::parse::Parser;
 use std::fmt::Write;
 
-pub(super) fn message(wire: &[u8], id: u16) -> Option<String> {
+pub(super) fn message(
+    wire: &[u8],
+    id: u16,
+    spellings: Option<&crate::zone::Spellings>,
+) -> Option<String> {
     if wire.len() < 12 || word(wire, 4) != 1 {
         return None;
     }
@@ -86,6 +90,8 @@ pub(super) fn message(wire: &[u8], id: u16) -> Option<String> {
         type_name(question_rr.qtype().to_int())
     )
     .ok()?;
+    let mut saved = spellings.into_iter().flatten().peekable();
+    let mut ordinal = 0;
     for (count, label) in [(an, answer), (ns, n), (records_ar, "ADDITIONAL")] {
         if count == 0 {
             continue;
@@ -158,7 +164,16 @@ pub(super) fn message(wire: &[u8], id: u16) -> Option<String> {
                         rdata::binding(&mut out, v.priority(), v.target(), v.params().as_slice())?
                     }
                     v => {
-                        if !rdata::special(&mut out, kind, data)? {
+                        // A redirect may prepend CNAMEs and drop records
+                        // from the tail. Count only the original RRset.
+                        let spelling = if label == answer && matches!(kind, 53 | 256) {
+                            let hint = saved.next_if(|(i, _)| *i == ordinal);
+                            ordinal += 1;
+                            hint.map(|(_, text)| text)
+                        } else {
+                            None
+                        };
+                        if !rdata::special(&mut out, kind, data, spelling)? {
                             write!(out, "{v}").ok()?;
                         }
                     }
@@ -362,3 +377,30 @@ const EXTENDED_ERRORS: [&str; 31] = [
     "Synthesized",
     "Invalid Query Type",
 ];
+
+#[test]
+fn truncated_redirect_keeps_original_rrset_indices() {
+    use crate::{redirect, wire::Query, zone::Spelling};
+    let raw = b"\0\x01\x01\0\0\x01\0\0\0\0\0\x01\x04from\x04test\0\0\x35\0\x01\0\0\x29\x04\xd0\0\0\0\0\0\0";
+    let q = Query::parse(raw).unwrap();
+    let target = q.renamed(b"\x01x\0").unwrap();
+    let rr = [192, 12, 0, 53, 0, 1, 0, 0, 0, 30, 0, 4, 3, 1, 1, 0xaa];
+    let mut records = rr.repeat(4093);
+    records[31] = 0xbb;
+    *records.last_mut().unwrap() = 0xcc;
+    let packet = target.records(4093, &records);
+    let restored = redirect::restore(&packet, &q, &target).unwrap();
+    assert!((3..4094).contains(&word(&restored, 6)));
+    let spellings = vec![
+        (0, Spelling::Smimea("Aa".into())),
+        (1, Spelling::Smimea("bB".into())),
+        (4092, Spelling::Smimea("Cc".into())),
+    ];
+    let text = message(&restored, 1, Some(&spellings)).unwrap();
+    let mut certs = text
+        .lines()
+        .filter_map(|l| l.split_once("\tSMIMEA\t").map(|(_, v)| v));
+    assert_eq!(certs.next(), Some("3 1 1 Aa"));
+    assert_eq!(certs.next(), Some("3 1 1 bB"));
+    assert!(certs.all(|v| v == "3 1 1 aa"));
+}

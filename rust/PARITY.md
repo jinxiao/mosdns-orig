@@ -81,7 +81,7 @@ Go DNS 库注册的 88 个类型码中，去掉 0、65535、OPT、TKEY、TSIG �
 
 另补充 X25、NSAP-PTR、SIG、KEY、GPOS、LOC、NXT、EID、NIMLOC、HIP、RKEY 和 AMTRELAY 的文本解析。AMTRELAY 的发现标志为 1 时，Go 的打包器省略后续网关，Rust 按 RFC 8777 保留网关。对照样例使用标志 0，标志 1 另用 Rust 单测覆盖四种网关。对照还覆盖 LOC 的南北纬、东西经、零度、负海拔和精度，以及 IPSECKEY、AMTRELAY 的空网关、IPv4、IPv6 和域名。NULL、X25 和 GPOS 的日志对非打印字节使用十进制转义，防止写入额外的日志行。
 
-新增 27 种文本格式的 Go 对照，包括 AFSDB、ISDN、RT、PX、KX、CERT、APL、DHCID、SMIMEA、NINFO、TALINK、CSYNC、SPF、UINFO、UID、GID、NID、L32、L64、LP、EUI48、EUI64、URI、AVC、RESINFO、TA 和 DLV。测试从同一配置启动两个服务，逐项核对问题、应答数量、类型、类别、TTL、数据长度、记录内容和 debug_print 的应答文本。49 个样例包括第二个 `$ORIGIN`、`$GENERATE`、`@` 引用与转义、括号连接、ISDN 转义空格，以及六类字符串记录在 255 和 256 字节处的分段。SMIMEA 从二进制恢复时统一输出小写，Go 对本地记录可能保留输入时的大小写。本地 URI 日志也可能丢失输入中的原始反斜杠转义。只验证了所列样例，尚不能保证所有区域文件的语法和错误处理一致。
+新增 27 种文本格式的 Go 对照，包括 AFSDB、ISDN、RT、PX、KX、CERT、APL、DHCID、SMIMEA、NINFO、TALINK、CSYNC、SPF、UINFO、UID、GID、NID、L32、L64、LP、EUI48、EUI64、URI、AVC、RESINFO、TA 和 DLV。测试从同一配置启动两个服务，逐项核对问题、应答数量、类型、类别、TTL、数据长度、记录内容和 debug_print 的应答文本。49 个样例包括第二个 `$ORIGIN`、`$GENERATE`、`@` 引用与转义、括号连接、ISDN 转义空格，以及六类字符串记录在 255 和 256 字节处的分段。另对照本地 SMIMEA 证书的混合大小写、分段、1024 字符边界及 URI 的转义点、反斜杠、空格、分号、引号和不可打印字节。测试经过两层 CNAME 重定向和主备选择，验证重复查询实际命中内存缓存并逐条比较 debug_print 应答。也验证了替换应答与 drop_resp 后不会沿用之前的文本。内存缓存保存本地记录的原始写法，Go v3 缓存文件只保存序列化记录，重新加载后无法恢复这些文本细节。只验证了所列样例，尚不能保证所有区域文件的语法和错误处理一致。
 
 ## 配置文件格式
 

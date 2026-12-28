@@ -168,7 +168,12 @@ fn isdn(input: &str, bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-pub(super) fn encode(parser: &Zonefile, kind: &str, mut input: &str) -> Result<Option<String>> {
+pub(super) struct Encoded {
+    pub text: String,
+    pub spelling: Option<super::Spelling>,
+}
+
+pub(super) fn encode(parser: &Zonefile, kind: &str, mut input: &str) -> Result<Option<Encoded>> {
     // Avoid allocating a temporary string for every ordinary A or AAAA.
     let mut buf = [0; 8];
     let Some(name) = buf.get_mut(..kind.len()) else {
@@ -225,6 +230,7 @@ pub(super) fn encode(parser: &Zonefile, kind: &str, mut input: &str) -> Result<O
         return Ok(None);
     }
     let mut data = Vec::new();
+    let mut spelling = None;
     match code {
         19 | 23 | 27 | 29 | 31 | 32 | 55 | 260 => data = legacy::encode(parser, code, input)?,
         24 => data = equivalent(parser, "RRSIG", input)?,
@@ -278,7 +284,20 @@ pub(super) fn encode(parser: &Zonefile, kind: &str, mut input: &str) -> Result<O
                 prefix(part, &mut data)?;
             }
         }
-        53 => data = equivalent(parser, "TLSA", input)?,
+        53 => {
+            data = equivalent(parser, "TLSA", input)?;
+            // Go preserves the spelling of the original certificate. Keep
+            // only checked hex digits, never unvalidated zone text.
+            if input.bytes().any(|b| b.is_ascii_uppercase()) {
+                for _ in 0..3 {
+                    field(&mut input)?;
+                }
+                let hex: String = input.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+                if hex.len() == (data.len() - 3) * 2 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    spelling = Some(super::Spelling::Smimea(hex.into_boxed_str()));
+                }
+            }
+        }
         16 | 56 | 99 | 100 | 258 | 261 => {
             data = character_strings(input)?;
             if code == 100 {
@@ -326,6 +345,21 @@ pub(super) fn encode(parser: &Zonefile, kind: &str, mut input: &str) -> Result<O
             let (&n, text) = target.split_first().context("missing URI target")?;
             ensure!(usize::from(n) == text.len(), "expected one URI target");
             data.extend_from_slice(text);
+            if text.contains(&b'\\') || input.contains(r"\.") {
+                let token = field(&mut input)?;
+                let raw = token
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(token);
+                // Retain the escaped token only when it represents this
+                // exact target. The log formatter will escape it once.
+                if crate::wire::escaped_octets(raw.as_bytes())
+                    .map(|(b, _)| b)
+                    .eq(text.iter().copied())
+                {
+                    spelling = Some(super::Spelling::Uri(raw.into()));
+                }
+            }
         }
         32768 | 32769 => data = equivalent(parser, "DS", input)?,
         _ => unreachable!(),
@@ -335,7 +369,7 @@ pub(super) fn encode(parser: &Zonefile, kind: &str, mut input: &str) -> Result<O
     for b in data {
         write!(&mut text, "{b:02x}")?;
     }
-    Ok(Some(text))
+    Ok(Some(Encoded { text, spelling }))
 }
 
 #[cfg(test)]

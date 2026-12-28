@@ -1768,6 +1768,68 @@ class Parity(unittest.TestCase):
             with self.subTest(case=case):
                 self.assertEqual(a, b)
 
+    def test_arbitrary_record_spelling(self):
+        zone = dict(type="arbitrary", tag="zone", args=dict(rules=[
+            "\n".join([
+                "$ORIGIN zone.test.", "$TTL 10m",
+                "dest IN SMIMEA 3 1 1 AaBb", "  SMIMEA 3 1 1 1122",
+                "  SMIMEA 3 1 1 ( cC Dd )",
+                r'  URI 10 20 "https://h.test/a\.b"',
+                r'  URI 10 20 "https://h.test/a\\b"',
+                r'  URI 10 20 "https://h.test/a\092b"',
+                r'  URI 10 20 "https://h.test/a\032b"',
+                r'  URI 10 20 "https://h.test/a\;b"',
+                r'  URI 10 20 "https://h.test/a\"b"',
+                r'  URI 10 20 "https://h.test/a\001b"',
+                "$GENERATE 1-2 n$ SMIMEA 3 1 1 0$Ff",
+                "long SMIMEA 3 1 1 " + "Aa"*512,
+            ])
+        ]))
+        lower = dict(type="arbitrary", tag="lower", args=dict(rules=[
+            "dest.zone.test. 10m IN SMIMEA 3 1 1 aabb",
+            'dest.zone.test. 10m IN URI 10 20 "https://h.test/a.b"']))
+        plugins = [
+            zone, lower,
+            dict(type="cache", tag="store", args=dict(size=64)),
+            dict(type="redirect", tag="a", args=dict(rules=["start.test middle.test"])),
+            dict(type="redirect", tag="b", args=dict(rules=["middle.test dest.zone.test"])),
+            sequence("chain", "$a", "$b", "$zone"),
+            sequence("backup", "reject 3"),
+            dict(type="fallback", tag="pick", args=dict(primary="chain", secondary="backup")),
+            sequence("main", "$store", dict(matches="has_resp", exec="debug_print hit"),
+                     dict(matches="!has_resp", exec="$pick"), "debug_print packet"),
+        ]
+
+        def check(binary, plugins, questions, hits=0):
+            with tempfile.TemporaryDirectory() as folder:
+                log = Path(folder) / "zone.log"
+                resolve(binary, plugins, questions, log=log)
+                events = [json.loads(line) for line in log.read_text().splitlines()]
+                self.assertEqual(sum("response" in v and v["msg"] == "hit" for v in events), hits)
+                return [v["response"] for v in events if "response" in v and v["msg"] == "packet"]
+
+        questions = [("start.test", kind) for kind in (53, 256)] * 2
+        questions += [("n2.zone.test", 53), ("long.zone.test", 53)]
+        expected = check(GO, plugins, questions, 2)
+        self.assertEqual(len(expected), len(questions))
+        self.assertEqual(expected[0].count("\tCNAME\t"), 2)
+        self.assertIn("AaBb", expected[0])
+        self.assertIn("cCDd", expected[2])
+        self.assertIn(r"a\.b", expected[1])
+        self.assertIn(r"a\\b", expected[3])
+        self.assertIn("02Ff", expected[4])
+        self.assertIn("Aa"*512 + " \n", expected[5])
+        self.assertEqual(check(RUST, plugins, questions, 2), expected)
+
+        # A replacement must not inherit spelling from the preceding answer.
+        for drop in [[], ["drop_resp"]]:
+            rules = [zone, lower, sequence("main", "$zone", "debug_print packet",
+                                           *drop, "$lower", "debug_print packet")]
+            questions = [("dest.zone.test", kind) for kind in (53, 256)]
+            expected = check(GO, rules, questions)
+            self.assertEqual(len(expected), 4)
+            self.assertEqual(check(RUST, rules, questions), expected)
+
     def test_arbitrary_zone(self):
         with tempfile.TemporaryDirectory() as folder:
             zone = Path(folder) / "data.zone"

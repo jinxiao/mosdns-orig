@@ -326,7 +326,9 @@ impl Cache {
             Entry {
                 scope,
                 wire: Arc::new(wire),
-                ttls,
+                ttls: ttls.into_boxed_slice(),
+                // The Go v3 dump contains only serialized DNS record data.
+                spellings: None,
                 saved,
                 retain,
                 lifetime,

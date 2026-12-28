@@ -1,6 +1,6 @@
 //! Presentation differences between domain's zone output and Go debug_print.
 //! Only called for logging, after the DNS parser has checked the record.
-use crate::{records::ttl, wire::word};
+use crate::{records::ttl, wire::word, zone::Spelling};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use octseq::parse::Parser;
 use std::{
@@ -126,7 +126,12 @@ pub(super) fn binding(
 }
 
 // Return false for records where zone presentation already matches.
-pub(super) fn special(out: &mut String, kind: u16, data: &[u8]) -> Option<bool> {
+pub(super) fn special(
+    out: &mut String,
+    kind: u16,
+    data: &[u8],
+    spelling: Option<&Spelling>,
+) -> Option<bool> {
     match kind {
         10 => printable(out, data),
         18 | 21 | 26 | 36 | 58 | 107 => names(out, kind, data)?,
@@ -189,9 +194,20 @@ pub(super) fn special(out: &mut String, kind: u16, data: &[u8]) -> Option<bool> 
         49 | 61 => STANDARD.encode_string(data, out),
         53 if data.len() >= 3 => {
             write!(out, "{} {} {}", data[0], data[1], data[2]).ok()?;
-            for chunk in data[3..].chunks(512) {
+            if let Some(Spelling::Smimea(cert)) = spelling {
+                for chunk in cert.as_bytes().chunks(1024) {
+                    out.push(' ');
+                    out.push_str(std::str::from_utf8(chunk).ok()?);
+                }
+            } else {
+                for chunk in data[3..].chunks(512) {
+                    out.push(' ');
+                    hex(out, chunk, false);
+                }
+            }
+            // Go splitN keeps an empty final segment at exact multiples.
+            if data[3..].len().is_multiple_of(512) {
                 out.push(' ');
-                hex(out, chunk, false);
             }
         }
         62 if data.len() >= 6 => {
@@ -243,7 +259,11 @@ pub(super) fn special(out: &mut String, kind: u16, data: &[u8]) -> Option<bool> 
         }
         256 if data.len() >= 4 => {
             write!(out, "{} {} \"", word(data, 0), word(data, 2)).ok()?;
-            for (b, dot) in crate::wire::escaped_octets(&data[4..]) {
+            let target = match spelling {
+                Some(Spelling::Uri(raw)) => raw.as_bytes(),
+                _ => &data[4..],
+            };
+            for (b, dot) in crate::wire::escaped_octets(target) {
                 if dot {
                     out.push('\\');
                 }
@@ -464,11 +484,11 @@ mod tests {
             (260, &[42, 3, 1]),
             (260, &[42, 0, 0]),
         ] {
-            assert_eq!(special(&mut String::new(), kind, raw), None, "{kind}");
+            assert_eq!(special(&mut String::new(), kind, raw, None), None, "{kind}");
         }
         for (kind, raw) in [(10, &b"a\n\xff"[..]), (19, b"\x03a\n\xff")] {
             let mut value = String::new();
-            assert_eq!(special(&mut value, kind, raw), Some(true));
+            assert_eq!(special(&mut value, kind, raw, None), Some(true));
             assert_eq!(value, r"a\010\255");
         }
     }

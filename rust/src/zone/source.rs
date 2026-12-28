@@ -185,7 +185,7 @@ fn expand_origin<'a>(line: &'a str, parser: &Zonefile) -> Result<std::borrow::Co
     Ok(Cow::Owned(out))
 }
 
-fn header(line: &str, parser: &mut Zonefile) -> Result<usize> {
+fn header(line: &str, parser: &mut Zonefile) -> Result<(usize, Option<super::Spelling>)> {
     let original = line.len() + 1;
     let expanded = expand_origin(line, parser)?;
     let line = expanded.as_ref();
@@ -248,9 +248,14 @@ fn header(line: &str, parser: &mut Zonefile) -> Result<usize> {
             }
         }
     }
+    let mut spelling = None;
     if let Some((kind, fields)) = extra
-        && let Some(text) = super::extra::encode(parser, kind, fields)?
+        && let Some(super::extra::Encoded {
+            text,
+            spelling: saved,
+        }) = super::extra::encode(parser, kind, fields)?
     {
+        spelling = saved;
         let pos = line.len() - fields.len() - kind.len();
         parser.extend_from_slice(&line.as_bytes()[written..pos]);
         length = length - fields.len() - kind.len() + text.len();
@@ -259,7 +264,7 @@ fn header(line: &str, parser: &mut Zonefile) -> Result<usize> {
         parser.extend_from_slice(&line.as_bytes()[written..]);
     }
     parser.extend_from_slice(b"\n");
-    Ok(length.max(original))
+    Ok((length.max(original), spelling))
 }
 
 #[derive(Default)]
@@ -317,7 +322,7 @@ fn zonefile() -> Zonefile {
 
 pub(super) fn parse(
     input: impl BufRead,
-    mut load: impl FnMut(&mut Zonefile) -> Result<()>,
+    mut load: impl FnMut(&mut Zonefile, Option<super::Spelling>) -> Result<()>,
 ) -> Result<()> {
     let mut parser = zonefile();
     let mut record = LogicalLine::default();
@@ -334,7 +339,7 @@ pub(super) fn parse(
         {
             // A nested generator inherits the current origin, but has its
             // own default TTL and does not change the parent's last owner.
-            load(&mut parser)?;
+            load(&mut parser, None)?;
             let mut child = zonefile();
             if let Ok(origin) = parser.origin() {
                 child.set_origin(origin);
@@ -352,25 +357,32 @@ pub(super) fn parse(
                 let rr = expand(template.trim_start(), n)?;
                 // Charge the larger representation. In particular sparse
                 // CSYNC bitmaps can be much larger than the input tokens.
-                generated = generated.saturating_add(header(&rr, &mut child)?);
+                let (size, spelling) = header(&rr, &mut child)?;
+                generated = generated.saturating_add(size);
                 ensure!(generated <= 64 << 20, "$GENERATE exceeds 64 MiB");
+                if spelling.is_some() {
+                    load(&mut child, spelling)?;
+                }
             }
-            load(&mut child)?;
+            load(&mut child, None)?;
         } else {
-            header(line, &mut parser)?;
-            if line
-                .split_ascii_whitespace()
-                .next()
-                .is_some_and(|s| s.eq_ignore_ascii_case("$ORIGIN"))
+            let (_, spelling) = header(line, &mut parser)?;
+            // Flush on a saved spelling so it always belongs to the last
+            // record, even with directives and raw TYPE records intermixed.
+            if spelling.is_some()
+                || line
+                    .split_ascii_whitespace()
+                    .next()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("$ORIGIN"))
             {
                 // Resolve relative names for extra record scanners as well.
-                load(&mut parser)?;
+                load(&mut parser, spelling)?;
             }
         }
         record.data.clear();
     }
     ensure!(record.data.is_empty(), "unterminated zone record");
-    load(&mut parser)
+    load(&mut parser, None)
 }
 
 #[cfg(test)]
@@ -381,8 +393,8 @@ mod tests {
         let mut zone = zonefile();
         let line = "s. CSYNC 1 0 TYPE255 TYPE511 TYPE767 TYPE1023";
         // Four 32-byte blocks, two header bytes each and six fixed bytes.
-        assert!(header(line, &mut zone).unwrap() >= 2 * (4 * 34 + 6));
+        assert!(header(line, &mut zone).unwrap().0 >= 2 * (4 * 34 + 6));
         let original = "other. 0000000000000001m IN A 192.0.2.1";
-        assert_eq!(header(original, &mut zone).unwrap(), original.len() + 1);
+        assert_eq!(header(original, &mut zone).unwrap().0, original.len() + 1);
     }
 }
