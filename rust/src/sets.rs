@@ -1,6 +1,11 @@
 //! Compile domain and address lists once. Resolve nested set references at
 //! construction time, sharing each distinct index across all consumers.
-use crate::{geo::Source, records, wire::Query};
+use crate::{
+    geo::Source,
+    records,
+    reload::{Options, Registry, Snapshot},
+    wire::Query,
+};
 use aho_corasick::AhoCorasick;
 use anyhow::{Context, Result, bail, ensure};
 use hickory_proto::{op::Message, rr::RData};
@@ -20,6 +25,9 @@ pub struct DomainOptions {
     exps: Vec<String>,
     sets: Vec<String>,
     files: Vec<String>,
+    auto_reload: bool,
+    manual_reload: bool,
+    reload_interval: u64,
     geosite: Vec<Source>,
 }
 
@@ -29,6 +37,9 @@ pub struct IpOptions {
     ips: Vec<String>,
     sets: Vec<String>,
     files: Vec<String>,
+    auto_reload: bool,
+    manual_reload: bool,
+    reload_interval: u64,
     geoip: Vec<Source>,
 }
 
@@ -115,8 +126,8 @@ impl Domains {
     }
 }
 
-pub struct Names(Vec<Arc<Domains>>);
-pub struct Networks(Vec<Arc<IpIndex>>);
+pub struct Names(Vec<Arc<Snapshot<Domains>>>);
+pub struct Networks(Vec<Arc<Snapshot<IpIndex>>>);
 
 struct IpIndex {
     text: Vec<IpNet>,
@@ -161,38 +172,55 @@ fn split(args: &[&str], values: &mut Vec<String>, files: &mut Vec<String>, sets:
 }
 
 impl Sets {
-    fn names(&self, args: DomainOptions) -> Result<Names> {
+    fn names(&self, tag: &str, mut args: DomainOptions, registry: &mut Registry) -> Result<Names> {
         let mut group = Vec::new();
-        for tag in args.sets {
+        for tag in &args.sets {
             append(
                 &mut group,
                 &self
                     .names
-                    .get(&tag)
+                    .get(tag)
                     .with_context(|| format!("unknown domain set {tag}"))?
                     .0,
             );
         }
-        let mut rules = Builder::default();
-        for e in args.exps {
-            rules.parse(&e)?;
-        }
-        lines(&args.files, |line| {
-            ensure!(
-                !line.contains(char::is_whitespace),
-                "unexpected whitespace in domain expression"
-            );
-            rules.parse(line)
-        })?;
-        for src in args.geosite {
-            src.sites(|kind, value| rules.add(kind, value))?;
-        }
-        if !rules.full.is_empty()
-            || !rules.domains.is_empty()
-            || !rules.keywords.is_empty()
-            || !rules.regex.is_empty()
+        args.files.retain(|f| !f.is_empty());
+        if args.files.is_empty()
+            && args.exps.is_empty()
+            && args.geosite.is_empty()
+            && !args.auto_reload
+            && !args.manual_reload
+            && args.reload_interval == 0
         {
-            group.push(Arc::new(Domains {
+            return Ok(Names(group));
+        }
+        let files = args
+            .files
+            .iter()
+            .chain(args.geosite.iter().map(|s| &s.file))
+            .cloned()
+            .collect();
+        let opts = Options {
+            auto: args.auto_reload,
+            manual: args.manual_reload,
+            seconds: args.reload_interval,
+        };
+        group.push(registry.register(tag, opts, files, move || {
+            let mut rules = Builder::default();
+            for e in &args.exps {
+                rules.parse(e)?;
+            }
+            lines(&args.files, |line| {
+                ensure!(
+                    !line.contains(char::is_whitespace),
+                    "unexpected whitespace in domain expression"
+                );
+                rules.parse(line)
+            })?;
+            for src in &args.geosite {
+                src.sites(|kind, value| rules.add(kind, value))?;
+            }
+            Ok(Domains {
                 full: rules.full,
                 domains: rules.domains,
                 keywords: (!rules.keywords.is_empty())
@@ -201,83 +229,111 @@ impl Sets {
                 regex: (!rules.regex.is_empty())
                     .then(|| RegexSet::new(rules.regex))
                     .transpose()?,
-            }));
-        }
+            })
+        })?);
         Ok(Names(group))
     }
 
-    fn nets(&self, args: IpOptions) -> Result<Networks> {
+    fn nets(&self, tag: &str, mut args: IpOptions, registry: &mut Registry) -> Result<Networks> {
         let mut group = Vec::new();
-        for tag in args.sets {
+        for tag in &args.sets {
             append(
                 &mut group,
                 &self
                     .networks
-                    .get(&tag)
+                    .get(tag)
                     .with_context(|| format!("unknown IP set {tag}"))?
                     .0,
             );
         }
-        let mut nets = Vec::new();
-        let mut add = |value: &str| -> Result<()> {
-            let net = if value.contains('/') {
-                value.parse::<IpNet>()?
-            } else {
-                IpNet::from(value.parse::<IpAddr>()?)
-            };
-            // Text lists in Go use IPv4-mapped IPv6. GeoIP keeps address
-            // families separate, even for a catch-all IPv6 prefix.
-            let net = match net {
-                IpNet::V4(v4) => {
-                    IpNet::new(v4.addr().to_ipv6_mapped().into(), v4.prefix_len() + 96)?
-                }
-                IpNet::V6(_) => net,
-            };
-            nets.push(net.trunc());
-            Ok(())
+        args.files.retain(|f| !f.is_empty());
+        if args.files.is_empty()
+            && args.ips.is_empty()
+            && args.geoip.is_empty()
+            && !args.auto_reload
+            && !args.manual_reload
+            && args.reload_interval == 0
+        {
+            return Ok(Networks(group));
+        }
+        let files = args
+            .files
+            .iter()
+            .chain(args.geoip.iter().map(|s| &s.file))
+            .cloned()
+            .collect();
+        let opts = Options {
+            auto: args.auto_reload,
+            manual: args.manual_reload,
+            seconds: args.reload_interval,
         };
-        for ip in args.ips {
-            add(&ip)?;
-        }
-        lines(&args.files, |line| {
-            add(line.split_whitespace().next().unwrap())
-        })?;
-        let mut geo = Vec::new();
-        for src in args.geoip {
-            src.networks(&mut geo)?;
-        }
-        if !nets.is_empty() || !geo.is_empty() {
-            group.push(Arc::new(IpIndex {
+        group.push(registry.register(tag, opts, files, move || {
+            let mut nets = Vec::new();
+            let mut add = |value: &str| -> Result<()> {
+                let net = if value.contains('/') {
+                    value.parse::<IpNet>()?
+                } else {
+                    IpNet::from(value.parse::<IpAddr>()?)
+                };
+                // Text lists in Go use IPv4-mapped IPv6. GeoIP keeps address
+                // families separate, even for a catch-all IPv6 prefix.
+                let net = match net {
+                    IpNet::V4(v4) => {
+                        IpNet::new(v4.addr().to_ipv6_mapped().into(), v4.prefix_len() + 96)?
+                    }
+                    IpNet::V6(_) => net,
+                };
+                nets.push(net.trunc());
+                Ok(())
+            };
+            for ip in &args.ips {
+                add(ip)?;
+            }
+            lines(&args.files, |line| {
+                add(line.split_whitespace().next().unwrap())
+            })?;
+            let mut geo = Vec::new();
+            for src in &args.geoip {
+                src.networks(&mut geo)?;
+            }
+            Ok(IpIndex {
                 text: aggregate(nets),
                 geo: aggregate(geo),
-            }));
-        }
+            })
+        })?);
         Ok(Networks(group))
     }
 
-    pub fn add_domains(&mut self, tag: String, args: DomainOptions) -> Result<()> {
-        self.names.insert(tag, self.names(args)?);
+    pub fn add_domains(
+        &mut self,
+        tag: String,
+        args: DomainOptions,
+        registry: &mut Registry,
+    ) -> Result<()> {
+        let names = self.names(&tag, args, registry)?;
+        self.names.insert(tag, names);
         Ok(())
     }
-    pub fn add_ips(&mut self, tag: String, args: IpOptions) -> Result<()> {
-        self.networks.insert(tag, self.nets(args)?);
+    pub fn add_ips(&mut self, tag: String, args: IpOptions, registry: &mut Registry) -> Result<()> {
+        let nets = self.nets(&tag, args, registry)?;
+        self.networks.insert(tag, nets);
         Ok(())
     }
     pub fn domains(&self, args: &[&str]) -> Result<Names> {
         let mut o = DomainOptions::default();
         split(args, &mut o.exps, &mut o.files, &mut o.sets);
-        self.names(o)
+        self.names("", o, &mut Registry::default())
     }
     pub fn ips(&self, args: &[&str]) -> Result<Networks> {
         let mut o = IpOptions::default();
         split(args, &mut o.ips, &mut o.files, &mut o.sets);
-        self.nets(o)
+        self.nets("", o, &mut Registry::default())
     }
 }
 
 impl Names {
     pub fn matches(&self, name: &str) -> bool {
-        self.0.iter().any(|m| m.matches(name))
+        self.0.iter().any(|m| m.with(|set| set.matches(name)))
     }
 
     pub fn query(&self, q: &Query) -> bool {
@@ -311,9 +367,11 @@ impl Networks {
             IpAddr::V4(v4) => v4.to_ipv6_mapped().into(),
             other => other,
         };
-        self.0
-            .iter()
-            .any(|index| contains(&index.text, mapped) || contains(&index.geo, ip.to_canonical()))
+        self.0.iter().any(|set| {
+            set.with(|index| {
+                contains(&index.text, mapped) || contains(&index.geo, ip.to_canonical())
+            })
+        })
     }
 
     pub fn response(&self, data: &[u8]) -> bool {

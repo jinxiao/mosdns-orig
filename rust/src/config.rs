@@ -22,6 +22,8 @@ use tokio::sync::Semaphore;
 struct Config {
     #[serde(default)]
     log: Log,
+    #[serde(default)]
+    api: crate::reload::Api,
     plugins: Vec<Plugin>,
 }
 #[derive(Default, Deserialize)]
@@ -265,7 +267,14 @@ fn step(s: Step, plugins: &HashMap<String, Action>, sets: &Sets) -> Result<Rule>
     Ok(Rule { tests, action })
 }
 
-pub fn compile(yaml: &str) -> Result<Vec<Arc<Listener>>> {
+pub struct Plan {
+    pub servers: Vec<Arc<Listener>>,
+    pub registry: crate::reload::Registry,
+    pub api: crate::reload::Api,
+}
+
+pub fn compile(yaml: &str) -> Result<Plan> {
+    let mut registry = crate::reload::Registry::default();
     let cfg: Config = serde_yaml_ng::from_str(yaml)?;
     ensure!(
         matches!(cfg.log.level.as_str(), "" | "info" | "warn" | "error"),
@@ -284,11 +293,11 @@ pub fn compile(yaml: &str) -> Result<Vec<Arc<Listener>>> {
         );
         let action = match kind.as_str() {
             "domain_set" => {
-                sets.add_domains(tag, from_value(args)?)?;
+                sets.add_domains(tag, from_value(args)?, &mut registry)?;
                 continue;
             }
             "ip_set" => {
-                sets.add_ips(tag, from_value(args)?)?;
+                sets.add_ips(tag, from_value(args)?, &mut registry)?;
                 continue;
             }
             "cache" => Action::Cache(Arc::new(Cache::new(from_value(args)?)?)),
@@ -357,5 +366,10 @@ pub fn compile(yaml: &str) -> Result<Vec<Arc<Listener>>> {
         }
     }
     ensure!(!servers.is_empty(), "no DNS listener");
-    Ok(servers)
+    registry.validate(&cfg.api)?;
+    Ok(Plan {
+        servers,
+        registry,
+        api: cfg.api,
+    })
 }

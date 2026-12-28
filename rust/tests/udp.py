@@ -1,5 +1,6 @@
 """Run against a built native binary on Linux. Uses only loopback sockets."""
 import contextlib
+import http.client
 import os
 import json
 from pathlib import Path
@@ -37,7 +38,7 @@ def response(data, flags=0x8180, ttl=30):
 
 
 @contextlib.contextmanager
-def running(rules, upstream="", listen="127.0.0.1", limit=64, tcp=None):
+def running(rules, upstream="", listen="127.0.0.1", limit=64, tcp=None, api=None):
     with local_socket() as probe, socket.socket() as stream:
         port = probe.getsockname()[1]
         if tcp is not None:
@@ -50,7 +51,8 @@ def running(rules, upstream="", listen="127.0.0.1", limit=64, tcp=None):
 """
     with tempfile.TemporaryDirectory() as folder:
         config = Path(folder) / "test.yaml"
-        config.write_text(f"""plugins:
+        top = f'api: {{http: "127.0.0.1:{api}", status: false}}\n' if api else ""
+        config.write_text(top + f"""plugins:
 {upstream}
   - tag: main
     type: sequence
@@ -101,6 +103,111 @@ class UDP(unittest.TestCase):
                     packet = struct.pack("!6H", 13, 256, 1, 0, 0, 0) + label + b"\x04test\0"
                     udp.sendto(packet + struct.pack("!HH", 1, 1), ("127.0.0.1", port))
                     self.assertEqual(udp.recv(2048)[3] & 15, expected)
+
+    def test_rule_reload(self):
+        with tempfile.TemporaryDirectory() as folder:
+            names = Path(folder) / "names"
+            ips = Path(folder) / "ips"
+            extra = Path(folder) / "extra"
+            extra.write_text("")
+            names.write_text("")
+            ips.write_text("127.0.0.1\n")
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                api = probe.getsockname()[1]
+            providers = f"""  - type: domain_set
+    tag: names
+    args:
+      files: ["", "{names}", "{extra}"]
+      manual_reload: true
+  - type: domain_set
+    tag: parent
+    args: {{sets: [names]}}
+  - type: ip_set
+    tag: ips
+    args:
+      files: ["", "{ips}"]
+      manual_reload: true
+      auto_reload: true
+      reload_interval: 1"""
+            rules = """      - matches: ["qname $parent", "client_ip $ips"]
+        exec: reject 3
+      - exec: reject 5"""
+            def reload(tag, expected, method="POST"):
+                with contextlib.closing(http.client.HTTPConnection("127.0.0.1", api, timeout=3)) as c:
+                    c.request(method, f"/plugins/{tag}/reload")
+                    r = c.getresponse()
+                    self.assertEqual(r.status, expected, r.read())
+
+            with running(rules, providers, api=api) as port, local_socket() as s:
+                def check(expected, wait=False):
+                    end = time.monotonic() + 4
+                    while True:
+                        s.sendto(query(7), ("127.0.0.1", port))
+                        code = s.recv(2048)[3] & 15
+                        if code == expected or not wait or time.monotonic() >= end:
+                            self.assertEqual(code, expected)
+                            return
+                        time.sleep(.05)
+
+                check(5)
+                names.write_text("test\n")
+                reload("parent", 404)
+                reload("names", 405, "GET")
+                check(5)
+                reload("names", 204)
+                check(3)
+                before = names.stat()
+                names.write_text("next\n")
+                os.utime(names, ns=(before.st_atime_ns, before.st_mtime_ns))
+                reload("names", 204)  # unchanged file identity, size and mtime
+                check(5)
+                names.write_text("test\n")
+                extra.write_text("regexp:[")
+                reload("names", 500)
+                check(5)
+                extra.write_text("")
+                reload("names", 204)
+                check(3)
+                ips.write_text("127.0.0.2\ninvalid\n")
+                reload("ips", 500)
+                check(3)
+                replacement = Path(folder) / "new"
+                replacement.write_text("127.0.0.2\n")
+                replacement.replace(ips)
+                check(5, wait=True)
+                before = ips.stat()
+                replacement.write_text("127.0.0.1\n")
+                os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
+                replacement.replace(ips)
+                check(3, wait=True)  # only the inode changed
+                names.write_text("")
+                reload("names", 204)
+                check(5)
+
+    def test_geo_reload(self):
+        with tempfile.TemporaryDirectory() as folder, local_socket() as s:
+            db = Path(folder) / "geoip.dat"
+            db.write_bytes(bytes.fromhex("0a0e0a02636e12080a047f0000011020"))
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                api = probe.getsockname()[1]
+            providers = f"""  - type: ip_set
+    tag: geo
+    args:
+      geoip: [{{file: "{db}", tags: [cn]}}]
+      manual_reload: true"""
+            rules = """      - matches: client_ip $geo
+        exec: reject 3
+      - exec: reject 5"""
+            with running(rules, providers, api=api) as port:
+                for wire, status, code in [("", 500, 3), ("0a0e0a02636e12080a047f0000021020", 204, 5)]:
+                    db.write_bytes(bytes.fromhex(wire))
+                    with contextlib.closing(http.client.HTTPConnection("127.0.0.1", api, timeout=3)) as c:
+                        c.request("POST", "/plugins/geo/reload")
+                        self.assertEqual(c.getresponse().status, status)
+                    s.sendto(query(2), ("127.0.0.1", port))
+                    self.assertEqual(s.recv(2048)[3] & 15, code)
 
     def test_bad_data_sets(self):
         with tempfile.TemporaryDirectory() as folder:

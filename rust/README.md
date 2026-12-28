@@ -39,11 +39,17 @@ MOSDNS_WORKERS=2 "$bin" start -c rust/examples/core.yaml
 
 `jump child` 在 child 结束或执行 `return` 时继续原序列。执行 `accept` 或 `reject` 会同时结束跳转来源的后续处理。`goto child` 不保留返回位置。`$child` 是独立调用，子序列在返回前写入自己的缓存。TTL 动作接受固定值（如 `ttl 60`）和范围（如 `ttl 30-300`），保留 OPT 中的 EDNS 标志。
 
-可以在 `qname`、`cname`、`client_ip`、`resp_ip` 和 `ptr_ip` 后混合使用内联规则、`$集合标签` 和 `&文本文件`。本地 GeoSite 和 GeoIP 数据源的 `file`、`tags` 及 GeoSite 属性选择见[分组文档](../docs/geodata.md)。请在启动目录下检查相对路径。集合在启动时构建，文件更新后需要重启服务。示例见 [sets.yaml](examples/sets.yaml)。
+可以在 `qname`、`cname`、`client_ip`、`resp_ip` 和 `ptr_ip` 后混合使用内联规则、`$集合标签` 和 `&文本文件`。本地 GeoSite 和 GeoIP 数据源的 `file`、`tags` 及 GeoSite 属性选择见[分组文档](../docs/geodata.md)。请在启动目录下检查相对路径。示例见 [sets.yaml](examples/sets.yaml)。
+
+### 规则热重载
+
+命名集合支持 [auto_reload、manual_reload 和 reload_interval](../docs/rule-reload.md)。定时检查默认每 60 秒执行一次。更新时会在后台构建整个集合，解析失败或文件在加载期间变化时保留原有规则。嵌套的集合引用会自动看到更新。直接写在匹配器里的 &文件名只在启动时读取。
+
+使用手动重载时，请设置顶层 `api: {http: "127.0.0.1:9091", status: false}`。启用 manual_reload 后，`POST /plugins/集合标签/reload` 成功返回 204，失败返回 500。该接口没有身份验证，建议仅监听回环地址。当前原生 API 仅提供重载，尚无状态页、指标和诊断接口。
 
 ### 现有完整配置
 
-原生检查会拒绝未实现的字段或插件，例如 include、API、DoH/DoQ 入站、加密上游、健康检查、lazy_cache_ttl、持久化缓存、规则热重载和 ECS 策略。不会跳过不认识的策略继续解析。需要这些能力时可保留现有 Go 启动方式，或显式提供原版程序的绝对路径。
+原生检查会拒绝未实现的字段或插件，例如 include、状态页、DoH/DoQ 入站、加密上游、健康检查、lazy_cache_ttl、持久化缓存和 ECS 策略。不会跳过不认识的策略继续解析。需要这些能力时可保留现有 Go 启动方式，或显式提供原版程序的绝对路径。
 
 ```sh
 go version

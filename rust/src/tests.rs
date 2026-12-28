@@ -77,6 +77,7 @@ fn config_errors_are_explicit() {
 fn execute_example() {
     let listener = config::compile(include_str!("../examples/core.yaml"))
         .unwrap()
+        .servers
         .remove(0);
     let mut pkt = packet();
     for id in [0, 1, 254] {
@@ -107,7 +108,7 @@ fn depth_limit_counts_the_entry_sequence() {
     }
     for (depth, code) in [(32, 3), (33, 2)] {
         let config = format!("{yaml}  - {{type: udp_server, args: {{entry: s{depth}}}}}");
-        let listener = config::compile(&config).unwrap().remove(0);
+        let listener = config::compile(&config).unwrap().servers.remove(0);
         let pkt = packet();
         let std::ops::ControlFlow::Break(reply) =
             engine::resolve(&listener, Query::parse(&pkt).unwrap())
@@ -122,7 +123,7 @@ fn depth_limit_counts_the_entry_sequence() {
 fn tcp_config_and_tls_checks() {
     let example = include_str!("../examples/core.yaml");
     let tcp = example.replace("udp_server", "tcp_server");
-    assert!(config::compile(&tcp).unwrap()[0].tcp.is_some());
+    assert!(config::compile(&tcp).unwrap().servers[0].tcp.is_some());
     for extra in [
         "cert: cert.pem",
         "key: key.pem",
@@ -134,7 +135,7 @@ fn tcp_config_and_tls_checks() {
 }
 
 fn inline_reply(yaml: &str) -> Vec<u8> {
-    let listener = config::compile(yaml).unwrap().remove(0);
+    let listener = config::compile(yaml).unwrap().servers.remove(0);
     let pkt = packet();
     let std::ops::ControlFlow::Break(reply) =
         engine::resolve(&listener, Query::parse(&pkt).unwrap())
@@ -255,7 +256,7 @@ fn jump_cache_retains_existing_answer_at_return_boundary() {
     args: {{entry: shared}}
 "#
         );
-        let servers = config::compile(&yaml).unwrap();
+        let servers = config::compile(&yaml).unwrap().servers;
         let pkt = packet();
         for (idx, ttl) in [(0, 60), (1, expected)] {
             let std::ops::ControlFlow::Break(wire) =
@@ -265,5 +266,21 @@ fn jump_cache_retains_existing_answer_at_return_boundary() {
             };
             assert_eq!(Message::from_vec(&wire).unwrap().answers()[0].ttl(), ttl);
         }
+    }
+}
+
+#[test]
+fn reject_invalid_reload_options() {
+    let yaml = include_str!("../examples/sets.yaml");
+    for option in [
+        "auto_reload: true",
+        "manual_reload: true",
+        "reload_interval: -1",
+        "reload_interval: 9223372037",
+    ] {
+        assert!(
+            config::compile(&yaml.replace("      exps:", &format!("      {option}\n      exps:")))
+                .is_err()
+        );
     }
 }

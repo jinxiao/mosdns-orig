@@ -12,7 +12,7 @@ use std::{collections::HashMap, fs::File, net::IpAddr, os::unix::fs::FileExt};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Source {
-    file: String,
+    pub file: String,
     tags: Vec<String>,
 }
 

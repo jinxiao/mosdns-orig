@@ -20,6 +20,8 @@ ipnet = "2"
 regex = "1"
 aho-corasick = "1"
 prost = "0.14"
+arc-swap = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 
 [profile.release]
 lto = "thin"

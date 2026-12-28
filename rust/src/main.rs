@@ -6,20 +6,23 @@ mod forward;
 mod geo;
 mod pool;
 mod records;
+mod reload;
 mod sets;
 mod tcp;
 mod udp;
 mod wire;
 
 use anyhow::{Context, Result, bail, ensure};
-use std::{env, fs, os::unix::process::CommandExt, path::PathBuf, process::Command, sync::Arc};
+use std::{env, fs, os::unix::process::CommandExt, path::PathBuf, process::Command};
 
 enum Bound {
     Udp(std::net::UdpSocket),
     Tcp(std::net::TcpListener),
 }
 
-fn run(servers: Vec<Arc<config::Listener>>, workers: usize) -> Result<()> {
+fn run(plan: config::Plan, workers: usize) -> Result<()> {
+    let servers = plan.servers;
+    let mut background = Some(plan.registry.bind(plan.api)?);
     let protocol = match (
         servers.iter().any(|s| s.tcp.is_none()),
         servers.iter().any(|s| s.tcp.is_some()),
@@ -46,6 +49,7 @@ fn run(servers: Vec<Arc<config::Listener>>, workers: usize) -> Result<()> {
     }
     let (tx, rx) = std::sync::mpsc::channel();
     for group in groups {
+        let background = background.take();
         let tx = tx.clone();
         std::thread::spawn(move || {
             // A panic terminates the server. No worker state is resumed.
@@ -56,6 +60,9 @@ fn run(servers: Vec<Arc<config::Listener>>, workers: usize) -> Result<()> {
                         .build()?;
                     rt.block_on(async move {
                         let mut listeners = tokio::task::JoinSet::new();
+                        if let Some(background) = background {
+                            background.start(&mut listeners)?;
+                        }
                         for (socket, s) in group {
                             match socket {
                                 Bound::Udp(socket) => listeners.spawn(udp::serve(socket, s)),

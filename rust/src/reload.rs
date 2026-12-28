@@ -1,0 +1,342 @@
+//! Build on blocking threads and publish complete, immutable rule sets.
+//! Only writers serialize. Ordinary static sets don't need a read guard.
+use anyhow::{Context, Result, ensure};
+use arc_swap::ArcSwap;
+use axum::{
+    Router,
+    extract::{Path, State},
+    http::StatusCode,
+    routing::post,
+};
+use serde::Deserialize;
+use std::{
+    collections::HashMap,
+    fs,
+    net::{SocketAddr, TcpListener},
+    os::unix::fs::MetadataExt,
+    sync::Arc,
+    time::{Duration, SystemTime},
+};
+use tokio::{sync::Mutex, task::JoinSet};
+
+pub enum Snapshot<T> {
+    Fixed(T),
+    Live(ArcSwap<T>),
+}
+
+impl<T> Snapshot<T> {
+    pub fn with<R>(&self, f: impl FnOnce(&T) -> R) -> R {
+        match self {
+            Self::Fixed(data) => f(data),
+            Self::Live(data) => f(&data.load()),
+        }
+    }
+}
+
+#[derive(PartialEq)]
+struct Stamp {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    modified: SystemTime,
+}
+
+fn stat(files: &[String]) -> Result<Vec<Stamp>> {
+    files
+        .iter()
+        .map(|path| {
+            let m = fs::metadata(path).with_context(|| format!("stat {path}"))?;
+            Ok(Stamp {
+                dev: m.dev(),
+                ino: m.ino(),
+                size: m.len(),
+                modified: m.modified()?,
+            })
+        })
+        .collect()
+}
+
+type Job = Arc<Mutex<Box<dyn FnMut(bool) -> Result<()> + Send>>>;
+type Routes = Arc<HashMap<String, Job>>;
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Api {
+    http: String,
+    status: Option<bool>,
+}
+
+#[derive(Default)]
+pub struct Registry {
+    manual: HashMap<String, Job>,
+    timers: Vec<(String, Duration, Job)>,
+}
+
+pub struct Options {
+    pub auto: bool,
+    pub manual: bool,
+    pub seconds: u64,
+}
+
+impl Registry {
+    pub fn register<T: Send + Sync + 'static>(
+        &mut self,
+        tag: &str,
+        opts: Options,
+        files: Vec<String>,
+        build: impl Fn() -> Result<T> + Send + 'static,
+    ) -> Result<Arc<Snapshot<T>>> {
+        ensure!(
+            opts.seconds <= i64::MAX as u64 / 1_000_000_000,
+            "invalid reload_interval"
+        );
+        if !opts.auto && !opts.manual {
+            return Ok(Arc::new(Snapshot::Fixed(build()?)));
+        }
+        ensure!(!files.is_empty(), "reload requires a rule file");
+        let mut last = stat(&files)?;
+        let data = build()?;
+        ensure!(stat(&files)? == last, "rule files changed while loading");
+        let snapshot = Arc::new(Snapshot::Live(ArcSwap::from_pointee(data)));
+        let current = snapshot.clone();
+        let job: Job = Arc::new(Mutex::new(Box::new(move |force| {
+            let before = stat(&files)?;
+            if !force && before == last {
+                return Ok(());
+            }
+            let next = build()?;
+            ensure!(stat(&files)? == before, "rule files changed while loading");
+            let Snapshot::Live(slot) = &*current else {
+                unreachable!()
+            };
+            // Readers cannot retain a guard outside with(). Keep the last
+            // reference on this blocking thread to avoid dropping a large
+            // index on a DNS worker when a query spans the exchange.
+            let old = slot.swap(Arc::new(next));
+            while Arc::strong_count(&old) != 1 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            last = before;
+            Ok(())
+        })));
+        if opts.manual {
+            ensure!(
+                !tag.is_empty() && !tag.contains('/'),
+                "manual reload needs a URL segment tag"
+            );
+            self.manual.insert(tag.to_owned(), job.clone());
+        }
+        if opts.auto {
+            let seconds = if opts.seconds == 0 { 60 } else { opts.seconds };
+            self.timers
+                .push((tag.to_owned(), Duration::from_secs(seconds), job));
+        }
+        Ok(snapshot)
+    }
+
+    pub fn validate(&self, api: &Api) -> Result<()> {
+        ensure!(api.status != Some(true), "status API not implemented");
+        if !api.http.is_empty() {
+            ensure!(!self.manual.is_empty(), "only rule reload API implemented");
+            let local = if let Ok(addr) = api.http.parse::<SocketAddr>() {
+                addr.ip().to_canonical().is_loopback()
+            } else {
+                let (host, port) = api.http.rsplit_once(':').context("missing API port")?;
+                ensure!(
+                    !host.contains([':', '[', ']', '/']) && !host.contains(char::is_whitespace),
+                    "invalid API host"
+                );
+                port.parse::<u16>().context("invalid API port")?;
+                host == "localhost"
+            };
+            ensure!(
+                !local || api.status == Some(false),
+                "loopback API defaults to status enabled; native reload-only API needs status: false"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn bind(self, api: Api) -> Result<Background> {
+        let socket = if api.http.is_empty() {
+            if !self.manual.is_empty() {
+                eprintln!("manual_reload requires api.http to expose the reload endpoint");
+            }
+            None
+        } else {
+            let addr = if api.http.starts_with(':') {
+                format!("[::]{}", api.http)
+            } else {
+                api.http
+            };
+            let listener = TcpListener::bind(&addr).with_context(|| format!("bind API {addr}"))?;
+            listener.set_nonblocking(true)?;
+            Some(listener)
+        };
+        Ok(Background {
+            registry: self,
+            socket,
+        })
+    }
+}
+
+async fn load(job: Job, force: bool) -> Result<()> {
+    let mut writer = job.lock_owned().await;
+    tokio::task::spawn_blocking(move || writer(force)).await?
+}
+
+async fn manual(Path(tag): Path<String>, State(jobs): State<Routes>) -> (StatusCode, &'static str) {
+    let Some(job) = jobs.get(&tag) else {
+        return (StatusCode::NOT_FOUND, "");
+    };
+    match load(job.clone(), true).await {
+        Ok(()) => (StatusCode::NO_CONTENT, ""),
+        Err(e) => {
+            eprintln!("failed to reload {tag}: {e:#}");
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to reload rules\n",
+            )
+        }
+    }
+}
+
+pub struct Background {
+    registry: Registry,
+    socket: Option<TcpListener>,
+}
+
+impl Background {
+    pub fn start(self, tasks: &mut JoinSet<std::io::Result<()>>) -> std::io::Result<()> {
+        for (tag, period, job) in self.registry.timers {
+            tasks.spawn(async move {
+                let mut ticks = tokio::time::interval(period);
+                ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                ticks.tick().await;
+                loop {
+                    ticks.tick().await;
+                    if let Err(e) = load(job.clone(), false).await {
+                        eprintln!("failed to reload {tag}: {e:#}");
+                    }
+                }
+            });
+        }
+        if let Some(socket) = self.socket {
+            let listener = tokio::net::TcpListener::from_std(socket)?;
+            let router = Router::new()
+                .route("/plugins/{tag}/reload", post(manual))
+                .with_state(Arc::new(self.registry.manual));
+            tasks.spawn(async move { axum::serve(listener, router).await });
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::thread;
+
+    #[test]
+    fn retire_old_rules_off_the_reader_thread() {
+        struct Tracked(mpsc::Sender<thread::ThreadId>);
+        impl Drop for Tracked {
+            fn drop(&mut self) {
+                let _ = self.0.send(thread::current().id());
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let mut reg = Registry::default();
+        let snapshot = reg
+            .register(
+                "set",
+                Options {
+                    auto: false,
+                    manual: true,
+                    seconds: 0,
+                },
+                vec![env!("CARGO_MANIFEST_DIR").to_string() + "/Cargo.toml"],
+                move || Ok(Tracked(tx.clone())),
+            )
+            .unwrap();
+        let job = reg.manual.remove("set").unwrap();
+        let writer = snapshot.with(|old| {
+            let writer = thread::spawn(move || job.blocking_lock()(true).unwrap());
+            let start = std::time::Instant::now();
+            while snapshot.with(|current| std::ptr::eq(current, old)) {
+                assert!(start.elapsed() < Duration::from_secs(5));
+                thread::yield_now();
+            }
+            writer
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)).unwrap(),
+            writer.thread().id()
+        );
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn file_change_during_load_preserves_previous_and_retries() {
+        let path = std::env::temp_dir().join(format!("mosdns-rule-{}", rand::random::<u64>()));
+        fs::write(&path, "old").unwrap();
+        let source = path.clone();
+        let mut reg = Registry::default();
+        let snapshot = reg
+            .register(
+                "set",
+                Options {
+                    auto: true,
+                    manual: true,
+                    seconds: 0,
+                },
+                vec![path.to_str().unwrap().to_owned()],
+                move || {
+                    let text = fs::read_to_string(&source)?;
+                    if text == "partial" {
+                        fs::write(&source, "complete")?;
+                    }
+                    Ok(text)
+                },
+            )
+            .unwrap();
+        let job = reg.manual.get("set").unwrap();
+        fs::write(&path, "partial").unwrap();
+        assert!(job.blocking_lock()(true).is_err());
+        snapshot.with(|s| assert_eq!(s, "old"));
+        reg.timers[0].2.blocking_lock()(false).unwrap();
+        snapshot.with(|s| assert_eq!(s, "complete"));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn respect_implicit_loopback_status() {
+        let mut reg = Registry::default();
+        reg.manual
+            .insert("a".into(), Arc::new(Mutex::new(Box::new(|_| Ok(())))));
+        for addr in [
+            "localhost:8080",
+            "127.0.0.2:8080",
+            "[::1]:8080",
+            "[::ffff:127.0.0.1]:8080",
+        ] {
+            let mut api = Api {
+                http: addr.into(),
+                status: None,
+            };
+            assert!(reg.validate(&api).is_err());
+            api.status = Some(false);
+            assert!(reg.validate(&api).is_ok());
+        }
+        for addr in ["localhost", "127.0.0.1:99999", "[::1]:bad"] {
+            assert!(
+                reg.validate(&Api {
+                    http: addr.into(),
+                    status: Some(false)
+                })
+                .is_err()
+            );
+        }
+    }
+}
