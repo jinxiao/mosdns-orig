@@ -93,10 +93,13 @@ pub(super) fn next_field<'a>(input: &mut &'a str) -> Option<&'a str> {
         return None;
     }
     let mut chars = token.char_indices();
+    let mut quoted = false;
     while let Some((i, c)) = chars.next() {
         if c == '\\' {
             chars.next();
-        } else if separator(c) {
+        } else if c == '"' {
+            quoted = !quoted;
+        } else if !quoted && separator(c) {
             *input = &token[i..];
             return Some(&token[..i]);
         }
@@ -105,7 +108,87 @@ pub(super) fn next_field<'a>(input: &mut &'a str) -> Option<&'a str> {
     Some(token)
 }
 
+// The zone scanner expands @ in owner names, but not in RDATA. Replace
+// only complete, unescaped name fields. Leave quoted text and raw data alone.
+fn expand_origin<'a>(line: &'a str, parser: &Zonefile) -> Result<std::borrow::Cow<'a, str>> {
+    use std::{borrow::Cow, fmt::Write};
+    let mut rest = line;
+    if !line.contains('@') || line.starts_with('$') {
+        return Ok(Cow::Borrowed(line));
+    }
+    if !line.starts_with(char::is_whitespace) {
+        next_field(&mut rest);
+    }
+    let (first, last) = loop {
+        let Some(field) = next_field(&mut rest) else {
+            return Ok(Cow::Borrowed(line));
+        };
+        if field.as_bytes()[0].is_ascii_digit() {
+            continue;
+        }
+        break match field.to_ascii_uppercase().as_str() {
+            "IN" | "CH" | "HS" => continue,
+            "NS" | "MD" | "MF" | "CNAME" | "MB" | "MG" | "MR" | "PTR" | "DNAME" | "NSEC" => (0, 0),
+            "MINFO" | "RP" | "SOA" => (0, 1),
+            "MX" | "SVCB" | "HTTPS" => (1, 1),
+            "SRV" => (3, 3),
+            "IPSECKEY" => {
+                // Only gateway type 3 holds a DNS name. Type 0 requires
+                // a literal dot, even if the current origin is the root.
+                let mut fields = rest;
+                next_field(&mut fields);
+                if next_field(&mut fields).and_then(|s| s.parse::<u8>().ok()) != Some(3) {
+                    return Ok(Cow::Borrowed(line));
+                }
+                (3, 3)
+            }
+            "NAPTR" => (5, 5),
+            "SIG" | "RRSIG" => (7, 7),
+            _ => return Ok(Cow::Borrowed(line)),
+        };
+    };
+    let mut out = String::new();
+    let mut start = 0;
+    for i in 0..=last {
+        let Some(value) = next_field(&mut rest) else {
+            break;
+        };
+        if i == 0 && value == r"\#" {
+            break;
+        }
+        if i < first || value != "@" {
+            continue;
+        }
+        let origin = parser.origin().context("missing DNS origin")?;
+        let end = line.len() - rest.len();
+        out.push_str(&line[start..end - 1]);
+        // Reinsert as a literal absolute name. Numeric escapes keep dots,
+        // semicolons and other zone syntax inside their original labels.
+        let mut name = origin.as_slice();
+        if name == [0] {
+            out.push('.');
+        }
+        while name[0] != 0 {
+            let len = usize::from(name[0]);
+            for byte in &name[1..=len] {
+                write!(out, "\\{byte:03}")?;
+            }
+            out.push('.');
+            name = &name[len + 1..];
+        }
+        start = end;
+    }
+    if start == 0 {
+        return Ok(Cow::Borrowed(line));
+    }
+    out.push_str(&line[start..]);
+    Ok(Cow::Owned(out))
+}
+
 fn header(line: &str, parser: &mut Zonefile) -> Result<usize> {
+    let original = line.len() + 1;
+    let expanded = expand_origin(line, parser)?;
+    let line = expanded.as_ref();
     let mut length = line.len() + 1;
     let mut input = line;
     let mut written = 0;
@@ -176,7 +259,7 @@ fn header(line: &str, parser: &mut Zonefile) -> Result<usize> {
         parser.extend_from_slice(&line.as_bytes()[written..]);
     }
     parser.extend_from_slice(b"\n");
-    Ok(length.max(line.len() + 1))
+    Ok(length.max(original))
 }
 
 #[derive(Default)]

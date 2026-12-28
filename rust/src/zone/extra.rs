@@ -1,6 +1,7 @@
 //! Convert presentation formats without a native zonefile scanner to
 //! uncompressed RFC 3597 data at load time. Leave the header, owner, class
 //! and TTL in the original parser so omitted fields keep their normal scope.
+mod legacy;
 use super::source::next_field;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -169,7 +170,7 @@ fn isdn(input: &str, bytes: &[u8]) -> Result<Vec<u8>> {
 
 pub(super) fn encode(parser: &Zonefile, kind: &str, mut input: &str) -> Result<Option<String>> {
     // Avoid allocating a temporary string for every ordinary A or AAAA.
-    let mut buf = [0; 7];
+    let mut buf = [0; 8];
     let Some(name) = buf.get_mut(..kind.len()) else {
         return Ok(None);
     };
@@ -177,6 +178,18 @@ pub(super) fn encode(parser: &Zonefile, kind: &str, mut input: &str) -> Result<O
     name.make_ascii_uppercase();
     let code: u16 = match std::str::from_utf8(name)? {
         "TXT" if input.len() > 255 => 16,
+        "X25" => 19,
+        "NSAP-PTR" => 23,
+        "SIG" => 24,
+        "KEY" => 25,
+        "GPOS" => 27,
+        "LOC" => 29,
+        "NXT" => 30,
+        "EID" => 31,
+        "NIMLOC" => 32,
+        "HIP" => 55,
+        "RKEY" => 57,
+        "AMTRELAY" => 260,
         "AFSDB" => 18,
         "ISDN" => 20,
         "RT" => 21,
@@ -213,20 +226,21 @@ pub(super) fn encode(parser: &Zonefile, kind: &str, mut input: &str) -> Result<O
     }
     let mut data = Vec::new();
     match code {
+        19 | 23 | 27 | 29 | 31 | 32 | 55 | 260 => data = legacy::encode(parser, code, input)?,
+        24 => data = equivalent(parser, "RRSIG", input)?,
+        25 | 57 => data = equivalent(parser, "DNSKEY", input)?,
+        30 => {
+            legacy::name(parser, field(&mut input)?, &mut data)?;
+            let bitmap = equivalent(parser, "NSEC", &format!(". {input}"))?;
+            data.extend_from_slice(&bitmap[1..]);
+        }
         20 => data = isdn(input, &character_strings(input)?)?,
         18 | 21 | 26 | 36 | 58 | 107 => {
             if code != 58 {
                 data.extend(number(field(&mut input)?)?.to_be_bytes());
             }
             for _ in 0..if matches!(code, 26 | 58) { 2 } else { 1 } {
-                let name = field(&mut input)?;
-                if name == "@" {
-                    data.extend_from_slice(
-                        parser.origin().context("missing DNS origin")?.as_slice(),
-                    );
-                } else {
-                    data.extend(equivalent(parser, "NS", name)?);
-                }
+                legacy::name(parser, field(&mut input)?, &mut data)?;
             }
             ensure!(next_field(&mut input).is_none(), "unexpected name field");
         }

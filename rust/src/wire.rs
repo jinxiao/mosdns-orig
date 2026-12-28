@@ -875,6 +875,17 @@ mod tests {
             String::from_utf8_lossy(&result.stderr)
         );
         let known: Vec<u16> = serde_json::from_slice(&result.stdout).unwrap();
+        // Exercise one arbitrary answer per registered type, excluding
+        // reserved values, OPT, transaction records and QTYPE-only codes.
+        let samples: std::collections::BTreeMap<u16, String> =
+            serde_json::from_str(include_str!("../tests/testdata/zone.json")).unwrap();
+        let expected: Vec<_> = known
+            .iter()
+            .copied()
+            .filter(|kind| !matches!(kind, 0 | 41 | 249..=255 | 65535))
+            .collect();
+        assert_eq!(samples.keys().copied().collect::<Vec<_>>(), expected);
+
         for kind in 0..=u16::MAX {
             let expected = (66..65535).contains(&kind) && known.binary_search(&kind).is_err();
             assert_eq!(opaque_type(kind), expected, "type {kind}");

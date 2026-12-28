@@ -1438,6 +1438,93 @@ class Parity(unittest.TestCase):
                     else:
                         self.assertEqual(ans[0]&15,3)
 
+    def test_arbitrary_record_inventory(self):
+        # Choose owners with no common suffix with RDATA names. This makes the
+        # payload independent of any owner-name compression in the DNS header.
+        samples = json.loads((Path(__file__).parent / "testdata" / "zone.json").read_text())
+        self.compare_zone_samples(samples)
+        self.compare_zone_samples({
+            "23": "NSAP-PTR @", "29": "LOC 5 30 10.501 S 11 0 0.001 E -50.51m .10m 123m 25.1m",
+            "30": "NXT @ A AAAA", "55": "HIP 2 abcd YWJj first. last.", "57": "RKEY 0 2 1 YWJj",
+            "260": "AMTRELAY 42 0 3 gateway",
+        })
+        self.compare_zone_samples({"29": "LOC 40 N 7 W 5m", "260": "AMTRELAY 42 0 2 2001:db8::1"})
+
+        self.compare_zone_samples({
+            2: "NS @", 3: "MD @", 4: "MF @", 5: "CNAME @", 6: "SOA @ @ 1 2 3 4 5",
+            7: "MB @", 8: "MG @", 9: "MR @", 12: "PTR @", 14: "MINFO @ @", 15: "MX 10 @",
+            16: 'TXT "@"', 17: "RP @ @", 24: "SIG A 8 2 300 20300101000000 20200101000000 123 @ YWJj",
+            33: "SRV 1 2 53 @", 35: 'NAPTR 1 2 "s" "a b" "" @', 39: "DNAME @",
+            45: "IPSECKEY 10 3 1 @ YWJj",
+            46: "RRSIG A 8 2 300 20300101000000 20200101000000 123 @ YWJj",
+            47: "NSEC @ A AAAA", 64: 'SVCB 1 @ alpn="h2"', 65: 'HTTPS 1 @ alpn="h2"',
+            260: "AMTRELAY 0 0 1 ::ffff:192.0.2.1",
+        })
+        self.compare_zone_samples({
+            24: r"SIG A 8 2 300 20300101000000 20200101000000 123 \@ YWJj",
+            46: r"RRSIG A 8 2 300 20300101000000 20200101000000 123 \@ YWJj",
+        })
+
+    def compare_zone_samples(self, samples):
+        rules = [f"$ORIGIN zone.test.\ninventory.example. 60 IN {body}" for body in samples.values()]
+        plugins = [dict(type="arbitrary", tag="zone", args=dict(rules=rules)),
+                   sequence("main", "$zone", dict(matches="!has_resp", exec="reject 3"))]
+        def read_name(wire, pos):
+            labels = []
+            end = None
+            seen = set()
+            while True:
+                self.assertNotIn(pos, seen)
+                seen.add(pos)
+                n = wire[pos]
+                if n >= 192:
+                    if end is None:
+                        end = pos + 2
+                    target = struct.unpack_from("!H", wire, pos)[0] & 0x3fff
+                    self.assertLess(target, pos)
+                    pos = target
+                elif n:
+                    self.assertLess(n, 64)
+                    labels.append(wire[pos+1:pos+1+n])
+                    pos += 1+n
+                else:
+                    return labels, end if end is not None else pos+1
+
+        def run(binary):
+            results = {}
+            def exchange(client, addr):
+                for key in samples:
+                    kind = int(key)
+                    name = b"\x09inventory\x07example\0"
+                    q = name + struct.pack("!HH", kind, 1)
+                    client.sendto(struct.pack("!6H", kind, 256, 1, 0, 0, 0) + q, addr)
+                    try:
+                        reply = client.recv(4096)
+                    except socket.timeout:
+                        self.fail((binary, kind, "no DNS response"))
+                    header = struct.pack("!6H", kind, 0x8180, 1, 1, 0, 0) + q
+                    self.assertEqual(reply[:len(header)], header, (binary, kind))
+                    rr = reply[len(header):]
+                    owner = b"\xc0\x0c" if rr.startswith(b"\xc0\x0c") else name
+                    self.assertTrue(rr.startswith(owner))
+                    payload = rr[len(owner)+10:]
+                    self.assertEqual(rr[len(owner):len(owner)+10], struct.pack("!HHIH", kind, 1, 60, len(payload)))
+                    self.assertEqual(bool(payload), kind != 128, (binary, kind))
+                    if kind in (6, 14):
+                        # SOA and MINFO may compress the second name.
+                        first, pos = read_name(reply, len(reply)-len(payload))
+                        second, pos = read_name(reply, pos)
+                        self.assertEqual(len(reply)-pos, 20 if kind == 6 else 0)
+                        results[kind] = (first, second, reply[pos:])
+                    else:
+                        results[kind] = payload
+            resolve(binary, plugins, [], exchange=exchange)
+            return results
+        expected, actual = run(GO), run(RUST)
+        for kind in expected:
+            with self.subTest(kind=kind):
+                self.assertEqual(expected[kind], actual[kind])
+
     def test_arbitrary_extra_record_formats(self):
         records = [
             (18, "AFSDB 1 db"), (20, 'ISDN "1234 56"'), (21, "RT 2 router"), (26, "PX 5 x y"), (36, "KX 10 key"),

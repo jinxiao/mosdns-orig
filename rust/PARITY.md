@@ -57,6 +57,10 @@
 
 ### arbitrary 区域记录
 
+Go DNS 库注册的 88 个类型码中，去掉 0、65535、OPT、TKEY、TSIG 和五个仅用于提问的类型，剩余 78 个类型各有一条[配置和应答样例](tests/testdata/zone.json)。其中 NULL、ATMA、UNSPEC、NXNAME 使用 RFC 3597 通用写法，其余 74 个使用对应类型的文本写法。Rust 测试直接读取 Go 类型清单并核对样例编号。两端启动后逐条比较实际应答，允许记录属主名使用压缩指针。另对照多个记录类型中引用当前域的 `@`、转义后的 `\@` 和 IPv4 映射地址。SOA 与 MINFO 的两个域名解压后再做比较。单条样例通过不代表全部字段组合都一致。
+
+另补充 X25、NSAP-PTR、SIG、KEY、GPOS、LOC、NXT、EID、NIMLOC、HIP、RKEY 和 AMTRELAY 的文本解析。AMTRELAY 的发现标志为 1 时，Go 的打包器省略后续网关，Rust 按 RFC 8777 保留网关。对照样例使用标志 0，标志 1 另用 Rust 单测覆盖四种网关。部分旧记录的日志仍显示为十六进制。
+
 新增 27 种文本格式的 Go 对照，包括 AFSDB、ISDN、RT、PX、KX、CERT、APL、DHCID、SMIMEA、NINFO、TALINK、CSYNC、SPF、UINFO、UID、GID、NID、L32、L64、LP、EUI48、EUI64、URI、AVC、RESINFO、TA 和 DLV。测试从同一配置启动两个服务，逐项核对问题、应答数量、类型、类别、TTL、数据长度、记录内容和 debug_print 的应答文本。49 个样例包括第二个 `$ORIGIN`、`$GENERATE`、`@` 引用与转义、括号连接、ISDN 转义空格，以及六类字符串记录在 255 和 256 字节处的分段。SMIMEA 从二进制恢复时统一输出小写，Go 对本地记录可能保留输入时的大小写。本地 URI 日志也可能丢失输入中的原始反斜杠转义。只验证了所列样例，尚不能保证所有区域文件的语法和错误处理一致。
 
 ## 配置文件格式
