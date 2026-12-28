@@ -160,7 +160,8 @@ impl Request {
         let q = q.clone().into_owned();
         tokio::spawn(async move {
             let _slot = slot;
-            if let Continue(future) = drive(&listener, q, request, true) {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            if let Continue(future) = drive(&listener, q, request, true, deadline) {
                 future.await;
             }
         });
@@ -314,10 +315,7 @@ impl Request {
                     }
                     Action::Cache(cache) => {
                         let partition = self.edns.partition();
-                        let hit = partition.and_then(|p| cache.lookup(q, p));
-                        if let Some(stats) = &cache.stats {
-                            stats.record(hit.as_ref());
-                        }
+                        let hit = read_cache(cache, q, partition);
                         if let Some(trace) = self.trace() {
                             let result = match &hit {
                                 Some(hit) if hit.stale => "lazy_hit",
@@ -495,7 +493,52 @@ pub fn resolve_at(
     query: Query<'_>,
     rules: &Arc<Vec<Rule>>,
 ) -> ControlFlow<Vec<u8>, impl Future<Output = Vec<u8>> + use<>> {
-    drive(listener, query, request(listener, rules), false)
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let req = if let Some(cache) = crate::config::entry_cache(rules) {
+        let partition = crate::edns::Partition::default();
+        let hit = read_cache(cache, &query, Some(partition));
+        // At the entry boundary there are no prior actions, EDNS handlers
+        // or pending callbacks. A fresh hit only needs the transport flags.
+        if let Some(hit) = hit {
+            if let Some(ticket) = hit.refresh {
+                after_entry_cache(listener, rules)
+                    .refresh(listener, &query, cache, ticket, partition);
+            }
+            return Break(query.finish(hit.data));
+        }
+        // Resume *after* the lookup. Repeating it can double-count metrics
+        // or race a concurrent insertion.
+        let mut req = after_entry_cache(listener, rules);
+        req.frame.after.push(After::Cache(Store {
+            cache: cache.clone(),
+            partition,
+            when: 0,
+            ticket: None,
+        }));
+        req
+    } else {
+        request(listener, rules)
+    };
+    drive(listener, query, req, false, deadline)
+}
+
+fn read_cache(
+    cache: &Cache,
+    q: &Query,
+    partition: Option<crate::edns::Partition>,
+) -> Option<crate::cache::Hit> {
+    let hit = partition.and_then(|p| cache.lookup(q, p));
+    if let Some(stats) = &cache.stats {
+        stats.record(hit.as_ref());
+    }
+    hit
+}
+
+fn after_entry_cache(listener: &Listener, rules: &Arc<Vec<Rule>>) -> Request {
+    let mut req = request(listener, rules);
+    req.frame.next = 1;
+    req.fuel -= 1;
+    req
 }
 
 fn request(listener: &Listener, rules: &Arc<Vec<Rule>>) -> Request {
@@ -554,8 +597,8 @@ fn drive(
     query: Query<'_>,
     mut req: Request,
     background: bool,
+    deadline: Instant,
 ) -> ControlFlow<Vec<u8>, impl Future<Output = Vec<u8>> + Send + use<>> {
-    let deadline = Instant::now() + Duration::from_secs(5);
     let pending = match req.advance(listener, &query) {
         Break(result) => return Break(req.finish(listener, &query, result, background, deadline)),
         Continue(pending) => pending,
@@ -781,6 +824,96 @@ impl Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entry_cache_requires_an_unconditional_lookup_and_terminal_hit() {
+        use crate::config::{compile, entry_cache};
+        let config = include_str!("../examples/core.yaml");
+        for (from, to) in [
+            (
+                "- exec: $local_cache",
+                "- matches: qtype 1\n        exec: $local_cache",
+            ),
+            ("- matches: has_resp", "- matches: has_wanted_ans"),
+            ("- matches: has_resp", "- matches: '!has_resp'"),
+            ("exec: accept", "exec: ttl 5-25"),
+            ("exec: $upstream", "exec: query_summary"),
+        ] {
+            let plan = compile(&config.replace(from, to)).unwrap();
+            assert!(entry_cache(&plan.servers[0].entry).is_none(), "{to}");
+        }
+        let listener = compile(config).unwrap().servers.remove(0);
+        assert!(entry_cache(&listener.entry).is_some());
+        let mut raw = b"\0*\x01\0\0\x01\0\0\0\0\0\x01\x05local\x04test\0\0\x01\0\x01\0\0\x29\x04\xb0\0\0\x80\0\0\0".to_vec();
+        let q = Query::parse(&raw).unwrap();
+        let Break(mut expected) = resolve(&listener, q) else {
+            panic!()
+        };
+        raw[..2].copy_from_slice(&[1, 2]);
+        expected[..2].copy_from_slice(&[1, 2]);
+        let q = Query::parse(&raw).unwrap();
+        let Break(actual) = resolve(&listener, q.clone()) else {
+            panic!()
+        };
+        assert_eq!(actual, expected);
+        let req = request(&listener, &listener.entry);
+        let Break(interpreted) = drive(
+            &listener,
+            q,
+            req,
+            false,
+            Instant::now() + Duration::from_secs(5),
+        ) else {
+            panic!()
+        };
+        assert_eq!(actual, interpreted);
+    }
+
+    // Run with --release --ignored --nocapture to separate rule execution
+    // costs from the UDP sockets and client. Never assert a timing threshold.
+    #[test]
+    #[ignore = "cache hit benchmark"]
+    fn bench_entry_cache() {
+        use std::hint::black_box;
+        let listener = crate::config::compile(include_str!("../examples/core.yaml"))
+            .unwrap()
+            .servers
+            .remove(0);
+        let raw = b"\0*\x01\0\0\x01\0\0\0\0\0\0\x05local\x04test\0\0\x01\0\x01";
+        let q = Query::parse(raw).unwrap();
+        assert!(resolve(&listener, q).is_break());
+        let run = |direct: bool, count: u32| {
+            let start = Instant::now();
+            for _ in 0..count {
+                let query = Query::parse(black_box(raw)).unwrap();
+                let reply = if direct {
+                    resolve(black_box(&listener), query).break_value()
+                } else {
+                    let listener = black_box(&listener);
+                    let req = request(listener, &listener.entry);
+                    drive(
+                        listener,
+                        query,
+                        req,
+                        false,
+                        Instant::now() + Duration::from_secs(5),
+                    )
+                    .break_value()
+                }
+                .unwrap();
+                black_box(reply);
+            }
+            start.elapsed().as_nanos() as f64 / f64::from(count)
+        };
+        let n = if cfg!(debug_assertions) { 100 } else { 250_000 };
+        run(false, n / 10);
+        run(true, n / 10);
+        for i in 0..10 {
+            for direct in [i % 2 != 0, i % 2 == 0] {
+                println!("round={i} direct={direct} ns={:.2}", run(direct, n));
+            }
+        }
+    }
 
     #[test]
     fn terminal_cache_hit_needs_no_callback_storage() {

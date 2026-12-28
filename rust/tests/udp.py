@@ -1045,6 +1045,56 @@ class UDP(unittest.TestCase):
                 s.send(query(78, b"nottest", edns=False))
                 self.assertEqual(s.recv(512)[3] & 15, 3)
 
+    def test_leading_cache_metrics_and_refresh(self):
+        cache = """  - tag: store
+    type: cache
+    args: {size: 1024, lazy_cache_ttl: 30}
+"""
+        rules = """      - exec: $store
+      - matches: has_resp
+        exec: accept
+      - exec: $up"""
+        api = api_port()
+        with local_socket() as up, running(rules, cache + forward(up, timeout=3000), api=api) as port, local_socket() as s:
+            s.connect(("127.0.0.1", port))
+            s.send(query(1))
+            first, peer = up.recvfrom(2048)
+            up.sendto(response(first, ttl=1), peer)
+            self.assertEqual(s.recv(2048)[-15:-11], bytes([192, 0, 2, 2]))
+            time.sleep(1.1)
+            for ident in range(2, 6):
+                s.send(query(ident))
+                reply = s.recv(2048)
+                self.assertEqual(reply[:2], struct.pack("!H", ident))
+                self.assertEqual(reply[-15:-11], bytes([192, 0, 2, 2]))
+                self.assertEqual(struct.unpack("!I", reply[-21:-17])[0], 5)
+            refresh, peer = up.recvfrom(2048)
+            up.sendto(response(refresh, ttl=60)[:-1] + b"\x09", peer)
+            deadline = time.monotonic() + 2
+            count = 5
+            while True:
+                count += 1
+                s.send(query(count))
+                reply = s.recv(2048)
+                if reply[-15:-11] == bytes([192, 0, 2, 9]):
+                    break
+                self.assertLess(time.monotonic(), deadline)
+                time.sleep(.01)
+            up.settimeout(.10)
+            with self.assertRaises(socket.timeout):
+                up.recv(2048)
+            conn = http.client.HTTPConnection("127.0.0.1", api, timeout=2)
+            try:
+                conn.request("GET", "/metrics")
+                lines = conn.getresponse().read().decode().splitlines()
+                metrics = {line.split("{")[0]: float(line.rsplit(" ", 1)[1]) for line in lines
+                           if line.startswith("mosdns_cache_") and 'tag="store"' in line}
+                self.assertEqual(metrics["mosdns_cache_query_total"], count)
+                self.assertEqual(metrics["mosdns_cache_hit_total"], count-1)
+                self.assertEqual(metrics["mosdns_cache_lazy_hit_total"], count-2)
+            finally:
+                conn.close()
+
     def test_lazy_refresh_after_jump(self):
         rules = """      - exec: mark 7
       - exec: jump checked

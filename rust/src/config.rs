@@ -173,6 +173,19 @@ pub fn logs_queries(rules: &[Rule]) -> bool {
     rules.first().is_some_and(|r| r.chain_logs)
 }
 
+// Only a leading, unconditional cache followed by a guaranteed accept
+// can finish a hit before entering the rule interpreter. Leave chains
+// with query logging to the usual path, including background refreshes.
+pub fn entry_cache(rules: &[Rule]) -> Option<&Arc<Cache>> {
+    let [first, second, ..] = rules else {
+        return None;
+    };
+    let Action::Cache(cache) = &first.action else {
+        return None;
+    };
+    (!first.chain_logs && first.tests.is_empty() && second.accepts_hit()).then_some(cache)
+}
+
 pub struct Rule {
     chain_logs: bool,
     pub label: Arc<crate::logging::query::Label>,
