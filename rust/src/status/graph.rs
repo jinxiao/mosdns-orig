@@ -59,15 +59,18 @@ fn display(exp: &str) -> String {
 }
 
 fn label(term: &str, details: bool) -> String {
-    let text = term.trim();
-    let mut args = text.strip_prefix('!').unwrap_or(text).split_whitespace();
-    let kind = args.next().unwrap_or_default();
-    let mut result = if text.starts_with('!') {
-        format!("!{kind}")
-    } else {
-        kind.into()
-    };
-    for arg in args {
+    let (invert, kind, args) = crate::config::matcher_parts(term);
+    let mut result = String::new();
+    if invert {
+        result.push('!');
+    }
+    if let Some(tag) = kind.strip_prefix('$') {
+        result.push('$');
+        result.push_str(tag.trim());
+        return result;
+    }
+    result.push_str(kind);
+    for arg in args.split_whitespace() {
         let safe = match kind {
             "qname" | "cname" => arg.starts_with('$'),
             "resp_ip" | "client_ip" | "ptr_ip" => {
@@ -159,6 +162,7 @@ impl Builder {
         let (action, args) = (words[0], &words[1..]);
         let mut r = json!({"action":action});
         if let Some(tag) = action.strip_prefix('$') {
+            let tag = tag.trim();
             r["action"] = json!("");
             r["target"] = json!(tag);
             if !args.is_empty() && self.forwards.contains_key(tag) {
@@ -187,9 +191,12 @@ impl Builder {
                 r["conditions"] = json!(terms.iter().map(|s| label(s, true)).collect::<Vec<_>>());
                 let mut sets = vec![];
                 for term in terms {
-                    let mut parts = term.trim().trim_start_matches('!').split_whitespace();
-                    if matches!(parts.next(), Some("qname" | "cname")) {
-                        for tag in parts.filter_map(|arg| arg.strip_prefix('$')) {
+                    let (_, kind, args) = crate::config::matcher_parts(term);
+                    if matches!(kind, "qname" | "cname") {
+                        for tag in args
+                            .split_whitespace()
+                            .filter_map(|arg| arg.strip_prefix('$'))
+                        {
                             if let Some((set, _)) = self.sets.get(tag) {
                                 sets.push(set.clone());
                             }

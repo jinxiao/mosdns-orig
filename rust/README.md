@@ -64,6 +64,10 @@ Linux 集合写入直接使用 netfilter netlink，无需调用外部命令。�
 
 `jump child` 在 child 结束或执行 `return` 时继续原序列。执行 `accept` 或 `reject` 会同时结束跳转来源的后续处理。`goto child` 不保留返回位置。`$child` 是独立调用，子序列在返回前写入自己的缓存。TTL 动作接受固定值（如 `ttl 60`）和范围（如 `ttl 30-300`），保留 OPT 中的 EDNS 标志。
 
+指令与参数间用普通空格分隔，例如 `jump local rules` 跳转到标签为 `local rules` 的序列。命名插件引用只有 forward 会读取额外参数并选择上游，其他插件忽略额外参数。
+
+序列中的 `qtype`、`qclass` 和 `rcode` 接受以空白分隔的十进制整数，范围与 Go 平台的 int 一致。例如 `qtype -1 +1 28 65537` 只匹配 A 和 AAAA，超出 DNS 字段范围的值不会参与匹配。`mark`、`ttl` 和 `forward_edns0opt` 使用无符号十进制，不接受前导正负号。`random` 还接受 Go 的十六进制浮点写法，例如 `random 0x1p-1` 表示一半概率。
+
 可以在 `qname`、`cname`、`client_ip`、`resp_ip` 和 `ptr_ip` 后混合使用内联规则、`$集合标签` 和 `&文本文件`。本地 GeoSite 和 GeoIP 数据源的 `file`、`tags` 及 GeoSite 属性选择见[分组文档](../docs/geodata.md)。请在启动目录下检查相对路径。示例见 [sets.yaml](examples/sets.yaml)。
 
 执行 `config check` 时仍会解码选中的 GeoSite 和 GeoIP 分组、检查属性与地址前缀，并编译匹配到的正则。这个阶段跳过 Geo 数据的域名、关键词与网络查询索引。启动或重载时会完整构建索引。用 `python3 tests/compare_geo.py ./baseline ./target/release/mosdns-rust` 可比较两个版本的离线检查时间。默认各生成 25 万条域名与地址规则，每个程序预热一次，交替测量 9 轮，输出端到端耗时中位数。
@@ -366,6 +370,8 @@ env -u MOSDNS_GO MOSDNS_WORKERS=1 target/release/mosdns-rust start -c examples/c
 ```sh
 python3 tests/compare_udp.py ../mosdns-go target/release/mosdns-rust
 ```
+
+使用 `--cases codes` 单独测试数字列表。此场景关闭缓存，将本地应答的匹配条件改成 4,096 个倒序排列的 qtype，查询命中最后的 A 类型。比较旧版 Rust 时加 `--baseline-rust` 并将第一个路径改为旧版可执行文件。
 
 每行 JSON 给出单轮结果或场景汇总。QPS 和 P50、P99 各取多轮中位数。延迟从一批 64 条请求开始发送算起，到最后一个应答校验完成为止，单位为微秒。服务进程 CPU 秒数取算术平均值，来自 /proc，包括启动与预热，精度受系统时钟节拍限制。
 

@@ -176,6 +176,10 @@ fn qps(text: &str) -> Result<f64> {
     if text.is_empty() {
         return Ok(0.0);
     }
+    parse_float(text)
+}
+
+pub(super) fn parse_float(text: &str) -> Result<f64> {
     let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
     let hex = unsigned.starts_with("0x") || unsigned.starts_with("0X");
     let exponent = if hex {
@@ -197,14 +201,24 @@ fn qps(text: &str) -> Result<f64> {
                 && i + 1 < bytes.len()
                 && (digit(bytes[i - 1]) || (hex && i == 2))
                 && digit(bytes[i + 1]),
-            "invalid qps separator"
+            "invalid numeric separator"
         );
     }
     let clean = text.replace('_', "");
     if hex {
-        hex_float(&clean).context("invalid hexadecimal qps")
+        hex_float(&clean).context("invalid hexadecimal float")
     } else {
-        Ok(clean.parse()?)
+        let value = clean.parse::<f64>()?;
+        // Rust rounds decimal overflow to infinity and accepts signed
+        // NaN. strconv reports a parse error in both cases.
+        ensure!(
+            value.is_finite()
+                || text.eq_ignore_ascii_case("nan")
+                || unsigned.eq_ignore_ascii_case("inf")
+                || unsigned.eq_ignore_ascii_case("infinity"),
+            "invalid floating-point number"
+        );
+        Ok(value)
     }
 }
 

@@ -205,6 +205,8 @@ pub struct Ttl {
 
 impl Ttl {
     pub fn parse(s: &str) -> Result<Self> {
+        // Go uses ParseUint, which does not accept a leading plus.
+        anyhow::ensure!(!s.contains('+'), "invalid unsigned TTL");
         let (low, high) = s.split_once('-').unwrap_or((s, s));
         Ok(Self {
             min: low.parse()?,

@@ -133,8 +133,10 @@ pub struct Fallback {
 }
 
 mod address;
+mod codes;
 mod decode;
 pub use address::Address;
+use codes::Codes;
 
 pub struct Listener {
     pub addr: Address,
@@ -184,10 +186,10 @@ enum Test {
     Constant(bool),
     StringExp(Box<crate::string_exp::Expression>),
     Random(f64),
-    Class(Vec<u16>),
-    Rcode(Vec<u16>),
+    Class(Codes),
+    Rcode(Codes),
     Mark(Vec<u32>),
-    Type(Vec<u16>),
+    Type(Codes),
     Names(Vec<(bool, Vec<u8>)>),
     Domains(Names),
     Cname(Names),
@@ -252,13 +254,13 @@ impl Rule {
                 Test::HasWantedAnswer => {
                     answer.is_some_and(|b| records::has_answer(b, q.qtype(), q.qclass()))
                 }
-                Test::Class(values) => values.contains(&q.qclass()),
-                Test::Rcode(values) => answer.is_some_and(|b| values.contains(&records::rcode(b))),
+                Test::Class(values) => values.contains(q.qclass()),
+                Test::Rcode(values) => answer.is_some_and(|b| values.contains(records::rcode(b))),
                 Test::Constant(v) => *v,
                 Test::StringExp(expr) => expr.matches(q),
                 Test::Random(p) => rand::random::<f64>() < *p,
                 Test::Mark(values) => values.iter().any(|m| marks.contains(m)),
-                Test::Type(values) => values.contains(&q.qtype()),
+                Test::Type(values) => values.contains(q.qtype()),
                 Test::Domains(names) => names.query(q),
                 Test::Cname(names) => answer.is_some_and(|a| names.cname(a, aliases)),
                 Test::Client(nets) => q.client.is_some_and(|ip| nets.matches(ip)),
@@ -327,44 +329,70 @@ fn domain(s: &str) -> Result<(bool, Vec<u8>)> {
     ensure!(wire.len() <= 255, "domain too long");
     Ok((exact, wire))
 }
-fn numbers<T: std::str::FromStr>(args: &[&str]) -> Result<Vec<T>>
+fn unsigned_numbers<T: std::str::FromStr>(args: &[&str]) -> Result<Vec<T>>
 where
     T::Err: std::error::Error + Send + Sync + 'static,
 {
+    ensure!(
+        !args.iter().any(|s| s.starts_with('+')),
+        "invalid unsigned number"
+    );
     Ok(args.iter().map(|s| s.parse()).collect::<Result<_, _>>()?)
 }
 
+// Sequence names and arguments are separated by the first ASCII
+// space. Most plugins then split their own arguments on any whitespace.
+fn rule_parts(text: &str) -> (&str, &str) {
+    let text = text.trim();
+    let (name, args) = text.split_once(' ').unwrap_or((text, ""));
+    (name, args.trim())
+}
+
+pub(crate) fn matcher_parts(text: &str) -> (bool, &str, &str) {
+    let text = text.trim();
+    let inverted = text.strip_prefix('!');
+    let (name, args) = rule_parts(inverted.unwrap_or(text));
+    (inverted.is_some(), name, args)
+}
+
 fn condition(s: &str, sets: &Sets, registry: &crate::reload::Registry) -> Result<(bool, Test)> {
-    let s = s.trim();
-    let inv = s.starts_with('!');
-    let words: Vec<_> = s
-        .strip_prefix('!')
-        .unwrap_or(s)
-        .split_whitespace()
+    let (inv, kind, args) = matcher_parts(s);
+    let words: Vec<_> = std::iter::once(kind)
+        .chain(args.split_whitespace())
         .collect();
     let test = match words.as_slice() {
-        [tag] if tag.starts_with('$') => Test::Rate(
+        [tag, ..] if tag.starts_with('$') => Test::Rate(
             registry
                 .limiters
-                .get(&tag[1..])
+                .get(tag[1..].trim())
                 .context("unknown named matcher")?
                 .clone(),
         ),
-        ["has_resp"] => Test::HasResponse,
-        ["has_wanted_ans"] => Test::HasWantedAnswer,
-        ["_true"] => Test::Constant(true),
-        ["_false"] => Test::Constant(false),
+        ["has_resp", ..] => Test::HasResponse,
+        ["has_wanted_ans", ..] => Test::HasWantedAnswer,
+        ["_true", ..] => Test::Constant(true),
+        ["_false", ..] => Test::Constant(false),
         ["string_exp", source, op, args @ ..] => Test::StringExp(Box::new(
             crate::string_exp::Expression::new(source, op, args)?,
         )),
-        ["random", p] => Test::Random(p.parse()?),
+        ["random", text] => {
+            let p = decode::parse_float(text)?;
+            // Both rand implementations produce a value in [0, 1).
+            if p.is_nan() || p <= 0.0 {
+                Test::Constant(false)
+            } else if p >= 1.0 {
+                Test::Constant(true)
+            } else {
+                Test::Random(p)
+            }
+        }
         ["env", key] => Test::Constant(std::env::var_os(key).is_some()),
         ["env", key, value] => Test::Constant(std::env::var(key).as_deref() == Ok(*value)),
-        ["qtype", v @ ..] => Test::Type(numbers(v)?),
-        ["qclass", v @ ..] => Test::Class(numbers(v)?),
-        ["rcode", v @ ..] => Test::Rcode(numbers(v)?),
-        ["mark", v @ ..] => Test::Mark(numbers(v)?),
-        ["qname", v @ ..] if !v.is_empty() => {
+        ["qtype", v @ ..] => Test::Type(Codes::parse(v)?),
+        ["qclass", v @ ..] => Test::Class(Codes::parse(v)?),
+        ["rcode", v @ ..] => Test::Rcode(Codes::parse(v)?),
+        ["mark", v @ ..] => Test::Mark(unsigned_numbers(v)?),
+        ["qname", v @ ..] => {
             // Keep the direct wire comparison for a few simple literals.
             if v.len() <= 4
                 && let Ok(literals) = v.iter().map(|s| domain(s)).collect::<Result<_>>()
@@ -400,25 +428,35 @@ fn step(
         .iter()
         .map(|x| condition(x, sets, registry))
         .collect::<Result<_>>()?;
-    let words: Vec<_> = s.exec.split_whitespace().collect();
+    let (kind, args) = rule_parts(&s.exec);
+    let mut words = vec![kind];
+    if matches!(kind, "jump" | "goto") {
+        // The complete argument is the target, including internal spaces.
+        words.push(args);
+    } else {
+        words.extend(args.split_whitespace());
+    }
     let action = match words.as_slice() {
         [tag, args @ ..] if tag.starts_with('$') => {
-            match plugins.get(&tag[1..]).context("unknown executable tag")? {
+            match plugins
+                .get(tag[1..].trim())
+                .context("unknown executable tag")?
+            {
                 Action::Forward(up) => Action::Forward(Arc::new(up.select(args)?)),
-                action if args.is_empty() => action.clone(),
-                _ => bail!("unexpected executable arguments"),
+                // Only forward implements QuickConfigureExec in main.
+                action => action.clone(),
             }
         }
         ["metrics_collector", ..] => Action::Metrics(Arc::new(crate::metrics::Sequence::new(
             &registry.metrics,
-            s.exec.trim()["metrics_collector".len()..].trim(),
+            args,
         )?)),
         [kind @ ("ipset" | "nftset"), args @ ..] => {
             Action::Netfilter(Arc::new(crate::netfilter::Sets::parse(kind, args)?))
         }
         ["query_trace"] => Action::Trace,
         [kind @ ("query_summary" | "debug_print"), ..] => {
-            let title = s.exec.trim()[kind.len()..].trim();
+            let title = args;
             match *kind {
                 "query_summary" => Action::Summary(Arc::from(if title.is_empty() {
                     "query summary"
@@ -432,9 +470,11 @@ fn step(
                 })),
             }
         }
-        ["sleep", ms] => Action::Sleep(plugin_delay(ms.parse::<i64>()?).unwrap_or_default()),
+        ["sleep", ms] => {
+            Action::Sleep(plugin_delay(ms.parse::<isize>()? as i64).unwrap_or_default())
+        }
         ["forward_edns0opt", args @ ..] => {
-            let mut codes = numbers(args)?;
+            let mut codes = unsigned_numbers(args)?;
             codes.sort_unstable();
             codes.dedup();
             Action::Edns(Arc::new(crate::edns::Rule::Codes(codes)))
@@ -442,12 +482,12 @@ fn step(
         ["ecs", args @ ..] => Action::Edns(Arc::new(crate::edns::Rule::Subnet(
             crate::edns::Handler::legacy(args)?,
         ))),
-        ["prefer_ipv4"] => Action::Prefer(Arc::new(crate::selector::Selector::new(1))),
-        ["prefer_ipv6"] => Action::Prefer(Arc::new(crate::selector::Selector::new(28))),
-        ["accept"] => Action::Accept,
-        ["return"] => Action::Return,
-        ["drop_resp"] => Action::DropResponse,
-        ["mark", v @ ..] => Action::Mark(numbers(v)?),
+        ["prefer_ipv4", ..] => Action::Prefer(Arc::new(crate::selector::Selector::new(1))),
+        ["prefer_ipv6", ..] => Action::Prefer(Arc::new(crate::selector::Selector::new(28))),
+        ["accept", ..] => Action::Accept,
+        ["return", ..] => Action::Return,
+        ["drop_resp", ..] => Action::DropResponse,
+        ["mark", v @ ..] => Action::Mark(unsigned_numbers(v)?),
         ["ttl", v] => Action::Ttl(Ttl::parse(v)?),
         [op @ ("jump" | "goto"), tag] => {
             let Some(Action::Call(chain)) = plugins.get(*tag) else {
@@ -461,7 +501,7 @@ fn step(
         }
         ["reject"] => Action::Reject(5),
         ["reject", code] => {
-            let c = code.parse()?;
+            let c = u16::try_from(code.parse::<isize>()?)?;
             ensure!(c <= 4095, "invalid reject rcode");
             Action::Reject(c)
         }
@@ -469,7 +509,11 @@ fn step(
             Action::Local(ips.iter().map(|v| v.parse()).collect::<Result<_, _>>()?)
         }
         ["cache", args @ ..] if args.len() <= 1 => {
-            let size = args.first().map(|v| v.parse()).transpose()?.unwrap_or(0);
+            let size = args
+                .first()
+                .map(|v| v.parse::<isize>())
+                .transpose()?
+                .unwrap_or(0) as i64;
             Action::Cache(Arc::new(Cache::new(cache::Options::with_size(size))?))
         }
         ["forward", ups @ ..] => Action::Forward(Arc::new(Forward::inline(ups)?)),
@@ -481,7 +525,10 @@ fn step(
     let label = Arc::new(crate::logging::query::Label {
         sequence: sequence.clone(),
         index,
-        exec: words[0].to_owned(),
+        exec: match kind.strip_prefix('$') {
+            Some(tag) => format!("${}", tag.trim()),
+            None => kind.to_owned(),
+        },
         logger: format!("{sequence}.r{index}"),
     });
     Ok(Rule {

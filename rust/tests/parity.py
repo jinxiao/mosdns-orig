@@ -552,7 +552,7 @@ class Parity(unittest.TestCase):
                     dict(type="fallback", tag="pick", args=dict(primary="local", secondary="backup")),
                     sequence("main", "query_summary completed", "query_trace",
                              dict(matches=["qtype 1", "qname secret.test"], exec="reject 4"),
-                             "$store", dict(matches="has_resp", exec="accept"), "$pick", "debug_print"),
+                             "$\tstore ignored", dict(matches="has_resp", exec="accept"), "$pick", "debug_print"),
                 ]
                 resolve(binary, plugins, [("LoCaL.test", 1)] * 2, log=log)
                 logs = [json.loads(line) for line in log.read_text().splitlines()]
@@ -4580,6 +4580,126 @@ $GENERATE 1-2 new$ A (
                         sequence("child", "black_hole 192.0.2.1", end),
                         sequence("main", op, "reject 5"),
                     ])
+
+    def test_sequence_arguments(self):
+        values = [
+            "", "0", "-0", "+1", "-1", "1 28", "65535", "65536",
+            "4294967295", "4294967296", "9223372036854775807", "-9223372036854775808",
+            "9223372036854775808", "-9223372036854775809", "+", "0x1", "08", "1_0", "1.0", "text",
+        ]
+        cases = [(True, name, values) for name in ("qtype", "qclass", "rcode", "mark", "random")]
+        cases += [(False, name, values) for name in ("mark", "ttl", "forward_edns0opt", "reject", "sleep")]
+        cases.append((True, "random", [
+            "nan", "NaN", "-NaN", "+NaN", "-inf", "Infinity", "+Infinity", "-Infinity",
+            "-1e400", "1e9999", "1_0.0e-1", "0x1p0", "+0X_2p-1", "-0x1p-100000",
+            "0x1p+1024", "0x1p-1075", "0x1.8p+0", "1_2.3_4", "0x_ffp1", ".2", "1.", "1.e4",
+        ]))
+        cases.append((False, "ttl", [
+            "0-1", "1-0", "+1-2", "1-+2", "-1-0", "1-2-3", "1 - 2", "1-4294967296",
+        ]))
+        cases += [(True, name, ["", "extra"]) for name in (
+            "qname", "cname", "client_ip", "resp_ip", "ptr_ip",
+            "_true", "_false", "has_resp", "has_wanted_ans",
+        )]
+        cases += [(False, name, ["", "extra"]) for name in (
+            "accept", "return", "drop_resp", "prefer_ipv4", "prefer_ipv6", "query_trace",
+        )]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "config.yaml"
+            for matcher, name, args in cases:
+                for value in args:
+                    expr = f"{name} {value}".rstrip()
+                    step = dict(matches=expr, exec="reject 3") if matcher else dict(exec=expr)
+                    path.write_text(json.dumps(dict(plugins=[sequence("main", step, "reject 5")])))
+                    go, rust = (subprocess.run([binary, "config", "check", "-c", path],
+                                               env=ENV, timeout=5, capture_output=True)
+                                for binary in (GO, RUST))
+                    self.assertIn(go.returncode, (0, 1), step)
+                    self.assertEqual(rust.returncode, go.returncode, (step, go.stderr, rust.stderr))
+
+    def test_sequence_separators(self):
+        def steps():
+            for sep in [" ", "  ", "\t", "\t ", "\n", "\u00a0", " \t", " \n", " \u00a0", "\u3000"]:
+                for name, arg in [
+                    ("qtype", "1"), ("!qtype", "1"), ("!", "qtype 1"), ("!  ", "qtype 1"),
+                    ("qname", "test"), ("has_resp", "ignored"), ("$limit", "ignored"), ("env", "PATH"),
+                ]:
+                    yield dict(matches=name + sep + arg, exec="reject 3")
+                for name, arg in [
+                    ("reject", "3"), ("mark", "1"), ("accept", "ignored"), ("jump", "child"),
+                    ("goto", "child a"), ("$child", "ignored"), ("$idle", "ignored"),
+                    ("$_sleep_500ms", "ignored"),
+                ]:
+                    yield dict(exec=name + sep + arg)
+            yield dict(matches="_true\textra", exec="reject 3")
+            yield dict(matches="qtype 1\t28", exec="reject 3")
+
+        providers = [
+            dict(type="rate_limiter", tag="limit"),
+            dict(type="sleep", tag="idle", args=dict(duration=0)),
+            sequence("child", "reject 4"), sequence("child a", "reject 1"),
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "config.yaml"
+            for step in steps():
+                cfg = dict(plugins=[*providers, sequence("main", step, "reject 5")])
+                path.write_text(json.dumps(cfg, ensure_ascii=False))
+                go, rust = (subprocess.run([binary, "config", "check", "-c", path],
+                                           env=ENV, timeout=5, capture_output=True)
+                            for binary in (GO, RUST))
+                self.assertIn(go.returncode, (0, 1), step)
+                self.assertEqual(rust.returncode, go.returncode, (step, go.stderr, rust.stderr))
+
+        def run(binary):
+            graphs = []
+
+            def inspect(port):
+                code, _, body = self.status_request(port, "/graph")
+                self.assertEqual(code, 200)
+                self.assertNotIn(b"ignored", body)
+                self.assertIn(b"child a", body)
+                graphs.append(json.loads(body))
+
+            rules = sequence("main", "$idle ignored",
+                             dict(matches=["$limit ignored", "qtype 1\t28"], exec="jump child a"),
+                             dict(matches="! \tqtype 1\t28", exec="$child ignored"),
+                             dict(matches="has_resp", exec="accept"), "reject 5")
+            answers = resolve(binary, [*providers, rules], [("local.test", n) for n in (1, 28, 2)],
+                              after=inspect, api_options={"status_details": True})
+            self.assertEqual([x[0] & 15 for x in answers], [1, 1, 4])
+            return graphs
+        self.assertEqual(run(GO), run(RUST))
+
+    def test_sequence_integer_sets(self):
+        # Values outside the wire range never match, even when their low
+        # bits equal the question type, class, or the current response code.
+        sparse = " ".join(map(str, range(2, 65536, 1901)))
+        dense = " ".join(map(str, range(65400, 65536, 2)))
+        steps = [
+            dict(matches="qname", exec="reject 1"),
+            dict(matches="qtype -65535 65537", exec="reject 1"),
+            dict(matches="qclass -65535 65537", exec="reject 1"),
+            dict(matches=f"qtype {dense}", exec="reject 3"),
+            dict(matches=f"qtype {sparse}", exec="reject 4"),
+            dict(matches=["qtype +1 28", "qclass +1", "_true extra", "!_false extra",
+                          "random 0x1p0", "random 1_0.0e-1", "!random -0x1p-100000",
+                          "!random NaN", "random +Infinity", "!random -inf"],
+                 exec="black_hole 192.0.2.1 2001:db8::1"),
+            dict(matches="rcode -65536 65536", exec="reject 1"),
+            dict(matches=["rcode -0", "has_resp ignored", "has_wanted_ans ignored"],
+                 exec="accept ignored"),
+            "reject 5",
+        ]
+        types = [1, 28, 2, 1903, 65400, 65401, 65534, 65535]
+        answers = self.compare([sequence("main", *steps)], [("local.test", n) for n in types])
+        self.assertEqual([a[0] & 15 for a in answers], [0, 0, 4, 4, 3, 5, 3, 5])
+        answers = self.compare([
+            sequence("child", "return ignored", "reject 1"),
+            sequence("main", "jump child", "black_hole 192.0.2.1", "drop_resp ignored",
+                     dict(matches="!has_resp", exec="reject -0"), "reject 1"),
+        ])
+        self.assertEqual(answers[0][0] & 15, 0)
+        self.assertEqual(answers[0][2], 0)
 
     def test_ttl_and_matchers(self):
         self.compare([

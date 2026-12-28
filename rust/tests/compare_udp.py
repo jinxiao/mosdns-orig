@@ -10,7 +10,7 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-CASES = {"cached": [], "local": [], "forward": ["--forward"], "multi": ["--forward-multi"]}
+CASES = {"cached": [], "local": [], "codes": [], "forward": ["--forward"], "multi": ["--forward-multi"]}
 
 
 def pin(cores):
@@ -29,11 +29,18 @@ def wait_ready(proc, marker, log):
 def trial(case, engine, binary, client, cores, wildcard=False):
     source = "forward.yaml" if CASES[case] else "core.yaml"
     cfg = (ROOT / "examples" / source).read_text().replace("level: warn", "level: info")
-    if case == "local":
+    if case in ("local", "codes"):
         cached = "      - exec: $local_cache\n      - matches: has_resp\n        exec: accept\n"
         if cfg.count(cached) != 1:
             raise ValueError("unexpected cache rules in core.yaml")
         cfg = cfg.replace(cached, "")
+        if case == "codes":
+            # Put the A record last to measure a full scan on the old build.
+            codes = " ".join(map(str, range(4096, 0, -1)))
+            needle = "matches: qname domain:local.test"
+            if cfg.count(needle) != 1:
+                raise ValueError("unexpected local rule in core.yaml")
+            cfg = cfg.replace(needle, "matches: qtype " + codes)
     env = {k: v for k, v in os.environ.items() if not k.startswith("MOSDNS_")}
     env["MOSDNS_BENCH_JSON"] = "1"
     with socket.socket(type=socket.SOCK_DGRAM) as dns, socket.socket(type=socket.SOCK_DGRAM) as up:
@@ -80,7 +87,7 @@ def main():
     parser.add_argument("--wildcard", action="store_true",
                         help="listen on all interfaces during each trial (use an isolated network)")
     parser.add_argument("--rounds", type=int, default=5)
-    parser.add_argument("--cases", nargs="+", choices=CASES, default=list(CASES))
+    parser.add_argument("--cases", nargs="+", choices=CASES, default=["cached", "local", "forward", "multi"])
     args = parser.parse_args()
     cores = sorted(os.sched_getaffinity(0))
     if len(cores) < 4 or args.rounds < 1:
