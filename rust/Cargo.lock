@@ -1255,6 +1255,7 @@ dependencies = [
  "quinn-proto",
  "rand 0.9.5",
  "regex",
+ "regex-syntax",
  "rustix 1.1.7",
  "rustls-native-certs",
  "serde",

@@ -31,6 +31,7 @@ nix = { version="0.31", features=["socket","uio","net"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 ipnet = "2"
 regex = "1"
+regex-syntax = "0.8"
 aho-corasick = "1"
 prost = "0.14"
 arc-swap = "1"

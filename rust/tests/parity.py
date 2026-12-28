@@ -1320,7 +1320,8 @@ $GENERATE 1-2 new$ A (
 
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "regexp.yaml"
-            for pattern in [r"[a--b]", r"[[:bogus:]]", r"\u0061", r"[a-\d]", r"\1",
+            for pattern in [r"\p{Emoji}", r"\p{IsLatin}", r"\p{sc=Greek}", r"\p{Latn}",
+                            r"[a--b]", r"[[:bogus:]]", r"\u0061", r"[a-\d]", r"\1",
                             "(?x)foo", "(?<a.b>foo)", "x{1001}", "x**", "x{2}+", "(a{501}){2}", r"a{501}\Q\E{2}"]:
                 path.write_text(json.dumps(dict(plugins=[dict(
                     type="domain_set", args=dict(exps=["regexp:" + pattern]))])))
@@ -1328,6 +1329,21 @@ $GENERATE 1-2 new$ A (
                     check = subprocess.run([binary, "config", "check", "-c", path],
                                            env=ENV, capture_output=True, timeout=5)
                     self.assertNotEqual(check.returncode, 0, (binary, pattern))
+
+    def test_unicode_regexp_properties(self):
+        fields = dict(ENV, SCRIPT="\U00016ea0\U00010940\U00011db0\U0001e6c0",
+                      LOWER="\U00016ebb", MARK="\u0345", OTHER="\u0295")
+        filters = [
+            r"string_exp $SCRIPT regexp ^\p{Beria_Erfe}\p{Sidetic}\p{Tolong-Siki}\p{Tai_Yo}$",
+            r"string_exp $LOWER regexp ^(?i:[\p{Uppercase_Letter}])$",
+            r"string_exp $MARK regexp (?i)^[^a\p{Cased_Letter}]$",
+            r"string_exp $OTHER regexp ^\P{LC}$",
+            r"string_exp $OTHER regexp ^\p{^Surrogate}$",
+        ]
+        for binary in (GO,RUST):
+            steps = [dict(matches=filters, exec="reject 3"), "reject 5"]
+            answer = resolve(binary, [sequence("main", *steps)], [("local.test",1)],env=fields)
+            self.assertEqual(answer[0][0] & 15,3,binary)
 
     def test_redirect_text_suffix(self):
         redirect = dict(type="redirect", tag="alias", args=dict(rules=[r"local.test foo\.bar.test"]))

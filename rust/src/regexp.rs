@@ -2,19 +2,33 @@
 //! Search and capture-free set matching still use Rust's regex automata.
 use anyhow::{Result, ensure};
 use regex::RegexSet;
+#[cfg(test)]
+mod reference;
+mod unicode;
+
+// A very small property name can expand into several ranges. Limit
+// additional syntax before building any automata, across the entire set.
+const MAX_EXPANSION: usize = 4 << 20;
 
 pub fn compile(patterns: impl IntoIterator<Item = impl AsRef<str>>) -> Result<RegexSet> {
-    let expressions = patterns
-        .into_iter()
-        .map(|s| translate(s.as_ref()))
-        .collect::<Result<Vec<_>>>()?;
+    let mut budget = MAX_EXPANSION;
+    let mut expressions = Vec::new();
+    for s in patterns {
+        let input = s.as_ref();
+        let pattern = translate(input, input.len().saturating_add(budget))?;
+        budget = budget
+            .checked_sub(pattern.len().saturating_sub(input.len()))
+            .ok_or_else(|| anyhow::anyhow!("regexp expansion too large"))?;
+        expressions.push(pattern);
+    }
     Ok(RegexSet::new(expressions)?)
 }
 
-fn translate(pattern: &str) -> Result<String> {
+fn translate(pattern: &str, limit: usize) -> Result<String> {
     let mut out = String::with_capacity(pattern.len());
     let mut chars = pattern.chars();
     let mut posix = true;
+    let mut fold = false;
     // Track the largest product of counted repetitions in each group.
     // Siblings are independent. A zero-count subtree contributes nothing.
     let mut parents = Vec::new();
@@ -60,10 +74,11 @@ fn translate(pattern: &str) -> Result<String> {
             continue;
         }
         if ch == '(' {
-            if group(&mut chars, &mut pending)? {
+            let previous = fold;
+            if group(&mut chars, &mut pending, &mut fold)? {
                 out.push_str(&pending);
                 pending.clear();
-                parents.push(siblings.max(atom));
+                parents.push((siblings.max(atom), previous));
                 siblings = 1;
                 atom = 1;
             }
@@ -75,7 +90,7 @@ fn translate(pattern: &str) -> Result<String> {
         }
         if ch == ')' {
             atom = siblings.max(atom);
-            siblings = parents
+            (siblings, fold) = parents
                 .pop()
                 .ok_or_else(|| anyhow::anyhow!("unexpected ')'"))?;
             out.push(ch);
@@ -85,7 +100,18 @@ fn translate(pattern: &str) -> Result<String> {
         atom = 1;
         match ch {
             '{' => out.push_str(r"\{"),
-            '[' => class(&mut chars, &mut out, &mut posix)?,
+            '[' => class(&mut chars, &mut out, &mut posix, fold, limit)?,
+            '\\' if chars.as_str().starts_with(['p', 'P']) => {
+                let (body, exact) = property(&mut chars, fold)?;
+                if exact {
+                    out.push_str("(?-i:");
+                }
+                out.push_str(&body);
+                if exact {
+                    out.push(')');
+                }
+                ensure!(out.len() <= limit, "regexp expansion too large");
+            }
             '\\' if chars.as_str().starts_with('Q') => {
                 chars.next();
                 let rest = chars.as_str();
@@ -134,7 +160,7 @@ fn count(chars: &mut std::str::Chars<'_>, out: &mut String) -> Option<u32> {
 
 // These matchers only use the boolean result. Discard capture names, which
 // Go allows to be repeated or numeric. Normalize repeated or negated flags.
-fn group(chars: &mut std::str::Chars<'_>, out: &mut String) -> Result<bool> {
+fn group(chars: &mut std::str::Chars<'_>, out: &mut String, fold: &mut bool) -> Result<bool> {
     let Some(body) = chars.as_str().strip_prefix('?') else {
         out.push_str("(?:");
         return Ok(true);
@@ -158,6 +184,9 @@ fn group(chars: &mut std::str::Chars<'_>, out: &mut String) -> Result<bool> {
     for flag in chars.by_ref() {
         match flag {
             'i' | 's' | 'm' | 'U' => {
+                if flag == 'i' {
+                    *fold = !negate;
+                }
                 if negate {
                     enabled.retain(|c| c != flag);
                 }
@@ -189,9 +218,85 @@ fn group(chars: &mut std::str::Chars<'_>, out: &mut String) -> Result<bool> {
     anyhow::bail!("unterminated regexp group")
 }
 
+// Go recognizes category aliases and full script names, with optional
+// punctuation. Do not pass arbitrary Rust property expressions through.
+fn property(chars: &mut std::str::Chars<'_>, fold: bool) -> Result<(String, bool)> {
+    let mut negative = chars.next() == Some('P');
+    let mut rest = chars.as_str();
+    let name = if let Some(body) = rest.strip_prefix('{') {
+        let (mut name, tail) = body
+            .split_once('}')
+            .ok_or_else(|| anyhow::anyhow!("unterminated Unicode class"))?;
+        if let Some(plain) = name.strip_prefix('^') {
+            negative = !negative;
+            name = plain;
+        }
+        *chars = tail.chars();
+        name
+    } else {
+        chars
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("missing Unicode class"))?;
+        rest = &rest[..rest.len() - chars.as_str().len()];
+        rest
+    };
+    let key = name.replace([' ', '_', '-'], "").to_ascii_lowercase();
+    let (body, exact) =
+        unicode::lookup(&key, fold).ok_or_else(|| anyhow::anyhow!("unknown Unicode class"))?;
+    Ok((
+        if negative {
+            format!("[^{body}]")
+        } else {
+            body.to_owned()
+        },
+        exact,
+    ))
+}
+
+// Some Go classes (notably LC) are not closed under Rust case folding.
+// Fold the other members separately, then union them before negation.
+fn merge_fixed(out: &mut String, start: usize, fixed: &str) -> Result<()> {
+    let negative = out[start..].starts_with("[^");
+    let prefix = start + 1 + usize::from(negative);
+    let mut members = String::new();
+    if out.len() > prefix {
+        let other = format!("[{}]", &out[prefix..]);
+        let parsed = regex_syntax::ParserBuilder::new()
+            .case_insensitive(true)
+            .build()
+            .parse(&other)?;
+        use regex_syntax::hir::HirKind;
+        match parsed.kind() {
+            HirKind::Literal(literal) => {
+                use std::fmt::Write;
+                for ch in std::str::from_utf8(&literal.0)?.chars() {
+                    write!(members, r"\x{{{:x}}}", ch as u32).unwrap();
+                }
+            }
+            HirKind::Class(class) if class.is_empty() => (),
+            HirKind::Class(_) => members = parsed.to_string(),
+            _ => anyhow::bail!("invalid folded regexp class"),
+        }
+    }
+    out.truncate(start);
+    out.push_str(if negative { "(?-i:[^" } else { "(?-i:[" });
+    out.push_str(fixed);
+    out.push_str(&members);
+    out.push_str("])");
+    Ok(())
+}
+
 // Rust supports nested classes and set operations. Go parses one character
 // or range at a time. Escape all metacharacters other than range separators.
-fn class(chars: &mut std::str::Chars<'_>, out: &mut String, posix: &mut bool) -> Result<()> {
+fn class(
+    chars: &mut std::str::Chars<'_>,
+    out: &mut String,
+    posix: &mut bool,
+    fold: bool,
+    limit: usize,
+) -> Result<()> {
+    let start = out.len();
+    let mut fixed = String::new();
     out.push('[');
     if chars.as_str().starts_with('^') {
         chars.next();
@@ -202,6 +307,9 @@ fn class(chars: &mut std::str::Chars<'_>, out: &mut String, posix: &mut bool) ->
         let rest = chars.as_str();
         if !first && rest.starts_with(']') {
             chars.next();
+            if !fixed.is_empty() {
+                return merge_fixed(out, start, &fixed);
+            }
             out.push(']');
             return Ok(());
         }
@@ -234,6 +342,20 @@ fn class(chars: &mut std::str::Chars<'_>, out: &mut String, posix: &mut bool) ->
             }
             // No more class terminators. Avoid rescanning a long suffix.
             *posix = false;
+        }
+        if rest.starts_with(r"\p") || rest.starts_with(r"\P") {
+            chars.next();
+            let (body, exact) = property(chars, fold)?;
+            if exact {
+                fixed.push_str(&body);
+            } else {
+                out.push_str(&body);
+            }
+            ensure!(
+                out.len() + fixed.len() <= limit,
+                "regexp expansion too large"
+            );
+            continue;
         }
         if !class_char(chars, out)? {
             continue;
@@ -283,7 +405,8 @@ fn escape(chars: &mut std::str::Chars<'_>, out: &mut String, in_class: bool) -> 
             }
             write!(out, r"\x{{{value:x}}}").unwrap();
         }
-        'p' | 'P' | 'x' => {
+        'p' | 'P' => anyhow::bail!("expected single range endpoint"),
+        'x' => {
             out.push('\\');
             out.push(code);
             let rest = chars.as_str();
@@ -291,21 +414,11 @@ fn escape(chars: &mut std::str::Chars<'_>, out: &mut String, in_class: bool) -> 
                 let end = rest
                     .find('}')
                     .ok_or_else(|| anyhow::anyhow!("unterminated regexp escape"))?;
-                let arg = &rest[1..end];
-                if code != 'x'
-                    && let Some(negated) = arg.strip_prefix('^')
-                {
-                    out.pop();
-                    out.push(if code == 'p' { 'P' } else { 'p' });
-                    write!(out, "{{{negated}}}").unwrap();
-                } else {
-                    out.push_str(&rest[..=end]);
-                }
+                out.push_str(&rest[..=end]);
                 *chars = rest[end + 1..].chars();
             } else {
-                out.extend(chars.take(if code == 'x' { 2 } else { 1 }));
+                out.extend(chars.take(2));
             }
-            return Ok(code == 'x');
         }
         // Go's Perl classes are ASCII. Its \s excludes vertical tab.
         'd' | 'D' | 'w' | 'W' | 's' | 'S' => {
@@ -369,6 +482,64 @@ mod tests {
         ] {
             assert!(compile([bad]).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    #[ignore = "requires the stable Go toolchain"]
+    fn unicode_ranges_against_go() {
+        let oracle = reference::oracle();
+        for entry in oracle.as_object().unwrap().values() {
+            for alias in entry["Aliases"].as_array().unwrap() {
+                let name = alias.as_str().unwrap();
+                for (prefix, key) in [("", "Plain"), ("(?i)", "Folded")] {
+                    let mut expected = reference::ranges(&entry[key]);
+                    for sign in ["p", "P"] {
+                        if sign == "P" {
+                            expected.negate();
+                        }
+                        let atom = format!(r"\{sign}{{{name}}}");
+                        for pattern in [format!("{prefix}{atom}"), format!("{prefix}[{atom}]")] {
+                            let translated = translate(&pattern, MAX_EXPANSION).unwrap();
+                            let actual = reference::parsed(&translated, false).unwrap();
+                            assert_eq!(actual, expected, "{pattern}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn go_unicode_categories_and_folding() {
+        let check = |pat: &str, s: &str| compile([pat]).unwrap().is_match(s);
+        assert!(check(r"^\p{BE_Ria- erfe}$", "\u{16ea0}"));
+        assert!(check(r"^\p{Latin}$", "\u{a7ce}"));
+        assert!(check(r"^\p{Assigned}$", "\u{16ea0}"));
+        assert!(!check(r"^\p{Cn}$", "\u{16ea0}"));
+        assert!(check(r"^\P{Surrogate}$", "字"));
+        assert!(!check(r"^[\p{Cs}]$", "x"));
+        assert!(check(r"^\p{^Cs}$", "x"));
+        assert!(check(r"^(?i:\p{Ll})(?-i:\p{Lu})$", "\u{16ea0}\u{16ea0}"));
+        assert!(!check(r"^(?i:\p{Ll})\p{Ll}$", "\u{16ea0}\u{16ea0}"));
+        assert!(check(r"(?i)^[\p{ll}]\p{Lu}$", "\u{16ea0}\u{16ebb}"));
+        assert!(!check(r"(?i)^\p{LC}$", "\u{345}"));
+        assert!(check(r"(?i)^[^_\p{Cased_Letter}]$", "\u{345}"));
+        assert!(check(r"(?i)^[a-z\p{LC}]$", "A"));
+        assert!(check(r"(?i)^[\p{LC}\pM]$", "\u{345}"));
+        assert!(check(r"(?i)^[\P{LC}x]$", "X"));
+        assert!(!check(r"(?i)^[\P{LC}x]$", "Y"));
+        assert!(check(r"(?i)^\P{LC}$", "\u{345}"));
+        for invalid in [
+            r"\p{IsLatin}",
+            r"\p{Latn}",
+            r"\p{sc=Greek}",
+            r"\p{Emoji}",
+            r"[a-\pL]",
+            r"\p{}",
+        ] {
+            assert!(compile([invalid]).is_err(), "{invalid}");
+        }
+        assert!(translate(r"\pC", 20).is_err());
     }
 
     #[test]
