@@ -52,23 +52,31 @@ pub struct Hit {
 
 // One allocation holds the serialized reply followed by compact TTL
 // positions. Only message() is exported to clients and cache dumps.
+#[derive(Clone)]
 struct CachedWire {
-    bytes: Box<[u8]>,
-    // Keep the DNS lifetime beside the bounded wire length so a
-    // nanosecond retention interval does not enlarge each LRU node.
+    bytes: Arc<[u8]>,
     len: u16,
     lifetime: u32,
 }
 
 impl CachedWire {
-    fn new(mut packet: Vec<u8>, positions: &[u16], lifetime: u32) -> Self {
+    fn new(packet: &[u8], positions: &[u16], lifetime: u32, removed_opt: bool) -> Self {
         let len = u16::try_from(packet.len()).expect("validated DNS message length");
-        packet.reserve_exact(std::mem::size_of_val(positions));
-        for pos in positions {
-            packet.extend_from_slice(&pos.to_ne_bytes());
+        // Allocate the shared slice directly, then use bulk copies even
+        // when the reply contains many records. No intermediate Vec or
+        // separately allocated Arc wrapper is needed for a stored reply.
+        let size = packet.len() + std::mem::size_of_val(positions);
+        let mut bytes: Arc<[u8]> = std::iter::repeat_n(0, size).collect();
+        let (message, tail) = Arc::get_mut(&mut bytes).unwrap().split_at_mut(packet.len());
+        message.copy_from_slice(packet);
+        if removed_opt {
+            message[10..12].copy_from_slice(&(word(packet, 10) - 1).to_be_bytes());
+        }
+        for (dest, pos) in tail.as_chunks_mut::<2>().0.iter_mut().zip(positions) {
+            *dest = pos.to_ne_bytes();
         }
         Self {
-            bytes: packet.into_boxed_slice(),
+            bytes,
             len,
             lifetime,
         }
@@ -92,7 +100,7 @@ struct Entry {
     saved: Instant,
     retain_ns: u64,
     refresh: Weak<Ticket>,
-    wire: Arc<CachedWire>,
+    wire: CachedWire,
     spellings: Option<Arc<crate::zone::Spellings>>,
 }
 
@@ -113,7 +121,7 @@ pub async fn cleanup(mut caches: Vec<Arc<Cache>>) -> std::io::Result<()> {
     }
 }
 
-type Shard = Mutex<LruCache<Vec<u8>, Entry>>;
+type Shard = Mutex<LruCache<Box<[u8]>, Entry>>;
 
 pub struct Cache {
     pub stats: Option<crate::metrics::CacheStats>,
@@ -327,16 +335,11 @@ impl Cache {
         {
             return;
         }
-        let mut data = Vec::with_capacity(len + std::mem::size_of_val(ttls.as_slice()));
-        data.extend_from_slice(&wire[..len]);
-        if opt {
-            data[10..12].copy_from_slice(&(word(wire, 10) - 1).to_be_bytes());
-        }
         let entry = Entry {
             scope,
             retain_ns,
             refresh: Weak::new(),
-            wire: Arc::new(CachedWire::new(data, &ttls, lifetime)),
+            wire: CachedWire::new(&wire[..len], &ttls, lifetime, opt),
             spellings: spellings.cloned(),
             saved: Instant::now(),
         };
@@ -349,7 +352,7 @@ impl Cache {
             // An eviction or a foreground update won the race.
             return;
         }
-        shard.put(key.to_vec(), entry);
+        shard.put(key.into(), entry);
         if let Some(file) = &self.file {
             file.changed();
         }
@@ -389,6 +392,8 @@ mod tests {
                 let mut shard = cache.shard(key).lock().unwrap();
                 let entry = shard.get_mut(key).unwrap();
                 let packed = &entry.wire;
+                let snapshot = packed.clone();
+                assert!(Arc::ptr_eq(&snapshot.bytes, &packed.bytes));
                 // The cached packet has an odd byte length. Its OPT is
                 // restored only after copying, before the TTL rewrite.
                 assert_eq!(packed.message().len(), reply.len() - 11);

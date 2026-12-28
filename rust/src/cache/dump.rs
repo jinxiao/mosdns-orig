@@ -184,7 +184,6 @@ impl Cache {
                         e.wire.clone(),
                         e.scope.clone(),
                         e.saved,
-                        e.wire.lifetime,
                         Duration::from_nanos(e.retain_ns),
                     )
                 })
@@ -193,7 +192,7 @@ impl Cache {
             // seconds does not shave a second off each restore/save cycle.
             let mono = Instant::now();
             let wall = SystemTime::now().duration_since(UNIX_EPOCH)?;
-            for (key, msg, scope, saved, lifetime, retain) in snapshot {
+            for (key, msg, scope, saved, retain) in snapshot {
                 let age = mono.saturating_duration_since(saved);
                 if age >= retain {
                     continue;
@@ -201,6 +200,7 @@ impl Cache {
                 let stored = wall.saturating_sub(age);
                 let saved = stored.as_secs() as i64;
                 let key = dump_key(&key);
+                let lifetime = msg.lifetime;
                 let mut msg = msg.message().to_vec();
                 if let Some(scope) = scope {
                     let count = word(&msg, 10) + 1;
@@ -339,7 +339,7 @@ impl Cache {
             key,
             Entry {
                 scope,
-                wire: Arc::new(CachedWire::new(wire, &ttls, lifetime)),
+                wire: CachedWire::new(&wire, &ttls, lifetime, false),
                 // The Go v3 dump contains only serialized DNS record data.
                 spellings: None,
                 saved,
@@ -381,7 +381,7 @@ impl Cache {
             gz.read_exact(&mut bytes)?;
             for entry in Block::decode(bytes.as_slice())?.entries {
                 if let Some((key, entry)) = self.parse_entry(entry, wall, mono)? {
-                    staged[self.index(&key)].put(key, entry);
+                    staged[self.index(&key)].put(key.into_boxed_slice(), entry);
                 }
             }
         }
