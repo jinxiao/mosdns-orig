@@ -239,7 +239,7 @@ impl Sets {
                     .then(|| AhoCorasick::new(rules.keywords))
                     .transpose()?,
                 regex: (!rules.regex.is_empty())
-                    .then(|| RegexSet::new(rules.regex))
+                    .then(|| crate::regexp::compile(rules.regex))
                     .transpose()?,
             })
         })?);

@@ -64,7 +64,7 @@ impl<T> Table<T> {
         Ok(Self {
             full,
             domains,
-            patterns: RegexSet::new(exprs)?,
+            patterns: crate::regexp::compile(exprs)?,
             values,
             keywords: (!words.is_empty())
                 .then(|| AhoCorasick::new(words))

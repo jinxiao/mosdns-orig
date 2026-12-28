@@ -37,7 +37,7 @@ impl Expression {
             "prefix" => Operator::Prefix(strings()),
             "suffix" => Operator::Suffix(strings()),
             "contains" => Operator::Contains(strings()),
-            "regexp" => Operator::Regex(RegexSet::new(args)?),
+            "regexp" => Operator::Regex(crate::regexp::compile(args)?),
             _ => bail!("invalid string_exp operator"),
         };
         Ok(Self(src, op))

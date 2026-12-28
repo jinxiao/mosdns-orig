@@ -27,6 +27,7 @@ mod probe;
 mod quic;
 mod records;
 mod redirect;
+mod regexp;
 mod reload;
 mod reverse;
 mod secure;

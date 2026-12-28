@@ -1000,6 +1000,45 @@ $GENERATE 1-2 new$ A (
                 [(name, qt) for name in names for qt in (1, 28)])
             self.assertEqual([r[0] & 15 for r in results], [0] * 10 + [3] * 8)
 
+    def test_go_regexp_escapes(self):
+        plugins = [
+            dict(type="domain_set", tag="sites", args=dict(exps=[
+                r"regexp:^\Qx+y.test\E$", r"regexp:^\157ct\056test$",
+                r"regexp:^[[:digit:]][\d&&][.]test$"])),
+            dict(type="hosts", tag="h", args=dict(entries=[
+                r"regexp:^\Qx+y.test\E$ 192.0.2.21",
+                r"regexp:^oc\164\.test$ 192.0.2.22"])),
+            sequence("main", dict(matches="qname $sites", exec="$h"),
+                     dict(matches="has_resp", exec="accept"),
+                     dict(matches="qname $sites", exec="reject 3"),
+                     dict(matches=r"qname regexp:^\Qother.test", exec="reject 4"), "reject 5")]
+        results = self.compare(plugins, [(v, 1) for v in
+            ["x+y.test", "oct.test", "1&.test", "11.test", "other.test", "xxxy.test"]])
+        self.assertEqual([r[-1][1][-1] for r in results[:2]], [21, 22])
+        self.assertEqual([r[0] & 15 for r in results[2:]], [3, 3, 4, 5])
+        env = dict(ENV, MOSDNS_REGEX_WORD="汉x字", MOSDNS_REGEX_DIGIT="٢", MOSDNS_REGEX_SPACE="\v",
+                   MOSDNS_REGEX_PUNCT=".0", MOSDNS_REGEX_DASH="-")
+        rules = [sequence("main", dict(matches=[
+            r"string_exp $MOSDNS_REGEX_WORD regexp \bx\b",
+            r"string_exp $MOSDNS_REGEX_DIGIT regexp ^\D$",
+            r"string_exp $MOSDNS_REGEX_PUNCT regexp ^[--9]+$",
+            r"string_exp $MOSDNS_REGEX_DASH regexp ^[\d--a]$",
+            r"string_exp $MOSDNS_REGEX_SPACE regexp ^\S$",
+            r"string_exp $MOSDNS_TEST_MODE regexp ^\Qcomp\E\141re$"], exec="reject 3"), "reject 5")]
+        for binary in (GO, RUST):
+            result = resolve(binary, rules, [("test", 1)], env=env)
+            self.assertEqual(result[0][0] & 15, 3, binary)
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "regexp.yaml"
+            for pattern in [r"[a--b]", r"[[:bogus:]]", r"\u0061", r"[a-\d]", r"\1"]:
+                path.write_text(json.dumps(dict(plugins=[dict(
+                    type="domain_set", args=dict(exps=["regexp:" + pattern]))])))
+                for binary in (GO, RUST):
+                    check = subprocess.run([binary, "config", "check", "-c", path],
+                                           env=ENV, capture_output=True, timeout=5)
+                    self.assertNotEqual(check.returncode, 0, (binary, pattern))
+
     def test_ip_mapping_and_name_syntax(self):
         results = self.compare([
             dict(type="domain_set", tag="names", args=dict(
