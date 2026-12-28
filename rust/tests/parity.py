@@ -420,6 +420,77 @@ class Parity(unittest.TestCase):
             self.maxDiff = 3000
             self.assertEqual(run(RUST), run(GO))
 
+    def test_debug_print_messages(self):
+        plugins = [
+            dict(type="arbitrary", tag="records", args=dict(rules=[
+                "data.test. 60 IN MX 5 mail.test.", 'data.test. 45 IN TXT "hello world" "two"',
+                "data.test. 75 IN CNAME host.test."])),
+            sequence("main", "forward_edns0opt 65001 8", "$records",
+                     dict(matches="!has_resp", exec="black_hole 192.0.2.9 2001:db8::11"),
+                     "debug_print packet"),
+        ]
+        def exchange(client, dest):
+            options = bytes.fromhex("fde900036162630008000700011800c00002")
+            opt = bytes.fromhex("00002904d000008000") + struct.pack("!H", len(options)) + options
+            for i, kind in enumerate([1, 28, 15, 16, 5, 1]):
+                flags = 0x2110 if i == 5 else 0x0110
+                packet = struct.pack("!6H", 110+i, flags, 1, 0, 0, 1)
+                packet += b"\x04data\x04test\0" + struct.pack("!HH", kind, 1) + opt
+                client.sendto(packet, dest)
+                reply = client.recv(4096)
+                self.assertEqual(reply[:2], packet[:2])
+                self.assertTrue(reply[3] & 128)
+        with tempfile.TemporaryDirectory() as folder:
+            def run(binary):
+                log = Path(folder) / ("go.log" if binary == GO else "rust.log")
+                resolve(binary, plugins, [], log=log, exchange=exchange)
+                events = [json.loads(line) for line in log.read_text().splitlines()]
+                texts = [v.get("query") or v["response"] for v in events if v["msg"]=="packet"]
+                self.assertEqual(len(texts), 12)
+                return texts
+            expected, actual = run(GO), run(RUST)
+            self.assertIn(";; OPT PSEUDOSECTION:", expected[0])
+            self.assertIn(";; ANSWER SECTION:", expected[1])
+            for a, b in zip(expected, actual):
+                with self.subTest(message=a[:44]):
+                    self.assertEqual(a,b)
+
+    def test_debug_print_cache_flags(self):
+        with tempfile.TemporaryDirectory() as folder, socket.socket(type=socket.SOCK_DGRAM) as upstream:
+            upstream.bind(("127.0.0.1", 0))
+            upstream.settimeout(2)
+            plugins = [
+                dict(type="cache", tag="store", args=dict(size=1024)),
+                dict(type="forward", tag="up", args=dict(upstreams=[
+                    dict(addr="127.0.0.1:%d" % upstream.getsockname()[1])])),
+                sequence("main", "$store",
+                         dict(matches=["!has_resp","qname full:a"],exec="black_hole 192.0.2.9"),
+                         dict(matches="!has_resp",exec="$up"), "debug_print packet"),
+            ]
+            def exchange(client, dest):
+                for i, label in enumerate(b"aabbcc"):
+                    question = bytes([1, label, 0, 0, 1, 0, 1])
+                    packet = struct.pack("!6H", 201+i, 256, 1, 0, 0, 0) + question
+                    client.sendto(packet, dest)
+                    if i in (2,4):
+                        data, peer = upstream.recvfrom(512)
+                        self.assertEqual(data[12:19], question)
+                        flags = 0x8100 if i == 2 else 0x8180
+                        upstream.sendto(data[:2] + struct.pack("!5H", flags, 1, 1, 0, 0)
+                                        + question + bytes.fromhex("c00c000100010000012c0004c0000209"), peer)
+                    reply = client.recv(512)
+                    self.assertEqual(reply[:4], packet[:2]+b"\x81\x80")
+                    self.assertEqual(reply[-4:], bytes([192,0,2,9]))
+            for binary in (GO, RUST):
+                log = Path(folder) / ("go.log" if binary == GO else "rust.log")
+                resolve(binary, plugins, [], log=log, exchange=exchange)
+                events = [json.loads(line) for line in log.read_text().splitlines()]
+                answers = [v["response"] for v in events if "response" in v and v["msg"]=="packet"]
+                self.assertEqual(len(answers), 6)
+                for i, answer in enumerate(answers):
+                    self.assertIn(f"id: {201+i}\n", answer)
+                    self.assertIn("flags: qr rd ra;" if i >= 4 else "flags: qr rd;", answer)
+
     def test_trace_preference_error(self):
         with tempfile.TemporaryDirectory() as folder, socket.socket(type=socket.SOCK_DGRAM) as up:
             up.bind(("127.0.0.1", 0))

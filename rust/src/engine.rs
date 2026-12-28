@@ -93,7 +93,10 @@ struct Request {
 }
 
 impl Request {
-    fn set_answer(&mut self, answer: Vec<u8>) {
+    fn set_answer(&mut self, mut answer: Vec<u8>) {
+        // Go sets RA at the entry boundary. Debug actions and cache inserts
+        // see the original local answer, just as they see upstream flags.
+        answer[3] &= !128;
         if let Some(log) = &mut self.log {
             log.source = None;
         }

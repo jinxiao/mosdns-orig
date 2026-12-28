@@ -1,5 +1,6 @@
 //! Shared log sink. Configuration checking never opens an output file.
 mod buffer;
+mod dns;
 mod format;
 pub mod query;
 mod rotation;

@@ -136,17 +136,10 @@ impl Context {
         for (key, wire) in [("query", Some(request)), ("response", reply)] {
             let Some(wire) = wire else { continue };
             let mut fields = self.summary(q, reply, None);
-            if let Some(mut message) = crate::edns::decode(wire) {
-                if key == "response" {
-                    if request.len() >= 2 {
-                        message.set_id(crate::wire::word(request, 0));
-                    }
-                    *message.extensions_mut() = None;
-                }
-                fields[key] = json!(message.to_string());
-            } else {
-                fields[key] = json!("invalid DNS message");
-            }
+            let id = q.id();
+            fields[key] = Value::String(
+                super::dns::message(wire, id).unwrap_or_else(|| "invalid DNS message".into()),
+            );
             self.logger.emit(Level::Info, &label.logger, msg, fields);
         }
     }

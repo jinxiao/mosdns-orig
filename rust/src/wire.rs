@@ -395,24 +395,26 @@ impl<'a> Query<'a> {
         Some(q)
     }
 
+    pub fn id(&self) -> u16 {
+        word(&self.raw, 0)
+    }
     pub fn debug_packet(&self, options: Option<&std::sync::Arc<Vec<u8>>>) -> Vec<u8> {
-        let mut packet = match options {
+        match options {
             Some(options) => self
                 .sending(options)
-                .map(|q| q.upstream())
+                .map(|q| q.packet(self.id()))
                 .unwrap_or_default(),
-            None => self.upstream(),
-        };
-        if !packet.is_empty() {
-            packet[..2].copy_from_slice(&self.raw[..2]);
+            None => self.packet(self.id()),
         }
-        packet
     }
     pub fn upstream(&self) -> Vec<u8> {
+        self.packet(rand::random())
+    }
+    fn packet(&self, id: u16) -> Vec<u8> {
         let end = self.upstream_end();
         let mut out = Vec::with_capacity(end + 11 + self.outgoing.as_ref().map_or(0, |v| v.len()));
         out.extend_from_slice(&self.raw[..end]);
-        out[..2].copy_from_slice(&rand::random::<u16>().to_be_bytes());
+        out[..2].copy_from_slice(&id.to_be_bytes());
         if !self.probe {
             opt(&mut out, self.dnssec);
             out[11] += u8::from(end != self.end);
