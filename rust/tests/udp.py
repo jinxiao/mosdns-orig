@@ -141,6 +141,8 @@ class UDP(unittest.TestCase):
                 client.sendto(query(41, qtype=28), ("127.0.0.1", port))
                 self.assertEqual(client.recv(2048)[3] & 15, 2)
             events = [json.loads(line) for line in path.read_text().splitlines()]
+            self.assertEqual(events[-1]["msg"], "signal received")
+            self.assertEqual(events.pop()["signal"], "terminated")
             self.assertEqual(len({event["uqid"] for event in events}), 1)
             self.assertCountEqual([event["msg"] for event in events],
                                   ["upstream error", "upstream error", "reference query routine err", "entry err"])
@@ -172,8 +174,9 @@ class UDP(unittest.TestCase):
                 p.stderr.close()
             self.assertEqual(p.returncode, 0)
             lines = [json.loads(line) for line in log.read_text().splitlines()]
-            self.assertEqual(lines[0]["msg"], "udp server started")
-            self.assertEqual(lines[0]["logger"], "dns")
+            self.assertEqual(lines[0]["msg"], "main config loaded")
+            self.assertEqual([e["logger"] for e in lines if e["msg"] == "udp server started"], ["dns"])
+            self.assertEqual(lines[-1]["msg"], "all plugins were closed")
             self.assertEqual(log.stat().st_mode & 0o777, 0o600)
 
     def test_query_flags_and_extended_rcode_cache_isolation(self):
@@ -322,7 +325,7 @@ class UDP(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             (root / "data").mkdir()
-            (root / "data/test.yml").write_text("plugins: []\n")
+            (root / "data/test.yml").write_text("plugins: [{type: intentionally_unsupported}]\n")
             helper = root / "show-dir"
             helper.write_text('#!/bin/sh\nset -e\ntest -z "$MOSDNS_GO"\ntest "$2" = -d\ncd "$3"\npwd\n')
             helper.chmod(0o700)

@@ -2,6 +2,8 @@
 mod buffer;
 mod dns;
 mod format;
+mod lifecycle;
+pub use lifecycle::Startup;
 pub mod query;
 mod rotation;
 use anyhow::{Result, ensure};
@@ -148,7 +150,6 @@ impl Config {
             zone: jiff::tz::TimeZone::system(),
             format,
             sampling: self.sampling,
-            file,
             pending: Mutex::new(Some((path, self.rotation, self.buffer, interval))),
             output: OnceLock::new(),
             sampled: Mutex::new(HashMap::new()),
@@ -258,7 +259,6 @@ pub struct Logger {
     zone: jiff::tz::TimeZone,
     format: Format,
     sampling: Sampling,
-    pub file: bool,
     pending: Mutex<Option<Settings>>,
     output: OnceLock<Mutex<Output>>,
     sampled: Mutex<Counters>,

@@ -493,6 +493,7 @@ fn step(
 }
 
 pub struct Plan {
+    pub startup: Vec<crate::logging::Startup>,
     pub logger: Arc<crate::logging::Logger>,
     pub snapshots: Vec<Arc<Cache>>,
     pub servers: Vec<Arc<Listener>>,
@@ -539,6 +540,7 @@ fn expand(
     cfg: &mut Config,
     depth: usize,
     plugins: &mut Vec<Plugin>,
+    startup: &mut Vec<crate::logging::Startup>,
     tags: &mut HashSet<String>,
     sensitive: &mut bool,
 ) -> Result<()> {
@@ -546,7 +548,8 @@ fn expand(
     for path in &cfg.include {
         *sensitive |= crate::cli::is_dotenv(path);
         let mut child = decode::decode(crate::cli::read(path)?)?;
-        expand(&mut child, depth + 1, plugins, tags, sensitive)
+        startup.push(crate::logging::Startup::Include(path.clone()));
+        expand(&mut child, depth + 1, plugins, startup, tags, sensitive)
             .with_context(|| format!("include {path}"))?;
     }
     for mut plugin in cfg.plugins.drain(..) {
@@ -559,6 +562,10 @@ fn expand(
             "duplicate plugin tag {}",
             plugin.tag
         );
+        startup.push(crate::logging::Startup::Plugin {
+            tag: plugin.tag.clone(),
+            kind: plugin.kind.clone(),
+        });
         plugins.push(plugin);
     }
     Ok(())
@@ -588,10 +595,12 @@ pub fn compile(yaml: &str) -> Result<Plan> {
 
 fn build(mut cfg: Config, sensitive: &mut bool, check: bool) -> Result<Plan> {
     let mut ordered = Vec::new();
+    let mut startup = Vec::new();
     expand(
         &mut cfg,
         0,
         &mut ordered,
+        &mut startup,
         &mut HashSet::from(["_sleep_500ms".to_owned()]),
         sensitive,
     )?;
@@ -825,7 +834,12 @@ fn build(mut cfg: Config, sensitive: &mut bool, check: bool) -> Result<Plan> {
         plugins.insert(tag, action);
     }
 
+    // Do not log paths or plugin names obtained from environment variables.
+    if *sensitive {
+        startup.clear();
+    }
     Ok(Plan {
+        startup,
         logger,
         snapshots,
         servers,

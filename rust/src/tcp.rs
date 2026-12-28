@@ -45,6 +45,10 @@ pub struct Options {
 }
 
 impl Options {
+    pub fn is_tls(&self) -> bool {
+        self.tls.is_some()
+    }
+
     pub fn new(idle: i64, cert: &str, key: &str, http: bool) -> Result<Self> {
         let tls = if cert.is_empty() && key.is_empty() {
             None

@@ -8,6 +8,7 @@ import json
 import os
 import re
 import select
+import signal
 import shutil
 from pathlib import Path
 import socket
@@ -418,6 +419,76 @@ class Parity(unittest.TestCase):
                 return metrics
         self.maxDiff = 3000
         self.assertEqual(run(GO), run(RUST))
+
+    def test_lifecycle_log(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            cert, key = self.quic_certificate(root)
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = probe.getsockname()[1]
+            (root / "child.yaml").write_text(json.dumps(dict(plugins=[
+                dict(type="cache", tag="c"), sequence("main", "$c", "reject 3")])))
+            (root / "include.yaml").write_text("include: [child.yaml]\n")
+            (root / "config.yaml").write_text(json.dumps(dict(
+                api=dict(http=f"127.0.0.1:{port}", status=False), log=dict(format="json"),
+                include=["include.yaml"], plugins=[
+                    dict(type="tcp_server", args=dict(entry="main", listen="127.0.0.1:0")),
+                    dict(type="tcp_server", tag="dot", args=dict(entry="main",
+                         listen="127.0.0.1:0", cert=str(cert), key=str(key))),
+                    dict(type="udp_server", args=dict(entry="main", listen="127.0.0.1:0"))])))
+
+            def run(binary, sig, explicit):
+                args = [binary, "start", "-d", root, "--cpu=2"]
+                if explicit:
+                    args += ["-c", "config.yaml"]
+                with tempfile.TemporaryFile() as log:
+                    with subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, env=ENV) as proc:
+                        try:
+                            end = time.monotonic() + 5
+                            while True:
+                                output = os.pread(log.fileno(), 65536, 0)
+                                self.assertIsNone(proc.poll(), output)
+                                self.assertLess(time.monotonic(), end, output)
+                                if b"starting api http server" in output:
+                                    try:
+                                        with socket.create_connection(("127.0.0.1", port), timeout=1):
+                                            break
+                                    except ConnectionRefusedError:
+                                        pass
+                                time.sleep(.01)
+                            if binary == GO:
+                                wait_go_shutdown_handler(port)
+                            proc.send_signal(sig)
+                            self.assertEqual(proc.wait(timeout=5), 0)
+                        finally:
+                            if proc.poll() is None:
+                                proc.kill()
+                    lines = os.pread(log.fileno(), 65536, 0).splitlines()
+                if binary == RUST:
+                    self.assertIn(b"native UDP/TCP", lines.pop(0))
+                events = [json.loads(line) for line in lines]
+                closing = []
+                ordered = []
+                for event in events:
+                    del event["ts"]
+                    if event["msg"].endswith(" server started"):
+                        self.assertRegex(event["addr"], r"^127\.0\.0\.1:[1-9][0-9]*$")
+                        del event["addr"]
+                    if event["msg"] == "closing plugin":
+                        closing.append(event)
+                    else:
+                        ordered.append(event)
+                self.assertEqual([e["tls"] for e in events if e["msg"] == "tcp server started"],
+                                 [False, True])
+                self.assertEqual([e["signal"] for e in events if e["msg"] == "signal received"],
+                                 ["terminated" if sig == signal.SIGTERM else "interrupt"])
+                self.assertEqual(events[-1]["msg"], "all plugins were closed")
+                self.assertEqual(len(closing), 5)
+                return ordered, sorted(closing, key=lambda e: e["tag"])
+            for sig, explicit in ((signal.SIGTERM, True), (signal.SIGINT, False)):
+                with self.subTest(sig=sig):
+                    self.assertEqual(run(GO, sig, explicit), run(RUST, sig, explicit))
 
     def test_log_encodings(self):
         with tempfile.TemporaryDirectory() as folder, socket.socket(type=socket.SOCK_DGRAM) as up:
@@ -1508,6 +1579,73 @@ class Parity(unittest.TestCase):
             result = resolve(binary, [sequence("main", "black_hole 192.0.2.71")],
                              [("local.test", 1)], dotenv=True)
             self.assertEqual(result[0][-1][1], socket.inet_aton("192.0.2.71"))
+
+    def test_background_without_listener(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / "main.yaml"
+            secret = "fixture-include-name"
+            (root / "nested.env").write_text("include=$MOSDNS_DOT_INCLUDE\n")
+            (root / (secret + ".yaml")).write_text("plugins: [{type: cache, tag: store}]\n")
+            for binary in (GO, RUST):
+                for extra in ("", "plugins: [{type: cache, tag: store}]", "include: [nested.env]"):
+                    with self.subTest(binary=binary, extra=extra), tempfile.TemporaryFile() as output:
+                        path.write_text("log: {format: json}\n" + extra)
+                        env = dict(ENV, MOSDNS_DOT_INCLUDE=secret + ".yaml")
+                        with subprocess.Popen([binary, "start", "-c", path, "--cpu=3"], cwd=root,
+                                              env=env, stdout=output, stderr=subprocess.STDOUT) as proc:
+                            try:
+                                until = time.monotonic() + 5
+                                while b"all plugins are loaded" not in os.pread(output.fileno(), 65536, 0):
+                                    self.assertIsNone(proc.poll(), os.pread(output.fileno(), 65536, 0))
+                                    self.assertLess(time.monotonic(), until)
+                                    time.sleep(.01)
+                                # No management port is available in this scenario.
+                                with self.assertRaises(subprocess.TimeoutExpired):
+                                    proc.wait(timeout=.15)
+                                proc.terminate()
+                                self.assertEqual(proc.wait(timeout=5), 0)
+                            finally:
+                                if proc.poll() is None:
+                                    proc.kill()
+                        log = os.pread(output.fileno(), 65536, 0)
+                        self.assertIn(b"all plugins were closed", log)
+                        self.assertNotIn(b"server started", log)
+                        self.assertNotIn(b"starting api", log)
+                        if binary == RUST:
+                            self.assertIn(b"native background, 1 workers", log)
+                            if extra.startswith("include"):
+                                self.assertNotIn(secret.encode(), log)
+                                self.assertNotIn(b"store", log)
+
+    def test_dotenv_startup_logs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            secret = "fixture-sensitive-" + root.name
+            env = dict(ENV, MOSDNS_DOT_SECRET=secret)
+            (root / "rules.yaml").write_text(json.dumps(dict(plugins=[sequence("main", "reject 3")])))
+            addresses = ["127.0.0.1:0"]
+            if sys.platform == "linux":
+                addresses.append("@$MOSDNS_DOT_SECRET")
+            for listen in addresses:
+                with self.subTest(listen=listen):
+                    (root / "server.env").write_text(
+                        "include=rules.yaml\nplugins.type=tcp_server\nplugins.tag=$MOSDNS_DOT_SECRET\n"
+                        f"plugins.args.entry=main\nplugins.args.listen={listen}\nlog.format=json\n")
+                    with subprocess.Popen([RUST, "start", "-c", "server.env"], cwd=root, env=env,
+                                          bufsize=0, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+                        try:
+                            self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
+                            self.assertIn(b"native TCP", proc.stdout.readline())
+                            proc.terminate()
+                            output, _ = proc.communicate(timeout=5)
+                            self.assertEqual(proc.returncode, 0, output)
+                        finally:
+                            if proc.poll() is None:
+                                proc.kill()
+                    self.assertNotIn(secret.encode(), output)
+                    self.assertIn(b"tcp server started", output)
+                    self.assertIn(b"all plugins were closed", output)
 
     def test_dotenv_sensitive_errors(self):
         with tempfile.TemporaryDirectory() as folder:

@@ -83,7 +83,7 @@ enum Bound {
     Tcp(std::net::TcpListener),
 }
 
-fn run(plan: config::Plan, workers: usize, as_service: bool) -> Result<()> {
+fn run(plan: config::Plan, workers: usize, options: &cli::Options, file: &str) -> Result<()> {
     let logger = plan.logger;
     let servers = plan.servers;
     // A QUIC endpoint owns its connection IDs and handles migration on
@@ -121,7 +121,11 @@ fn run(plan: config::Plan, workers: usize, as_service: bool) -> Result<()> {
         protocols.push("QUIC");
     }
     if protocols.is_empty() {
-        protocols.push("API");
+        protocols.push(if api_addr.is_some() {
+            "API"
+        } else {
+            "background"
+        });
     }
     let protocol = protocols.join("/");
     let mut bound = std::collections::HashSet::new();
@@ -184,7 +188,7 @@ fn run(plan: config::Plan, workers: usize, as_service: bool) -> Result<()> {
         }
     }
     let mut periodic = Some(snapshots.clone());
-    let (stop, _) = tokio::sync::watch::channel(false);
+    let (stop, _) = tokio::sync::watch::channel(None::<&str>);
     let (tx, rx) = std::sync::mpsc::channel();
     let (ready, started) = std::sync::mpsc::channel();
     let metrics: metrics::Workers = (0..workers).map(|_| std::sync::OnceLock::new()).collect();
@@ -192,7 +196,7 @@ fn run(plan: config::Plan, workers: usize, as_service: bool) -> Result<()> {
         let metrics = metrics.clone();
         let ready = ready.clone();
         let background = background.take();
-        let handle_signals = background.is_some() && (logger.file || as_service);
+        let handle_signals = background.is_some();
         let periodic = periodic.take().unwrap_or_default();
         let shutdown = stop.clone();
         let mut stopped = stop.subscribe();
@@ -220,7 +224,7 @@ fn run(plan: config::Plan, workers: usize, as_service: bool) -> Result<()> {
                                 Bound::Tcp(socket) => listeners.spawn(tcp::serve(socket, s)),
                             };
                         }
-                        if handle_signals || !periodic.is_empty() {
+                        if handle_signals {
                             use tokio::signal::unix::{SignalKind, signal};
                             let mut term = signal(SignalKind::terminate())?;
                             let mut interrupt = signal(SignalKind::interrupt())?;
@@ -228,18 +232,18 @@ fn run(plan: config::Plan, workers: usize, as_service: bool) -> Result<()> {
                                 listeners.spawn(cache.periodic());
                             }
                             listeners.spawn(async move {
-                                tokio::select! {
-                                    _ = term.recv() => (),
-                                    _ = interrupt.recv() => (),
-                                }
-                                shutdown.send_replace(true);
+                                let signal = tokio::select! {
+                                    _ = term.recv() => "terminated",
+                                    _ = interrupt.recv() => "interrupt",
+                                };
+                                shutdown.send_replace(Some(signal));
                                 std::future::pending().await
                             });
                         }
                         ready.send(())?;
                         drop(ready);
                         tokio::select! {
-                            _ = stopped.wait_for(|stopping| *stopping) => Ok(()),
+                            _ = stopped.wait_for(Option::is_some) => Ok(()),
                             result = listeners.join_next() => {
                                 result.unwrap()??;
                                 bail!("DNS listener stopped")
@@ -258,6 +262,7 @@ fn run(plan: config::Plan, workers: usize, as_service: bool) -> Result<()> {
         }
     }
     diagnostic!("mosdns-rust native {protocol}, {workers} workers");
+    let closing = logger.startup(&options.dir, file, plan.startup, &servers, actual);
     if let Some(addr) = api_addr {
         logger.event(
             Level::Info,
@@ -266,27 +271,32 @@ fn run(plan: config::Plan, workers: usize, as_service: bool) -> Result<()> {
             || serde_json::json!({"addr":addr.to_string()}),
         );
     }
-    for (s, endpoint) in servers.iter().zip(actual) {
-        let msg = if s.quic.is_some() {
-            "quic server started"
-        } else if s.http.is_some() {
-            "http server started"
-        } else if s.tcp.is_some() {
-            "tcp server started"
-        } else {
-            "udp server started"
-        };
-        logger.event(
-            Level::Info,
-            &s.tag,
-            msg,
-            || serde_json::json!({"addr": endpoint.map_or_else(||s.addr.to_string(), |a|a.to_string())}),
-        );
-    }
     // Wait for all workers and in-progress periodic writes before saving.
     for _ in 0..workers {
         rx.recv()??;
     }
+    if !options.as_service
+        && let Some(signal) = *stop.borrow()
+    {
+        logger.event(
+            Level::Warn,
+            "",
+            "signal received",
+            || serde_json::json!({"signal":signal}),
+        );
+    }
+    logger.event(Level::Info, "", "starting shutdown sequences", || {
+        serde_json::json!({})
+    });
+    for tag in closing {
+        logger.event(
+            Level::Info,
+            "",
+            "closing plugin",
+            || serde_json::json!({"tag":tag}),
+        );
+    }
+    drop(servers);
     let mut failed = 0;
     for cache in snapshots {
         if let Err(e) = cache.save() {
@@ -294,6 +304,9 @@ fn run(plan: config::Plan, workers: usize, as_service: bool) -> Result<()> {
             diagnostic!("failed to save {}: {e:#}", cache.path().unwrap().display());
         }
     }
+    logger.event(Level::Info, "", "all plugins were closed", || {
+        serde_json::json!({})
+    });
     ensure!(failed == 0, "failed to save {failed} caches at shutdown");
     Ok(())
 }
@@ -307,13 +320,8 @@ fn main() -> Result<()> {
     if !options.dir.is_empty() {
         env::set_current_dir(&options.dir).context("change working directory")?;
     }
-    let servers = match config::load(options.config(), options.check).and_then(|plan| {
-        ensure!(
-            options.check || !plan.servers.is_empty() || plan.api.enabled(),
-            "no DNS or API listener"
-        );
-        Ok(plan)
-    }) {
+    let config = options.config();
+    let servers = match config::load(config, options.check) {
         Ok(v) => v,
         Err(e) => {
             let Some(go) = env::var_os("MOSDNS_GO") else {
@@ -352,7 +360,15 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let logger = servers.logger.clone();
-    let result = run(servers, workers, options.as_service);
+    let file = if options.file.is_empty() {
+        env::current_dir()?
+            .join(config)
+            .to_string_lossy()
+            .into_owned()
+    } else {
+        config.to_owned()
+    };
+    let result = run(servers, workers, &options, &file);
     if let Err(e) = &result {
         logger.event(
             Level::Error,
