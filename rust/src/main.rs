@@ -20,6 +20,22 @@ macro_rules! diagnostic {
 mod cache;
 mod cli;
 mod config;
+#[cfg(all(
+    feature = "lock-profile",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod contention;
+#[cfg(not(all(
+    feature = "lock-profile",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+mod contention {
+    pub use std::sync::Mutex;
+}
 mod dial;
 mod edns;
 mod engine;

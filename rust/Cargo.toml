@@ -72,6 +72,7 @@ jemalloc_pprof = { version = "0.10", features = ["symbolize"], optional = true }
 tikv-jemallocator = { version = "0.8", features = ["profiling"], optional = true }
 
 [features]
+lock-profile = []
 heap-profile = ["dep:jemalloc_pprof", "dep:tikv-jemallocator", "dep:pprof_util", "dep:mappings"]
 
 # Tokio exposes dumps only with this explicit, build-wide opt-in.

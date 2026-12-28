@@ -1,5 +1,6 @@
 //! A token bucket per masked client address. The named matcher is shared
 //! across listener protocols, rules, and workers.
+use crate::contention::Mutex;
 use anyhow::{Result, ensure};
 use ipnet::IpNet;
 use serde::Deserialize;
@@ -7,7 +8,7 @@ use std::{
     collections::HashMap,
     hash::{BuildHasher, RandomState},
     net::IpAddr,
-    sync::{Arc, Mutex},
+    sync::Arc,
     time::{Duration, Instant},
 };
 

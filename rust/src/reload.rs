@@ -41,6 +41,7 @@ impl Profile {
         target_env = "gnu",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ));
+    const LOCKS: bool = Self::SAMPLING && cfg!(feature = "lock-profile");
     const TASKS: bool = Self::SAMPLING && cfg!(tokio_unstable);
     fn configured() -> Self {
         if !Self::SAMPLING {
@@ -290,6 +291,11 @@ impl Registry {
             };
             if Profile::SAMPLING {
                 paths.push(("/debug/pprof/threadcreate".to_owned(), "GET"));
+            }
+            if Profile::LOCKS {
+                for name in ["block", "mutex"] {
+                    paths.push((format!("/debug/pprof/{name}"), "GET"));
+                }
             }
             if Profile::TASKS {
                 paths.push(("/debug/pprof/goroutine".to_owned(), "GET"));

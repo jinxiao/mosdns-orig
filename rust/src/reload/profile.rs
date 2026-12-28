@@ -87,6 +87,11 @@ async fn index(mode: super::Profile) -> Html<String> {
     } else {
         ""
     };
+    let locks = if super::Profile::LOCKS {
+        r#"<p><a href="/debug/pprof/block">Contended lock waits</a> · <a href="/debug/pprof/mutex">Previous lock holders</a></p>"#
+    } else {
+        ""
+    };
     let tasks = if super::Profile::TASKS {
         r#"<p><a href="/debug/pprof/goroutine">Tokio task profile</a> · <a href="/debug/pprof/goroutine?debug=2">Task stacks</a></p>"#
     } else {
@@ -95,7 +100,7 @@ async fn index(mode: super::Profile) -> Html<String> {
     Html(format!(
         r#"<!doctype html><title>mosdns-rust profiles</title>
 <h1>mosdns-rust profiles</h1>
-<p>{profile}</p>{threads}{tasks}
+<p>{profile}</p>{threads}{locks}{tasks}
 <p>Tokio worker counters (1 second): <a href="/debug/pprof/trace?seconds=1">Go trace</a> · <a href="/debug/pprof/trace?format=chrome&amp;seconds=1">Chrome trace JSON</a></p>
 <p><a href="/debug/pprof/cmdline">Command line</a></p>"#
     ))

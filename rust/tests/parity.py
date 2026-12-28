@@ -3541,6 +3541,57 @@ $GENERATE 1-2 new$ A (
         resolve(RUST, [sequence("main", "reject 3")], [], env=dict(ENV, MOSDNS_WORKERS="2",
                 MOSDNS_PPROF="1"), before=ports.append, exchange=check)
 
+    def test_native_lock_profile(self):
+        enabled = GNU_PROFILER and os.environ.get("MOSDNS_TEST_LOCKS") == "1"
+        paths = ["/debug/pprof/block", "/debug/pprof/mutex"]
+        def get(port, target, status=200, headers=None):
+            c = HTTPConnection("127.0.0.1", port, timeout=10)
+            try:
+                c.request("GET", target, headers=headers or {})
+                r = c.getresponse()
+                self.assertEqual(r.status, status, target)
+                if status == 200 and target.startswith(tuple(paths)):
+                    self.assertEqual(r.getheader("Cache-Control"), "no-store")
+                    if "debug=" not in target:
+                        name = target.split("?")[0].rsplit("/", 1)[1]
+                        if "seconds=" in target:
+                            name += "-delta"
+                        self.assertEqual(r.getheader("Content-Disposition"),
+                                         f'attachment; filename="{name}"')
+                return r.read()
+            finally:
+                c.close()
+
+        def inspect(port):
+            pages = [get(port, "/"), get(port, "/debug/pprof/")] if WORKER_TRACE else []
+            for path in paths:
+                for page in pages:
+                    self.assertEqual(path.encode() in page, enabled)
+                if not enabled:
+                    get(port, path, 404)
+                    continue
+                get(port, path, 403, {"Host": "other.test"})
+                get(port, path, 403, {"Origin": "https://other.test"})
+                for bad in ("seconds=0", "seconds=61", "seconds=1&debug=1", "debug=bad"):
+                    get(port, path + "?" + bad, 400)
+                for debug in (1, 2):
+                    text = get(port, path + f"?debug={debug}")
+                    self.assertIn(b"cycles/second=1000000000", text)
+                    self.assertEqual(b"sampling period=1" in text, path.endswith("mutex"))
+                for suffix in ("", "?seconds=1"):
+                    with tempfile.NamedTemporaryFile(suffix=".pb.gz") as f:
+                        f.write(get(port, path + suffix))
+                        f.flush()
+                        raw = subprocess.check_output(["go", "tool", "pprof", "-raw", f.name],
+                                                      timeout=120, text=True, env=ENV)
+                    self.assertIn("contentions/count delay/nanoseconds", raw)
+                    self.assertEqual("Duration:" in raw, bool(suffix))
+        plugins = [sequence("main", "reject 3")]
+        resolve(RUST, plugins, [], env=dict(ENV, MOSDNS_PPROF="1"), before=inspect)
+        if enabled:
+            resolve(RUST, plugins, [], env=dict(ENV, MOSDNS_PPROF="0"),
+                    before=lambda port: [get(port, path, 404) for path in paths])
+
     @unittest.skipUnless(GNU_PROFILER, "GNU/Linux thread creation stacks")
     def test_native_thread_creation(self):
         path = "/debug/pprof/threadcreate"

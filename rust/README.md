@@ -192,6 +192,28 @@ go tool pprof -top threadcreate-delta.pb.gz
 
 `debug=1` 或 `debug=2` 返回文本。用 `seconds` 指定 1 至 60 的整数可下载该时间段内新增的线程，结果包含采样结束时间与实际时长。增量采样与文本模式不能组合。此接口与 CPU、堆和追踪共用采集名额。
 
+### 锁竞争分析
+
+GNU/Linux x86-64 和 AArch64 可用 `lock-profile` 构建诊断同步锁等待。默认构建和 musl 直接使用标准库的互斥锁。运行时仍需显式开启 `MOSDNS_PPROF=1` 并将 API 绑定到回环地址。以下命令在 rust 目录执行。
+
+```sh
+cargo build --locked --release --features lock-profile
+MOSDNS_TEST_LOCKS=1 python3 tests/parity.py ../mosdns-go target/release/mosdns-rust -k native_lock_profile
+```
+
+启动上述程序，在有请求流量时执行以下命令。pprof 默认按累计等待时间排序，可加 `-sample_index=contentions` 查看次数。
+
+```sh
+go tool pprof -top http://127.0.0.1:9091/debug/pprof/block
+go tool pprof -top http://127.0.0.1:9091/debug/pprof/mutex
+curl -fsS 'http://127.0.0.1:9091/debug/pprof/block?seconds=5' -o block-delta.pb.gz
+go tool pprof -top block-delta.pb.gz
+```
+
+`block` 按等待者尝试加锁的源码位置归类，`mutex` 将同一次等待归给它之前最后一次成功获取该锁的位置。两份报告描述同一批等待，不应相加。多线程排队时无法精确区分每位持锁者的贡献。数值包含线程调度延迟，不能当作持锁时长。
+
+覆盖缓存分片、刷新去重、转储写入、限流、合并上游请求、连接池和流水线会话的同步互斥锁。仅统计首次尝试遇到竞争且随后成功取得锁的操作。在释放该锁后登记次数和等待纳秒数，增量报告以登记时间为准。采集会产生额外开销。只记录文件、行号和列号，不记录请求数据或堆栈。未覆盖异步锁、通道和第三方库。文本和增量参数与 threadcreate 一致。
+
 ### 异步任务与堆分析
 
 使用以下单独构建可在相同的本地访问限制下查看 Tokio 异步任务栈。此选项使用 Tokio 不稳定接口，默认构建未启用。保留调试信息有助于定位内联函数。

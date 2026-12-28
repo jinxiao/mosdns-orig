@@ -3,7 +3,7 @@ use super::*;
 use pprof::protos::ValueType;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-pub(super) async fn snapshot(uri: Uri) -> Result<Response, StatusCode> {
+pub(super) fn options(uri: &Uri) -> Result<(bool, Option<Duration>), StatusCode> {
     let debug = uri
         .query()
         .unwrap_or_default()
@@ -14,7 +14,7 @@ pub(super) async fn snapshot(uri: Uri) -> Result<Response, StatusCode> {
         Some("1" | "2") => true,
         _ => return Err(StatusCode::BAD_REQUEST),
     };
-    let duration = match seconds(&uri) {
+    let duration = match seconds(uri) {
         None => None,
         Some(s) if !text => match s.parse::<u64>() {
             Ok(n @ 1..=60) => Some(Duration::from_secs(n)),
@@ -22,6 +22,11 @@ pub(super) async fn snapshot(uri: Uri) -> Result<Response, StatusCode> {
         },
         _ => return Err(StatusCode::BAD_REQUEST),
     };
+    Ok((text, duration))
+}
+
+pub(super) async fn snapshot(uri: Uri) -> Result<Response, StatusCode> {
+    let (text, duration) = options(&uri)?;
     let bytes = capture(move |cancel| {
         let mut sites = crate::thread_profile::snapshot();
         let start = Instant::now();

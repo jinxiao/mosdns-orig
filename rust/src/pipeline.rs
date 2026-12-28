@@ -1,16 +1,12 @@
 //! Bounded DNS-over-stream multiplexing. One connection task owns framing,
 //! dispatches replies by ID and retires before any ID can be used twice.
+use crate::contention::Mutex;
 use crate::forward::Fault;
 use crate::{
     secure::Dot,
     wire::{Query, word},
 };
-use std::{
-    collections::HashMap,
-    io,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::{collections::HashMap, io, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot},

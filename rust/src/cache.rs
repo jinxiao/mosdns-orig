@@ -1,5 +1,6 @@
 pub mod api;
 mod dump;
+use crate::contention::Mutex;
 use crate::{
     edns::Partition,
     records::{offsets, ttl},
@@ -12,7 +13,7 @@ use std::{
     collections::HashSet,
     hash::{BuildHasher, RandomState},
     num::NonZeroUsize,
-    sync::{Arc, Mutex, Weak},
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 

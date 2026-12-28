@@ -17,6 +17,8 @@ pub struct Site {
 }
 
 pub fn enable() {
+    #[cfg(feature = "lock-profile")]
+    crate::contention::enable();
     SITES.get_or_init(Default::default);
 }
 

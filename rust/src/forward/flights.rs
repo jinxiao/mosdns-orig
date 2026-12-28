@@ -1,10 +1,11 @@
 //! Share outstanding work without copying raw packets into map keys.
 use super::{FAILED, Outcome};
+use crate::contention::Mutex;
 use crate::wire::Query;
 use hashbrown::{HashTable, hash_table::Entry};
 use std::{
     hash::{BuildHasher, RandomState},
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 use tokio::sync::watch;
 

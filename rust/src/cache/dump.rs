@@ -1,6 +1,7 @@
 //! Go mosdns_cache_v3. The gzip stream contains length-prefixed protobuf
 //! blocks. Never publish a partially written file or a partially read dump.
 use super::{Cache, CachedWire, Entry, MAX_WIRE, Partition};
+use crate::contention::Mutex;
 use crate::{
     records::offsets,
     wire::{push_literal, word},
@@ -15,7 +16,7 @@ use std::{
     io::{self, BufReader, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, Weak,
+        Arc, Weak,
         atomic::{AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},

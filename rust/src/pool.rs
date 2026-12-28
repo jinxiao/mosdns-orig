@@ -1,10 +1,7 @@
 //! Exclusive leases. Only a fully validated exchange can return a socket.
 //! Cancellation, timeout and malformed stream responses retire the lease.
-use std::{
-    collections::VecDeque,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use crate::contention::Mutex;
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 use tokio::{
     sync::{Semaphore, SemaphorePermit},
     time::{Instant, sleep_until},

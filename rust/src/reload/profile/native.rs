@@ -8,6 +8,8 @@ use std::{
 };
 #[cfg(feature = "heap-profile")]
 mod allocs;
+#[cfg(feature = "lock-profile")]
+mod locks;
 #[cfg(tokio_unstable)]
 mod tasks;
 mod threads;
@@ -18,6 +20,10 @@ type Symbols = Arc<RwLock<HashMap<usize, String>>>;
 
 pub(super) fn routes(router: Router, _workers: &Workers, heap: bool) -> Router {
     let sampling = Router::new().route("/debug/pprof/threadcreate", get(threads::snapshot));
+    #[cfg(feature = "lock-profile")]
+    let sampling = sampling
+        .route("/debug/pprof/block", get(locks::report))
+        .route("/debug/pprof/mutex", get(locks::report));
     #[cfg(tokio_unstable)]
     let sampling = sampling.route(
         "/debug/pprof/goroutine",
