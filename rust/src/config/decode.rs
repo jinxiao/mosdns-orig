@@ -6,7 +6,7 @@ use anyhow::{Context, Result, ensure};
 
 pub(super) fn decode(mut raw: Value) -> Result<Config> {
     crate::cli::settings::prepare(&mut raw, crate::cli::settings::Target::Load, false)?;
-    normalize("", &mut raw, 0)?;
+    normalize("", &mut raw, 0, false)?;
     Ok(from_value(raw)?)
 }
 
@@ -125,7 +125,7 @@ fn coerce(field: &str, value: &mut Value) -> Result<()> {
     Ok(())
 }
 
-fn normalize(field: &str, value: &mut Value, depth: usize) -> Result<()> {
+fn normalize(field: &str, value: &mut Value, depth: usize, in_list: bool) -> Result<()> {
     ensure!(
         depth < crate::cli::settings::LOAD_DEPTH,
         "configuration nesting too deep"
@@ -133,6 +133,9 @@ fn normalize(field: &str, value: &mut Value, depth: usize) -> Result<()> {
     coerce(field, value)?;
     match value {
         Value::Mapping(fields) => {
+            if in_list {
+                crate::cli::settings::lowercase(fields)?;
+            }
             if depth == 0 && fields.get("include").is_some_and(Value::is_null) {
                 fields.remove("include");
             }
@@ -157,12 +160,13 @@ fn normalize(field: &str, value: &mut Value, depth: usize) -> Result<()> {
                     k.as_str().context("expected a configuration key")?,
                     v,
                     depth + 1,
+                    in_list,
                 )?;
             }
         }
         Value::Sequence(items) => {
             for v in items {
-                normalize("", v, depth + 1)?;
+                normalize("", v, depth + 1, true)?;
             }
         }
         _ => {}
@@ -291,7 +295,39 @@ fn integer(text: &str) -> Option<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::qps;
+    use super::{Value, decode, qps};
+
+    #[test]
+    fn list_keys_are_folded_before_coercion() {
+        let yaml = |s| serde_yaml_ng::from_str::<Value>(s).unwrap();
+        let raw = yaml("PLUGINS: [{Type: sequence, Args: {Exec: 'reject 3'}}]");
+        let config = decode(raw).unwrap();
+        assert_eq!(config.plugins[0].args, yaml("[{exec: 'reject 3'}]"));
+        let raw = yaml("Plugins: [{Type: forward, Args: {Health_Check: {Enabled: null}}}]");
+        assert_eq!(
+            decode(raw).unwrap().plugins[0].args,
+            yaml("{health_check: {}}")
+        );
+        let collision = yaml("plugins: [{Type: sequence, Args: [{Exec: a, exec: b}]}]");
+        assert!(
+            decode(collision)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("duplicate configuration key")
+        );
+        let mut deep = Value::Null;
+        for _ in 0..crate::cli::settings::LOAD_DEPTH {
+            deep = Value::Sequence(vec![deep]);
+        }
+        assert!(
+            decode(deep)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("nesting too deep")
+        );
+    }
 
     #[test]
     fn rounded_hex_rates() {

@@ -25,7 +25,7 @@ pub(crate) fn prepare(root: &mut Value, target: Target, json: bool) -> Result<()
     visit(root, target, json, true, 0, &mut remaining)
 }
 
-fn lowercase(map: &mut Mapping) -> Result<()> {
+pub(crate) fn lowercase(map: &mut Mapping) -> Result<()> {
     // Avoid rebuilding maps of ordinary lowercase plugin options.
     if map.keys().all(|k| {
         matches!(k, Value::String(key)
@@ -115,7 +115,9 @@ fn visit(
                 }
             }
         }
-        Value::Sequence(seq) => {
+        // Loading folds keys inside lists during weak type conversion.
+        // Only standalone format conversion needs a separate list walk.
+        Value::Sequence(seq) if target != Target::Load => {
             for child in seq {
                 visit(child, target, json, false, depth + 1, remaining)?;
             }
