@@ -1,11 +1,14 @@
-//! A forwarder does not interpret NAPTR flags. Go relays them as a DNS
-//! character string, including flags outside Hickory's application alphabet.
+//! A DNS forwarder treats NAPTR flags and ALPN identifiers as octets.
+//! Go relays these even outside Hickory's accepted character set.
 //! Keep Hickory's normal message decoder on the common path.
 use super::word;
 use hickory_proto::{
     ProtoError,
     op::{Header, Message, MessageParts, MessageType},
-    rr::{DNSClass, Name, RData, Record, RecordType, rdata::NAPTR},
+    rr::{
+        DNSClass, Name, RData, Record, RecordType,
+        rdata::{NAPTR, NULL},
+    },
     serialize::binary::{BinDecodable, BinDecoder},
 };
 
@@ -45,7 +48,7 @@ fn retry(data: &[u8]) -> Option<Message> {
                 Err(_) => {
                     src = src.clone(start as u16);
                     recovered = true;
-                    read_naptr(&mut src)?
+                    read_octets(&mut src)?
                 }
             };
             match u16::from(record.record_type()) {
@@ -83,16 +86,93 @@ fn retry(data: &[u8]) -> Option<Message> {
     )
 }
 
-fn read_naptr(src: &mut BinDecoder<'_>) -> Option<Record> {
+fn read_octets(src: &mut BinDecoder<'_>) -> Option<Record> {
     let owner = Name::read(src).ok()?;
-    if RecordType::read(src).ok()? != RecordType::NAPTR {
-        return None;
-    }
+    let kind = RecordType::read(src).ok()?;
     let class = DNSClass::read(src).ok()?;
     let ttl = src.read_u32().ok()?.unverified();
     let size = usize::from(src.read_u16().ok()?.unverified());
+    if size > src.len() {
+        return None;
+    }
+    let value = match kind {
+        RecordType::NAPTR => read_naptr(src, size)?,
+        RecordType::SVCB | RecordType::HTTPS => {
+            let body = src.read_slice(size).ok()?.unverified();
+            binding(body, true)?;
+            // The target is literal, and service parameter values cannot
+            // contain DNS name pointers. A redirect cannot invalidate them.
+            RData::Unknown {
+                code: kind,
+                rdata: NULL::with(body.to_vec()),
+            }
+        }
+        _ => return None,
+    };
+    let mut record = Record::from_rdata(owner, ttl, value);
+    record.set_dns_class(class);
+    Some(record)
+}
+
+// Validate the entire service binding before relaying it unchanged. Only
+// the cold decoder retry needs to prove ALPN caused the original failure.
+pub(super) fn binding(body: &[u8], binary_only: bool) -> Option<()> {
+    let mut src = octseq::parse::Parser::from_ref(body);
+    src.advance(2).ok()?;
+    domain::base::Name::parse(&mut src).ok()?;
+    let mut last = None;
+    let mut binary = false;
+    while src.remaining() != 0 {
+        let key = src.parse_u16_be().ok()?;
+        if key == u16::MAX || last.is_some_and(|prev| prev >= key) {
+            return None;
+        }
+        last = Some(key);
+        let len = usize::from(src.parse_u16_be().ok()?);
+        let value = src.parse_octets(len).ok()?;
+        match key {
+            0 => {
+                if len == 0 || !len.is_multiple_of(2) {
+                    return None;
+                }
+                let mut previous = 0;
+                for &pair in value.as_chunks::<2>().0 {
+                    let code = u16::from_be_bytes(pair);
+                    if code <= previous || code == u16::MAX {
+                        return None;
+                    }
+                    previous = code;
+                }
+            }
+            1 => {
+                let mut ids = value;
+                while let Some((&n, tail)) = ids.split_first() {
+                    if n == 0 {
+                        return None;
+                    }
+                    let (id, rest) = tail.split_at_checked(usize::from(n))?;
+                    if binary_only && std::str::from_utf8(id).is_err() {
+                        binary = true;
+                    }
+                    ids = rest;
+                }
+                if len == 0 {
+                    return None;
+                }
+            }
+            2 | 8 if len != 0 => return None,
+            3 if len != 2 => return None,
+            4 if len == 0 || !len.is_multiple_of(4) => return None,
+            6 if len == 0 || !len.is_multiple_of(16) => return None,
+            _ => {}
+        }
+    }
+    (!binary_only || binary).then_some(())
+}
+
+fn read_naptr(src: &mut BinDecoder<'_>, size: usize) -> Option<RData> {
     let end = src.index() + size;
-    if size > src.len() || size < 8 {
+    if size < 8 {
         return None;
     }
     let order = src.read_u16().ok()?.unverified();
@@ -124,14 +204,50 @@ fn read_naptr(src: &mut BinDecoder<'_>) -> Option<Record> {
         regexp.into(),
         replacement,
     );
-    let mut record = Record::from_rdata(owner, ttl, RData::NAPTR(naptr));
-    record.set_dns_class(class);
-    Some(record)
+    Some(RData::NAPTR(naptr))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn binding_retry_requires_binary_ids_and_complete_fields() {
+        let body = b"\0\x01\x02Mx\0\0\x01\0\x05\x02h2\x01\xff";
+        assert!(binding(body, true).is_some());
+        for end in 0..body.len() {
+            assert!(binding(&body[..end], true).is_none());
+        }
+        let mut ordinary = body.to_vec();
+        *ordinary.last_mut().unwrap() = b'A';
+        assert!(binding(&ordinary, true).is_none());
+        for tail in [
+            b"\0".as_slice(),
+            b"\0\x01\0\x02\x01a",
+            b"\0\x02\0\x01x",
+            b"\0\x03\0\x03abc",
+            b"\0\x04\0\x03abc",
+            b"\0\x06\0\x04abcd",
+            b"\0\x08\0\x01x",
+            b"\xff\xff\0\0",
+        ] {
+            assert!(binding(&[body.as_slice(), tail].concat(), true).is_none());
+        }
+        for prefix in [
+            b"\0\x01\xc0\x0c".as_slice(),
+            b"\0\x01\0\0\0\0\x04\0\x03\0\x01",
+            b"\0\x01\0\0\0\0\x04\0\x01\0\x01",
+            b"\0\x01\0\0\0\0\x01\x01",
+        ] {
+            assert!(binding(&[prefix, &body[6..]].concat(), true).is_none());
+        }
+        for value in [b"\0\x01\xff".as_slice(), b"\x01\xff\x02x"] {
+            let mut invalid = body[..8].to_vec();
+            invalid.extend((value.len() as u16).to_be_bytes());
+            invalid.extend(value);
+            assert!(binding(&invalid, true).is_none());
+        }
+    }
 
     #[test]
     fn only_flags_are_relaxed() {

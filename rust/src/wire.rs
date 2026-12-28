@@ -1,10 +1,10 @@
 //! Single-question DNS codec. Only emit pointers into our literal question.
 //! Validate simple answer sets in place. Decode other replies with Hickory.
+mod decode;
 pub(crate) mod extra;
-mod naptr;
 mod octet_reply;
+pub(crate) use decode::decode_message;
 use hickory_proto::op::{Edns, Message, MessageType, OpCode};
-pub(crate) use naptr::decode_message;
 use std::{borrow::Cow, net::IpAddr};
 
 pub fn word(b: &[u8], at: usize) -> u16 {
@@ -39,10 +39,9 @@ pub struct Query<'a> {
     pub meta: Option<std::sync::Arc<Meta>>,
 }
 
-// Hickory applies DNSSEC canonical casing when writing every SRV.
-// Serialize the already validated RDATA by itself to keep mixed-case
-// targets intact. A fresh encoder has no prior names to compress against,
-// as required by RFC 2782. Never copy pointers from the incoming wire.
+// A fresh encoder has no prior names to compress against. This keeps
+// SVCB and HTTPS targets literal (RFC 9460) and preserves the original
+// casing of SRV targets. Never copy pointers from the incoming wire.
 pub(crate) fn encode_reply(message: &mut Message) -> Result<Vec<u8>, hickory_proto::ProtoError> {
     use hickory_proto::{
         rr::{RData, Record, RecordType, rdata::NULL},
@@ -50,15 +49,18 @@ pub(crate) fn encode_reply(message: &mut Message) -> Result<Vec<u8>, hickory_pro
     };
     fn preserve(records: &mut [Record]) -> Result<(), hickory_proto::ProtoError> {
         for record in records {
-            if let RData::SRV(srv) = record.data()
-                && srv.target().iter().flatten().any(u8::is_ascii_uppercase)
-            {
-                let bytes = srv.to_bytes()?;
-                record.set_data(RData::Unknown {
-                    code: RecordType::SRV,
-                    rdata: NULL::with(bytes),
-                });
-            }
+            let (code, bytes) = match record.data() {
+                RData::SRV(srv) if srv.target().iter().flatten().any(u8::is_ascii_uppercase) => {
+                    (RecordType::SRV, srv.to_bytes()?)
+                }
+                RData::HTTPS(v) => (RecordType::HTTPS, v.to_bytes()?),
+                RData::SVCB(v) => (RecordType::SVCB, v.to_bytes()?),
+                _ => continue,
+            };
+            record.set_data(RData::Unknown {
+                code,
+                rdata: NULL::with(bytes),
+            });
         }
         Ok(())
     }

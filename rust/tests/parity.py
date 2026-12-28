@@ -620,7 +620,7 @@ class Parity(unittest.TestCase):
             ])
         self.compare_debug_print_records(cases)
 
-    def compare_debug_print_records(self, cases):
+    def compare_debug_print_records(self, cases, check_body=False):
         name = b"\x04test\0"
         with tempfile.TemporaryDirectory() as folder, socket.socket(type=socket.SOCK_DGRAM) as upstream:
             upstream.bind(("127.0.0.1", 0))
@@ -635,6 +635,8 @@ class Parity(unittest.TestCase):
                     upstream.sendto(reply + struct.pack("!HHHIH", 0xc00c, kind, 1, 12, len(rdata)) + rdata, peer)
                     response = client.recv(4096)
                     self.assertEqual(response[:8], struct.pack("!4H", 10+i, 0x8180, 1, 1), kind)
+                    if check_body:
+                        self.assertTrue(response.endswith(struct.pack("!H",len(rdata)) + rdata), (kind,rdata))
             def run(binary):
                 log = Path(folder) / ("go.log" if binary == GO else "rust.log")
                 resolve(binary, plugins, [], log=log, exchange=exchange)
@@ -899,6 +901,28 @@ class Parity(unittest.TestCase):
                     self.assertFalse(select.select([up], [], [], .05)[0])
                 resolve(binary, plugins, [], exchange=exchange)
 
+    def test_binding_binary_alpn(self):
+        # Each single-octet ID is opaque, including invalid UTF-8. Check
+        # forwarding bytes and the escaped presentation independently.
+        cases = []
+        for kind in [64, 65]:
+            for byte in range(256):
+                params = struct.pack("!HH", 1, 5) + b"\x02h2\x01" + bytes([byte])
+                params += struct.pack("!HHH", 3, 2, 443)
+                cases.append((kind, b"\0\x01\x02Mx\x07example\0" + params))
+        self.compare_debug_print_records(cases, check_body=True)
+
+    def test_binding_binary_cache(self):
+        params = bytes.fromhex("00000004000100030001000602ff80026833000200000003000201bb")
+        normal = params.replace(b"\xff\x80", b"h2")
+        for kind in [64, 65]:
+            for order, suffixes in [
+                ("binary", [params]*3), ("mixed", [params, normal, params]),
+                ("ordinary", [normal]*3),
+            ]:
+                with self.subTest(kind=kind, order=order):
+                    self.check_target_case(kind, b"\0\x01", suffixes)
+
     def test_naptr_flags(self):
         # The resolver relays the character strings without interpreting
         # application-specific flags or executing the replacement expression.
@@ -908,7 +932,7 @@ class Parity(unittest.TestCase):
         self.compare_debug_print_records(cases)
         self.check_target_case(35, prefix + b"\x04X!\0\xff\x03sip\0")
 
-    def check_target_case(self, kind, prefix):
+    def check_target_case(self, kind, prefix, params=None):
         # Each section has a distinct target. RDATA must stay uncompressed,
         # including when a redirect inserts a CNAME before the cached records.
         for writer, reader in [(RUST, GO), (GO, RUST), (RUST, RUST)]:
@@ -925,7 +949,9 @@ class Parity(unittest.TestCase):
                     return [*base, sequence("main", "$alias", "$store",
                                             dict(matches="has_resp", exec="accept"), last)]
                 targets = [b"\x03One\x04Test\0", b"\x03TWO\x04Test\0", b"\x03tHr\x04test\0"]
-                payloads = [prefix + target for target in targets]
+                if params:
+                    targets[1] = b"\x03TWO\x04test\0"
+                payloads = [prefix + target + suffix for target, suffix in zip(targets,params or [b""]*3,strict=True)]
                 def ask(client, addr, miss, redirect):
                     name = b"\x03src" if redirect else b"\x03dst"
                     question = name + b"\x04test\0" + struct.pack("!HH", kind, 1)
@@ -934,9 +960,10 @@ class Parity(unittest.TestCase):
                         query, peer = upstream.recvfrom(4096)
                         self.assertEqual(query[12:12+len(question)], question)
                         answer = query[:2] + struct.pack("!5H", 0x8180, 1, 1, 1, 1) + question
-                        # Accept a legacy compressed target in the additional
-                        # section. Offset 16 names the question's test suffix.
-                        for body in [*payloads[:2], payloads[2][:-6] + b"\xc0\x10"]:
+                        # Only SRV and NAPTR fixtures use a legacy compressed
+                        # target. SVCB and HTTPS targets must be literal.
+                        third = payloads[2] if params else payloads[2][:-6] + b"\xc0\x10"
+                        for body in [*payloads[:2], third]:
                             answer += struct.pack("!HHHIH", 0xc00c, kind, 1, 120, len(body)) + body
                         upstream.sendto(answer, peer)
                     response = client.recv(4096)
