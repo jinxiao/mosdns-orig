@@ -388,3 +388,38 @@ fn redirect_literal_dot_does_not_split_a_label() {
         assert_eq!(inline_reply(&yaml)[3] & 15, 5);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn fallback_does_not_adopt_standby_after_deadline() {
+    let yaml = r#"plugins:
+  - tag: slow
+    type: sleep
+    args: {duration: 6000}
+  - tag: ready
+    type: sequence
+    args:
+      - exec: black_hole 192.0.2.9
+  - tag: choose
+    type: fallback
+    args: {primary: slow, secondary: ready, threshold: 6000, always_standby: true}
+  - tag: main
+    type: sequence
+    args:
+      - exec: cache 100
+      - matches: has_resp
+        exec: accept
+      - exec: $choose
+  - type: udp_server
+    args: {entry: main}
+"#;
+    let listener = config::compile(yaml).unwrap().servers.remove(0);
+    for _ in 0..2 {
+        let pkt = packet();
+        let std::ops::ControlFlow::Continue(future) =
+            engine::resolve(&listener, Query::parse(&pkt).unwrap())
+        else {
+            panic!("late standby should never populate the cache");
+        };
+        assert_eq!(future.await[3] & 15, 2);
+    }
+}

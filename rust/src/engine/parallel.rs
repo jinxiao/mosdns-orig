@@ -1,0 +1,110 @@
+//! Branches have private rule stacks and query state. A losing branch may
+//! finish (and warm its own caches) but never extend the client's deadline.
+use super::{Frame, Listener, Query, Request};
+use crate::config::Fallback;
+use std::{
+    ops::ControlFlow::{Break, Continue},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    sync::Semaphore,
+    task::JoinHandle,
+    time::{Instant, sleep},
+};
+
+type Branch = JoinHandle<Option<Request>>;
+
+impl Request {
+    fn spawn_branch(
+        &mut self,
+        listener: &Arc<Listener>,
+        q: &Arc<Query<'static>>,
+        deadline: Instant,
+        frame: Frame,
+    ) -> Option<Branch> {
+        // The parent already owns its listener permit. Bound both simultaneous
+        // tasks and total work from nested fan-out, without waiting for a slot.
+        static TASKS: Semaphore = Semaphore::const_new(4096);
+        let slot = TASKS.try_acquire().ok()?;
+        let forks = self
+            .forks
+            .get_or_insert_with(|| Arc::new(AtomicUsize::new(0)));
+        if forks.fetch_add(1, Ordering::Relaxed) >= 256 || Instant::now() >= deadline {
+            return None;
+        }
+        let mut branch = Request {
+            forks: Some(forks.clone()),
+            aliases: self.aliases.clone(),
+            current: None,
+            frame,
+            callers: Vec::new(),
+            fuel: self.fuel,
+            answer: self.answer.clone(),
+            cacheable: self.cacheable,
+            generation: self.generation,
+            marks: self.marks.clone(),
+        };
+        let listener = listener.clone();
+        let q = q.clone();
+        Some(tokio::spawn(async move {
+            let _slot = slot;
+            if Instant::now() >= deadline {
+                return None;
+            }
+            let result = match branch.advance(&listener, &q) {
+                Break(result) => result,
+                Continue(pending) => branch.resume(&listener, &q, pending, deadline, true).await,
+            };
+            result.ok().map(|()| branch)
+        }))
+    }
+
+    pub(super) async fn fallback(
+        &mut self,
+        listener: &Arc<Listener>,
+        q: &Arc<Query<'static>>,
+        deadline: Instant,
+        f: &Fallback,
+    ) -> Result<(), ()> {
+        let mut start = |rules| {
+            let task = self.spawn_branch(listener, q, deadline, Frame::new(rules));
+            async move { task?.await.ok().flatten().filter(|r| r.answer.is_some()) }
+        };
+        let primary = start(&f.primary);
+        tokio::pin!(primary);
+        let standby = f.always_standby.then(|| start(&f.secondary));
+        let delay = Duration::from_millis(f.threshold_ms)
+            .min(deadline.saturating_duration_since(Instant::now()));
+        let winner = tokio::select! {
+            result = &mut primary => match result {
+                Some(answer) => Some(answer),
+                None => standby.unwrap_or_else(|| start(&f.secondary)).await,
+            },
+            _ = sleep(delay) => {
+                // The threshold opens the race. A slower secondary can
+                // still lose to the primary after this point.
+                let secondary = standby.unwrap_or_else(|| start(&f.secondary));
+                tokio::pin!(secondary);
+                tokio::select! {
+                    Some(answer) = &mut primary => Some(answer),
+                    Some(answer) = &mut secondary => Some(answer),
+                    else => None,
+                }
+            }
+        }
+        .ok_or(())?;
+        // A timer and an already-completed standby may be ready together.
+        if Instant::now() >= deadline {
+            return Err(());
+        }
+        self.answer = winner.answer;
+        self.aliases = winner.aliases;
+        self.cacheable = winner.cacheable;
+        self.generation += 1;
+        Ok(())
+    }
+}

@@ -105,6 +105,38 @@ class Parity(unittest.TestCase):
         self.assertEqual(resolve(RUST, plugins, queries), expected)
         return expected
 
+    def test_fallback_response_selection(self):
+        # No answer, an explicit SERVFAIL and an execution error are distinct.
+        for primary, secondary, standby, expected in [
+            (["mark 9"], ["reject 3"], False, 3),
+            (["reject 2"], ["reject 3"], False, 2),
+            (["mark 9"], ["mark 9"], True, 2),
+            (["sleep 120", "reject 1"], ["reject 3"], False, 3),
+            (["sleep 60", "reject 1"], ["sleep 180", "reject 3"], False, 1),
+            (["sleep 5", "reject 1"], ["reject 3"], True, 1),
+            (["sleep 120", "reject 1"], ["reject 3"], True, 3),
+            (["mark 9"], ["reject 3"], True, 3),
+        ]:
+            with self.subTest(primary=primary, secondary=secondary, standby=standby):
+                result = self.compare([
+                    sequence("p", *primary), sequence("s", *secondary),
+                    dict(type="fallback", tag="choose", args=dict(
+                        primary="p", secondary="s", threshold=30, always_standby=standby)),
+                    sequence("main", "$choose"),
+                ])
+                self.assertEqual(result[0][0] & 15, expected)
+
+    def test_nested_fallback_keeps_marks_local(self):
+        result = self.compare([
+            sequence("empty", "mark 10"),
+            dict(type="fallback", tag="failed", args=dict(primary="empty", secondary="empty")),
+            sequence("secondary", "mark 7", dict(matches="mark 4", exec="reject 3")),
+            dict(type="fallback", tag="choose", args=dict(primary="failed", secondary="secondary")),
+            sequence("main", "mark 4", "$choose", dict(matches="mark 7", exec="reject 1"),
+                     dict(matches=["mark 4", "rcode 3"], exec="reject 5")),
+        ])
+        self.assertEqual(result[0][0] & 15, 5)
+
     def test_config_formats_and_includes(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

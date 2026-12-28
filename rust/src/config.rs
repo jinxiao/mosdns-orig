@@ -82,6 +82,24 @@ struct Sleep {
     duration: u64,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FallbackOptions {
+    primary: String,
+    secondary: String,
+    #[serde(default)]
+    threshold: i64,
+    #[serde(default)]
+    always_standby: bool,
+}
+
+pub struct Fallback {
+    pub primary: Arc<Vec<Rule>>,
+    pub secondary: Arc<Vec<Rule>>,
+    pub threshold_ms: u64,
+    pub always_standby: bool,
+}
+
 pub struct Listener {
     pub addr: SocketAddr,
     pub tcp: Option<crate::tcp::Options>,
@@ -94,6 +112,7 @@ pub struct Listener {
 
 #[derive(Clone)]
 pub enum Action {
+    Fallback(Arc<Fallback>),
     Redirect(Arc<crate::redirect::Redirect>),
     Reverse(Arc<crate::reverse::Reverse>),
     Arbitrary(Arc<crate::zone::Zone>),
@@ -425,6 +444,15 @@ fn build(mut cfg: Config) -> Result<Plan> {
     let mut addresses = HashSet::new();
     for plugin in ordered {
         let Plugin { tag, kind, args } = plugin;
+        let resolve = |tag: &str| -> Result<_> {
+            Ok(match plugins.get(tag).context("unknown entry tag")? {
+                Action::Call(rules) => rules.clone(),
+                a => Arc::new(vec![Rule {
+                    tests: vec![],
+                    action: a.clone(),
+                }]),
+            })
+        };
         let action = match kind.as_str() {
             "rate_limiter" => {
                 let limit = crate::limiter::Limiter::new(from_value(args)?)?;
@@ -460,6 +488,19 @@ fn build(mut cfg: Config) -> Result<Plan> {
                 Action::Cache(cache)
             }
             "forward" => Action::Forward(Arc::new(Forward::new(from_value(args)?)?)),
+            "fallback" => {
+                let f: FallbackOptions = from_value(args)?;
+                Action::Fallback(Arc::new(Fallback {
+                    primary: resolve(&f.primary)?,
+                    secondary: resolve(&f.secondary)?,
+                    threshold_ms: if f.threshold > 0 {
+                        f.threshold as u64
+                    } else {
+                        500
+                    },
+                    always_standby: f.always_standby,
+                }))
+            }
             "sequence" => {
                 let steps: Vec<Step> = from_value(args)?;
                 let rules = steps
@@ -500,15 +541,6 @@ fn build(mut cfg: Config) -> Result<Plan> {
                     addr.port() != 0 && addresses.insert((tcp.is_some(), addr)),
                     "duplicate or ephemeral listener"
                 );
-                let resolve = |tag: &str| -> Result<_> {
-                    Ok(match plugins.get(tag).context("unknown entry tag")? {
-                        Action::Call(rules) => rules.clone(),
-                        a => Arc::new(vec![Rule {
-                            tests: vec![],
-                            action: a.clone(),
-                        }]),
-                    })
-                };
                 let (entry, http) = if is_http {
                     ensure!(
                         s.entry.is_none() && !s.listen.is_empty(),

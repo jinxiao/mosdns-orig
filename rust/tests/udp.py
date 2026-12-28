@@ -92,6 +92,41 @@ def forward(*endpoints, options="", timeout=500):
 
 
 class UDP(unittest.TestCase):
+    def test_fallback_standby_starts_before_threshold(self):
+        with local_socket() as upstream, local_socket() as client:
+            plugins = forward(upstream) + """
+  - tag: primary
+    type: sequence
+    args:
+      - exec: sleep 100
+      - exec: reject 3
+  - tag: choose
+    type: fallback
+    args: {primary: primary, secondary: up, threshold: 1500, always_standby: true}
+"""
+            with running("      - exec: $choose", plugins, limit=1) as port:
+                client.sendto(query(44), ("127.0.0.1", port))
+                data, addr = upstream.recvfrom(4096)
+                upstream.sendto(response(data), addr)
+                reply = client.recv(4096)
+                self.assertEqual(reply[3] & 15, 3)
+
+    def test_fallback_primary_timeout_starts_secondary(self):
+        with local_socket() as upstream, local_socket() as client:
+            plugins = forward(upstream, timeout=60) + """
+  - tag: backup
+    type: sequence
+    args:
+      - exec: black_hole 192.0.2.8
+  - tag: choose
+    type: fallback
+    args: {primary: up, secondary: backup, threshold: 4000}
+"""
+            with running("      - exec: $choose", plugins, limit=1) as port:
+                client.sendto(query(44, edns=False), ("127.0.0.1", port))
+                upstream.recvfrom(4096)
+                self.assertEqual(client.recv(4096)[-4:], socket.inet_aton("192.0.2.8"))
+
     def test_fallback_retains_original_working_directory(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

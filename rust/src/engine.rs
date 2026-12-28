@@ -1,3 +1,4 @@
+mod parallel;
 use crate::{
     cache::{Cache, Ticket},
     config::{Action, Listener, Rule},
@@ -46,11 +47,13 @@ impl Frame {
 }
 
 enum Pending {
+    Fallback(Arc<crate::config::Fallback>),
     Forward(Arc<Forward>),
     Sleep(Duration),
 }
 
 struct Request {
+    forks: Option<Arc<std::sync::atomic::AtomicUsize>>,
     aliases: crate::redirect::Aliases,
     current: Option<Arc<Query<'static>>>,
     frame: Frame,
@@ -84,6 +87,7 @@ impl Request {
         // Resume at the rule after this cache, before installing the stale
         // answer. Jumps continue, but a $tag caller is outside this scope.
         let request = Request {
+            forks: self.forks.clone(),
             aliases: self.aliases.clone(),
             current: None,
             frame: Frame {
@@ -119,12 +123,12 @@ impl Request {
         &mut self,
         listener: &Arc<Listener>,
         original: &Query,
-    ) -> ControlFlow<Vec<u8>, Pending> {
+    ) -> ControlFlow<Result<(), ()>, Pending> {
         loop {
             let q = self.current.as_deref().unwrap_or(original);
             if let Some(rule) = self.frame.rules.get(self.frame.next) {
                 if self.fuel == 0 {
-                    return Break(original.error(2));
+                    return Break(Err(()));
                 }
                 self.fuel -= 1;
                 self.frame.next += 1;
@@ -180,7 +184,7 @@ impl Request {
                     Action::Redirect(redirect) => {
                         if let Some(target) = redirect.target(q) {
                             let Some(mut next) = q.renamed(&target.name) else {
-                                return Break(original.error(2));
+                                return Break(Err(()));
                             };
                             next.spelling = target.spelling.clone();
                             let previous = self.current.replace(Arc::new(next));
@@ -221,7 +225,7 @@ impl Request {
                     }
                     Action::Call(chain) => {
                         if self.callers.len() == 31 {
-                            return Break(original.error(2));
+                            return Break(Err(()));
                         }
                         let child = Frame::new(chain);
                         self.callers.push(std::mem::replace(&mut self.frame, child));
@@ -239,6 +243,7 @@ impl Request {
                         }
                         continue;
                     }
+                    Action::Fallback(f) => return Continue(Pending::Fallback(f.clone())),
                     Action::Sleep(0) => continue,
                     Action::Sleep(ms) => {
                         return Continue(Pending::Sleep(Duration::from_millis(*ms)));
@@ -257,7 +262,7 @@ impl Request {
                         if let Some(answer) = &mut self.answer {
                             let before = previous.as_deref().unwrap_or(original);
                             let Some(restored) = crate::redirect::restore(answer, before, q) else {
-                                return Break(original.error(2));
+                                return Break(Err(()));
                             };
                             *answer = restored;
                             self.aliases.prepend(q.spelling.as_ref());
@@ -281,9 +286,7 @@ impl Request {
                 }
             }
             let Some(parent) = self.callers.pop() else {
-                return Break(
-                    original.finish(self.answer.take().unwrap_or_else(|| original.error(5))),
-                );
+                return Break(Ok(()));
             };
             self.frame = parent;
         }
@@ -303,6 +306,7 @@ pub fn resolve_at(
     rules: &Arc<Vec<Rule>>,
 ) -> ControlFlow<Vec<u8>, impl Future<Output = Vec<u8>> + use<>> {
     let req = Request {
+        forks: None,
         aliases: Default::default(),
         current: None,
         frame: Frame::new(rules),
@@ -323,41 +327,80 @@ fn drive(
     background: bool,
 ) -> ControlFlow<Vec<u8>, impl Future<Output = Vec<u8>> + Send + use<>> {
     let deadline = Instant::now() + Duration::from_secs(5);
-    let mut pending = req.advance(listener, &query)?;
+    let pending = match req.advance(listener, &query) {
+        Break(result) => return Break(req.finish(&query, result)),
+        Continue(pending) => pending,
+    };
     // Only suspended queries outlive the receive buffer and need a task and a permit.
     let q = Arc::new(query.into_owned());
     let listener = listener.clone();
     Continue(async move {
+        let result = req
+            .resume(&listener, &q, pending, deadline, background)
+            .await;
+        req.finish(&q, result)
+    })
+}
+
+impl Request {
+    // A branch which ran out of rules without an answer must remain
+    // distinguishable from one which explicitly replied REFUSED.
+    fn finish(self, q: &Query, result: Result<(), ()>) -> Vec<u8> {
+        match result {
+            Ok(()) => q.finish(self.answer.unwrap_or_else(|| q.error(5))),
+            Err(()) => q.error(2),
+        }
+    }
+
+    async fn resume(
+        &mut self,
+        listener: &Arc<Listener>,
+        q: &Arc<Query<'static>>,
+        mut pending: Pending,
+        deadline: Instant,
+        background: bool,
+    ) -> Result<(), ()> {
         loop {
             // Lazy refreshes already hold a separate bounded background slot.
             let Ok(slot) = (!background)
                 .then(|| listener.permits.try_acquire())
                 .transpose()
             else {
-                return q.error(2);
+                return Err(());
             };
             match pending {
+                Pending::Fallback(f) => {
+                    let question = self.current.as_ref().unwrap_or(q).clone();
+                    // Keep branch selection state out of ordinary forwarding futures.
+                    let race = Box::pin(self.fallback(listener, &question, deadline, &f));
+                    tokio::time::timeout_at(deadline, race)
+                        .await
+                        .map_err(|_| ())??;
+                }
                 Pending::Forward(up) => {
-                    let question = req.current.as_ref().unwrap_or(&q).clone();
+                    let question = self.current.as_ref().unwrap_or(q).clone();
                     let Some(reply) = up.resolve(question, deadline).await else {
-                        return q.error(2);
+                        return Err(());
                     };
-                    req.set_answer(reply.data);
-                    req.cacheable = reply.cacheable;
+                    self.set_answer(reply.data);
+                    self.cacheable = reply.cacheable;
                 }
                 Pending::Sleep(delay) => {
                     if delay >= deadline.saturating_duration_since(Instant::now()) {
                         tokio::time::sleep_until(deadline).await;
-                        return q.error(2);
+                        return Err(());
                     }
                     tokio::time::sleep(delay).await;
                 }
             }
             drop(slot);
-            match req.advance(&listener, &q) {
+            if Instant::now() >= deadline {
+                return Err(());
+            }
+            match self.advance(listener, q) {
                 Break(reply) => return reply,
                 Continue(next) => pending = next,
             }
         }
-    })
+    }
 }

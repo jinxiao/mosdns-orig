@@ -43,3 +43,6 @@ tempfile = "3"
 
 [profile.release]
 lto = "thin"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
