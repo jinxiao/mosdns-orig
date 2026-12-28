@@ -1,3 +1,4 @@
+mod health;
 use crate::{
     pipeline::{Dialer, Pipeline},
     pool::{Lease, Pool},
@@ -45,6 +46,7 @@ pub struct Options {
     concurrent: i32,
     timeout_ms: u64,
     retries: u32,
+    health_check: health::Options,
 }
 
 #[derive(Deserialize)]
@@ -62,6 +64,8 @@ enum Endpoint {
 }
 
 struct Target {
+    tag: String,
+    health: Option<health::Health>,
     endpoints: Vec<Endpoint>,
     next: AtomicUsize,
 }
@@ -102,6 +106,8 @@ impl Target {
         idle: u32,
         addresses: Option<Addresses>,
         enable_pipeline: bool,
+        tag: String,
+        monitor: Option<Arc<health::Monitor>>,
     ) -> Result<Self> {
         let (scheme, rest) = value.split_once("://").unwrap_or(("udp", value));
         let pipeline = enable_pipeline || scheme.ends_with("+pipeline");
@@ -174,9 +180,30 @@ impl Target {
             endpoints.push(endpoint);
         }
         Ok(Self {
+            tag,
+            health: monitor.map(health::Health::new),
             endpoints,
             next: AtomicUsize::new(0),
         })
+    }
+
+    fn healthy(&self) -> bool {
+        self.health.as_ref().is_none_or(health::Health::healthy)
+    }
+
+    async fn ask(self: &Arc<Self>, q: &Query<'_>, deadline: Instant) -> Option<crate::wire::Reply> {
+        if Instant::now() >= deadline {
+            return None;
+        }
+        let result = timeout_at(deadline, self.exchange(q, deadline))
+            .await
+            .ok()
+            .flatten()
+            .filter(|_| Instant::now() < deadline);
+        if let Some(health) = &self.health {
+            health.record(self, result.is_some());
+        }
+        result
     }
 
     async fn exchange(&self, q: &Query<'_>, deadline: Instant) -> Option<crate::wire::Reply> {
@@ -192,7 +219,9 @@ impl Target {
             }
             let until = now + (deadline - now) / (n - i) as u32;
             let endpoint = &self.endpoints[(start + i) % n];
-            if let Ok(Some(reply)) = timeout_at(until, endpoint.exchange(q, until)).await {
+            if let Ok(Some(reply)) = timeout_at(until, endpoint.exchange(q, until)).await
+                && Instant::now() < until
+            {
                 return Some(reply);
             }
         }
@@ -345,7 +374,7 @@ pub struct Forward {
     next: AtomicUsize,
     budget: Duration,
     retries: u32,
-    flights: Flights,
+    flights: Arc<Flights>,
 }
 
 impl Forward {
@@ -381,11 +410,12 @@ impl Forward {
             !rr || o.concurrent <= 1,
             "round_robin requires concurrent <= 1"
         );
+        let monitor = o.health_check.build()?;
         let mut tags = std::collections::HashSet::new();
         let mut targets = Vec::new();
         for up in o.upstreams {
             ensure!(
-                up.tag.is_empty() || tags.insert(up.tag),
+                up.tag.is_empty() || tags.insert(up.tag.clone()),
                 "duplicate upstream tag"
             );
             targets.push(Arc::new(Target::parse(
@@ -393,6 +423,8 @@ impl Forward {
                 up.idle_timeout,
                 up.dial_addr,
                 up.enable_pipeline,
+                up.tag,
+                monitor.clone(),
             )?));
         }
         let width = (o.concurrent.clamp(1, 3) as usize).min(targets.len());
@@ -408,8 +440,72 @@ impl Forward {
             next: AtomicUsize::new(0),
             budget,
             retries: o.retries,
-            flights: Mutex::default(),
+            flights: Arc::default(),
         })
+    }
+
+    // Rotate independently at each call site. Unrestricted calls share
+    // in-flight queries across listeners. Never mix different subsets.
+    pub fn select(&self, tags: &[&str]) -> Result<Self> {
+        let mut targets = Vec::new();
+        if tags.is_empty() {
+            targets.clone_from(&self.targets);
+        } else {
+            for tag in tags {
+                let target = self
+                    .targets
+                    .iter()
+                    .find(|u| u.tag == *tag)
+                    .with_context(|| format!("unknown upstream tag {tag}"))?;
+                if !targets.iter().any(|u| Arc::ptr_eq(u, target)) {
+                    targets.push(target.clone());
+                }
+            }
+        }
+        Ok(Self {
+            width: self.width.min(targets.len()),
+            targets,
+            round_robin: self.round_robin,
+            next: AtomicUsize::new(0),
+            budget: self.budget,
+            retries: self.retries,
+            flights: if tags.is_empty() {
+                self.flights.clone()
+            } else {
+                Arc::default()
+            },
+        })
+    }
+
+    fn start(&self) -> usize {
+        let n = self.targets.len();
+        if n == 1 {
+            return 0;
+        }
+        if !self.round_robin {
+            return rand::random_range(0..n);
+        }
+        if self.targets[0].health.is_none() {
+            return self.next.fetch_add(1, Ordering::Relaxed) % n;
+        }
+        let mut pos = self.next.load(Ordering::Relaxed);
+        loop {
+            let Some(i) = (0..n)
+                .map(|i| (pos + i) % n)
+                .find(|i| self.targets[*i].healthy())
+            else {
+                return 0;
+            };
+            match self.next.compare_exchange_weak(
+                pos,
+                (i + 1) % n,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => return i,
+                Err(current) => pos = current,
+            }
+        }
     }
 
     pub async fn resolve(
@@ -433,6 +529,10 @@ impl Forward {
         };
         if let Some(mut rx) = waiter {
             timeout_at(end, rx.changed()).await.ok()?.ok()?;
+            // A follower may have less time left than the leader.
+            if Instant::now() >= end {
+                return None;
+            }
             return rx.borrow().clone();
         }
         let guard = Leader {
@@ -451,36 +551,47 @@ impl Forward {
 
     async fn race(&self, q: Arc<Query<'static>>, end: Instant) -> Option<crate::wire::Reply> {
         let n = self.targets.len();
-        let mut pos = if self.round_robin {
-            self.next.fetch_add(1, Ordering::Relaxed) % n
-        } else {
-            rand::random_range(0..n)
-        };
+        let mut pos = self.start();
         for remaining in (1..=self.retries + 1).rev() {
             let now = Instant::now();
             if now >= end {
                 return None;
             }
             let deadline = now + (end - now) / remaining;
-            if self.width == 1 {
-                let target = &self.targets[pos];
+            let mut group = [0; 3];
+            let mut count = 0;
+            for _ in 0..n {
+                let i = pos;
                 pos = (pos + 1) % n;
-                if let Ok(Some(reply)) = timeout_at(deadline, target.exchange(&q, deadline)).await {
+                if self.targets[i].healthy() {
+                    group[count] = i;
+                    count += 1;
+                    if count == self.width {
+                        break;
+                    }
+                }
+            }
+            if count == 0 {
+                return None;
+            }
+            if count == 1 {
+                if let Some(reply) = self.targets[group[0]].ask(&q, deadline).await {
                     return Some(reply);
                 }
                 continue;
             }
             let mut tasks = JoinSet::new();
-            for _ in 0..self.width {
-                let target = self.targets[pos].clone();
-                pos = (pos + 1) % n;
+            for &i in &group[..count] {
+                let target = self.targets[i].clone();
                 let q = q.clone();
-                tasks.spawn(async move { target.exchange(&q, deadline).await });
+                tasks.spawn(async move { target.ask(&q, deadline).await });
             }
+            // Each worker enforces the deadline. Let timed-out attempts
+            // record their health before selecting the next retry group.
             let mut fallback = None;
-            while let Ok(Some(result)) = timeout_at(deadline, tasks.join_next()).await {
+            while let Some(result) = tasks.join_next().await {
                 if let Ok(Some(reply)) = result {
-                    if matches!(reply.data[3] & 15, 0 | 3) {
+                    if matches!(reply.rcode, 0 | 3) {
                         return Some(reply);
                     }
                     fallback = Some(reply);

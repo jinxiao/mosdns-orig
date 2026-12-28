@@ -11,6 +11,7 @@ pub fn word(b: &[u8], at: usize) -> u16 {
 pub struct Reply {
     pub data: Vec<u8>,
     pub cacheable: bool,
+    pub rcode: u16,
 }
 
 pub struct Meta {
@@ -25,6 +26,7 @@ pub struct Query<'a> {
     limit: usize,
     edns: bool,
     dnssec: bool,
+    probe: bool,
     pub client: Option<IpAddr>,
     pub meta: Option<std::sync::Arc<Meta>>,
 }
@@ -129,6 +131,7 @@ impl<'a> Query<'a> {
             limit,
             edns,
             dnssec,
+            probe: false,
             client: None,
             meta: None,
         })
@@ -222,11 +225,19 @@ impl<'a> Query<'a> {
         name
     }
 
+    pub fn probe(packet: &[u8]) -> Option<Query<'static>> {
+        let mut q = Query::parse(packet)?.into_owned();
+        q.probe = true;
+        Some(q)
+    }
+
     pub fn upstream(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.end + 11);
         out.extend_from_slice(&self.raw[..self.end]);
         out[..2].copy_from_slice(&rand::random::<u16>().to_be_bytes());
-        opt(&mut out, self.dnssec);
+        if !self.probe {
+            opt(&mut out, self.dnssec);
+        }
         out
     }
     fn header(&self, code: u8) -> Vec<u8> {
@@ -237,10 +248,12 @@ impl<'a> Query<'a> {
         out[11] = 0;
         out
     }
-    pub fn error(&self, code: u8) -> Vec<u8> {
-        let mut out = self.header(code);
-        if self.edns {
-            opt(&mut out, self.dnssec)
+    pub fn error(&self, code: u16) -> Vec<u8> {
+        let mut out = self.header((code & 15) as u8);
+        if self.edns || code > 15 {
+            opt(&mut out, self.dnssec);
+            let ext = out.len() - 6;
+            out[ext] = (code >> 4) as u8;
         }
         out
     }
@@ -317,11 +330,17 @@ impl<'a> Query<'a> {
     pub fn finish(&self, mut out: Vec<u8>) -> Vec<u8> {
         // Match the Go entry handler: this server provides recursion even
         // when the selected upstream omits RA.
+        // Keep extended errors available to matchers and health checks.
+        // Go cannot pack the final response without a client OPT. An empty
+        // result signals a packing failure to the transport.
+        if !self.edns && word(&out, 10) != 0 && crate::records::rcode(&out) > 15 {
+            return Vec::new();
+        }
         out[3] |= 128;
         if out.len() > self.limit
             && crate::records::truncate(&mut out, self.limit, self.edns).is_none()
         {
-            let mut short = self.error(out[3] & 15);
+            let mut short = self.error((out[3] & 15).into());
             short[2] = out[2] | 2;
             short[3] = out[3];
             if self.edns {
@@ -352,9 +371,7 @@ impl<'a> Query<'a> {
         {
             return None;
         }
-        if u16::from(m.response_code()) > 15 && !self.edns {
-            return None;
-        }
+        let rcode = u16::from(m.response_code());
         // An upstream may supply ECS even for a plain query. Remember it
         // before replacing upstream OPT with the client's OPT.
         use hickory_proto::rr::rdata::opt::EdnsCode;
@@ -362,14 +379,15 @@ impl<'a> Query<'a> {
             .extensions()
             .as_ref()
             .is_some_and(|e| e.options().get(EdnsCode::Subnet).is_some());
-        *m.extensions_mut() = self.edns.then(|| {
+        *m.extensions_mut() = (self.edns || rcode > 15).then(|| {
             let mut opt = Edns::new();
             opt.set_dnssec_ok(self.dnssec).set_max_payload(1200);
             opt
         });
         Some(Reply {
             data: m.to_vec().ok()?,
-            cacheable,
+            cacheable: cacheable && rcode <= 15,
+            rcode,
         })
     }
 }

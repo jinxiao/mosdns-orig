@@ -971,6 +971,131 @@ class UDP(unittest.TestCase):
                 self.assertEqual(d[1], 5)
                 self.assertIn(socket.inet_pton(socket.AF_INET6, "2001:db8::1"), d)
 
+    def test_health_ejection_and_recovery(self):
+        with local_socket() as a, local_socket() as b, local_socket() as client:
+            forwarder = f"""  - tag: up
+    type: forward
+    args:
+      strategy: round_robin
+      timeout_ms: 150
+      health_check: {{enabled: true, failure_threshold: 1, interval_ms: 500, timeout_ms: 400, domain: probe.test}}
+      upstreams:
+        - {{tag: a, addr: "127.0.0.1:{a.getsockname()[1]}"}}
+        - {{tag: b, addr: "127.0.0.1:{b.getsockname()[1]}"}}"""
+            rules = """      - matches: qname full:only
+        exec: $up a
+      - matches: "!has_resp"
+        exec: $up a b a"""
+            with running(rules, forwarder) as port:
+                client.connect(("127.0.0.1", port))
+                client.send(query(1, b"only"))
+                self.assertEqual(a.recv(2048)[12:17], b"\x04only")
+                self.assertEqual(client.recv(2048)[3] & 15, 2)
+                # All members in the single-tag subset were ejected. A
+                # different subset shares the outage and must skip a.
+                client.send(query(2, b"only"))
+                self.assertEqual(client.recv(2048)[3] & 15, 2)
+                for i in (3, 4):
+                    client.send(query(i))
+                    packet, addr = b.recvfrom(2048)
+                    b.sendto(response(packet), addr)
+                    self.assertEqual(client.recv(2048)[7], 1)
+                probe, addr = a.recvfrom(2048)
+                self.assertEqual(probe[2:], bytes.fromhex("01000001000000000000") +
+                                 b"\x05probe\x04test\x00\x00\x01\x00\x01")
+                # Any valid DNS response proves reachability, including SERVFAIL.
+                a.sendto(probe[:2] + b"\x81\x82" + probe[4:], addr)
+                time.sleep(.05)
+                client.send(query(5, b"only"))
+                packet, addr = a.recvfrom(2048)
+                a.sendto(response(packet), addr)
+                self.assertEqual(client.recv(2048)[7], 1)
+
+    def test_tagged_round_robin_rotation(self):
+        with local_socket() as first, local_socket() as last, local_socket() as s:
+            forwarder = f"""  - tag: up
+    type: forward
+    args:
+      strategy: round_robin
+      upstreams:
+        - {{tag: a, addr: "127.0.0.1:{first.getsockname()[1]}"}}
+        - {{tag: b, addr: "127.0.0.1:{last.getsockname()[1]}"}}"""
+            rules = """      - matches: qname full:special
+        exec: $up b b a
+      - matches: "!has_resp"
+        exec: $up b a"""
+            with running(rules, forwarder) as port:
+                s.connect(("127.0.0.1", port))
+                for i, expected in enumerate((last, last, first, first, last, last)):
+                    s.send(query(i, b"special" if i % 2 else b"test"))
+                    packet, addr = expected.recvfrom(2048)
+                    expected.sendto(response(packet), addr)
+                    self.assertEqual(s.recv(2048)[7], 1)
+
+    def test_health_race_cancellation(self):
+        opts = """      concurrent: 2
+      health_check: {enabled: true, failure_threshold: 1, interval_ms: 5000}"""
+        with local_socket() as a, local_socket() as b, local_socket() as client, running(
+                "      - exec: $up", forward(a, b, options=opts)) as port:
+            client.connect(("127.0.0.1", port))
+            for i in range(4):
+                client.send(query(i))
+                a.recv(2048)
+                request, addr = b.recvfrom(2048)
+                b.sendto(response(request), addr)
+                self.assertEqual(client.recv(2048)[7], 1)
+
+    def test_extended_rcode_race_and_health(self):
+        options = """      concurrent: 2
+      health_check: {enabled: true, failure_threshold: 1, interval_ms: 5000}"""
+        with local_socket() as a, local_socket() as b, local_socket() as client, running(
+                "      - exec: $up", forward(a, b, options=options, timeout=400)) as port:
+            client.connect(("127.0.0.1", port))
+            for edns in (False, True, True):
+                client.send(query(10, edns=edns))
+                first, addr = a.recvfrom(2048)
+                second, other = b.recvfrom(2048)
+                # BADVERS has the same low four bits as NOERROR.
+                a.sendto(first[:2] + b"\x81\x80" + first[4:-6] + b"\x01" + first[-5:], addr)
+                time.sleep(.02)
+                b.sendto(response(second), other)
+                self.assertEqual(client.recv(2048)[7], 1)
+
+    def test_extended_rcode_reject(self):
+        with running("      - exec: reject 4095", tcp="") as port, local_socket() as client:
+            addr = ("127.0.0.1", port)
+            client.sendto(query(1), addr)
+            result = client.recv(2048)
+            self.assertEqual((result[-6], result[3] & 15), (255, 15))
+            client.settimeout(.15)
+            client.sendto(query(2, edns=False), addr)
+            with self.assertRaises(socket.timeout):
+                client.recv(2048)
+            with socket.create_connection(addr, 2) as tcp:
+                tcp.sendall(frame(query(3, edns=False)))
+                self.assertEqual(tcp.recv(2), b"")
+
+    def test_health_retry_and_failed_probe(self):
+        opts = """      strategy: round_robin
+      retries: 2
+      health_check: {enabled: true, failure_threshold: 1, interval_ms: 200, timeout_ms: 100}"""
+        with local_socket() as up, local_socket() as client, running(
+                "      - exec: $up", forward(up, options=opts, timeout=450)) as port:
+            client.connect(("127.0.0.1", port))
+            client.send(query(1))
+            self.assertEqual(up.recv(2048)[12:17], b"\x04test")
+            self.assertEqual(client.recv(2048)[3] & 15, 2)
+            # No retry to the ejected target. The default probe is root A.
+            for _ in range(2):
+                probe, addr = up.recvfrom(2048)
+                self.assertEqual(probe[12:], bytes.fromhex("0000010001"))
+            up.sendto(probe[:2] + b"\x81\x80" + probe[4:], addr)
+            time.sleep(.05)
+            client.send(query(2))
+            packet, addr = up.recvfrom(2048)
+            up.sendto(response(packet), addr)
+            self.assertEqual(client.recv(2048)[7], 1)
+
     def test_retry_and_race(self):
         for options in ("      strategy: round_robin\n      retries: 1", "      concurrent: 2"):
             with local_socket() as a, local_socket() as b, local_socket() as s, running(

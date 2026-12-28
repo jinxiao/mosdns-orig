@@ -99,7 +99,7 @@ pub enum Action {
     Local(Vec<IpAddr>),
     Hosts(Arc<crate::hosts::Hosts>),
     Sleep(u64),
-    Reject(u8),
+    Reject(u16),
     Accept,
     Return,
     Jump(Arc<Vec<Rule>>),
@@ -250,10 +250,13 @@ fn step(s: Step, plugins: &HashMap<String, Action>, sets: &Sets) -> Result<Rule>
         .collect::<Result<_>>()?;
     let words: Vec<_> = s.exec.split_whitespace().collect();
     let action = match words.as_slice() {
-        [tag] if tag.starts_with('$') => plugins
-            .get(&tag[1..])
-            .context("unknown executable tag")?
-            .clone(),
+        [tag, args @ ..] if tag.starts_with('$') => {
+            match plugins.get(&tag[1..]).context("unknown executable tag")? {
+                Action::Forward(up) => Action::Forward(Arc::new(up.select(args)?)),
+                action if args.is_empty() => action.clone(),
+                _ => bail!("unexpected executable arguments"),
+            }
+        }
         ["sleep", ms] => Action::Sleep(ms.parse::<i64>()?.max(0) as u64),
         ["accept"] => Action::Accept,
         ["return"] => Action::Return,
@@ -273,7 +276,7 @@ fn step(s: Step, plugins: &HashMap<String, Action>, sets: &Sets) -> Result<Rule>
         ["reject"] => Action::Reject(5),
         ["reject", code] => {
             let c = code.parse()?;
-            ensure!(c < 16, "unsupported extended rcode");
+            ensure!(c <= 4095, "invalid reject rcode");
             Action::Reject(c)
         }
         ["black_hole", ips @ ..] => {

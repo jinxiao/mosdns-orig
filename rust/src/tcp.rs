@@ -164,6 +164,9 @@ async fn write_frame(
     data: &[u8],
     idle: Duration,
 ) -> io::Result<()> {
+    if data.is_empty() {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
     let len = u16::try_from(data.len()).map_err(|_| io::ErrorKind::InvalidData)?;
     timeout(idle, async {
         writer.write_u16(len).await?;

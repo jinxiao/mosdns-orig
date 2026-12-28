@@ -20,14 +20,16 @@ MOSDNS_WORKERS=2 "$bin" start -c rust/examples/core.yaml
 | udp_server | 多监听器，entry 引用已定义的可执行插件，listen 支持 IP 和端口、`:端口` 双栈以及默认 127.0.0.1:53。 |
 | http_server | 支持 GET 和 POST，entries 中的 path 与 exec 绑定，默认 HTTP/1.1，配置 cert、key 时支持 HTTPS 和 HTTP/2。支持 idle_timeout、src_ip_header。 |
 | tcp_server | 与 UDP 共用规则和缓存，可用同一端口。支持 idle_timeout（秒，默认 10）和 cert、key（PEM，须同时指定，启用 DoT）。每个监听器最多 4096 条连接，每条连接最多 32 个并行转发。 |
-| sequence | 按顺序执行，支持引用此前定义的 `$tag`、内联 cache、forward、black_hole、reject（0–15）、accept、return、jump、goto、mark、drop_resp、ttl、sleep。matches 可用字符串或列表，支持 !、_true、_false、has_resp、has_wanted_ans、env、random、mark、数字 qtype、qclass、rcode 以及 qname、cname、client_ip、resp_ip、ptr_ip、string_exp。 |
+| sequence | 按顺序执行，支持引用此前定义的 `$tag`、内联 cache、forward、black_hole、reject（0–4095）、accept、return、jump、goto、mark、drop_resp、ttl、sleep。matches 可用字符串或列表，支持 !、_true、_false、has_resp、has_wanted_ans、env、random、mark、数字 qtype、qclass、rcode 以及 qname、cname、client_ip、resp_ip、ptr_ip、string_exp。 |
 | hosts | entries 和 files，默认完整匹配，可用 full:、domain:、regexp: 和 keyword:。地址记录 TTL 为 10 秒。已配置的主机缺少请求的地址族时，返回带 SOA 的空应答。 |
 | sleep | 可用 duration 配置毫秒数，或在序列中使用 sleep 50 和 $_sleep_500ms。 |
 | string_exp | 支持 $环境变量、server_name 和 url_path。可用 zl、eq、prefix、suffix、contains、regexp。DoT 提供 TLS SNI，UDP 和普通 TCP 的 server_name 为空。 |
 | domain_set | exps、files、sets、geosite。匹配普通 ASCII 域名、domain:、full:、keyword: 和 regexp:。正则使用 Rust regex 语法。后缀匹配按 DNS 标签划分，单个标签内的字面点不作为分隔符，这一点与 Go 文本匹配器有差异。 |
 | ip_set | ips、files、sets、geoip，支持 IPv4 和 IPv6 单地址与 CIDR。 |
 | cache | size、lazy_cache_ttl、nxdomain_ttl、servfail_ttl、dump_file、dump_interval。命中后用 has_resp 和 accept 提前结束。 |
-| forward | udp://、tcp://、tls:// 和 https://，upstreams 下的 addr、tag、dial_addr、enable_pipeline 和 idle_timeout（秒），strategy、concurrent、timeout_ms、retries。默认 race 每轮一个，显式并发上限 3，round_robin 每轮一个。UDP 收到有效 TC 应答时向同一上游改用 TCP。 |
+| forward | udp://、tcp://、tls:// 和 https://，upstreams 下的 addr、tag、dial_addr、enable_pipeline 和 idle_timeout（秒），strategy、concurrent、timeout_ms、retries、health_check。默认 race 每轮一个，显式并发上限 3，round_robin 每轮一个。UDP 收到有效 TC 应答时向同一上游改用 TCP。 |
+
+大于 15 的响应码需要 EDNS 支持。若客户端未提供 OPT，和 Go 一样，UDP 不回包，TCP 关闭连接，DoH 返回 HTTP 500。
 
 原生入口只处理标准单问题 QUERY，问题名使用未压缩标签，可带一个 EDNS0 OPT。按原版基础路径重建 OPT，保留 DO，向上游声明 1200 字节，过滤客户端选项。UDP 超出客户端限制时返回带问题的 TC 应答，TCP 回复按 16 位帧长限制，不受 EDNS 声明的 UDP 长度影响。支持的语法不代表所有报文编码和日志行为逐字节一致。
 
@@ -63,6 +65,10 @@ dial_addr 支持单个地址、逗号分隔的地址和 YAML 列表。多地址�
 
 TCP 和 DoT 配置 enable_pipeline 为 true，或使用 tcp+pipeline:// 和 tls+pipeline://，可以在同一条连接上并发转发。每条连接最多同时处理 64 个请求。第一笔事务 ID 随机，之后依次分配，用完全部 65536 个 ID 后换新连接。迟到或重复的应答不会交给后续请求。流水线在全进程最多保留 256 条空闲连接，默认空闲 10 秒。
 
+### 上游选择与健康检查
+
+在 sequence 中可用 `exec: $up primary backup` 限制本次调用的上游，按指定标签顺序选择，忽略重复标签。每个调用位置独立轮换，连接池和健康状态在同一组内共享。使用 [health_check](../docs/forward.md) 时，默认连续 3 次失败后摘除，5 秒后开始探测根域的 A 记录，单次探测超时 2 秒。主动取消不算失败，收到有效 DNS 应答就恢复。每组同时最多探测 3 个上游。全部不可用时立即向客户端返回 SERVFAIL。
+
 ### 规则热重载
 
 命名集合支持 [auto_reload、manual_reload 和 reload_interval](../docs/rule-reload.md)。定时检查默认每 60 秒执行一次。更新时会在后台构建整个集合，解析失败或文件在加载期间变化时保留原有规则。嵌套的集合引用会自动看到更新。直接写在匹配器里的 &文件名只在启动时读取。
@@ -83,7 +89,7 @@ TCP 和 DoT 配置 enable_pipeline 为 true，或使用 tcp+pipeline:// 和 tls+
 
 ### 现有完整配置
 
-原生检查会拒绝未实现的字段或插件，例如状态页、DoQ 入站、DoQ/HTTP3 上游、健康检查和 ECS 策略。不会跳过不认识的策略继续解析。需要这些能力时可保留现有 Go 启动方式，或显式提供原版程序的绝对路径。
+原生检查会拒绝未实现的字段或插件，例如状态页、DoQ 入站、DoQ/HTTP3 上游和 ECS 策略。不会跳过不认识的策略继续解析。需要这些能力时可保留现有 Go 启动方式，或显式提供原版程序的绝对路径。
 
 ```sh
 go version

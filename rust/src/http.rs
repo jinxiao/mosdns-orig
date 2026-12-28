@@ -230,6 +230,9 @@ async fn handle(
             .await
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
     };
+    if reply.is_empty() {
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
     Ok(Response::builder()
         .header(CONTENT_TYPE, MEDIA)
         .body(Full::new(Bytes::from(reply)))

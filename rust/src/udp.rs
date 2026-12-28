@@ -128,7 +128,8 @@ pub async fn serve(sock: std::net::UdpSocket, listener: Arc<Listener>) -> io::Re
         q.client = peer.ip();
         let warn = listener.warn;
         let send = move |socket: &UdpSocket, reply: &[u8]| {
-            if let Err(e) = peer.send(socket, reply)
+            if !reply.is_empty()
+                && let Err(e) = peer.send(socket, reply)
                 && warn
             {
                 eprintln!("UDP send failed: {e}");

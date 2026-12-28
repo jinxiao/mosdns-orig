@@ -339,3 +339,28 @@ plugins:
     .unwrap();
     assert!(plan.registry.caches.contains_key("anonymouse_cache_1"));
 }
+
+#[test]
+fn forward_rejects_invalid_health_and_tag_selection() {
+    let cfg = include_str!("../examples/forward.yaml");
+    for invalid in [
+        "interval_ms: 99",
+        "interval_ms: 86400001",
+        "timeout_ms: 60001",
+        "failure_threshold: -1",
+        "domain: leading..dot",
+        "domain: example/test",
+    ] {
+        let yaml = cfg.replace(
+            "      upstreams:",
+            &format!("      health_check: {{{invalid}}}\n      upstreams:"),
+        );
+        assert!(config::compile(&yaml).is_err(), "{invalid}");
+    }
+    assert!(
+        config::compile(&format!(
+            "{cfg}\n  - type: sequence\n    args: [{{exec: '$upstream missing'}}]"
+        ))
+        .is_err()
+    );
+}
