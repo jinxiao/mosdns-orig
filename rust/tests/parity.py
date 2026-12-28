@@ -473,6 +473,72 @@ class Parity(unittest.TestCase):
                     ask(c, a, 3, False)
                 resolve(reader, plugins, [], exchange=restore)
 
+    def test_single_question_opcodes(self):
+        with socket.socket(type=socket.SOCK_DGRAM) as upstream:
+            upstream.bind(("127.0.0.1", 0))
+            upstream.settimeout(2)
+            def exchange(client, addr):
+                for opcode in range(16):
+                    flags = (opcode << 11) | 0x110
+                    query = struct.pack("!6H", 42, flags, 1, 0, 0, 0) + bytes.fromhex("01610000010001")
+                    client.sendto(query, addr)
+                    expected = (opcode << 11) | 0x8083
+                    if forward:
+                        packet, peer = upstream.recvfrom(2048)
+                        self.assertEqual(packet[2:4], query[2:4])
+                        upstream.sendto(packet[:2] + struct.pack("!H", expected) + packet[4:], peer)
+                    elif opcode == 0:
+                        expected |= 0x110
+                    self.assertEqual(client.recv(2048),
+                                     query[:2] + struct.pack("!H", expected) + query[4:])
+            for binary in (GO, RUST):
+                for forward in (False, True):
+                    action = f"forward 127.0.0.1:{upstream.getsockname()[1]}" if forward else "reject 3"
+                    with self.subTest(binary=binary, forward=forward):
+                        resolve(binary, [sequence("main", action)], [], exchange=exchange)
+
+    def test_opcode_address_state_isolation(self):
+        plugins = [
+            dict(type="reverse_lookup", tag="names", args=dict(ttl=30, size=1024)),
+            dict(type="hosts", tag="h", args=dict(entries=[
+                "a 192.0.2.1 2001:db8::1", "b 192.0.2.2 2001:db8::2"])),
+            sequence("main", "$names", "prefer_ipv4", "$h"),
+        ]
+        def exchange(client, addr):
+            for name, opcode, qtype, count in [
+                (b"a", 4, 1, 1), (b"a", 4, 28, 1),
+                (b"b", 0, 1, 1), (b"b", 0, 28, 0), (b"b", 4, 28, 1)
+            ]:
+                flags = opcode << 11
+                question = b"\x01" + name + struct.pack("!BHH", 0, qtype, 1)
+                client.sendto(struct.pack("!6H", 42, flags, 1, 0, 0, 0) + question, addr)
+                response = client.recv(2048)
+                self.assertEqual(struct.unpack("!HHH", response[2:8]), (flags | 0x8080, 1, count))
+        def api(port):
+            for ip, expected in [("192.0.2.1", b""), ("192.0.2.2", b"b."),
+                                 ("2001:db8::1", b""), ("2001:db8::2", b"")]:
+                conn = HTTPConnection("127.0.0.1", port, timeout=2)
+                try:
+                    conn.request("GET", "/plugins/names/?ip=" + ip)
+                    response = conn.getresponse()
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.read(), expected)
+                finally:
+                    conn.close()
+        resolve(RUST, plugins, [], exchange=exchange, after=api)
+
+        # The AAAA probe inherits the mark, so only a leaked positive A
+        # result from NOTIFY could suppress this ordinary AAAA response.
+        def warm(client, addr):
+            client.sendto(struct.pack("!6H", 42, 4 << 11, 1, 0, 0, 0)
+                          + bytes.fromhex("01610000010001"), addr)
+            self.assertEqual(client.recv(2048)[6:8], b"\0\1")
+        rules = sequence("main", dict(matches="qtype 28", exec="mark 1"), "prefer_ipv4",
+                         dict(matches="!mark 1", exec="black_hole 192.0.2.1"),
+                         dict(matches="mark 1", exec="black_hole 2001:db8::1"))
+        result = resolve(RUST, [rules], [("a", 28)], exchange=warm)
+        self.assertEqual(result[0][2:4], (1, 0))
+
     def test_query_flags_and_edns_version(self):
         question = bytes.fromhex("04636173650000010001")
         cases = [(0x100, 0, 1, 0), (0x110, 3, 2, 0x8000),

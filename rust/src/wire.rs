@@ -81,10 +81,10 @@ pub fn push_literal(name: &mut String, label: &[u8]) {
 
 impl<'a> Query<'a> {
     pub fn parse(b: &'a [u8]) -> Option<Self> {
-        // Like the Go handler, accept flag bits on a standard QUERY without
-        // copying response-only flags into locally generated answers. A first
+        // Like the Go entry handler, accept single-question requests,
+        // including non-QUERY opcodes, but no answer or authority RRs. A first
         // QNAME cannot legitimately reference an earlier name in the packet.
-        if b.len() < 17 || b[2] & 0xf8 != 0 || b[4..10] != [0, 1, 0, 0, 0, 0] || word(b, 10) > 1 {
+        if b.len() < 17 || b[2] & 0x80 != 0 || b[4..10] != [0, 1, 0, 0, 0, 0] || word(b, 10) > 1 {
             return None;
         }
         let mut p = 12;
@@ -288,6 +288,10 @@ impl<'a> Query<'a> {
         q.raw.to_mut()[self.end - 4..self.end - 2].copy_from_slice(&kind.to_be_bytes());
         q
     }
+    pub fn is_query(&self) -> bool {
+        self.raw[2] & 0x78 == 0
+    }
+
     pub fn qtype(&self) -> u16 {
         word(&self.raw, self.end - 4)
     }
@@ -374,8 +378,15 @@ impl<'a> Query<'a> {
     fn header(&self, code: u8) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.end + 40);
         out.extend(&self.raw[..self.end]);
-        out[2] = 128 | (out[2] & 1);
-        out[3] = 128 | (out[3] & 16) | code;
+        // dns.Msg.SetReply echoes RD and CD only for standard queries.
+        let opcode = out[2] & 0x78;
+        if opcode == 0 {
+            out[2] = 128 | (out[2] & 1);
+            out[3] = 128 | (out[3] & 16) | code;
+        } else {
+            out[2] = 128 | opcode;
+            out[3] = 128 | code;
+        }
         out[11] = 0;
         out
     }
@@ -546,6 +557,9 @@ impl<'a> Query<'a> {
         if data.len() < 12 || sent[..2] != data[..2] || word(data, 4) != 1 || data[2] & 128 == 0 {
             return None;
         }
+        if data[2] & 0x78 != sent[2] & 0x78 {
+            return None;
+        }
         self.address_reply(data, sent)
             .or_else(|| self.decode(data, sent))
     }
@@ -612,7 +626,6 @@ impl<'a> Query<'a> {
     fn decode(&self, data: &[u8], sent: &[u8]) -> Option<Reply> {
         let mut m = crate::edns::decode(data)?;
         if m.message_type() != MessageType::Response
-            || m.op_code() != OpCode::Query
             || m.queries().len() != 1
             || !m.signature().is_empty()
         {
@@ -645,7 +658,7 @@ impl<'a> Query<'a> {
         Some(Reply {
             data: m.to_vec().ok()?,
             options,
-            cacheable: rcode <= 15,
+            cacheable: m.op_code() == OpCode::Query && rcode <= 15,
             rcode,
         })
     }
@@ -654,6 +667,37 @@ impl<'a> Query<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn opcode_must_match_and_never_reuse_cache() {
+        let mut question = vec![0, 1, 1, 0x10, 0, 1, 0, 0, 0, 0, 0, 0, 1, 97, 0, 0, 1, 0, 1];
+        for opcode in 1..=15 {
+            question[2] = (opcode << 3) | 1;
+            let query = Query::parse(&question).unwrap();
+            assert!(query.cache_key(&mut [0; 278], Default::default()).is_none());
+            let mut data = query.local(&["192.0.2.1".parse().unwrap()]).unwrap();
+            let reply = query.validate(&data, &question).unwrap();
+            assert_eq!(&reply.data[2..4], &[0x80 | (opcode << 3), 0x80]);
+            assert!(!reply.cacheable);
+            data[2] &= !0x78;
+            assert!(query.validate(&data, &question).is_none());
+            let mut standard = question.clone();
+            standard[2] = 1;
+            data[2] |= opcode << 3;
+            assert!(
+                Query::parse(&standard)
+                    .unwrap()
+                    .validate(&data, &standard)
+                    .is_none()
+            );
+            let mut invalid = question.clone();
+            for index in [7, 9] {
+                invalid[index] = 1;
+                assert!(Query::parse(&invalid).is_none());
+                invalid[index] = 0;
+            }
+        }
+    }
 
     #[test]
     fn nonstandard_query_fields_bypass_cache() {

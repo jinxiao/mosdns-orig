@@ -183,6 +183,13 @@ impl Request {
                     continue;
                 }
                 match &rule.action {
+                    // Keep other opcodes out of the shared address state and
+                    // never issue address-family probes on their behalf.
+                    Action::Netfilter(_) | Action::Reverse(_) | Action::Prefer(_)
+                        if !q.is_query() =>
+                    {
+                        continue;
+                    }
                     Action::Netfilter(sets) => {
                         if let Some(update) = self.answer.as_deref().and_then(|a| sets.prepare(a)) {
                             return Continue(Pending::Netfilter(update));
