@@ -1,5 +1,5 @@
 //! Single-question DNS codec. Only emit pointers into our literal question.
-//! Upstream data is decoded and re-encoded by Hickory before entering the cache.
+//! Validate simple address sets in place. Decode other replies with Hickory.
 use hickory_proto::op::{Edns, Message, MessageType, OpCode};
 use std::{borrow::Cow, net::IpAddr};
 
@@ -356,6 +356,69 @@ impl<'a> Query<'a> {
         if data.len() < 12 || sent[..2] != data[..2] || word(data, 4) != 1 || data[2] & 128 == 0 {
             return None;
         }
+        self.address_reply(data, sent)
+            .or_else(|| self.decode(data, sent))
+    }
+
+    // Common case: an exact echo, followed by IN A or AAAA records pointing
+    // to that question. Their RDATA cannot contain compression pointers.
+    // No unexamined records, variable-length options or trailing bytes may
+    // reach the cache via this path.
+    fn address_reply(&self, data: &[u8], sent: &[u8]) -> Option<Reply> {
+        let width = match self.qtype() {
+            1 => 4,
+            28 => 16,
+            _ => return None,
+        };
+        let count = usize::from(word(data, 6));
+        // A root owner re-encodes as one zero byte, shorter than a
+        // pointer. Let the decoder compact it before applying UDP limits.
+        if count == 0
+            || self.end == 17
+            || self.qclass() != 1
+            || data[2] & 0x7a != 0
+            || data[3] & 0x4f != 0
+            || word(data, 8) != 0
+            || word(data, 10) > 1
+            || data.get(12..self.end)? != &sent[12..self.end]
+        {
+            return None;
+        }
+        let end = self.end + count * (12 + width);
+        let tail = data.get(end..)?;
+        if data[11] == 1 {
+            if tail.len() != 11
+                || tail[..3] != [0, 0, 41]
+                || tail[5..7] != [0, 0]
+                || word(tail, 9) != 0
+            {
+                return None;
+            }
+        } else if !tail.is_empty() {
+            return None;
+        }
+        for rr in data[self.end..end].chunks_exact(12 + width) {
+            if rr[..2] != [192, 12]
+                || rr[2..6] != sent[self.end - 4..self.end]
+                || usize::from(word(rr, 10)) != width
+            {
+                return None;
+            }
+        }
+        let mut out = Vec::with_capacity(end + 11);
+        out.extend_from_slice(&data[..end]);
+        out[11] = 0;
+        if self.edns {
+            opt(&mut out, self.dnssec);
+        }
+        Some(Reply {
+            data: out,
+            rcode: 0,
+            cacheable: true,
+        })
+    }
+
+    fn decode(&self, data: &[u8], sent: &[u8]) -> Option<Reply> {
         let mut m = Message::from_vec(data).ok()?;
         if m.message_type() != MessageType::Response
             || m.op_code() != OpCode::Query
@@ -389,5 +452,64 @@ impl<'a> Query<'a> {
             cacheable: cacheable && rcode <= 15,
             rcode,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_owners_fit_within_udp_limit() {
+        let raw = [0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1];
+        let q = Query::parse(&raw).unwrap();
+        let data = q
+            .addresses(&["192.0.2.1".parse().unwrap(); 31], 600)
+            .unwrap();
+        assert_eq!(data.len(), 513);
+        assert!(q.address_reply(&data, &raw).is_none());
+        let out = q.finish(q.validate(&data, &raw).unwrap().data);
+        assert_eq!(out.len(), 482);
+        assert_eq!(word(&out, 6), 31);
+        assert_eq!(out[2] & 2, 0);
+    }
+
+    #[test]
+    fn address_path_matches_full_decoder() {
+        for (kind, ip) in [(1, "192.0.2.4"), (28, "2001:db8::4")] {
+            for edns in [false, true] {
+                let mut raw = vec![
+                    0, 23, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'X', 0, 0, kind, 0, 1,
+                ];
+                if edns {
+                    opt(&mut raw, true);
+                }
+                let q = Query::parse(&raw).unwrap();
+                let mut data = q.addresses(&[ip.parse().unwrap(); 3], 600).unwrap();
+                // Try every byte position, including lengths, pointers, and
+                // question bytes. All accepted packets must round-trip.
+                for i in 2..data.len() {
+                    for mask in [0, 1, 128, 255] {
+                        data[i] ^= mask;
+                        if word(&data, 4) == 1
+                            && data[2] & 128 != 0
+                            && let Some(direct) = q.address_reply(&data, &raw)
+                        {
+                            let decoded = q.decode(&data, &raw).unwrap();
+                            assert_eq!(direct.data, decoded.data, "at {i} mask {mask}");
+                            assert!(decoded.cacheable);
+                            assert_eq!(decoded.rcode, 0);
+                        }
+                        data[i] ^= mask;
+                    }
+                }
+                assert!(q.address_reply(&data, &raw).is_some());
+                for end in 12..data.len() {
+                    assert!(q.address_reply(&data[..end], &raw).is_none());
+                }
+                data.push(0);
+                assert!(q.address_reply(&data, &raw).is_none());
+            }
+        }
     }
 }
