@@ -40,7 +40,7 @@ def response(data, flags=0x8180, ttl=30):
 
 
 @contextlib.contextmanager
-def running(rules, upstream="", listen="127.0.0.1", limit=64, tcp=None, api=None, ca=None, workers=None):
+def running(rules, upstream="", listen="127.0.0.1", limit=64, tcp=None, api=None, ca=None, workers=None, log=None):
     # An ephemeral UDP port may already be in use by TCP (including
     # TIME_WAIT). Retry the probe before starting either listener.
     for attempt in range(32):
@@ -63,6 +63,8 @@ def running(rules, upstream="", listen="127.0.0.1", limit=64, tcp=None, api=None
     with tempfile.TemporaryDirectory() as folder:
         config = Path(folder) / "test.yaml"
         top = f'api: {{http: "127.0.0.1:{api}", status: false}}\n' if api else ""
+        if log:
+            top += "log: " + json.dumps(log) + "\n"
         config.write_text(top + f"""plugins:
 {upstream}
   - tag: main
@@ -102,6 +104,19 @@ def forward(*endpoints, options="", timeout=500):
 
 
 class UDP(unittest.TestCase):
+    def test_preference_warning_context(self):
+        with tempfile.TemporaryDirectory() as folder, local_socket() as up, local_socket() as client:
+            path = Path(folder) / "warnings.log"
+            options = dict(file=str(path), format="json", level="warn")
+            rules = "      - exec: prefer_ipv4\n      - exec: $up"
+            with running(rules, forward(up, timeout=75), log=options) as port:
+                client.sendto(query(41, qtype=28), ("127.0.0.1", port))
+                self.assertEqual(client.recv(2048)[3] & 15, 2)
+            events = [json.loads(line) for line in path.read_text().splitlines()]
+            self.assertEqual(len({event["uqid"] for event in events}), 1)
+            self.assertCountEqual([event["msg"] for event in events],
+                                  ["upstream error", "upstream error", "reference query routine err", "entry err"])
+
     def test_file_logger_startup_and_drain(self):
         with tempfile.TemporaryDirectory() as folder, local_socket() as probe:
             config = Path(folder) / "config.json"

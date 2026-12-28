@@ -22,6 +22,7 @@ MOSDNS_WORKERS=2 "$bin" start -c rust/examples/core.yaml
 | http_server | 支持 GET 和 POST，entries 中的 path 与 exec 绑定，默认 HTTP/1.1，配置 cert、key 时支持 HTTPS 和 HTTP/2。支持 idle_timeout、src_ip_header。 |
 | tcp_server | 与 UDP 共用规则和缓存，可用同一端口。支持 idle_timeout（秒，默认 10）和 cert、key（PEM，须同时指定，启用 DoT）。每个监听器最多 4096 条连接，每条连接最多 32 个并行转发。 |
 | sequence | 按顺序执行，支持引用此前定义的 `$tag`、内联 cache、forward、black_hole、reject（0–4095）、accept、return、jump、goto、mark、drop_resp、ttl、sleep。matches 可用字符串或列表，支持 !、_true、_false、has_resp、has_wanted_ans、env、random、mark、数字 qtype、qclass、rcode 以及 qname、cname、client_ip、resp_ip、ptr_ip、string_exp。 |
+| query_summary、debug_print、query_trace | 在 sequence 中使用。摘要记录下游结束时的结果与耗时，debug_print 输出当前 DNS 报文，二者可追加自定义标题。query_trace 为匹配的查询记录规则、缓存、主备分支、上游选择与最终结果。见[查询追踪](../docs/query-trace.md)。 |
 | forward_edns0opt | 在 sequence 内联使用，例如 `forward_edns0opt 3 15`。仅传递列表中的客户端和上游 EDNS 选项，保留顺序和重复项。 |
 | ecs_handler | 支持 forward、preset、send，按此顺序选择客户端 ECS、指定地址或客户端地址，默认 mask4 为 24、mask6 为 48。仅转发客户端 ECS 时回显上游作用域。兼容内联 `ecs 192.0.2.1`。 |
 | prefer_ipv4、prefer_ipv6 | 在 sequence 中内联使用。另一地址族的查询会同时检查首选类型，发现首选记录则返回带 SOA 的空应答。原查询完成后最多再等 500 毫秒。每条规则独立缓存命中的域名 1 小时，最多 65536 条，与 fallback 共用分支数量和超时限制。 |
@@ -37,6 +38,8 @@ MOSDNS_WORKERS=2 "$bin" start -c rust/examples/core.yaml
 | ip_set | ips、files、sets、geoip，支持 IPv4 和 IPv6 单地址与 CIDR。 |
 | cache | size、lazy_cache_ttl、nxdomain_ttl、servfail_ttl、dump_file、dump_interval。命中后用 has_resp 和 accept 提前结束。 |
 | forward | udp://、tcp://、tls:// 和 https://，upstreams 下的 addr、tag、dial_addr、enable_pipeline 和 idle_timeout（秒），strategy、concurrent、timeout_ms、retries、health_check。默认 race 每轮一个，显式并发上限 3，round_robin 每轮一个。UDP 收到有效 TC 应答时向同一上游改用 TCP。 |
+
+摘要、调试和追踪使用 info 级别。调试输出含报文内容，应限制使用范围。追踪会记录域名、可用的客户端 IP、规则动作名、标签、编号和处理结果，不包含规则参数或上游 URL。为保留每次上游选择，已开启追踪的查询独立转发。没有查询日志规则的入口不会为普通同步本地应答分配日志上下文。
 
 大于 15 的响应码需要 EDNS 支持。若客户端未提供 OPT，和 Go 一样，UDP 不回包，TCP 关闭连接，DoH 返回 HTTP 500。
 

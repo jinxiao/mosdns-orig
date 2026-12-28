@@ -459,3 +459,64 @@ async fn prefer_late_reference_warms_cache_for_one_hour() {
     advance(Duration::from_secs(3601)).await;
     assert!(ask().is_continue());
 }
+
+#[test]
+fn only_reachable_logging_rules_enable_request_context() {
+    let plan = config::compile(
+        r#"plugins:
+  - tag: logs
+    type: sequence
+    args:
+      - exec: query_summary
+  - tag: plain
+    type: sequence
+    args:
+      - exec: reject 3
+  - tag: choose
+    type: fallback
+    args: {primary: plain, secondary: logs}
+  - tag: traced
+    type: sequence
+    args:
+      - exec: $choose
+  - type: udp_server
+    args: {entry: plain, listen: "127.0.0.1:5300"}
+  - type: udp_server
+    args: {entry: traced, listen: "127.0.0.1:5301"}
+"#,
+    )
+    .unwrap();
+    assert!(!config::logs_queries(&plan.servers[0].entry));
+    assert!(config::logs_queries(&plan.servers[1].entry));
+}
+
+#[tokio::test(start_paused = true)]
+async fn deadline_error_reaches_query_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("query.log");
+    let plan = config::compile(&format!(
+        r#"log: {{file: "{}", format: json}}
+plugins:
+  - tag: main
+    type: sequence
+    args:
+      - exec: query_summary
+      - exec: sleep 6000
+  - type: udp_server
+    args: {{entry: main}}
+"#,
+        path.display()
+    ))
+    .unwrap();
+    plan.logger.start().unwrap();
+    let pkt = packet();
+    let std::ops::ControlFlow::Continue(future) =
+        engine::resolve(&plan.servers[0], Query::parse(&pkt).unwrap())
+    else {
+        panic!()
+    };
+    assert_eq!(future.await[3] & 15, 2);
+    plan.logger.close().unwrap();
+    let data = std::fs::read_to_string(path).unwrap();
+    assert_eq!(data.matches("context deadline exceeded").count(), 2);
+}

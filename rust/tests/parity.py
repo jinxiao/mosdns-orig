@@ -19,7 +19,7 @@ ENV = dict(os.environ, MOSDNS_WORKERS="1", MOSDNS_TEST_MODE="compare")
 ENV.pop("MOSDNS_GO", None)
 
 
-def resolve(binary, plugins, queries, env=ENV, before=None, after=None, exchange=None):
+def resolve(binary, plugins, queries, env=ENV, before=None, after=None, exchange=None, log=None):
     with socket.socket(type=socket.SOCK_DGRAM) as probe:
         probe.bind(("127.0.0.1", 0))
         addr = probe.getsockname()
@@ -27,6 +27,8 @@ def resolve(binary, plugins, queries, env=ENV, before=None, after=None, exchange
     with tempfile.TemporaryDirectory() as folder:
         path = Path(folder) / "test.yaml"
         config = dict(plugins=[*plugins, server])
+        if log:
+            config["log"] = dict(file=str(log), format="json")
         if before or after:
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1", 0))
@@ -41,7 +43,15 @@ def resolve(binary, plugins, queries, env=ENV, before=None, after=None, exchange
                 marker = b"native UDP" if binary == RUST else b"udp server started"
                 logs = bytearray()
                 end = time.monotonic() + 5
+                if log:
+                    marker = b"udp server started"
                 while marker not in logs:
+                    if log:
+                        if time.monotonic() >= end or proc.poll() is not None:
+                            raise AssertionError(("log startup failed", logs))
+                        time.sleep(.01)
+                        logs = log.read_bytes() if log.exists() else b""
+                        continue
                     if not select.select([proc.stdout], [], [], max(0, end-time.monotonic()))[0]:
                         raise AssertionError(("startup timeout", logs))
                     data = os.read(proc.stdout.fileno(), 8192)
@@ -106,6 +116,93 @@ class Parity(unittest.TestCase):
         expected = resolve(GO, plugins, queries)
         self.assertEqual(resolve(RUST, plugins, queries), expected)
         return expected
+
+    def test_query_trace_summary_debug(self):
+        with tempfile.TemporaryDirectory() as folder:
+            def run(binary):
+                log = Path(folder) / (Path(binary).name + ".log")
+                plugins = [
+                    dict(type="cache", tag="store", args=dict(size=1024)),
+                    sequence("local", "black_hole 192.0.2.9"),
+                    sequence("backup", "reject 3"),
+                    dict(type="fallback", tag="pick", args=dict(primary="local", secondary="backup")),
+                    sequence("main", "query_summary completed", "query_trace",
+                             dict(matches=["qtype 1", "qname secret.test"], exec="reject 4"),
+                             "$store", dict(matches="has_resp", exec="accept"), "$pick", "debug_print"),
+                ]
+                resolve(binary, plugins, [("LoCaL.test", 1)] * 2, log=log)
+                logs = [json.loads(line) for line in log.read_text().splitlines()]
+                events = [v for v in logs if "uqid" in v]
+                self.assertNotIn("secret.test", json.dumps(events))
+                self.assertNotIn("192.0.2.9", json.dumps([v for v in events if v["msg"].startswith("trace ")]))
+                self.assertEqual(len(set(v["uqid"] for v in events)), 2)
+                self.assertEqual([v["result"] for v in events if v["msg"] == "trace cache"], ["miss", "hit"])
+                self.assertEqual([v["result"] for v in events if v["msg"] == "trace fallback"], ["start", "selected"])
+                self.assertEqual(len([v for v in events if v["msg"] == "completed"]), 2)
+                for event in events:
+                    self.assertEqual(event.pop("qname"), "LoCaL.test.")
+                    self.assertEqual(event.pop("client"), "127.0.0.1")
+                    event.pop("ts", None)
+                    event.pop("uqid")
+                    if "elapsed" in event:
+                        self.assertGreaterEqual(event.pop("elapsed"), 0)
+                    for key in ("query", "response"):
+                        if key in event:
+                            self.assertIn("LoCaL.test", event[key])
+                            event[key] = "<DNS>"
+                return events
+            self.maxDiff = 3000
+            self.assertEqual(run(RUST), run(GO))
+
+    def test_trace_preference_error(self):
+        with tempfile.TemporaryDirectory() as folder, socket.socket(type=socket.SOCK_DGRAM) as up:
+            up.bind(("127.0.0.1", 0))
+            for binary in (GO, RUST):
+                with self.subTest(binary=binary):
+                    log = Path(folder) / (Path(binary).name + ".log")
+                    plugins = [
+                        dict(type="forward", tag="bad", args=dict(timeout_ms=80,
+                             upstreams=[dict(addr="127.0.0.1:%d" % up.getsockname()[1])])),
+                        sequence("main", "prefer_ipv4", "query_trace", "$bad", "accept"),
+                    ]
+                    resolve(binary, plugins, [("test", 28)], log=log)
+                    events = [json.loads(line) for line in log.read_text().splitlines()]
+                    errors = [v for v in events if v.get("result") == "error"]
+                    self.assertEqual(sorted(v["qtype"] for v in errors), [1, 28])
+                    self.assertTrue(all(v["exec"] == "$bad" for v in errors))
+                    self.assertEqual([v["rcode"] for v in events if v["msg"] == "trace result"], [2])
+                    self.assertEqual([v["error"] for v in events if v["msg"] == "reference query routine err"],
+                                     ["context deadline exceeded"])
+
+    def test_trace_failure_and_selection(self):
+        with tempfile.TemporaryDirectory() as folder, socket.socket(type=socket.SOCK_DGRAM) as upstream:
+            upstream.bind(("127.0.0.1", 0))
+            upstream.settimeout(2)
+            def run(binary):
+                log = Path(folder) / (Path(binary).name + ".log")
+                plugins = [
+                    dict(type="forward", tag="resolver", args=dict(timeout_ms=200, upstreams=[
+                        dict(addr="127.0.0.1:1", tag="unused"),
+                        dict(addr="127.0.0.1:%d" % upstream.getsockname()[1], tag="selected")])),
+                    sequence("sub", "query_summary child", "$resolver selected"),
+                    sequence("main", "query_summary parent", "query_trace", "$sub"),
+                ]
+                def exchange(client, dest):
+                    for i in range(2):
+                        pkt = struct.pack("!6H", i, 256, 1, 0, 0, 0) + b"\x04test\0\0\x01\0\x01"
+                        client.sendto(pkt, dest)
+                        data, addr = upstream.recvfrom(4096)
+                        if i == 0:
+                            upstream.sendto(data[:2] + b"\x81\x83" + data[4:], addr)
+                        self.assertEqual(client.recv(4096)[3] & 15, [3, 2][i])
+                resolve(binary, plugins, [], log=log, exchange=exchange)
+                events = [json.loads(line) for line in log.read_text().splitlines()]
+                fields = ["msg", "exec", "tag", "forward", "index", "result", "rcode", "error"]
+                relevant = [v for v in events if v["msg"] in ("child","parent","upstream error","entry err") or v["msg"].startswith("trace ")]
+                self.assertEqual([v["rcode"] for v in relevant if v["msg"]=="trace result"], [3, 2])
+                self.assertEqual([v["msg"] for v in relevant if "error" in v], ["upstream error","child","parent","entry err"])
+                return [[v.get(k) for k in fields] for v in relevant]
+            self.assertEqual(run(RUST), run(GO))
 
     def test_ecs_scope_interoperability(self):
         # Cache only the exact source network, even if the returned scope is

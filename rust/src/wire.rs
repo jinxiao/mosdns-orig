@@ -345,6 +345,19 @@ impl<'a> Query<'a> {
         Some(q)
     }
 
+    pub fn debug_packet(&self, options: Option<&std::sync::Arc<Vec<u8>>>) -> Vec<u8> {
+        let mut packet = match options {
+            Some(options) => self
+                .sending(options)
+                .map(|q| q.upstream())
+                .unwrap_or_default(),
+            None => self.upstream(),
+        };
+        if !packet.is_empty() {
+            packet[..2].copy_from_slice(&self.raw[..2]);
+        }
+        packet
+    }
     pub fn upstream(&self) -> Vec<u8> {
         let mut out =
             Vec::with_capacity(self.end + 11 + self.outgoing.as_ref().map_or(0, |v| v.len()));

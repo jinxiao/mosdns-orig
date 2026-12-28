@@ -1,10 +1,15 @@
 mod parallel;
+use crate::logging::{
+    Level,
+    query::{Context, Label},
+};
 use crate::{
     cache::{Cache, Ticket},
     config::{Action, Listener, Rule},
     forward::Forward,
     wire::Query,
 };
+use serde_json::json;
 use std::{
     ops::ControlFlow::{self, Break, Continue},
     sync::Arc,
@@ -13,6 +18,7 @@ use std::{
 use tokio::time::Instant;
 
 enum After {
+    Summary(Arc<Label>, Arc<str>),
     Edns(Arc<crate::edns::Rule>),
     Remember(Arc<crate::selector::Selector>),
     Restore(Option<Arc<Query<'static>>>),
@@ -30,6 +36,7 @@ struct Store {
 // A call resumes at the next rule. Each sequence commits its own caches
 // on return, before its caller can replace the answer.
 struct Frame {
+    delegated: bool,
     rules: Arc<Vec<Rule>>,
     next: usize,
     after: Vec<After>,
@@ -41,6 +48,7 @@ struct Frame {
 impl Frame {
     fn remaining(&self) -> Self {
         Self {
+            delegated: false,
             rules: self.rules.clone(),
             next: self.next,
             jumps: self.jumps.clone(),
@@ -50,6 +58,7 @@ impl Frame {
 
     fn new(rules: &Arc<Vec<Rule>>) -> Self {
         Self {
+            delegated: false,
             rules: rules.clone(),
             next: 0,
             after: Vec::new(),
@@ -66,6 +75,8 @@ enum Pending {
 }
 
 struct Request {
+    log: Option<Box<Context>>,
+    failure: &'static str,
     edns: crate::edns::State,
     forks: Option<Arc<std::sync::atomic::AtomicUsize>>,
     aliases: crate::redirect::Aliases,
@@ -103,6 +114,8 @@ impl Request {
         // Resume at the rule after this cache, before installing the stale
         // answer. Jumps continue, but a $tag caller is outside this scope.
         let request = Request {
+            log: self.log.clone(),
+            failure: self.failure,
             edns: self.edns.clone(),
             forks: self.forks.clone(),
             aliases: self.aliases.clone(),
@@ -148,10 +161,47 @@ impl Request {
                 }
                 self.fuel -= 1;
                 self.frame.next += 1;
-                if !rule.matches(q, self.answer.as_deref(), &self.marks, &self.aliases) {
+                let failed =
+                    rule.failed_match(q, self.answer.as_deref(), &self.marks, &self.aliases);
+                if let Some(trace) = self.trace() {
+                    trace.rule(
+                        &rule.label,
+                        if failed.is_some() { "skip" } else { "match" },
+                        failed,
+                    );
+                }
+                if failed.is_some() {
                     continue;
                 }
                 match &rule.action {
+                    Action::Trace => {
+                        if let Some(log) = &mut self.log {
+                            log.enable(&rule.label, q);
+                        }
+                        continue;
+                    }
+                    Action::Summary(title) => {
+                        if self.log.is_some() && listener.logger.enabled(Level::Info) {
+                            self.frame
+                                .after
+                                .push(After::Summary(rule.label.clone(), title.clone()));
+                        }
+                        continue;
+                    }
+                    Action::Debug(title) => {
+                        if let Some(log) = &self.log
+                            && listener.logger.enabled(Level::Info)
+                        {
+                            log.debug(
+                                &rule.label,
+                                title,
+                                q,
+                                &q.debug_packet(self.edns.outgoing()),
+                                self.answer.as_deref(),
+                            );
+                        }
+                        continue;
+                    }
                     Action::Accept => (),
                     Action::Return => {
                         if let Some((rules, next)) = self.frame.jumps.pop() {
@@ -226,10 +276,27 @@ impl Request {
                         continue;
                     }
                     Action::Cache(cache) => {
-                        let Some(partition) = self.edns.partition() else {
+                        let partition = self.edns.partition();
+                        let hit = partition.and_then(|p| cache.lookup(q, p));
+                        if let Some(trace) = self.trace() {
+                            let result = match &hit {
+                                Some(hit) if hit.stale => "lazy_hit",
+                                Some(_) => "hit",
+                                None if partition
+                                    .is_none_or(|p| q.cache_key(&mut [0; 278], p).is_none()) =>
+                                {
+                                    "skip"
+                                }
+                                None => "miss",
+                            };
+                            trace.event(
+                                "trace cache",
+                                json!({"cache":rule.label.plugin(),"result":result}),
+                            );
+                        }
+                        let Some(partition) = partition else {
                             continue;
                         };
-                        let hit = cache.lookup(q, partition);
                         // A hit alone must not refresh its own expiration.
                         // A miss may already have an answer at entry. Go stores
                         // it even when subsequent rules only adjust its TTL.
@@ -298,9 +365,19 @@ impl Request {
                 self.frame.next = next;
                 continue;
             }
-            for action in self.frame.after.drain(..).rev() {
+            while let Some(action) = self.frame.after.pop() {
                 let q = self.current.as_deref().unwrap_or(original);
                 match action {
+                    After::Summary(label, title) => {
+                        if let Some(log) = &self.log {
+                            log.logger.emit(
+                                Level::Info,
+                                &label.logger,
+                                &title,
+                                log.summary(q, self.answer.as_deref(), None),
+                            );
+                        }
+                    }
                     After::Edns(rule) => {
                         if self.edns.leave(&rule).is_none() {
                             return Break(Err(()));
@@ -366,6 +443,9 @@ pub fn resolve_at(
     rules: &Arc<Vec<Rule>>,
 ) -> ControlFlow<Vec<u8>, impl Future<Output = Vec<u8>> + use<>> {
     let req = Request {
+        log: (crate::config::logs_queries(rules) && listener.logger.enabled(Level::Info))
+            .then(|| Box::new(Context::new(&listener.logger, Instant::now()))),
+        failure: "query execution failed",
         edns: Default::default(),
         forks: None,
         aliases: Default::default(),
@@ -389,7 +469,7 @@ fn drive(
 ) -> ControlFlow<Vec<u8>, impl Future<Output = Vec<u8>> + Send + use<>> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let pending = match req.advance(listener, &query) {
-        Break(result) => return Break(req.finish(&query, result)),
+        Break(result) => return Break(req.finish(listener, &query, result, background, deadline)),
         Continue(pending) => pending,
     };
     // Only suspended queries outlive the receive buffer and need a task and a permit.
@@ -399,14 +479,92 @@ fn drive(
         let result = req
             .resume(&listener, &q, pending, deadline, background)
             .await;
-        req.finish(&q, result)
+        req.finish(&listener, &q, result, background, deadline)
     })
 }
 
 impl Request {
     // A branch which ran out of rules without an answer must remain
     // distinguishable from one which explicitly replied REFUSED.
-    fn finish(self, q: &Query, result: Result<(), ()>) -> Vec<u8> {
+    fn trace(&self) -> Option<&crate::logging::query::Trace> {
+        self.log.as_ref()?.trace.as_deref()
+    }
+
+    // Errors bypass cache writes but every enclosing summary still runs,
+    // restoring the proper question as each redirect scope is exited.
+    fn failed(&mut self, original: &Query, deadline: Instant) {
+        if Instant::now() >= deadline {
+            self.failure = "context deadline exceeded";
+        }
+        let Some(log) = &self.log else { return };
+        for frame in std::iter::once(&self.frame).chain(self.callers.iter().rev()) {
+            if !frame.delegated
+                && let Some(trace) = &log.trace
+                && let Some(rule) = frame.next.checked_sub(1).and_then(|i| frame.rules.get(i))
+                && matches!(
+                    rule.action,
+                    Action::Call(_) | Action::Forward(_) | Action::Fallback(_) | Action::Sleep(_)
+                )
+            {
+                trace.rule(&rule.label, "error", None);
+            }
+            for after in frame.after.iter().rev() {
+                match after {
+                    After::Summary(label, title) => {
+                        let q = self.current.as_deref().unwrap_or(original);
+                        log.logger.emit(
+                            Level::Info,
+                            &label.logger,
+                            title,
+                            log.summary(q, self.answer.as_deref(), Some(self.failure)),
+                        );
+                    }
+                    After::Restore(prev) => self.current = prev.clone(),
+                    _ => (),
+                }
+            }
+        }
+    }
+
+    fn finish(
+        mut self,
+        listener: &Listener,
+        q: &Query,
+        result: Result<(), ()>,
+        background: bool,
+        deadline: Instant,
+    ) -> Vec<u8> {
+        if result.is_err() {
+            self.failed(q, deadline);
+            if !background {
+                listener
+                    .logger
+                    .event(Level::Warn, &listener.tag, "entry err", || {
+                        self.log
+                            .get_or_insert_with(|| {
+                                Box::new(Context::new(
+                                    &listener.logger,
+                                    deadline - Duration::from_secs(5),
+                                ))
+                            })
+                            .summary(q, self.answer.as_deref(), Some(self.failure))
+                    });
+            }
+        }
+        if !background
+            && let Some(log) = &self.log
+            && let Some(trace) = &log.trace
+        {
+            let code = if result.is_err() {
+                2
+            } else {
+                self.answer.as_deref().map_or(5, crate::records::rcode)
+            };
+            trace.event(
+                "trace result",
+                json!({"rcode":code, "elapsed": log.logger.elapsed(log.since.elapsed())}),
+            );
+        }
         match result {
             Ok(()) => q.finish_with_options(
                 self.answer.unwrap_or_else(|| q.error(5)),
@@ -432,6 +590,15 @@ impl Request {
             else {
                 return Err(());
             };
+            if matches!(pending, Pending::Prefer(_) | Pending::Fallback(_))
+                && listener.logger.enabled(Level::Warn)
+                && self.log.is_none()
+            {
+                self.log = Some(Box::new(Context::new(
+                    &listener.logger,
+                    deadline - Duration::from_secs(5),
+                )));
+            }
             match pending {
                 Pending::Prefer(selector) => {
                     let question = self.current.as_ref().unwrap_or(q).clone();
@@ -444,9 +611,10 @@ impl Request {
                     let question = self.current.as_ref().unwrap_or(q).clone();
                     // Keep branch selection state out of ordinary forwarding futures.
                     let race = Box::pin(self.fallback(listener, &question, deadline, &f));
-                    tokio::time::timeout_at(deadline, race)
-                        .await
-                        .map_err(|_| ())??;
+                    if !matches!(tokio::time::timeout_at(deadline, race).await, Ok(Ok(()))) {
+                        self.failure = "no valid response from both primary and secondary";
+                        return Err(());
+                    }
                 }
                 Pending::Forward(up) => {
                     let question = self.current.as_ref().unwrap_or(q);
@@ -457,9 +625,17 @@ impl Request {
                     } else {
                         question
                     };
-                    let Some(reply) = up.resolve(question, deadline).await else {
-                        return Err(());
-                    };
+                    let label = &self.frame.rules[self.frame.next - 1].label;
+                    let reply = up
+                        .resolve(
+                            question,
+                            deadline,
+                            &mut self.log,
+                            &listener.logger,
+                            label.plugin(),
+                        )
+                        .await
+                        .map_err(|e| self.failure = e)?;
                     self.set_answer(reply.data);
                     self.edns.set_upstream(reply.options);
                     self.cacheable = reply.cacheable;

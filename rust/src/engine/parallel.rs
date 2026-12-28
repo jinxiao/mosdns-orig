@@ -16,7 +16,7 @@ use tokio::{
     time::{Instant, sleep},
 };
 
-type Branch = JoinHandle<Option<Request>>;
+type Branch = JoinHandle<(Request, bool)>;
 
 impl Request {
     fn spawn_branch(
@@ -25,6 +25,7 @@ impl Request {
         q: &Arc<Query<'static>>,
         deadline: Instant,
         frame: Frame,
+        fallback: Option<(Arc<super::Label>, &'static str)>,
     ) -> Option<Branch> {
         // The parent already owns its listener permit. Bound both simultaneous
         // tasks and total work from nested fan-out, without waiting for a slot.
@@ -37,6 +38,8 @@ impl Request {
             return None;
         }
         let mut branch = Request {
+            log: self.log.clone(),
+            failure: self.failure,
             edns: self.edns.clone(),
             forks: Some(forks.clone()),
             aliases: self.aliases.clone(),
@@ -54,13 +57,24 @@ impl Request {
         Some(tokio::spawn(async move {
             let _slot = slot;
             if Instant::now() >= deadline {
-                return None;
+                return (branch, false);
             }
             let result = match branch.advance(&listener, &q) {
                 Break(result) => result,
                 Continue(pending) => branch.resume(&listener, &q, pending, deadline, true).await,
             };
-            result.ok().map(|()| branch)
+            if result.is_err() {
+                branch.failed(&q, deadline);
+                if let Some((label, msg)) = fallback
+                    && let Some(log) = &branch.log
+                {
+                    log.logger
+                        .event(crate::logging::Level::Warn, label.plugin(), msg, || {
+                            log.summary(&q, branch.answer.as_deref(), Some(branch.failure))
+                        });
+                }
+            }
+            (branch, result.is_ok())
         }))
     }
 
@@ -71,24 +85,54 @@ impl Request {
         deadline: Instant,
         f: &Fallback,
     ) -> Result<(), ()> {
-        let mut start = |rules| {
-            let task = self.spawn_branch(listener, q, deadline, Frame::new(rules));
-            async move { task?.await.ok().flatten().filter(|r| r.answer.is_some()) }
+        let log = self.log.as_ref().and_then(|l| l.trace.clone());
+        let label = self.frame.rules[self.frame.next - 1].label.clone();
+        let record = |branch: &str, result: &str| {
+            if let Some(trace) = &log {
+                trace.event(
+                    "trace fallback",
+                    serde_json::json!({"fallback":label.plugin(),"branch":branch,"result":result}),
+                );
+            }
         };
-        let primary = start(&f.primary);
+        let mut start = |rules, branch| {
+            record(branch, "start");
+            let task = self.spawn_branch(
+                listener,
+                q,
+                deadline,
+                Frame::new(rules),
+                Some((
+                    label.clone(),
+                    if branch == "primary" {
+                        "primary error"
+                    } else {
+                        "secondary error"
+                    },
+                )),
+            );
+            async move {
+                task?
+                    .await
+                    .ok()
+                    .filter(|(r, ok)| *ok && r.answer.is_some())
+                    .map(|(r, _)| (branch, r))
+            }
+        };
+        let primary = start(&f.primary, "primary");
         tokio::pin!(primary);
-        let standby = f.always_standby.then(|| start(&f.secondary));
+        let standby = f.always_standby.then(|| start(&f.secondary, "secondary"));
         let delay = Duration::from_millis(f.threshold_ms)
             .min(deadline.saturating_duration_since(Instant::now()));
-        let winner = tokio::select! {
+        let (branch, winner) = tokio::select! {
             result = &mut primary => match result {
                 Some(answer) => Some(answer),
-                None => standby.unwrap_or_else(|| start(&f.secondary)).await,
+                None => standby.unwrap_or_else(|| start(&f.secondary,"secondary")).await,
             },
             _ = sleep(delay) => {
                 // The threshold opens the race. A slower secondary can
                 // still lose to the primary after this point.
-                let secondary = standby.unwrap_or_else(|| start(&f.secondary));
+                let secondary = standby.unwrap_or_else(|| start(&f.secondary,"secondary"));
                 tokio::pin!(secondary);
                 tokio::select! {
                     Some(answer) = &mut primary => Some(answer),
@@ -102,6 +146,7 @@ impl Request {
         if Instant::now() >= deadline {
             return Err(());
         }
+        record(branch, "selected");
         self.answer = winner.answer;
         self.aliases = winner.aliases;
         self.cacheable = self.edns.adopt(winner.edns) && winner.cacheable;
@@ -123,10 +168,18 @@ impl Request {
         let mut probe = self.frame.remaining();
         probe.after.push(super::After::Remember(selector.clone()));
         let mut original = self
-            .spawn_branch(listener, q, deadline, self.frame.remaining())
+            .spawn_branch(listener, q, deadline, self.frame.remaining(), None)
             .ok_or(())?;
         let check = Arc::new(q.with_type(selector.preferred));
-        let reference = self.spawn_branch(listener, &check, deadline, probe);
+        let label = self.frame.rules[self.frame.next - 1].label.clone();
+        let reference = self.spawn_branch(
+            listener,
+            &check,
+            deadline,
+            probe,
+            Some((label, "reference query routine err")),
+        );
+        self.frame.delegated = true;
         self.frame.next = self.frame.rules.len();
         self.frame.jumps.clear();
         let preferred = async {
@@ -135,8 +188,7 @@ impl Request {
             };
             task.await
                 .ok()
-                .flatten()
-                .is_some_and(|result| selector.present(result.answer.as_deref()))
+                .is_some_and(|(result, ok)| ok && selector.present(result.answer.as_deref()))
         };
         tokio::pin!(preferred);
         let result = tokio::select! {
@@ -152,7 +204,8 @@ impl Request {
             return Err(());
         }
         if let Some(result) = result {
-            let passed = result.map_err(|_| ())?.ok_or(())?;
+            let (passed, ok) = result.map_err(|_| ())?;
+            self.log = passed.log;
             self.edns = passed.edns;
             self.answer = passed.answer;
             self.aliases = passed.aliases;
@@ -160,6 +213,10 @@ impl Request {
             self.fuel = passed.fuel;
             self.cacheable = passed.cacheable;
             self.generation = passed.generation;
+            self.failure = passed.failure;
+            if !ok {
+                return Err(());
+            }
         } else {
             self.set_answer(q.blocked());
         }

@@ -1,5 +1,6 @@
 //! Shared log sink. Configuration checking never opens an output file.
 mod buffer;
+pub mod query;
 mod rotation;
 use anyhow::{Result, ensure};
 use jiff::Timestamp;
@@ -295,6 +296,13 @@ impl Logger {
         Ok(())
     }
 
+    pub fn elapsed(&self, duration: Duration) -> Value {
+        match self.format {
+            Format::Json => json!(duration.as_secs_f64()),
+            _ => json!(format!("{duration:?}")),
+        }
+    }
+
     pub fn enabled(&self, level: Level) -> bool {
         level >= self.minimum
     }
@@ -329,6 +337,9 @@ impl Logger {
     }
 
     pub fn emit(&self, level: Level, tag: &str, msg: &str, mut fields: Value) {
+        if !self.enabled(level) {
+            return;
+        }
         let Some(output) = self.output.get() else {
             return;
         };

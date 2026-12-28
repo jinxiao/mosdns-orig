@@ -107,6 +107,9 @@ pub struct Listener {
 
 #[derive(Clone)]
 pub enum Action {
+    Trace,
+    Summary(Arc<str>),
+    Debug(Arc<str>),
     Edns(Arc<crate::edns::Rule>),
     Prefer(Arc<crate::selector::Selector>),
     Fallback(Arc<Fallback>),
@@ -147,19 +150,37 @@ enum Test {
     Response(Networks),
     Ptr(Networks),
 }
+// Plugins can only refer to earlier entries. Cache the transitive query-log
+// requirement once per chain so unrelated listeners and HTTP paths stay cheap.
+impl Action {
+    fn logs_queries(&self) -> bool {
+        match self {
+            Self::Trace | Self::Summary(_) | Self::Debug(_) => true,
+            Self::Call(rules) | Self::Jump(rules) | Self::Goto(rules) => logs_queries(rules),
+            Self::Fallback(f) => logs_queries(&f.primary) || logs_queries(&f.secondary),
+            _ => false,
+        }
+    }
+}
+pub fn logs_queries(rules: &[Rule]) -> bool {
+    rules.first().is_some_and(|r| r.chain_logs)
+}
+
 pub struct Rule {
+    chain_logs: bool,
+    pub label: Arc<crate::logging::query::Label>,
     tests: Vec<(bool, Test)>,
     pub action: Action,
 }
 impl Rule {
-    pub fn matches(
+    pub fn failed_match(
         &self,
         q: &Query,
         answer: Option<&[u8]>,
         marks: &[u32],
         aliases: &crate::redirect::Aliases,
-    ) -> bool {
-        self.tests.iter().all(|(invert, t)| {
+    ) -> Option<usize> {
+        self.tests.iter().position(|(invert, t)| {
             let yes = match t {
                 Test::Rate(limiter) => q.client.is_none_or(|ip| limiter.allow(ip)),
                 Test::HasResponse => answer.is_some(),
@@ -197,7 +218,7 @@ impl Rule {
                     name.eq_ignore_ascii_case(suffix)
                 }),
             };
-            yes != *invert
+            yes == *invert
         })
     }
 }
@@ -285,6 +306,8 @@ fn condition(s: &str, sets: &Sets, registry: &crate::reload::Registry) -> Result
 
 fn step(
     s: Step,
+    sequence: &Arc<str>,
+    index: usize,
     plugins: &HashMap<String, Action>,
     sets: &Sets,
     registry: &crate::reload::Registry,
@@ -305,6 +328,22 @@ fn step(
                 Action::Forward(up) => Action::Forward(Arc::new(up.select(args)?)),
                 action if args.is_empty() => action.clone(),
                 _ => bail!("unexpected executable arguments"),
+            }
+        }
+        ["query_trace"] => Action::Trace,
+        [kind @ ("query_summary" | "debug_print"), ..] => {
+            let title = s.exec.trim()[kind.len()..].trim();
+            match *kind {
+                "query_summary" => Action::Summary(Arc::from(if title.is_empty() {
+                    "query summary"
+                } else {
+                    title
+                })),
+                _ => Action::Debug(Arc::from(if title.is_empty() {
+                    "debug print"
+                } else {
+                    title
+                })),
             }
         }
         ["sleep", ms] => Action::Sleep(ms.parse::<i64>()?.max(0) as u64),
@@ -350,7 +389,18 @@ fn step(
         ["forward", ups @ ..] => Action::Forward(Arc::new(Forward::inline(ups)?)),
         _ => bail!("unsupported sequence action"),
     };
-    Ok(Rule { tests, action })
+    let label = Arc::new(crate::logging::query::Label {
+        sequence: sequence.clone(),
+        index,
+        exec: words[0].to_owned(),
+        logger: format!("{sequence}.r{index}"),
+    });
+    Ok(Rule {
+        chain_logs: false,
+        label,
+        tests,
+        action,
+    })
 }
 
 pub struct Plan {
@@ -454,6 +504,13 @@ fn build(mut cfg: Config) -> Result<Plan> {
             Ok(match plugins.get(tag).context("unknown entry tag")? {
                 Action::Call(rules) => rules.clone(),
                 a => Arc::new(vec![Rule {
+                    chain_logs: a.logs_queries(),
+                    label: Arc::new(crate::logging::query::Label {
+                        sequence: Arc::from(""),
+                        index: 0,
+                        exec: format!("${tag}"),
+                        logger: tag.to_owned(),
+                    }),
                     tests: vec![],
                     action: a.clone(),
                 }]),
@@ -512,11 +569,15 @@ fn build(mut cfg: Config) -> Result<Plan> {
             }
             "sequence" => {
                 let steps: Vec<Step> = from_value(args)?;
-                let rules = steps
+                let sequence = Arc::<str>::from(tag.as_str());
+                let mut rules = steps
                     .into_iter()
-                    .map(|s| step(s, &plugins, &sets, &registry))
+                    .enumerate()
+                    .map(|(i, s)| step(s, &sequence, i, &plugins, &sets, &registry))
                     .collect::<Result<Vec<_>>>()?;
-                for rule in &rules {
+                let chain_logs = rules.iter().any(|rule| rule.action.logs_queries());
+                for rule in &mut rules {
+                    rule.chain_logs = chain_logs;
                     if let Action::Prefer(selector) = &rule.action {
                         registry.selectors.push(selector.clone());
                     }

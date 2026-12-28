@@ -43,6 +43,7 @@ impl Drop for Ticket {
 }
 
 pub struct Hit {
+    pub stale: bool,
     pub scope: Option<Arc<[u8]>>,
     pub data: Vec<u8>,
     pub refresh: Option<Arc<Ticket>>,
@@ -153,6 +154,7 @@ impl Cache {
             out[pos..pos + 4].copy_from_slice(&v.to_be_bytes());
         }
         Some(Hit {
+            stale,
             data: out,
             refresh,
             scope: entry.scope.clone(),

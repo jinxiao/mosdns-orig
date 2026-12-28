@@ -1,4 +1,5 @@
 mod health;
+type Trace<'a> = Option<(&'a crate::logging::query::Trace, &'a str)>;
 use crate::{
     pipeline::{Dialer, Pipeline},
     pool::{Lease, Pool},
@@ -64,6 +65,7 @@ enum Endpoint {
 }
 
 struct Target {
+    index: usize,
     tag: String,
     health: Option<health::Health>,
     endpoints: Vec<Endpoint>,
@@ -102,6 +104,7 @@ fn host_port(input: &str, default: u16) -> Result<(&str, u16)> {
 
 impl Target {
     fn parse(
+        index: usize,
         value: &str,
         idle: u32,
         addresses: Option<Addresses>,
@@ -180,6 +183,7 @@ impl Target {
             endpoints.push(endpoint);
         }
         Ok(Self {
+            index,
             tag,
             health: monitor.map(health::Health::new),
             endpoints,
@@ -191,9 +195,9 @@ impl Target {
         self.health.as_ref().is_none_or(health::Health::healthy)
     }
 
-    async fn ask(self: &Arc<Self>, q: &Query<'_>, deadline: Instant) -> Option<crate::wire::Reply> {
+    async fn ask(self: &Arc<Self>, q: &Query<'_>, deadline: Instant) -> Outcome {
         if Instant::now() >= deadline {
-            return None;
+            return Err(TIMEOUT);
         }
         let result = timeout_at(deadline, self.exchange(q, deadline))
             .await
@@ -203,7 +207,13 @@ impl Target {
         if let Some(health) = &self.health {
             health.record(self, result.is_some());
         }
-        result
+        result.ok_or_else(|| {
+            if Instant::now() >= deadline {
+                TIMEOUT
+            } else {
+                FAILED
+            }
+        })
     }
 
     async fn exchange(&self, q: &Query<'_>, deadline: Instant) -> Option<crate::wire::Reply> {
@@ -343,7 +353,11 @@ pub async fn tcp_exchange(
 }
 
 // Keep the common single-client lookup free of channels and reply copies.
-type Subscribers = watch::Sender<Option<crate::wire::Reply>>;
+type Outcome = Result<crate::wire::Reply, &'static str>;
+const TIMEOUT: &str = "context deadline exceeded";
+const FAILED: &str = "all upstream servers failed";
+const UNAVAILABLE: &str = "no healthy upstream available";
+type Subscribers = watch::Sender<Outcome>;
 type Flights = Mutex<HashMap<Vec<u8>, Option<Subscribers>>>;
 
 // Also remove the entry when the outer sequence deadline cancels a leader.
@@ -419,6 +433,7 @@ impl Forward {
                 "duplicate upstream tag"
             );
             targets.push(Arc::new(Target::parse(
+                targets.len(),
                 &up.addr,
                 up.idle_timeout,
                 up.dial_addr,
@@ -512,15 +527,46 @@ impl Forward {
         &self,
         q: &Arc<Query<'static>>,
         end: Instant,
-    ) -> Option<crate::wire::Reply> {
+        log: &mut Option<Box<crate::logging::query::Context>>,
+        logger: &Arc<crate::logging::Logger>,
+        plugin: &str,
+    ) -> Outcome {
+        let since = end - Duration::from_secs(5);
+        let trace = log.as_ref().and_then(|ctx| ctx.trace.clone());
+        let mut warn = |up: &Target, kind: &'static str| {
+            logger.event(
+                crate::logging::Level::Warn,
+                plugin,
+                "upstream error",
+                || {
+                    let ctx = log.get_or_insert_with(|| {
+                        Box::new(crate::logging::query::Context::new(logger, since))
+                    });
+                    let mut fields = ctx.fields(q);
+                    fields.as_object_mut().unwrap().remove("client");
+                    fields["upstream_index"] = serde_json::json!(up.index);
+                    fields["upstream_tag"] = serde_json::json!(up.tag);
+                    fields["error"] = serde_json::json!(if kind == TIMEOUT {
+                        "timeout"
+                    } else {
+                        "upstream transport failure"
+                    });
+                    fields
+                },
+            );
+        };
         let end = end.min(Instant::now() + self.budget);
+        if let Some(trace) = trace.as_deref() {
+            // A diagnostic query must record its own attempted and selected upstreams.
+            return self.race(q, end, Some((trace, plugin)), &mut warn).await;
+        }
         let key = q.key();
         let waiter = {
             let mut map = self.flights.lock().unwrap();
             if let Some(existing) = map.get_mut(key.as_ref()) {
                 Some(
                     existing
-                        .get_or_insert_with(|| watch::channel(None).0)
+                        .get_or_insert_with(|| watch::channel(Err(FAILED)).0)
                         .subscribe(),
                 )
             } else {
@@ -529,10 +575,13 @@ impl Forward {
             }
         };
         if let Some(mut rx) = waiter {
-            timeout_at(end, rx.changed()).await.ok()?.ok()?;
+            timeout_at(end, rx.changed())
+                .await
+                .map_err(|_| TIMEOUT)?
+                .map_err(|_| FAILED)?;
             // A follower may have less time left than the leader.
             if Instant::now() >= end {
-                return None;
+                return Err(TIMEOUT);
             }
             return rx.borrow().clone();
         }
@@ -541,22 +590,36 @@ impl Forward {
             key: &key,
             active: true,
         };
-        let out = self.race(q, end).await;
+        let out = self.race(q, end, None, &mut warn).await;
         // Exclude late subscribers before publishing: a new receiver
         // considers the current watch value already observed.
         if let Some(tx) = guard.finish() {
-            tx.send_replace(out.clone());
+            let _ = tx.send_replace(out.clone());
         }
         out
     }
 
-    async fn race(&self, q: &Arc<Query<'static>>, end: Instant) -> Option<crate::wire::Reply> {
+    async fn race(
+        &self,
+        q: &Arc<Query<'static>>,
+        end: Instant,
+        trace: Trace<'_>,
+        warn: &mut impl FnMut(&Target, &'static str),
+    ) -> Outcome {
+        let selected = |i: usize, reply: crate::wire::Reply| {
+            if let Some((trace, tag)) = trace {
+                let up = &self.targets[i];
+                trace.event("trace selected", serde_json::json!({"forward":tag,"index":up.index,"tag":up.tag,"rcode":reply.rcode}));
+            }
+            reply
+        };
         let n = self.targets.len();
         let mut pos = self.start();
+        let mut error = UNAVAILABLE;
         for remaining in (1..=self.retries + 1).rev() {
             let now = Instant::now();
             if now >= end {
-                return None;
+                return Err(TIMEOUT);
             }
             let deadline = now + (end - now) / remaining;
             let mut group = [0; 3];
@@ -573,11 +636,25 @@ impl Forward {
                 }
             }
             if count == 0 {
-                return None;
+                return Err(error);
+            }
+            if let Some((trace, tag)) = trace {
+                for &i in &group[..count] {
+                    let up = &self.targets[i];
+                    trace.event(
+                        "trace upstream",
+                        serde_json::json!({"forward":tag,"index":up.index,"tag":up.tag}),
+                    );
+                }
             }
             if count == 1 {
-                if let Some(reply) = self.targets[group[0]].ask(q, deadline).await {
-                    return Some(reply);
+                let target = &self.targets[group[0]];
+                match target.ask(q, deadline).await {
+                    Ok(reply) => return Ok(selected(group[0], reply)),
+                    Err(kind) => {
+                        error = kind;
+                        warn(target, kind);
+                    }
                 }
                 continue;
             }
@@ -585,24 +662,35 @@ impl Forward {
             for &i in &group[..count] {
                 let target = self.targets[i].clone();
                 let q = q.clone();
-                tasks.spawn(async move { target.ask(&q, deadline).await });
+                tasks.spawn(async move { (i, target.ask(&q, deadline).await) });
             }
             // Each worker enforces the deadline. Let timed-out attempts
             // record their health before selecting the next retry group.
             let mut fallback = None;
+            error = TIMEOUT;
             while let Some(result) = tasks.join_next().await {
-                if let Ok(Some(reply)) = result {
+                if let Ok((i, reply)) = result {
+                    let reply = match reply {
+                        Ok(answer) => answer,
+                        Err(kind) => {
+                            if kind != TIMEOUT {
+                                error = kind;
+                            }
+                            warn(&self.targets[i], kind);
+                            continue;
+                        }
+                    };
                     if matches!(reply.rcode, 0 | 3) {
-                        return Some(reply);
+                        return Ok(selected(i, reply));
                     }
-                    fallback = Some(reply);
+                    fallback = Some((i, reply));
                 }
             }
             // Dropping the JoinSet cancels outstanding sockets, including losers.
-            if fallback.is_some() {
-                return fallback;
+            if let Some((i, reply)) = fallback {
+                return Ok(selected(i, reply));
             }
         }
-        None
+        Err(error)
     }
 }
