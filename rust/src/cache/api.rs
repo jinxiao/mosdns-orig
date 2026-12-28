@@ -79,7 +79,7 @@ async fn handle(
         if method != Method::GET {
             return Err(StatusCode::METHOD_NOT_ALLOWED);
         }
-        return reverse.http(&uri).map(IntoResponse::into_response);
+        return Ok(reverse.http(&uri));
     }
     // An exact plugin mount takes priority over actions of its parent.
     // A cache or a reloadable set has no handler at its own root.

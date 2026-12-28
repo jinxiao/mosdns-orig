@@ -4,12 +4,16 @@ use crate::{
     wire::{Query, push_literal},
 };
 use anyhow::{Result, ensure};
-use axum::http::{StatusCode, Uri};
+use axum::{
+    http::{StatusCode, Uri},
+    response::{IntoResponse, Response},
+};
+mod params;
 use lru::LruCache;
 use serde::Deserialize;
 use std::{
     hash::{BuildHasher, RandomState},
-    net::{IpAddr, Ipv6Addr},
+    net::IpAddr,
     num::NonZeroUsize,
     sync::{Arc, RwLock},
     time::{Duration, Instant},
@@ -139,29 +143,20 @@ impl Reverse {
         Some(q.records(1, &rr))
     }
 
-    pub fn http(&self, uri: &Uri) -> Result<String, StatusCode> {
-        use percent_encoding::percent_decode_str;
-        let ip = uri
-            .query()
-            .unwrap_or_default()
-            .split('&')
-            .filter(|arg| !arg.contains(';') && crate::http::valid_encoding(arg))
-            .map(|arg| arg.split_once('=').unwrap_or((arg, "")))
-            .find(|(k, _)| percent_decode_str(k).eq(b"ip".iter().copied()))
-            .and_then(|(_, v)| {
-                let value = percent_decode_str(v).decode_utf8().ok()?;
-                if let Some((address, scope)) = value.split_once('%') {
-                    if scope.is_empty() {
-                        return None;
-                    }
-                    Some(IpAddr::V6(address.parse::<Ipv6Addr>().ok()?))
-                } else {
-                    value.parse().ok()
-                }
-            })
-            .ok_or(StatusCode::BAD_REQUEST)?;
+    pub fn http(&self, uri: &Uri) -> Response {
+        let ip = match params::address(uri) {
+            Ok(ip) => ip,
+            Err(error) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    [("x-content-type-options", "nosniff")],
+                    error,
+                )
+                    .into_response();
+            }
+        };
         let Some(wire) = self.lookup(ip) else {
-            return Ok(String::new());
+            return StatusCode::OK.into_response();
         };
         let mut result = String::new();
         let mut name = wire.as_ref();
@@ -171,7 +166,7 @@ impl Reverse {
             name = &name[n + 1..];
         }
         result.push('.');
-        Ok(result)
+        result.into_response()
     }
 }
 

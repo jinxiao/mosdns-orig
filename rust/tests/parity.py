@@ -2422,6 +2422,47 @@ class Parity(unittest.TestCase):
                     self.assertEqual(ptr[0] & 15, 0 if kept else 3)
                     self.assertEqual(ptr[2], int(kept))
 
+    def test_reverse_api_inputs(self):
+        from urllib.parse import quote_from_bytes
+        inputs = [
+            "192.0.2.1", "192.0.2.2", "2001:db8::1", "2001:db8::1%eth0", "fe80::%lo",
+            "::ffff:192.0.2.1", "::ffff:c000:201", "0:0:0:0:0:ffff:192.0.2.1", "::", "1::",
+            "invalid", "%test", "192.0.2", "1.2.3.4.5", "1.2.3.4.", ".1.2.3.4",
+            "1..2.3", "1.2.3.", "1.2.03.4", "1.2.3.256", "1.2.3.-1", "1.2.3.4%eth0",
+            "bad.example", "1:2:3", ":", ":::", "::%", "1::2::3", "::::", "2001:db8::zz",
+            "1:2:3:4:5:6:7:8:9", "12:ff:", "1:2:3:4:5:6:7:8::", "2:3:4:5:6:7:8::9",
+            "1:23456::", "1:2:3.", "::ffff:256.0.2.1", "1::2:3:4:5:6:7:192.0.2.1",
+            "1:2:3:4:5:6:7:8!", "1:2:3:4:5:6:7:8:1.2.3.4", "::ffff:1.2.3%zone",
+            "2001:db8::1%", "abc:12?", "[2001:db8::1]", "中文", "空 格", "a\\b", '"hi"',
+            "\t\n\r\a\b\v\f\0\x7f", "\u00a0\u200b", "a\u0301", "😀",
+        ]
+        queries = ["", "ip", "ip=", "ip&ip=192.0.2.1", "ip=%zz", "ip=1+2.0.2.1",
+                   "ip=1%2B2.0.2.1", "ip=%c0%80%e2%82", "ip=::ffff:192.0.2.1%25eth1",
+                   "%69p=192.0.2.1", "ip=ignored;bad&ip=192.0.2.1", "ip=%ff",
+                   "ip=2001:db8::1%25%ff", "ip=%ff.%ff", "ip=192.0.2.1&ip=bad",
+                   "ip=192.0.2.1" + "&"*9999, "ip=192.0.2.1" + "&"*10000]
+        queries += ["ip="+quote_from_bytes(x.encode()) for x in inputs]
+        plugins = [dict(type="reverse_lookup", tag="names"),
+                   sequence("main", "$names", "black_hole 192.0.2.1 2001:db8::1")]
+        def run(binary):
+            rows = []
+            def check(port):
+                for q in queries:
+                    c = HTTPConnection("127.0.0.1", port, timeout=3)
+                    try:
+                        c.request("GET", "/plugins/names/?" + q)
+                        r = c.getresponse()
+                        rows.append((r.status, r.getheader("Content-Type"),
+                                     r.getheader("X-Content-Type-Options"), r.read()))
+                    finally:
+                        c.close()
+            resolve(binary, plugins, [("MiXeD.test",1), ("MiXeD.test",28)], after=check)
+            return rows
+        go, rust = run(GO), run(RUST)
+        for q, expected, actual in zip(queries, go, rust, strict=True):
+            with self.subTest(query=q[:60], length=len(q)):
+                self.assertEqual(actual, expected)
+
     def test_reverse_lookup(self):
         for binary in (GO, RUST):
             for handle in (True, False):
