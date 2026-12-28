@@ -1,6 +1,6 @@
 //! Go mosdns_cache_v3. The gzip stream contains length-prefixed protobuf
 //! blocks. Never publish a partially written file or a partially read dump.
-use super::{Cache, Entry, MAX_WIRE};
+use super::{Cache, Entry, MAX_WIRE, Partition};
 use crate::{
     records::offsets,
     wire::{push_literal, word},
@@ -68,15 +68,19 @@ impl FileOptions {
 
 fn dump_key(key: &[u8]) -> Vec<u8> {
     let mut name = String::new();
-    let mut labels = &key[5..];
+    let start = 5 + Partition::from_key(key)
+        .expect("validated cache key")
+        .bytes()
+        .len();
+    let mut labels = &key[start..];
     while labels[0] != 0 {
         let n = labels[0] as usize;
         push_literal(&mut name, &labels[1..=n]);
         labels = &labels[1 + n..];
     }
     name.push('.');
-    let mut out = Vec::with_capacity(5 + name.len());
-    out.extend_from_slice(&key[..5]);
+    let mut out = Vec::with_capacity(start + name.len());
+    out.extend_from_slice(&key[..start]);
     out.extend_from_slice(name.as_bytes());
     out
 }
@@ -167,19 +171,36 @@ impl Cache {
                 .unwrap()
                 .iter()
                 .rev()
-                .map(|(k, e)| (k.clone(), e.wire.clone(), e.saved, e.lifetime, e.retain))
+                .map(|(k, e)| {
+                    (
+                        k.clone(),
+                        e.wire.clone(),
+                        e.scope.clone(),
+                        e.saved,
+                        e.lifetime,
+                        e.retain,
+                    )
+                })
                 .collect();
             // Sample in reverse order to read_dump so rounding down to Unix
             // seconds does not shave a second off each restore/save cycle.
             let mono = Instant::now();
             let wall = SystemTime::now().duration_since(UNIX_EPOCH)?;
-            for (key, msg, saved, lifetime, retain) in snapshot {
+            for (key, msg, scope, saved, lifetime, retain) in snapshot {
                 let age = mono.saturating_duration_since(saved);
                 if age.as_secs() >= u64::from(retain) {
                     continue;
                 }
                 let saved = wall.saturating_sub(age).as_secs() as i64;
                 let key = dump_key(&key);
+                let mut msg = msg.as_ref().clone();
+                if let Some(scope) = scope {
+                    let count = word(&msg, 10) + 1;
+                    msg[10..12].copy_from_slice(&count.to_be_bytes());
+                    msg.extend_from_slice(&[0, 0, 41, 4, 208, 0, 0, 0, 0]);
+                    msg.extend_from_slice(&(scope.len() as u16).to_be_bytes());
+                    msg.extend_from_slice(&scope);
+                }
                 let n = key.len() + msg.len() + 66;
                 if block.entries.len() == 128 || size + n > MAX_BLOCK {
                     write_block(&mut encoder, &mut block)?;
@@ -188,7 +209,7 @@ impl Cache {
                 size += n;
                 block.entries.push(Cached {
                     key,
-                    msg: msg.as_ref().clone(),
+                    msg,
                     saved,
                     fresh: saved + i64::from(lifetime),
                     expires: saved + i64::from(retain),
@@ -203,16 +224,33 @@ impl Cache {
     }
 
     fn parse_entry(&self, e: Cached, wall: i64, mono: Instant) -> Result<Option<(Vec<u8>, Entry)>> {
-        if e.expires <= wall || e.msg.len() > MAX_WIRE || e.key.len() < 6 || e.key[0] & !15 != 0 {
+        if e.expires <= wall || e.msg.len() > MAX_WIRE || e.key.len() < 6 || e.key[0] & !31 != 0 {
             return Ok(None);
         }
-        let msg = Message::from_vec(&e.msg)?;
+        let Some(partition) = Partition::from_key(&e.key) else {
+            return Ok(None);
+        };
+        let mut msg = Message::from_vec(&e.msg)?;
+        let scope = if msg.extensions_mut().take().is_some() {
+            let Some(range) = crate::records::options(&e.msg) else {
+                return Ok(None);
+            };
+            let raw = &e.msg[range];
+            let Some(Some(scope)) = partition.scope(raw) else {
+                return Ok(None);
+            };
+            if scope.as_ref() != raw {
+                return Ok(None);
+            }
+            Some(scope)
+        } else {
+            None
+        };
         if msg.message_type() != MessageType::Response
             || msg.op_code() != OpCode::Query
             || msg.truncated()
             || msg.queries().len() != 1
             || !msg.signature().is_empty()
-            || msg.extensions().is_some()
             || (e.key[0] & 8 != 0) != msg.recursion_desired()
         {
             return Ok(None);
@@ -223,13 +261,30 @@ impl Cache {
         {
             return Ok(None);
         }
-        let mut key = e.key[..5].to_vec();
-        for label in q.name().iter() {
-            key.push(label.len() as u8);
-            key.extend_from_slice(label);
+        // The key retains the client's exact case. Upstreams may change
+        // case while echoing an otherwise identical DNS question.
+        let start = 5 + partition.bytes().len();
+        let mut key = e.key[..start].to_vec();
+        let Ok(text) = std::str::from_utf8(&e.key[start..]) else {
+            return Ok(None);
+        };
+        let Ok(name) = domain::base::Name::<Vec<u8>>::from_chars(text.chars()) else {
+            return Ok(None);
+        };
+        key.extend_from_slice(&name.into_octets());
+        if dump_key(&key) != e.key {
+            return Ok(None);
         }
-        key.push(0);
-        if key.len() > 260 || dump_key(&key) != e.key {
+        let mut wire_name = &key[start..];
+        for label in q.name().iter() {
+            if wire_name[0] as usize != label.len()
+                || !wire_name[1..=label.len()].eq_ignore_ascii_case(label)
+            {
+                return Ok(None);
+            }
+            wire_name = &wire_name[1 + label.len()..];
+        }
+        if wire_name != [0] {
             return Ok(None);
         }
         let mut fresh = e.fresh;
@@ -269,6 +324,7 @@ impl Cache {
         Ok(Some((
             key,
             Entry {
+                scope,
                 wire: Arc::new(wire),
                 ttls,
                 saved,
@@ -342,6 +398,37 @@ mod tests {
     use crate::{cache::Options, wire::Query};
 
     #[test]
+    fn validate_ecs_partition_and_dump_scope() {
+        let cache = Cache::new(Options::default()).unwrap();
+        let q = Query::parse(b"\0\x01\x01\0\0\x01\0\0\0\0\0\0\x04test\0\0\x01\0\x01").unwrap();
+        let mut msg = q.local(&["192.0.2.5".parse().unwrap()]).unwrap();
+        msg[11] = 1;
+        msg.extend_from_slice(&[
+            0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 12, 0, 8, 0, 8, 0, 1, 25, 16, 192, 0, 2, 128,
+        ]);
+        let mut key = vec![24, 0, 1, 0, 1, 1, 25, 192, 0, 2, 128];
+        key.extend_from_slice(b"test.");
+        let entry = Cached {
+            key,
+            msg,
+            expires: 1300,
+            saved: 1000,
+            fresh: 1300,
+        };
+        let parse = |e| cache.parse_entry(e, 1001, Instant::now()).unwrap();
+        assert!(parse(entry.clone()).is_some());
+        for (i, byte) in [(5, 3), (6, 33), (6, 127), (9, 1), (10, 129)] {
+            let mut bad = entry.clone();
+            bad.key[i] = byte;
+            assert!(parse(bad).is_none());
+        }
+        let mut plain = entry;
+        plain.key[0] &= !16;
+        plain.key.drain(5..11);
+        assert!(parse(plain).is_none());
+    }
+
+    #[test]
     fn invalid_dump_does_not_publish_prefix() {
         let cache = Cache::new(Options::default()).unwrap();
         let packet = [0, 42, 1, 16, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'a', 0, 0, 1, 0, 1];
@@ -395,7 +482,7 @@ mod tests {
         })
         .unwrap();
         let mut entry = Cached {
-            key: dump_key(q.cache_key(&mut [0; 260]).unwrap()),
+            key: dump_key(q.cache_key(&mut [0; 278], Partition::default()).unwrap()),
             msg: q.addresses(&["192.0.2.1".parse().unwrap()], 1).unwrap(),
             expires: 1300,
             saved: 1000,

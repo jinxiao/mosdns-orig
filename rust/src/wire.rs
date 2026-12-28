@@ -253,27 +253,31 @@ impl<'a> Query<'a> {
     }
     // Same partitions as the Go v3 cache. Keep the literal wire name on
     // the hot path. Conversion to text is only needed when dumping.
-    pub fn cache_key<'b>(&self, dst: &'b mut [u8; 260]) -> Option<&'b [u8]> {
+    pub fn cache_key<'b>(
+        &self,
+        dst: &'b mut [u8; 278],
+        partition: crate::edns::Partition,
+    ) -> Option<&'b [u8]> {
         if self.spelling.is_some() {
             return None;
         }
-        if self.edns {
-            let mut options = &self.raw[self.end + 11..];
-            while !options.is_empty() {
-                // Never let an unprocessed client subnet use the plain cache.
-                if word(options, 0) == 8 {
-                    return None;
-                }
-                options = &options[4 + word(options, 2) as usize..];
-            }
+        let subnet = partition.bytes();
+        if subnet.is_empty() && crate::edns::first_subnet(self.client_options()).is_some() {
+            // Never let an unprocessed client subnet use the plain cache.
+            return None;
         }
         dst[0] = ((self.raw[3] & 32) >> 5)
             | ((self.raw[3] & 16) >> 3)
             | (u8::from(self.dnssec) << 2)
             | ((self.raw[2] & 1) << 3);
         dst[1..5].copy_from_slice(&self.raw[self.end - 4..self.end]);
-        let end = 5 + self.name().len();
-        dst[5..end].copy_from_slice(self.name());
+        let start = 5 + subnet.len();
+        if !subnet.is_empty() {
+            dst[0] |= 16;
+            dst[5..start].copy_from_slice(subnet);
+        }
+        let end = start + self.name().len();
+        dst[start..end].copy_from_slice(self.name());
         Some(&dst[..end])
     }
 
@@ -607,10 +611,6 @@ impl<'a> Query<'a> {
         } else {
             None
         };
-        let cacheable = options
-            .as_deref()
-            .and_then(crate::edns::first_subnet)
-            .is_none();
         *m.extensions_mut() = (self.edns || rcode > 15).then(|| {
             let mut opt = Edns::new();
             opt.set_dnssec_ok(self.dnssec).set_max_payload(1200);
@@ -619,7 +619,7 @@ impl<'a> Query<'a> {
         Some(Reply {
             data: m.to_vec().ok()?,
             options,
-            cacheable: cacheable && rcode <= 15,
+            cacheable: rcode <= 15,
             rcode,
         })
     }

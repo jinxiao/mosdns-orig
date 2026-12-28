@@ -1,6 +1,7 @@
 pub mod api;
 mod dump;
 use crate::{
+    edns::Partition,
     records::{offsets, ttl},
     wire::{Query, word},
 };
@@ -42,11 +43,13 @@ impl Drop for Ticket {
 }
 
 pub struct Hit {
+    pub scope: Option<Arc<[u8]>>,
     pub data: Vec<u8>,
     pub refresh: Option<Arc<Ticket>>,
 }
 
 struct Entry {
+    scope: Option<Arc<[u8]>>,
     saved: Instant,
     lifetime: u32,
     retain: u32,
@@ -104,9 +107,13 @@ impl Cache {
     fn shard(&self, key: &[u8]) -> &Shard {
         &self.shards[self.index(key)]
     }
+    #[cfg(test)]
     pub fn get(&self, q: &Query) -> Option<Hit> {
-        let mut buf = [0; 260];
-        let key = q.cache_key(&mut buf)?;
+        self.lookup(q, Partition::default())
+    }
+    pub fn lookup(&self, q: &Query, partition: Partition) -> Option<Hit> {
+        let mut buf = [0; 278];
+        let key = q.cache_key(&mut buf, partition)?;
         let mut shard = self.shard(key).lock().unwrap();
         let entry = shard.get_mut(key)?;
         let age = entry.saved.elapsed().as_secs();
@@ -145,11 +152,26 @@ impl Cache {
             };
             out[pos..pos + 4].copy_from_slice(&v.to_be_bytes());
         }
-        Some(Hit { data: out, refresh })
+        Some(Hit {
+            data: out,
+            refresh,
+            scope: entry.scope.clone(),
+        })
     }
+    #[cfg(test)]
     pub fn put(&self, q: &Query, wire: &[u8], ticket: Option<&Arc<Ticket>>) {
-        let mut buf = [0; 260];
-        let Some(key) = q.cache_key(&mut buf) else {
+        self.store(q, wire, ticket, Partition::default(), &[]);
+    }
+    pub fn store(
+        &self,
+        q: &Query,
+        wire: &[u8],
+        ticket: Option<&Arc<Ticket>>,
+        partition: Partition,
+        upstream: &[u8],
+    ) {
+        let mut buf = [0; 278];
+        let Some(key) = q.cache_key(&mut buf, partition) else {
             return;
         };
         if wire[2] & 2 != 0 || wire.len() > MAX_WIRE || !q.matches_question(wire) {
@@ -183,7 +205,17 @@ impl Cache {
         if opt {
             data[10..12].copy_from_slice(&(word(wire, 10) - 1).to_be_bytes());
         }
+        let Some(scope) = partition.scope(upstream) else {
+            return;
+        };
+        if scope
+            .as_ref()
+            .is_some_and(|opt| data.len() + 11 + opt.len() > MAX_WIRE)
+        {
+            return;
+        }
         let entry = Entry {
+            scope,
             retain,
             refresh: Weak::new(),
             wire: Arc::new(data),
@@ -227,8 +259,8 @@ mod tests {
             0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 41, 4, 208, 0, 0, 128, 0, 0, 0,
         ];
         let q = Query::parse(&wire).unwrap().into_owned();
-        let mut scratch = [0; 260];
-        let key = q.cache_key(&mut scratch).unwrap();
+        let mut scratch = [0; 278];
+        let key = q.cache_key(&mut scratch, Partition::default()).unwrap();
         let cache = Cache::new(Options::default()).unwrap();
         let reply = q.local(&["192.0.2.1".parse().unwrap()]).unwrap();
         cache.put(&q, &reply, None);
@@ -259,8 +291,8 @@ mod tests {
     fn lazy_entries_have_independent_retention_and_refresh_ownership() {
         let packet = [0, 42, 1, 16, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'a', 0, 0, 1, 0, 1];
         let q = Query::parse(&packet).unwrap();
-        let mut scratch = [0; 260];
-        let key = q.cache_key(&mut scratch).unwrap();
+        let mut scratch = [0; 278];
+        let key = q.cache_key(&mut scratch, Partition::default()).unwrap();
         let cache = Cache::new(Options {
             lazy_cache_ttl: 30,
             nxdomain_ttl: Some(2),

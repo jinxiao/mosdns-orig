@@ -92,6 +92,43 @@ def forward(*endpoints, options="", timeout=500):
 
 
 class UDP(unittest.TestCase):
+    def test_ecs_cache_skips_ambiguous_and_changed_subnets(self):
+        first = bytes.fromhex("0008000700011800c00002")
+        second = first[:-1] + b"\x03"
+        for rule, offered, returned in [
+            ("forward_edns0opt 8", first * 2, first),
+            ("forward_edns0opt 8", first, second),
+            ("forward_edns0opt 8", first, first * 2),
+            ("forward_edns0opt 8", first[:7] + b"\x01" + first[8:], first),
+            ("", b"", b""),
+        ]:
+            with self.subTest(rule=rule, offered=offered, returned=returned), \
+                    local_socket() as up, local_socket() as client:
+                plugins = forward(up) + """
+  - tag: inner
+    type: sequence
+    args:
+      - exec: ecs 192.0.2.8
+      - exec: $up
+  - tag: choose
+    type: fallback
+    args: {primary: inner, secondary: up}
+"""
+                rules = ("      - exec: " + rule + "\n" if rule else "") + """      - exec: cache 512
+      - matches: has_resp
+        exec: accept
+      - exec: $choose"""
+                with running(rules, plugins) as port:
+                    for i in range(2):
+                        query_data = query(3+i)
+                        packet = query_data[:-2] + struct.pack("!H", len(offered)) + offered
+                        client.sendto(packet, ("127.0.0.1", port))
+                        data, addr = up.recvfrom(4096)
+                        reply = response(data[:len(query_data)])
+                        up.sendto(reply[:11] + b"\x01" + reply[12:] + query_data[-11:-2] +
+                                  struct.pack("!H", len(returned)) + returned, addr)
+                        self.assertEqual(client.recv(4096)[7], 1)
+
     def test_edns_subnets_do_not_share_outstanding_work(self):
         # Same DNS question, different effective ECS derived from client IP.
         rules = """      - exec: $ecs

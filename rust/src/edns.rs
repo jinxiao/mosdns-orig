@@ -201,7 +201,9 @@ impl State {
     }
 
     pub fn adopt(&mut self, other: Self) -> bool {
-        let compatible = !other.has_subnet() && !self.has_subnet();
+        let compatible = self
+            .partition()
+            .is_some_and(|p| other.partition() == Some(p));
         if let Some(other) = other.0 {
             let own = self.0.get_or_insert_with(Box::default);
             own.upstream = other.upstream;
@@ -267,6 +269,95 @@ impl State {
             }
         }
         Some(())
+    }
+}
+
+// Go v3 keys store family, source length and just the masked network bytes.
+// A zero family here means no ECS. A wire family of zero is never cached.
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub struct Partition([u8; 18]);
+
+impl Partition {
+    pub fn bytes(&self) -> &[u8] {
+        if self.0[0] == 0 {
+            &[]
+        } else {
+            &self.0[..2 + usize::from(self.0[1].div_ceil(8))]
+        }
+    }
+
+    fn parse(raw: &[u8], query: bool) -> Option<Self> {
+        let mut part = Self::default();
+        for ecs in items(raw).filter(|p| word(p, 0) == ECS) {
+            if part.0[0] != 0 || ecs[5] == 0 || (query && ecs[7] != 0) {
+                return None;
+            }
+            part.0[..2].copy_from_slice(&ecs[5..7]);
+            let len = usize::from(ecs[6].div_ceil(8));
+            let n = len.min(ecs.len() - 8);
+            part.0[2..2 + n].copy_from_slice(&ecs[8..8 + n]);
+            if !ecs[6].is_multiple_of(8) {
+                part.0[1 + len] &= 0xff << (8 - ecs[6] % 8);
+            }
+        }
+        Some(part)
+    }
+
+    pub fn from_key(key: &[u8]) -> Option<Self> {
+        let mut part = Self::default();
+        if *key.first()? & 16 != 0 {
+            let max = match *key.get(5)? {
+                1 => 32,
+                2 => 128,
+                _ => return None,
+            };
+            let bits = *key.get(6)?;
+            if bits > max {
+                return None;
+            }
+            let len = 2 + usize::from(bits.div_ceil(8));
+            part.0[..len].copy_from_slice(key.get(5..5 + len)?);
+            if !bits.is_multiple_of(8) && part.0[len - 1] & (0xff >> (bits % 8)) != 0 {
+                return None;
+            }
+        }
+        Some(part)
+    }
+
+    // Distinguish an absent upstream ECS from an ambiguous or mismatched
+    // subnet. Keep the original scope for enclosing handlers on cache hits.
+    pub fn scope(&self, raw: &[u8]) -> Option<Option<Arc<[u8]>>> {
+        if raw.is_empty() {
+            return Some(None);
+        }
+        if !valid(raw) {
+            return None;
+        }
+        let Some(ecs) = first_subnet(raw) else {
+            return Some(None);
+        };
+        if Self::parse(raw, false)? != *self {
+            return None;
+        }
+        let mut option = Vec::with_capacity(24);
+        append(&mut option, ecs)?;
+        Some(Some(option.into()))
+    }
+}
+
+impl State {
+    pub fn partition(&self) -> Option<Partition> {
+        match self.outgoing() {
+            Some(raw) => Partition::parse(raw, true),
+            None => Some(Partition::default()),
+        }
+    }
+
+    pub fn upstream(&self) -> &[u8] {
+        self.0
+            .as_ref()
+            .and_then(|o| o.upstream.as_deref())
+            .unwrap_or_default()
     }
 }
 

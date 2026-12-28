@@ -107,6 +107,50 @@ class Parity(unittest.TestCase):
         self.assertEqual(resolve(RUST, plugins, queries), expected)
         return expected
 
+    def test_ecs_scope_interoperability(self):
+        # Cache only the exact source network, even if the returned scope is
+        # broader. A restored hit must echo scope but no unrelated options.
+        def opt(body):
+            return bytes.fromhex("00002904b000000000") + struct.pack("!H", len(body)) + body
+
+        for writer, reader in [(RUST, GO), (GO, RUST), (RUST, RUST)]:
+            with self.subTest(writer=writer, reader=reader), tempfile.TemporaryDirectory() as folder, \
+                    socket.socket(type=socket.SOCK_DGRAM) as upstream:
+                upstream.bind(("127.0.0.1", 0))
+                upstream.settimeout(2)
+                path = str(Path(folder) / "ecs.dump")
+                plugins = [
+                    dict(type="ecs_handler", tag="ecs", args=dict(forward=True)),
+                    dict(type="cache", tag="cache", args=dict(dump_file=path)),
+                    dict(type="forward", tag="up", args=dict(
+                        upstreams=[dict(addr="127.0.0.1:%d" % upstream.getsockname()[1])])),
+                    dict(type="fallback", tag="pick", args=dict(primary="up", secondary="up")),
+                    sequence("main", "$ecs", "$cache", dict(matches="has_resp", exec="accept"), "$pick"),
+                ]
+                def ask(client, addr, subnet, miss):
+                    q = b"\x04test\0\0\x01\0\x01"
+                    option = bytes.fromhex("0008000700011800c000") + bytes([subnet])
+                    scope = bytes.fromhex("0008000700011810c000") + bytes([subnet])
+                    wire = struct.pack("!6H", 12, 256, 1, 0, 0, 1) + q.upper() + opt(option)
+                    client.sendto(wire, addr)
+                    if miss:
+                        req, src = upstream.recvfrom(4096)
+                        self.assertTrue(req.endswith(option))
+                        a = req[:2] + struct.pack("!5H", 0x8180, 1, 1, 0, 1) + q
+                        a += struct.pack("!HHHIH4B", 0xc00c, 1, 1, 120, 4, 192, 0, 2, subnet)
+                        upstream.sendto(a + opt(scope + bytes.fromhex("000300020102")), src)
+                    result = client.recv(4096)
+                    self.assertEqual(result[7], 1)
+                    self.assertTrue(result.endswith(opt(scope)), result.hex())
+                    self.assertEqual(result[-1-len(opt(scope))], subnet)
+                resolve(writer, plugins, [], exchange=lambda c, a: ask(c, a, 2, True))
+                def restore(c, a):
+                    ask(c, a, 2, False)
+                    ask(c, a, 3, True)
+                    ask(c, a, 2, False)
+                    ask(c, a, 3, False)
+                resolve(reader, plugins, [], exchange=restore)
+
     def test_edns_rules(self):
         ecs = bytes.fromhex("0008000700011800c00002")
         scope = bytes.fromhex("0008000700011810c00002")

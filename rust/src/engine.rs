@@ -21,6 +21,7 @@ enum After {
 }
 
 struct Store {
+    partition: crate::edns::Partition,
     cache: Arc<Cache>,
     when: usize,
     ticket: Option<Arc<Ticket>>,
@@ -93,6 +94,7 @@ impl Request {
         q: &Query,
         cache: &Arc<Cache>,
         ticket: Arc<Ticket>,
+        partition: crate::edns::Partition,
     ) {
         static UPDATES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(256);
         let Ok(slot) = UPDATES.try_acquire() else {
@@ -108,6 +110,7 @@ impl Request {
             frame: Frame {
                 after: vec![After::Cache(Store {
                     cache: cache.clone(),
+                    partition,
                     when: 0,
                     ticket: Some(ticket),
                 })],
@@ -223,10 +226,10 @@ impl Request {
                         continue;
                     }
                     Action::Cache(cache) => {
-                        if self.edns.has_subnet() {
+                        let Some(partition) = self.edns.partition() else {
                             continue;
-                        }
-                        let hit = cache.get(q);
+                        };
+                        let hit = cache.lookup(q, partition);
                         // A hit alone must not refresh its own expiration.
                         // A miss may already have an answer at entry. Go stores
                         // it even when subsequent rules only adjust its TTL.
@@ -237,14 +240,16 @@ impl Request {
                         };
                         self.frame.after.push(After::Cache(Store {
                             cache: cache.clone(),
+                            partition,
                             when,
                             ticket: None,
                         }));
                         if let Some(hit) = hit {
                             if let Some(ticket) = hit.refresh {
-                                self.refresh(listener, q, cache, ticket);
+                                self.refresh(listener, q, cache, ticket, partition);
                             }
                             self.set_answer(hit.data);
+                            self.edns.set_upstream(hit.scope);
                         }
                         continue;
                     }
@@ -320,11 +325,17 @@ impl Request {
                     }
                     After::Cache(store) => {
                         if self.cacheable
-                            && !self.edns.has_subnet()
+                            && self.edns.partition() == Some(store.partition)
                             && self.generation > store.when
                             && let Some(answer) = &self.answer
                         {
-                            store.cache.put(q, answer, store.ticket.as_ref());
+                            store.cache.store(
+                                q,
+                                answer,
+                                store.ticket.as_ref(),
+                                store.partition,
+                                self.edns.upstream(),
+                            );
                         }
                     }
                     After::Reverse(reverse) => {
