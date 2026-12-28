@@ -2537,6 +2537,57 @@ $GENERATE 1-2 new$ A (
                     self.assertEqual(result.returncode, 0 if ok else 1,
                                      (binary, entry, tag, result.stdout, result.stderr))
 
+    def test_geo_short_fields(self):
+        # Cross both the outer and inner one-byte length boundaries.
+        field = geo_field
+        group = field(1, b"test")
+        rules = []
+        for size in (1, 122, 123, 124, 127, 128, 129):
+            value = bytes([97]) * size
+            rules.append((b"\x08\x02" + field(2, value), True))
+        rules.extend([
+            (b"\x08\x02" + field(2, b""), False),
+            (b"\x08\x02" + field(2, b"..."), False),
+            (b"\x08\x02" + field(2, b"\xff"), False),
+            (b"\x08\x02\x12\x02x", False),
+            (b"\x08\x02\x12\x81\x00x", True),
+            (b"\x08\x03" + field(2, b"valid") + b"\x1a\x02x", False),
+            (b"\x08\x00" + field(2, b"valid") + field(2, b""), False),
+        ])
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "geosite.dat"
+            cfg = Path(folder) / "config.yaml"
+            src = dict(file=str(path), tags=["test", "test@!ads"])
+            sites = dict(type="domain_set", tag="sites", args=dict(geosite=[src]))
+            cfg.write_text(json.dumps(dict(plugins=[sites])))
+            for rule, ok in rules:
+                path.write_bytes(field(1, group + field(2, rule)))
+                for binary in (GO, RUST):
+                    result = subprocess.run([binary, "config", "check", "-c", cfg],
+                                            env=ENV, timeout=5, capture_output=True)
+                    self.assertEqual(result.returncode, 0 if ok else 1,
+                                     (binary, rule, result.stdout, result.stderr))
+            plain = b"\x08\x02" + field(2, b"plain.test")
+            tagged = b"\x08\x02" + field(2, b"tagged.test") + field(3, field(1, b"ads"))
+            path.write_bytes(field(1, group + field(2, plain) + field(2, tagged)))
+            for tags, codes in [(["test@ads"], [5, 3]), (["test@!ads"], [3, 5]),
+                                (["test@ads", "test@!ads"], [3, 3])]:
+                src["tags"] = tags
+                plugins = [sites, sequence("main", dict(matches="qname $sites", exec="reject 3"), "reject 5")]
+                answers = self.compare(plugins, [("plain.test", 1), ("tagged.test", 1)])
+                self.assertEqual([x[0] & 15 for x in answers], codes)
+
+            # An earlier hit must not mask a malformed later rule,
+            # even when that rule lacks the required ads attribute.
+            src["tags"] = ["test@ads"]
+            cfg.write_text(json.dumps(dict(plugins=[sites])))
+            invalid = b"\x08\x02" + field(2, b"\xff")
+            path.write_bytes(field(1, group + field(2, tagged) + field(2, invalid)))
+            for binary in (GO, RUST):
+                result = subprocess.run([binary, "config", "check", "-c", cfg],
+                                        env=ENV, timeout=5, capture_output=True)
+                self.assertEqual(result.returncode, 1, binary)
+
     def test_geo_rule_case(self):
         rules = [(0, "xKx"), (2, "İ.test"), (3, "K.test"), (1, "^Kr[.]test$")]
         cases = [("xkx.test", 1), ("sub.i.test", 1), ("k.test", 1), ("kr.test", 1)]

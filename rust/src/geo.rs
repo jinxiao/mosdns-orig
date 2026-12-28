@@ -49,6 +49,16 @@ fn fields<'a>(
     mut visit: impl FnMut(u32, Field<'a>) -> Result<()>,
 ) -> Result<()> {
     while !data.is_empty() {
+        // Most groups consist of a stream of short, length-delimited
+        // rules in field 2. Both the tag and length fit in one byte.
+        if let [0x12, n @ 0..=127, rest @ ..] = data {
+            let (value, tail) = rest
+                .split_at_checked(usize::from(*n))
+                .context("truncated field")?;
+            visit(2, Field::Bytes(value))?;
+            data = tail;
+            continue;
+        }
         let (tag, ty) = decode_key(&mut data)?;
         let field = match ty {
             WireType::LengthDelimited => {
@@ -84,6 +94,22 @@ struct Selector {
     tag: String,
     attributes: Vec<(bool, String)>,
     matched: bool,
+}
+
+// Every matching selector must be marked, including overlapping filters.
+fn selected(selectors: &mut [Selector], attrs: &[std::borrow::Cow<'_, str>]) -> bool {
+    let mut any = false;
+    for sel in selectors {
+        if sel
+            .attributes
+            .iter()
+            .all(|(neg, key)| attrs.iter().any(|attr| attr == key) != *neg)
+        {
+            sel.matched = true;
+            any = true;
+        }
+    }
+    any
 }
 
 fn leading_code(head: &[u8]) -> Option<String> {
@@ -201,6 +227,19 @@ impl Source {
     pub fn sites(&self, mut add: impl FnMut(&str, &str) -> Result<()>) -> Result<()> {
         self.visit(true, |rule, selectors| {
             const KINDS: [&str; 4] = ["keyword", "regexp", "domain", "full"];
+            // A single type and value in canonical order cannot hide
+            // duplicate fields. Keep extensions and attributes on the
+            // general path, even if a selector would exclude this rule.
+            if let [8, kind @ (0 | 2 | 3), 0x12, n @ 1..=127, bytes @ ..] = rule
+                && usize::from(*n) == bytes.len()
+            {
+                let value = std::str::from_utf8(bytes)?;
+                ensure!(bytes.iter().any(|b| *b != b'.'), "empty domain");
+                if selected(selectors, &[]) {
+                    add(KINDS[usize::from(*kind)], value)?;
+                }
+                return Ok(());
+            }
             let mut kind = KINDS[0];
             let mut value = "";
             let mut attrs = Vec::new();
@@ -220,18 +259,7 @@ impl Source {
                 !value.is_empty() && (kind == "regexp" || !value.trim_matches('.').is_empty()),
                 "empty domain"
             );
-            let mut selected = false;
-            for sel in selectors {
-                if sel
-                    .attributes
-                    .iter()
-                    .all(|(neg, key)| attrs.iter().any(|attr| attr == key) != *neg)
-                {
-                    sel.matched = true;
-                    selected = true;
-                }
-            }
-            if selected {
+            if selected(selectors, &attrs) {
                 add(kind, value)?;
             }
             Ok(())
