@@ -3458,7 +3458,10 @@ $GENERATE 1-2 new$ A (
             raw = parse(get(port, path))
             self.assertIn("mosdns_rust::", raw)
             for role, count in (("worker", 2), ("log-output", 1)):
-                self.assertRegex(raw, rf"(?m)^\s*{count}: [0-9 ]+\n\s*thread:\[{role}\]")
+                # Optimized builds may unroll the spawn loop into distinct call sites.
+                samples = re.findall(rf"(?m)^\s*(\d+):[0-9 ]*\n\s*thread:\[{role}\]", raw)
+                self.assertEqual(len(samples), raw.count(f"thread:[{role}]"), raw)
+                self.assertEqual(sum(map(int, samples)), count, raw)
             self.assertIn("thread:[blocking]", raw)
             for mode in (1, 2):
                 text = get(port, path + f"?debug={mode}").decode()
