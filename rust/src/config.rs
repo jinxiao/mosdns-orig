@@ -111,6 +111,7 @@ pub enum Action {
 }
 
 enum Test {
+    Rate(Arc<crate::limiter::Limiter>),
     HasResponse,
     HasWantedAnswer,
     Constant(bool),
@@ -135,6 +136,7 @@ impl Rule {
     pub fn matches(&self, q: &Query, answer: Option<&[u8]>, marks: &[u32]) -> bool {
         self.tests.iter().all(|(invert, t)| {
             let yes = match t {
+                Test::Rate(limiter) => q.client.is_none_or(|ip| limiter.allow(ip)),
                 Test::HasResponse => answer.is_some(),
                 Test::HasWantedAnswer => {
                     answer.is_some_and(|b| records::has_answer(b, q.qtype(), q.qclass()))
@@ -196,7 +198,7 @@ where
     Ok(args.iter().map(|s| s.parse()).collect::<Result<_, _>>()?)
 }
 
-fn condition(s: &str, sets: &Sets) -> Result<(bool, Test)> {
+fn condition(s: &str, sets: &Sets, registry: &crate::reload::Registry) -> Result<(bool, Test)> {
     let s = s.trim();
     let inv = s.starts_with('!');
     let words: Vec<_> = s
@@ -205,6 +207,13 @@ fn condition(s: &str, sets: &Sets) -> Result<(bool, Test)> {
         .split_whitespace()
         .collect();
     let test = match words.as_slice() {
+        [tag] if tag.starts_with('$') => Test::Rate(
+            registry
+                .limiters
+                .get(&tag[1..])
+                .context("unknown named matcher")?
+                .clone(),
+        ),
         ["has_resp"] => Test::HasResponse,
         ["has_wanted_ans"] => Test::HasWantedAnswer,
         ["_true"] => Test::Constant(true),
@@ -238,7 +247,12 @@ fn condition(s: &str, sets: &Sets) -> Result<(bool, Test)> {
     Ok((inv, test))
 }
 
-fn step(s: Step, plugins: &HashMap<String, Action>, sets: &Sets) -> Result<Rule> {
+fn step(
+    s: Step,
+    plugins: &HashMap<String, Action>,
+    sets: &Sets,
+    registry: &crate::reload::Registry,
+) -> Result<Rule> {
     let terms = match s.matches {
         None => vec![],
         Some(Conditions::One(t)) => vec![t],
@@ -246,7 +260,7 @@ fn step(s: Step, plugins: &HashMap<String, Action>, sets: &Sets) -> Result<Rule>
     };
     let tests = terms
         .iter()
-        .map(|x| condition(x, sets))
+        .map(|x| condition(x, sets, registry))
         .collect::<Result<_>>()?;
     let words: Vec<_> = s.exec.split_whitespace().collect();
     let action = match words.as_slice() {
@@ -377,6 +391,11 @@ fn build(mut cfg: Config) -> Result<Plan> {
     for plugin in ordered {
         let Plugin { tag, kind, args } = plugin;
         let action = match kind.as_str() {
+            "rate_limiter" => {
+                let limit = crate::limiter::Limiter::new(from_value(args)?)?;
+                registry.limiters.insert(tag, Arc::new(limit));
+                continue;
+            }
             "domain_set" => {
                 sets.add_domains(tag, from_value(args)?, &mut registry)?;
                 continue;
@@ -401,7 +420,7 @@ fn build(mut cfg: Config) -> Result<Plan> {
                 let steps: Vec<Step> = from_value(args)?;
                 let rules = steps
                     .into_iter()
-                    .map(|s| step(s, &plugins, &sets))
+                    .map(|s| step(s, &plugins, &sets, &registry))
                     .collect::<Result<Vec<_>>>()?;
                 needs_sni |= rules
                     .iter()

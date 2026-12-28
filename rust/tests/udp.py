@@ -971,6 +971,24 @@ class UDP(unittest.TestCase):
                 self.assertEqual(d[1], 5)
                 self.assertIn(socket.inet_pton(socket.AF_INET6, "2001:db8::1"), d)
 
+    def test_client_buckets_shared_by_tcp_and_udp(self):
+        rules = """      - matches: "!$limit"
+        exec: reject 5
+      - exec: black_hole 192.0.2.1"""
+        for mask, expected in [(24, 5), (32, 0)]:
+            provider = f"""  - type: rate_limiter
+    tag: limit
+    args: {{qps: 0.01, burst: 1, mask4: {mask}}}"""
+            with running(rules, provider, tcp="") as port, local_socket() as s:
+                dest = ("127.0.0.1", port)
+                s.sendto(query(1), dest)
+                self.assertEqual(s.recv(2048)[7], 1)
+                for addr, code in [("127.0.0.2", expected), ("127.0.0.1", 5)]:
+                    with socket.create_connection(dest, 2, source_address=(addr, 0)) as tcp:
+                        with tcp.makefile("rb") as reader:
+                            tcp.sendall(frame(query(2)))
+                            self.assertEqual(read_reply(reader)[3] & 15, code)
+
     def test_health_ejection_and_recovery(self):
         with local_socket() as a, local_socket() as b, local_socket() as client:
             forwarder = f"""  - tag: up

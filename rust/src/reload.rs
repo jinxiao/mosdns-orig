@@ -74,6 +74,7 @@ impl Api {
 
 #[derive(Default)]
 pub struct Registry {
+    pub limiters: HashMap<String, Arc<crate::limiter::Limiter>>,
     pub caches: crate::cache::api::Caches,
     manual: HashMap<String, Job>,
     timers: Vec<(String, Duration, Job)>,
@@ -218,6 +219,9 @@ pub struct Background {
 
 impl Background {
     pub fn start(self, tasks: &mut JoinSet<std::io::Result<()>>) -> std::io::Result<()> {
+        for limiter in self.registry.limiters.into_values() {
+            tasks.spawn(limiter.cleanup());
+        }
         for (tag, period, job) in self.registry.timers {
             tasks.spawn(async move {
                 let mut ticks = tokio::time::interval(period);

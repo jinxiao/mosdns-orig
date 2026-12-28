@@ -183,6 +183,16 @@ class Parity(unittest.TestCase):
             (root / "duplicate.yml").write_text("include: [data.json, data.json]\n")
             run(RUST, "check", "-c", "duplicate.yml", ok=False)
 
+    def test_client_limit(self):
+        for mask in (24, 32):
+            plugins = [
+                dict(type="rate_limiter", tag="limit", args=dict(qps=0.01, burst=2, mask4=mask)),
+                sequence("main", dict(matches=["qname skipped.test", "$limit"], exec="reject 3"),
+                         dict(matches="!$limit", exec="reject 5"), "black_hole 192.0.2.1"),
+            ]
+            result = self.compare(plugins, [(f"q{i}.test", 1) for i in range(4)])
+            self.assertEqual([r[0] & 15 for r in result], [0, 0, 5, 5])
+
     def test_cache_http_api(self):
         def plugins(ip):
             return [dict(type="cache", tag="team/store", args=dict(size=1024)),
