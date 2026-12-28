@@ -299,6 +299,61 @@ fi
         manager
     }
 
+    // Exercise the actual unit parser and installation links without a
+    // running manager. Every invocation is rooted in the temporary tree.
+    #[test]
+    #[ignore = "requires Linux systemctl with offline --root support"]
+    fn systemd_offline_unit_links() {
+        let root = tempfile::tempdir().unwrap();
+        let units = root.path().join("etc/systemd/system");
+        fs::create_dir_all(&units).unwrap();
+        fs::write(
+            units.join("multi-user.target"),
+            "[Unit]\nDescription=Test target\n",
+        )
+        .unwrap();
+        let options = Options {
+            file: "test 100% $NAME.yaml".into(),
+            ..Default::default()
+        };
+        let contents = render(Path::new("/usr/bin/mosdns-rust"), &options).unwrap();
+        fs::write(units.join(UNIT), &contents).unwrap();
+        let ctl = |action: &str, ok: bool| {
+            let result = Command::new("systemctl")
+                .arg("--root")
+                .arg(root.path())
+                .args([action, UNIT])
+                .env_remove("SYSTEMD_UNIT_PATH")
+                .env("LC_ALL", "C")
+                .output()
+                .unwrap();
+            assert_eq!(
+                result.status.success(),
+                ok,
+                "{action}: {}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            String::from_utf8(result.stdout).unwrap()
+        };
+        let link = units.join("multi-user.target.wants").join(UNIT);
+        assert_eq!(ctl("is-enabled", false).trim(), "disabled");
+        ctl("enable", true);
+        assert_eq!(ctl("is-enabled", true).trim(), "enabled");
+        let target = fs::read_link(&link).unwrap();
+        if target.is_absolute() {
+            assert_eq!(target, Path::new("/etc/systemd/system").join(UNIT));
+        } else {
+            assert_eq!(
+                link.canonicalize().unwrap(),
+                units.join(UNIT).canonicalize().unwrap()
+            );
+        }
+        ctl("disable", true);
+        assert_eq!(ctl("is-enabled", false).trim(), "disabled");
+        assert!(!link.is_symlink());
+        assert_eq!(fs::read_to_string(units.join(UNIT)).unwrap(), contents);
+    }
+
     #[test]
     fn temporary_unit_lifecycle() {
         let dir = tempfile::tempdir().unwrap();

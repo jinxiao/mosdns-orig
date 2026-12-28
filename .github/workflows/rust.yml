@@ -2,9 +2,9 @@ name: Rust DNS engine
 
 on:
   push:
-    paths: ['rust/**', '.github/workflows/rust.yml']
+    paths: ['rust/**', 'pkg/status/web/**', '**/*.go', 'go.mod', 'go.sum', '.github/workflows/rust.yml']
   pull_request:
-    paths: ['rust/**', '.github/workflows/rust.yml']
+    paths: ['rust/**', 'pkg/status/web/**', '**/*.go', 'go.mod', 'go.sum', '.github/workflows/rust.yml']
 
 permissions:
   contents: read
@@ -12,31 +12,65 @@ permissions:
 jobs:
   native:
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            libc: glibc
+          - target: x86_64-unknown-linux-musl
+            libc: musl
     defaults:
       run:
         working-directory: rust
+    env:
+      CGO_ENABLED: "0"
+      MOSDNS_TEST_LIBC: ${{ matrix.libc }}
+      TARGET: ${{ matrix.target }}
+      BIN: target/${{ matrix.target }}/release/mosdns-rust
     steps:
       - uses: actions/checkout@v6
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          check-latest: true
+      - name: Build Go reference
+        run: |
+          go version
+          test "$(go env CGO_ENABLED)" = 0
+          (cd .. && go build -mod=readonly -o "$RUNNER_TEMP/mosdns-go" .)
+      - name: Install musl toolchain
+        if: matrix.libc == 'musl'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
       - name: Stable Rust
         run: |
           rustup update stable --no-self-update
           rustup default stable
           rustup component add clippy rustfmt
-      - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
-      - run: cargo build --release --locked
-      - run: target/release/mosdns-rust config check -c examples/core.yaml
-      - run: python3 tests/udp.py target/release/mosdns-rust -v
-      - uses: actions/setup-go@v6
-        with:
-          go-version: stable
-          check-latest: true
-      - name: Compare DNS responses with Go
-        env:
-          CGO_ENABLED: "0"
+          rustup target add "$TARGET"
+      - name: Check formatting and Go Unicode tables
+        if: matrix.libc == 'glibc'
         run: |
-          go version
-          test "$(go env CGO_ENABLED)" = 0
-          (cd .. && go build -mod=readonly -o "$RUNNER_TEMP/mosdns-go" .)
-          python3 tests/parity.py "$RUNNER_TEMP/mosdns-go" target/release/mosdns-rust -v
+          cargo fmt --check
+          cargo run --locked --quiet --example go_unicode | cmp - src/regexp/unicode.rs
+      - run: cargo clippy --locked --all-targets --target "$TARGET" -- -D warnings
+      - name: Unit tests and Go reference comparisons
+        run: |
+          cargo test --locked --target "$TARGET"
+          cargo test --locked --target "$TARGET" against_go -- --ignored
+          cargo test --locked --target "$TARGET" systemd_offline -- --ignored
+      - run: cargo build --release --locked --target "$TARGET"
+      - name: Check static linkage
+        if: matrix.libc == 'musl'
+        run: |
+          readelf -l -d "$BIN" > "$RUNNER_TEMP/mosdns-elf.txt"
+          if grep -E 'INTERP|NEEDED' "$RUNNER_TEMP/mosdns-elf.txt"; then
+            exit 1
+          fi
+      - name: Verify startup, DNS traffic and compatibility
+        run: |
+          "$BIN" config check -c examples/core.yaml
+          python3 tests/udp.py "$BIN" -v
+          python3 tests/parity.py "$RUNNER_TEMP/mosdns-go" "$BIN" -v
