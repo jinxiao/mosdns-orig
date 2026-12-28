@@ -863,6 +863,38 @@ class Parity(unittest.TestCase):
                                             cwd=folder, env=ENV, capture_output=True, timeout=5)
                     self.assertEqual(result.returncode == 0, valid, (binary, rule, result.stderr))
 
+    def test_cli_inventory(self):
+        # Cobra and clap give the sections different names. Compare public
+        # command paths and option spellings, independent of descriptions.
+        def inventory(binary):
+            todo = [()]
+            catalog = {}
+            while todo:
+                path = todo.pop()
+                output = subprocess.check_output([binary, *path, "--help"], text=True,
+                                                 timeout=5, env=ENV)
+                section = ""
+                flags = set()
+                for line in output.splitlines():
+                    if line and not line.startswith(" "):
+                        section = line.strip()
+                    if not line.startswith("  ") or not line.strip():
+                        continue
+                    if section in ("Available Commands:", "Commands:"):
+                        name = line.split()[0]
+                        if name != "help":
+                            todo.append((*path, name))
+                    elif section in ("Flags:", "Options:"):
+                        match = re.match(r"^\s+(?:(-\w),\s+)?(--[\w-]+)", line)
+                        if match and match[2] != "--help":
+                            flags.add((match[1] or "", match[2]))
+                catalog[path] = flags
+            return catalog
+        expected = inventory(GO)
+        self.assertEqual(len(expected) - 1, 22)
+        self.assertEqual(sum(map(len, expected.values())), 12)
+        self.assertEqual(inventory(RUST), expected)
+
     def test_cli_help_completion(self):
         for binary in (GO,RUST):
             def run(*args):
