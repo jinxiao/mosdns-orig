@@ -2,6 +2,7 @@
 mod cache;
 mod cli;
 mod config;
+mod edns;
 mod engine;
 mod forward;
 mod geo;

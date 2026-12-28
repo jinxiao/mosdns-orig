@@ -510,20 +510,21 @@ impl Forward {
 
     pub async fn resolve(
         &self,
-        q: Arc<Query<'static>>,
+        q: &Arc<Query<'static>>,
         end: Instant,
     ) -> Option<crate::wire::Reply> {
         let end = end.min(Instant::now() + self.budget);
+        let key = q.key();
         let waiter = {
             let mut map = self.flights.lock().unwrap();
-            if let Some(existing) = map.get_mut(q.key()) {
+            if let Some(existing) = map.get_mut(key.as_ref()) {
                 Some(
                     existing
                         .get_or_insert_with(|| watch::channel(None).0)
                         .subscribe(),
                 )
             } else {
-                map.insert(q.key().to_vec(), None);
+                map.insert(key.to_vec(), None);
                 None
             }
         };
@@ -537,10 +538,10 @@ impl Forward {
         }
         let guard = Leader {
             map: &self.flights,
-            key: q.key(),
+            key: &key,
             active: true,
         };
-        let out = self.race(q.clone(), end).await;
+        let out = self.race(q, end).await;
         // Exclude late subscribers before publishing: a new receiver
         // considers the current watch value already observed.
         if let Some(tx) = guard.finish() {
@@ -549,7 +550,7 @@ impl Forward {
         out
     }
 
-    async fn race(&self, q: Arc<Query<'static>>, end: Instant) -> Option<crate::wire::Reply> {
+    async fn race(&self, q: &Arc<Query<'static>>, end: Instant) -> Option<crate::wire::Reply> {
         let n = self.targets.len();
         let mut pos = self.start();
         for remaining in (1..=self.retries + 1).rev() {
@@ -575,7 +576,7 @@ impl Forward {
                 return None;
             }
             if count == 1 {
-                if let Some(reply) = self.targets[group[0]].ask(&q, deadline).await {
+                if let Some(reply) = self.targets[group[0]].ask(q, deadline).await {
                     return Some(reply);
                 }
                 continue;

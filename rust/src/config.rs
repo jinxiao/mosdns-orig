@@ -112,6 +112,7 @@ pub struct Listener {
 
 #[derive(Clone)]
 pub enum Action {
+    Edns(Arc<crate::edns::Rule>),
     Prefer(Arc<crate::selector::Selector>),
     Fallback(Arc<Fallback>),
     Redirect(Arc<crate::redirect::Redirect>),
@@ -312,6 +313,15 @@ fn step(
             }
         }
         ["sleep", ms] => Action::Sleep(ms.parse::<i64>()?.max(0) as u64),
+        ["forward_edns0opt", args @ ..] => {
+            let mut codes = numbers(args)?;
+            codes.sort_unstable();
+            codes.dedup();
+            Action::Edns(Arc::new(crate::edns::Rule::Codes(codes)))
+        }
+        ["ecs", args @ ..] => Action::Edns(Arc::new(crate::edns::Rule::Subnet(
+            crate::edns::Handler::legacy(args)?,
+        ))),
         ["prefer_ipv4"] => Action::Prefer(Arc::new(crate::selector::Selector::new(1))),
         ["prefer_ipv6"] => Action::Prefer(Arc::new(crate::selector::Selector::new(28))),
         ["accept"] => Action::Accept,
@@ -491,6 +501,9 @@ fn build(mut cfg: Config) -> Result<Plan> {
                 Action::Cache(cache)
             }
             "forward" => Action::Forward(Arc::new(Forward::new(from_value(args)?)?)),
+            "ecs_handler" => Action::Edns(Arc::new(crate::edns::Rule::Subnet(
+                crate::edns::Handler::new(from_value(args)?)?,
+            ))),
             "fallback" => {
                 let f: FallbackOptions = from_value(args)?;
                 Action::Fallback(Arc::new(Fallback {

@@ -19,7 +19,7 @@ ENV = dict(os.environ, MOSDNS_WORKERS="1", MOSDNS_TEST_MODE="compare")
 ENV.pop("MOSDNS_GO", None)
 
 
-def resolve(binary, plugins, queries, env=ENV, before=None, after=None):
+def resolve(binary, plugins, queries, env=ENV, before=None, after=None, exchange=None):
     with socket.socket(type=socket.SOCK_DGRAM) as probe:
         probe.bind(("127.0.0.1", 0))
         addr = probe.getsockname()
@@ -61,6 +61,8 @@ def resolve(binary, plugins, queries, env=ENV, before=None, after=None):
                 if before:
                     before(port)
                 s.settimeout(2)
+                if exchange:
+                    exchange(s, addr)
                 results = []
                 for i, (label, qtype) in enumerate(queries):
                     name = b"".join(bytes([len(v)]) + v.encode() for v in label.split(".")) + bytes(1)
@@ -104,6 +106,46 @@ class Parity(unittest.TestCase):
         expected = resolve(GO, plugins, queries)
         self.assertEqual(resolve(RUST, plugins, queries), expected)
         return expected
+
+    def test_edns_rules(self):
+        ecs = bytes.fromhex("0008000700011800c00002")
+        scope = bytes.fromhex("0008000700011810c00002")
+        local = bytes.fromhex("fde90003616263")
+        other = bytes.fromhex("fdea000164")
+        options = local + other + local + ecs
+        with socket.socket(type=socket.SOCK_DGRAM) as upstream:
+            upstream.bind(("127.0.0.1", 0))
+            upstream.settimeout(2)
+            target = dict(type="forward", tag="up", args=dict(
+                upstreams=[dict(addr="127.0.0.1:%d" % upstream.getsockname()[1])]))
+            for args, steps, sent, expected in [
+                ({}, ["forward_edns0opt 65001"], local + local, local + local),
+                (dict(forward=True, preset="10.0.0.1"), ["$ecs"], ecs, scope),
+                (dict(forward=True), ["$ecs", "forward_edns0opt 65001"],
+                 ecs + local + local, local + local + scope),
+                (dict(mask4=25, preset="192.0.2.200"), ["$ecs", "$ecs"],
+                 bytes.fromhex("0008000800011900c0000280"), b""),
+                (dict(send=True, preset=""), ["$ecs"], bytes.fromhex("00080007000118007f0000"), b""),
+                ({}, ["ecs 2001:db8:aa::1/64 192.0.2.2"],
+                 bytes.fromhex("0008000a0002300020010db800aa"), b""),
+            ]:
+                plugins = [target, dict(type="ecs_handler", tag="ecs", args=args),
+                           sequence("main", *steps, "$up")]
+                def exchange(client, addr):
+                    def opt(body):
+                        return bytes.fromhex("00002904b000000000") + struct.pack("!H", len(body)) + body
+                    question = b"\x04test\0\0\x01\0\x01"
+                    client.sendto(struct.pack("!6H", 72, 256, 1, 0, 0, 1) + question + opt(options), addr)
+                    data, peer = upstream.recvfrom(4096)
+                    self.assertEqual(data[12+len(question)+11:], sent)
+                    reply = data[:2] + struct.pack("!5H", 0x8180, 1, 0, 0, 1)
+                    upstream.sendto(reply + question + opt(local + scope + other + local), peer)
+                    data = client.recv(4096)
+                    self.assertEqual(data[3] & 15, 0)
+                    self.assertEqual(data[12+len(question)+11:], expected)
+                for binary in (GO, RUST):
+                    with self.subTest(binary=binary, args=args, steps=steps):
+                        resolve(binary, plugins, [], exchange=exchange)
 
     def test_prefer_address_family(self):
         for family, preferred, other, only in [

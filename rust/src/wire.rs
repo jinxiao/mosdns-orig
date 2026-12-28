@@ -9,6 +9,7 @@ pub fn word(b: &[u8], at: usize) -> u16 {
 
 #[derive(Clone)]
 pub struct Reply {
+    pub options: Option<std::sync::Arc<[u8]>>,
     pub data: Vec<u8>,
     pub cacheable: bool,
     pub rcode: u16,
@@ -27,6 +28,7 @@ pub struct Query<'a> {
     edns: bool,
     dnssec: bool,
     probe: bool,
+    outgoing: Option<std::sync::Arc<Vec<u8>>>,
     rewrites: u8,
     pub spelling: Option<std::sync::Arc<str>>,
     pub client: Option<IpAddr>,
@@ -117,12 +119,8 @@ impl<'a> Query<'a> {
             }
             limit = limit.max(word(tail, 3) as usize).min(65507);
             dnssec = tail[7] & 128 != 0;
-            let mut options = &tail[11..];
-            while !options.is_empty() {
-                if options.len() < 4 {
-                    return None;
-                }
-                options = options.get(4 + word(options, 2) as usize..)?;
+            if !crate::edns::valid(&tail[11..]) {
+                return None;
             }
         } else if !tail.is_empty() {
             return None;
@@ -135,6 +133,7 @@ impl<'a> Query<'a> {
             dnssec,
             probe: false,
             rewrites: 0,
+            outgoing: None,
             spelling: None,
             client: None,
             meta: None,
@@ -178,6 +177,7 @@ impl<'a> Query<'a> {
             dnssec: self.dnssec,
             probe: self.probe,
             rewrites: self.rewrites + cost,
+            outgoing: None,
             spelling: None,
         })
     }
@@ -219,8 +219,37 @@ impl<'a> Query<'a> {
         Some(data)
     }
 
-    pub fn key(&self) -> &[u8] {
-        &self.raw[2..]
+    pub fn edns(&self) -> bool {
+        self.edns
+    }
+    pub fn client_options(&self) -> &[u8] {
+        if self.edns {
+            &self.raw[self.end + 11..]
+        } else {
+            &[]
+        }
+    }
+
+    pub fn sending(&self, options: &std::sync::Arc<Vec<u8>>) -> Option<Query<'static>> {
+        if self.end + 11 + options.len() > u16::MAX as usize {
+            return None;
+        }
+        let mut q = self.clone().into_owned();
+        q.outgoing = Some(options.clone());
+        Some(q)
+    }
+
+    pub fn key(&self) -> Cow<'_, [u8]> {
+        let Some(options) = &self.outgoing else {
+            return Cow::Borrowed(&self.raw[2..]);
+        };
+        // A standard client QUERY never has 0xff in its first flag byte.
+        // Raw query lengths are unambiguous (including the original OPT).
+        let mut key = Vec::with_capacity(self.raw.len() + options.len());
+        key.push(255);
+        key.extend_from_slice(&self.raw[2..]);
+        key.extend_from_slice(options);
+        Cow::Owned(key)
     }
     // Same partitions as the Go v3 cache. Keep the literal wire name on
     // the hot path. Conversion to text is only needed when dumping.
@@ -313,11 +342,16 @@ impl<'a> Query<'a> {
     }
 
     pub fn upstream(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.end + 11);
+        let mut out =
+            Vec::with_capacity(self.end + 11 + self.outgoing.as_ref().map_or(0, |v| v.len()));
         out.extend_from_slice(&self.raw[..self.end]);
         out[..2].copy_from_slice(&rand::random::<u16>().to_be_bytes());
         if !self.probe {
             opt(&mut out, self.dnssec);
+            if let Some(options) = &self.outgoing {
+                out[self.end + 9..].copy_from_slice(&(options.len() as u16).to_be_bytes());
+                out.extend_from_slice(options);
+            }
         }
         out
     }
@@ -427,6 +461,32 @@ impl<'a> Query<'a> {
         }
         Some(out)
     }
+    pub fn finish_with_options(&self, out: Vec<u8>, options: &[u8]) -> Vec<u8> {
+        let mut out = self.finish(out);
+        if options.is_empty() || !self.edns || out.is_empty() {
+            return out;
+        }
+        if out.len() + options.len() > self.limit {
+            if self.limit == usize::from(u16::MAX) {
+                return self.error(2);
+            }
+            if self.end + 11 + options.len() > self.limit {
+                out[2] |= 2;
+                return out;
+            }
+            if crate::records::truncate(&mut out, self.limit - options.len(), true).is_none() {
+                return self.error(2);
+            }
+        }
+        let end = out.len();
+        if end < 11 || out[end - 11..end - 8] != [0, 0, 41] || word(&out, end - 2) != 0 {
+            return self.error(2);
+        }
+        out[end - 2..].copy_from_slice(&(options.len() as u16).to_be_bytes());
+        out.extend_from_slice(options);
+        out
+    }
+
     pub fn finish(&self, mut out: Vec<u8>) -> Vec<u8> {
         // Match the Go entry handler: this server provides recursion even
         // when the selected upstream omits RA.
@@ -514,12 +574,13 @@ impl<'a> Query<'a> {
         Some(Reply {
             data: out,
             rcode: 0,
+            options: None,
             cacheable: true,
         })
     }
 
     fn decode(&self, data: &[u8], sent: &[u8]) -> Option<Reply> {
-        let mut m = Message::from_vec(data).ok()?;
+        let mut m = crate::edns::decode(data)?;
         if m.message_type() != MessageType::Response
             || m.op_code() != OpCode::Query
             || m.queries().len() != 1
@@ -530,18 +591,26 @@ impl<'a> Query<'a> {
         // Exact echoes have already been decoded above. Keep Hickory's
         // semantic comparison for legal case changes and other encodings.
         if data.get(12..self.end) != Some(&sent[12..self.end])
-            && m.queries() != Message::from_vec(sent).ok()?.queries()
+            && m.queries() != crate::edns::decode(sent)?.queries()
         {
             return None;
         }
         let rcode = u16::from(m.response_code());
         // An upstream may supply ECS even for a plain query. Remember it
         // before replacing upstream OPT with the client's OPT.
-        use hickory_proto::rr::rdata::opt::EdnsCode;
-        let cacheable = !m
-            .extensions()
-            .as_ref()
-            .is_some_and(|e| e.options().get(EdnsCode::Subnet).is_some());
+        let options = if m.extensions().is_some() {
+            let raw = data.get(crate::records::options(data)?)?;
+            if !crate::edns::valid(raw) {
+                return None;
+            }
+            (!raw.is_empty()).then(|| std::sync::Arc::<[u8]>::from(raw))
+        } else {
+            None
+        };
+        let cacheable = options
+            .as_deref()
+            .and_then(crate::edns::first_subnet)
+            .is_none();
         *m.extensions_mut() = (self.edns || rcode > 15).then(|| {
             let mut opt = Edns::new();
             opt.set_dnssec_ok(self.dnssec).set_max_payload(1200);
@@ -549,6 +618,7 @@ impl<'a> Query<'a> {
         });
         Some(Reply {
             data: m.to_vec().ok()?,
+            options,
             cacheable: cacheable && rcode <= 15,
             rcode,
         })

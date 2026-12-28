@@ -21,6 +21,8 @@ MOSDNS_WORKERS=2 "$bin" start -c rust/examples/core.yaml
 | http_server | 支持 GET 和 POST，entries 中的 path 与 exec 绑定，默认 HTTP/1.1，配置 cert、key 时支持 HTTPS 和 HTTP/2。支持 idle_timeout、src_ip_header。 |
 | tcp_server | 与 UDP 共用规则和缓存，可用同一端口。支持 idle_timeout（秒，默认 10）和 cert、key（PEM，须同时指定，启用 DoT）。每个监听器最多 4096 条连接，每条连接最多 32 个并行转发。 |
 | sequence | 按顺序执行，支持引用此前定义的 `$tag`、内联 cache、forward、black_hole、reject（0–4095）、accept、return、jump、goto、mark、drop_resp、ttl、sleep。matches 可用字符串或列表，支持 !、_true、_false、has_resp、has_wanted_ans、env、random、mark、数字 qtype、qclass、rcode 以及 qname、cname、client_ip、resp_ip、ptr_ip、string_exp。 |
+| forward_edns0opt | 在 sequence 内联使用，例如 `forward_edns0opt 3 15`。仅传递列表中的客户端和上游 EDNS 选项，保留顺序和重复项。 |
+| ecs_handler | 支持 forward、preset、send，按此顺序选择客户端 ECS、指定地址或客户端地址，默认 mask4 为 24、mask6 为 48。仅转发客户端 ECS 时回显上游作用域。兼容内联 `ecs 192.0.2.1`。 |
 | prefer_ipv4、prefer_ipv6 | 在 sequence 中内联使用。另一地址族的查询会同时检查首选类型，发现首选记录则返回带 SOA 的空应答。原查询完成后最多再等 500 毫秒。每条规则独立缓存命中的域名 1 小时，最多 65536 条，与 fallback 共用分支数量和超时限制。 |
 | fallback | primary 和 secondary 引用此前定义的可执行插件。主分支无应答、执行失败或超过 threshold（毫秒，默认 500）时可使用备用结果。always_standby 为 true 时立即启动备用分支，仍优先等待主分支。每个查询最多启动 256 个分支，进程最多同时运行 4096 个分支，均受原查询的 5 秒期限限制。 |
 | redirect | rules 与 files 使用和 hosts 相同的匹配语法，例如 `args: {rules: ["domain:old.test new.test"]}`。后续规则使用新域名，返回时还原原问题并在答案开头插入 TTL 为 1 秒的 CNAME。嵌套改名最多 32 层，保留的每份原始查询按 8 KiB 向上取整，总计最多 256 KiB。包含反斜杠转义的目标名在规则匹配中保留原文本，跳过这些改名结果的缓存写入。 |
@@ -37,7 +39,7 @@ MOSDNS_WORKERS=2 "$bin" start -c rust/examples/core.yaml
 
 大于 15 的响应码需要 EDNS 支持。若客户端未提供 OPT，和 Go 一样，UDP 不回包，TCP 关闭连接，DoH 返回 HTTP 500。
 
-原生入口只处理标准单问题 QUERY，问题名使用未压缩标签，可带一个 EDNS0 OPT。按原版基础路径重建 OPT，保留 DO，向上游声明 1200 字节，过滤客户端选项。UDP 超出客户端限制时返回带问题的 TC 应答，TCP 回复按 16 位帧长限制，不受 EDNS 声明的 UDP 长度影响。支持的语法不代表所有报文编码和日志行为逐字节一致。
+原生入口只处理标准单问题 QUERY，问题名使用未压缩标签，可带一个 EDNS0 OPT。按原版基础路径重建 OPT，保留 DO，向上游声明 1200 字节，默认过滤客户端选项，可用 forward_edns0opt 或 ecs_handler 显式传递。UDP 超出客户端限制时返回带问题的 TC 应答，TCP 回复按 16 位帧长限制，不受 EDNS 声明的 UDP 长度影响。支持的语法不代表所有报文编码和日志行为逐字节一致。
 
 在 `examples/core.yaml` 的 plugins 列表末尾追加以下内容即可支持客户端 TCP 重试。首帧和可选的 TLS 握手共用最多 2 秒，后续空闲超时不打断等待中的转发。需要 DoT 时另配监听端口，并提供证书和私钥。
 
@@ -95,7 +97,7 @@ TCP 和 DoT 配置 enable_pipeline 为 true，或使用 tcp+pipeline:// 和 tls+
 
 ### 现有完整配置
 
-原生检查会拒绝未实现的字段或插件，例如状态页、DoQ 入站、DoQ/HTTP3 上游和 ECS 策略。不会跳过不认识的策略继续解析。需要这些能力时可保留现有 Go 启动方式，或显式提供原版程序的绝对路径。
+原生检查会拒绝未实现的字段或插件，例如状态页、DoQ 入站和 DoQ/HTTP3 上游。不会跳过不认识的策略继续解析。需要这些能力时可保留现有 Go 启动方式，或显式提供原版程序的绝对路径。
 
 ```sh
 go version

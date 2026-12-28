@@ -37,6 +37,7 @@ impl Request {
             return None;
         }
         let mut branch = Request {
+            edns: self.edns.clone(),
             forks: Some(forks.clone()),
             aliases: self.aliases.clone(),
             current: None,
@@ -103,7 +104,7 @@ impl Request {
         }
         self.answer = winner.answer;
         self.aliases = winner.aliases;
-        self.cacheable = winner.cacheable;
+        self.cacheable = self.edns.adopt(winner.edns) && winner.cacheable;
         self.generation += 1;
         Ok(())
     }
@@ -152,6 +153,7 @@ impl Request {
         }
         if let Some(result) = result {
             let passed = result.map_err(|_| ())?.ok_or(())?;
+            self.edns = passed.edns;
             self.answer = passed.answer;
             self.aliases = passed.aliases;
             self.marks = passed.marks;

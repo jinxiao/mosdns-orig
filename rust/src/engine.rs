@@ -13,6 +13,7 @@ use std::{
 use tokio::time::Instant;
 
 enum After {
+    Edns(Arc<crate::edns::Rule>),
     Remember(Arc<crate::selector::Selector>),
     Restore(Option<Arc<Query<'static>>>),
     Cache(Store),
@@ -64,6 +65,7 @@ enum Pending {
 }
 
 struct Request {
+    edns: crate::edns::State,
     forks: Option<Arc<std::sync::atomic::AtomicUsize>>,
     aliases: crate::redirect::Aliases,
     current: Option<Arc<Query<'static>>>,
@@ -78,6 +80,7 @@ struct Request {
 
 impl Request {
     fn set_answer(&mut self, answer: Vec<u8>) {
+        self.edns.set_upstream(None);
         self.answer = Some(answer);
         self.aliases = Default::default();
         self.cacheable = true;
@@ -98,6 +101,7 @@ impl Request {
         // Resume at the rule after this cache, before installing the stale
         // answer. Jumps continue, but a $tag caller is outside this scope.
         let request = Request {
+            edns: self.edns.clone(),
             forks: self.forks.clone(),
             aliases: self.aliases.clone(),
             current: None,
@@ -174,6 +178,7 @@ impl Request {
                         continue;
                     }
                     Action::DropResponse => {
+                        self.edns.set_upstream(None);
                         self.answer = None;
                         continue;
                     }
@@ -209,7 +214,18 @@ impl Request {
                             continue;
                         }
                     }
+                    Action::Edns(rule) => {
+                        match self.edns.enter(q, rule) {
+                            None => return Break(Err(())),
+                            Some(true) => self.frame.after.push(After::Edns(rule.clone())),
+                            Some(false) => (),
+                        }
+                        continue;
+                    }
                     Action::Cache(cache) => {
+                        if self.edns.has_subnet() {
+                            continue;
+                        }
                         let hit = cache.get(q);
                         // A hit alone must not refresh its own expiration.
                         // A miss may already have an answer at entry. Go stores
@@ -280,6 +296,11 @@ impl Request {
             for action in self.frame.after.drain(..).rev() {
                 let q = self.current.as_deref().unwrap_or(original);
                 match action {
+                    After::Edns(rule) => {
+                        if self.edns.leave(&rule).is_none() {
+                            return Break(Err(()));
+                        }
+                    }
                     After::Remember(selector) => {
                         if selector.present(self.answer.as_deref()) {
                             selector.remember(q);
@@ -299,6 +320,7 @@ impl Request {
                     }
                     After::Cache(store) => {
                         if self.cacheable
+                            && !self.edns.has_subnet()
                             && self.generation > store.when
                             && let Some(answer) = &self.answer
                         {
@@ -333,6 +355,7 @@ pub fn resolve_at(
     rules: &Arc<Vec<Rule>>,
 ) -> ControlFlow<Vec<u8>, impl Future<Output = Vec<u8>> + use<>> {
     let req = Request {
+        edns: Default::default(),
         forks: None,
         aliases: Default::default(),
         current: None,
@@ -374,7 +397,10 @@ impl Request {
     // distinguishable from one which explicitly replied REFUSED.
     fn finish(self, q: &Query, result: Result<(), ()>) -> Vec<u8> {
         match result {
-            Ok(()) => q.finish(self.answer.unwrap_or_else(|| q.error(5))),
+            Ok(()) => q.finish_with_options(
+                self.answer.unwrap_or_else(|| q.error(5)),
+                self.edns.response(),
+            ),
             Err(()) => q.error(2),
         }
     }
@@ -412,11 +438,19 @@ impl Request {
                         .map_err(|_| ())??;
                 }
                 Pending::Forward(up) => {
-                    let question = self.current.as_ref().unwrap_or(q).clone();
+                    let question = self.current.as_ref().unwrap_or(q);
+                    let prepared;
+                    let question = if let Some(outgoing) = self.edns.outgoing() {
+                        prepared = Arc::new(question.sending(outgoing).ok_or(())?);
+                        &prepared
+                    } else {
+                        question
+                    };
                     let Some(reply) = up.resolve(question, deadline).await else {
                         return Err(());
                     };
                     self.set_answer(reply.data);
+                    self.edns.set_upstream(reply.options);
                     self.cacheable = reply.cacheable;
                 }
                 Pending::Sleep(delay) => {

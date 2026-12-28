@@ -153,6 +153,18 @@ pub fn rcode(data: &[u8]) -> u16 {
     low
 }
 
+// Read the original option stream to retain ordering, duplicate codes and
+// unknown option payloads when explicitly requested by a rule.
+pub fn options(data: &[u8]) -> Option<std::ops::Range<usize>> {
+    let mut cursor = Cursor::new(data, false)?;
+    while let Some(r) = cursor.next(data) {
+        if r.kind == 41 && cursor.remaining < usize::from(word(data, 10)) {
+            return Some(r.ttl + 6..cursor.pos);
+        }
+    }
+    None
+}
+
 pub fn offsets(b: &[u8]) -> Option<(Vec<usize>, bool)> {
     let mut opt = false;
     let mut cursor = Cursor::new(b, false)?;

@@ -92,6 +92,49 @@ def forward(*endpoints, options="", timeout=500):
 
 
 class UDP(unittest.TestCase):
+    def test_edns_subnets_do_not_share_outstanding_work(self):
+        # Same DNS question, different effective ECS derived from client IP.
+        rules = """      - exec: $ecs
+      - exec: $up"""
+        with local_socket() as up, local_socket() as one, socket.socket(type=socket.SOCK_DGRAM) as two:
+            two.bind(("127.0.0.2", 0))
+            two.settimeout(2)
+            plugins = forward(up) + """
+  - type: ecs_handler
+    tag: ecs
+    args: {send: true, mask4: 32}
+"""
+            with running(rules, plugins, workers=1) as port:
+                for i, client in enumerate((one, two), 1):
+                    client.sendto(query(i, edns=False), ("127.0.0.1", port))
+                requests = [up.recvfrom(2048) for _ in range(2)]
+                for data, addr in requests:
+                    self.assertEqual(data[-12:-1], bytes.fromhex("00080008000120007f0000"))
+                    body = response(data[:-12])
+                    up.sendto(body[:-1] + data[-1:], addr)
+                for i, client in enumerate((one, two), 1):
+                    data = client.recv(2048)
+                    self.assertEqual((data[1], data[11], data[-1]), (i, 0, i))
+
+    def test_edns_oversize_keeps_complete_options(self):
+        with local_socket() as up, local_socket() as client:
+            rules = """      - exec: forward_edns0opt 65001
+      - exec: $up"""
+            with running(rules, forward(up)) as port:
+                # 512-byte payload fits the question and OPT but not the A.
+                packet = query(71)
+                client.sendto(packet[:-8] + b"\x02\x00" + packet[-6:], ("127.0.0.1", port))
+                request, addr = up.recvfrom(2048)
+                reply = response(request)
+                option = struct.pack("!HH", 65001, 467) + b"x" * 467
+                up.sendto(reply[:11] + b"\x01" + reply[12:] + request[-11:-2] +
+                          struct.pack("!H", len(option)) + option, addr)
+                result = client.recv(2048)
+                self.assertTrue(result[2] & 2)
+                self.assertEqual((result[7], result[11]), (0, 1))
+                self.assertTrue(result.endswith(option))
+                self.assertLessEqual(len(result), 512)
+
     def test_fallback_standby_starts_before_threshold(self):
         with local_socket() as upstream, local_socket() as client:
             plugins = forward(upstream) + """
