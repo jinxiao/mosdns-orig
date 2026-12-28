@@ -1,0 +1,11 @@
+# Loopback only. udp_bench --forward provides the test upstream.
+plugins:
+  - tag: upstream
+    type: forward
+    args:
+      upstreams:
+        - addr: 127.0.0.1:5301
+  - type: udp_server
+    args:
+      listen: 127.0.0.1:5353
+      entry: upstream

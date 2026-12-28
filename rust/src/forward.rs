@@ -1,4 +1,7 @@
-use crate::wire::Query;
+use crate::{
+    pool::{Lease, Pool},
+    wire::{Query, word},
+};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{
@@ -24,6 +27,8 @@ pub struct Upstream {
     #[serde(default)]
     tag: String,
     addr: String,
+    #[serde(default)]
+    idle_timeout: u32,
 }
 
 #[derive(Default, Deserialize)]
@@ -36,14 +41,15 @@ pub struct Options {
     retries: u32,
 }
 
-#[derive(Clone, Copy)]
 struct Target {
     addr: SocketAddr,
     tcp: bool,
+    datagrams: Pool<UdpSocket>,
+    streams: Pool<TcpStream>,
 }
 
 impl Target {
-    fn parse(value: &str) -> Result<Self> {
+    fn parse(value: &str, idle: u32) -> Result<Self> {
         let tcp = value.starts_with("tcp://");
         let value = value
             .strip_prefix("udp://")
@@ -56,21 +62,41 @@ impl Target {
                 .context("expected a numeric UDP or TCP upstream")?,
         };
         ensure!(addr.port() != 0, "missing upstream port");
-        Ok(Self { addr, tcp })
+        Ok(Self {
+            addr,
+            tcp,
+            datagrams: Pool::new(Duration::from_secs(if idle == 0 {
+                300
+            } else {
+                idle.into()
+            })),
+            streams: Pool::new(Duration::from_secs(if idle == 0 {
+                10
+            } else {
+                idle.into()
+            })),
+        })
     }
 
-    async fn exchange(self, q: &Query<'_>) -> Option<Vec<u8>> {
-        let sent = q.upstream();
+    async fn exchange(&self, q: &Query<'_>) -> Option<Vec<u8>> {
+        let mut sent = q.upstream();
+        let mut id = word(&sent, 0);
         if !self.tcp {
-            // A connected socket pins the peer and isolates delayed replies.
-            // Only a live forward occupies a descriptor, bounded by the listener.
-            let bind = if self.addr.is_ipv4() {
-                "0.0.0.0:0"
-            } else {
-                "[::]:0"
+            let lease = match self.datagrams.take(&mut id) {
+                Some(lease) => lease,
+                None => {
+                    let bind = if self.addr.is_ipv4() {
+                        "0.0.0.0:0"
+                    } else {
+                        "[::]:0"
+                    };
+                    let socket = UdpSocket::bind(bind).await.ok()?;
+                    socket.connect(self.addr).await.ok()?;
+                    Lease::new(socket, id)
+                }
             };
-            let socket = UdpSocket::bind(bind).await.ok()?;
-            socket.connect(self.addr).await.ok()?;
+            sent[..2].copy_from_slice(&id.to_be_bytes());
+            let socket = &lease.socket;
             socket.send(&sent).await.ok()?;
             // A slow resolver may keep thousands of queries in flight. Share
             // one full-size receive buffer per worker, never across an await.
@@ -89,37 +115,69 @@ impl Target {
                 };
                 if let Some(out) = reply {
                     if out[2] & 2 == 0 {
+                        self.datagrams.put(lease);
                         return Some(out);
                     }
                     break;
                 }
             }
         }
+        // Retry a stale connection only on transport failure. A mismatched
+        // answer retires the stream without replaying the query.
+        if let Some(mut lease) = self.streams.take(&mut id) {
+            sent[..2].copy_from_slice(&id.to_be_bytes());
+            if let Ok(buf) = tcp_exchange(&mut lease.socket, &sent).await {
+                let reply = q.validate(&buf, &sent)?;
+                self.streams.put(lease);
+                return Some(reply);
+            }
+        }
         let mut stream = TcpStream::connect(self.addr).await.ok()?;
-        stream.write_u16(sent.len() as u16).await.ok()?;
-        stream.write_all(&sent).await.ok()?;
-        let mut buf = vec![0; stream.read_u16().await.ok()? as usize];
-        stream.read_exact(&mut buf).await.ok()?;
-        q.validate(&buf, &sent)
+        stream.set_nodelay(true).ok()?;
+        let buf = tcp_exchange(&mut stream, &sent).await.ok()?;
+        let reply = q.validate(&buf, &sent)?;
+        self.streams.put(Lease::new(stream, id));
+        Some(reply)
     }
 }
 
-type Reply = Option<Arc<Vec<u8>>>;
-type Flights = Mutex<HashMap<Vec<u8>, watch::Sender<Reply>>>;
+async fn tcp_exchange(stream: &mut TcpStream, sent: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut frame = Vec::with_capacity(sent.len() + 2);
+    frame.extend_from_slice(&(sent.len() as u16).to_be_bytes());
+    frame.extend_from_slice(sent);
+    stream.write_all(&frame).await?;
+    let mut buf = vec![0; stream.read_u16().await? as usize];
+    stream.read_exact(&mut buf).await?;
+    Ok(buf)
+}
+
+// Keep the common single-client lookup free of channels and reply copies.
+type Subscribers = watch::Sender<Option<Vec<u8>>>;
+type Flights = Mutex<HashMap<Vec<u8>, Option<Subscribers>>>;
 
 // Also remove the entry when the outer sequence deadline cancels a leader.
 struct Leader<'a> {
     map: &'a Flights,
     key: &'a [u8],
+    active: bool,
+}
+impl Leader<'_> {
+    fn finish(mut self) -> Option<Subscribers> {
+        let tx = self.map.lock().unwrap().remove(self.key).flatten();
+        self.active = false;
+        tx
+    }
 }
 impl Drop for Leader<'_> {
     fn drop(&mut self) {
-        self.map.lock().unwrap().remove(self.key);
+        if self.active {
+            self.map.lock().unwrap().remove(self.key);
+        }
     }
 }
 
 pub struct Forward {
-    targets: Vec<Target>,
+    targets: Vec<Arc<Target>>,
     width: usize,
     round_robin: bool,
     next: AtomicUsize,
@@ -138,6 +196,7 @@ impl Forward {
             if !options.upstreams.iter().any(|u| u.addr == addr) {
                 options.upstreams.push(Upstream {
                     tag: String::new(),
+                    idle_timeout: 0,
                     addr: addr.to_owned(),
                 });
             }
@@ -165,7 +224,7 @@ impl Forward {
                 up.tag.is_empty() || tags.insert(up.tag),
                 "duplicate upstream tag"
             );
-            targets.push(Target::parse(&up.addr)?);
+            targets.push(Arc::new(Target::parse(&up.addr, up.idle_timeout)?));
         }
         let width = (o.concurrent.clamp(1, 3) as usize).min(targets.len());
         let budget = Duration::from_millis(if o.timeout_ms == 0 {
@@ -186,30 +245,35 @@ impl Forward {
 
     pub async fn resolve(&self, q: Arc<Query<'static>>, end: Instant) -> Option<Vec<u8>> {
         let end = end.min(Instant::now() + self.budget);
-        let (tx, _keep) = watch::channel(None);
         let waiter = {
             let mut map = self.flights.lock().unwrap();
-            if let Some(existing) = map.get(q.key()) {
-                Some(existing.subscribe())
+            if let Some(existing) = map.get_mut(q.key()) {
+                Some(
+                    existing
+                        .get_or_insert_with(|| watch::channel(None).0)
+                        .subscribe(),
+                )
             } else {
-                map.insert(q.key().to_vec(), tx.clone());
+                map.insert(q.key().to_vec(), None);
                 None
             }
         };
         if let Some(mut rx) = waiter {
             timeout_at(end, rx.changed()).await.ok()?.ok()?;
-            return rx.borrow().as_deref().cloned();
+            return rx.borrow().clone();
         }
         let guard = Leader {
             map: &self.flights,
             key: q.key(),
+            active: true,
         };
-        let out = self.race(q.clone(), end).await.map(Arc::new);
+        let out = self.race(q.clone(), end).await;
         // Exclude late subscribers before publishing: a new receiver
         // considers the current watch value already observed.
-        drop(guard);
-        tx.send_replace(out.clone());
-        out.as_deref().cloned()
+        if let Some(tx) = guard.finish() {
+            tx.send_replace(out.clone());
+        }
+        out
     }
 
     async fn race(&self, q: Arc<Query<'static>>, end: Instant) -> Option<Vec<u8>> {
@@ -226,7 +290,7 @@ impl Forward {
             }
             let deadline = now + (end - now) / remaining;
             if self.width == 1 {
-                let target = self.targets[pos];
+                let target = &self.targets[pos];
                 pos = (pos + 1) % n;
                 if let Ok(Some(reply)) = timeout_at(deadline, target.exchange(&q)).await {
                     return Some(reply);
@@ -235,7 +299,7 @@ impl Forward {
             }
             let mut tasks = JoinSet::new();
             for _ in 0..self.width {
-                let target = self.targets[pos];
+                let target = self.targets[pos].clone();
                 pos = (pos + 1) % n;
                 let q = q.clone();
                 tasks.spawn(async move { target.exchange(&q).await });

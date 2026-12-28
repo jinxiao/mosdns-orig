@@ -183,6 +183,56 @@ class UDP(unittest.TestCase):
             d = s.recv(2048)
             self.assertEqual((d[1], d[3] & 15), (4, 0))
 
+    def test_udp_reuse_discards_duplicate_reply(self):
+        with local_socket() as up, running("      - exec: $up", forward(up)) as port, local_socket() as s:
+            s.connect(("127.0.0.1", port))
+            s.send(query(1))
+            old, peer = up.recvfrom(2048)
+            up.sendto(response(old), peer)
+            self.assertEqual(s.recv(2048)[1], 1)
+            s.send(query(2))
+            new, peer2 = up.recvfrom(2048)
+            self.assertEqual(peer2, peer)
+            self.assertNotEqual(old[:2], new[:2])
+            up.sendto(response(old, flags=0x8183), peer2)
+            up.sendto(response(new), peer2)
+            d = s.recv(2048)
+            self.assertEqual((d[1], d[3] & 15), (2, 0))
+
+    def test_tcp_upstream_reuse_reconnect_and_idle_close(self):
+        with socket.socket() as up, local_socket() as s:
+            up.bind(("127.0.0.1", 0))
+            up.listen()
+            up.settimeout(3)
+            rules = f"""  - tag: up
+    type: forward
+    args:
+      upstreams:
+        - addr: "tcp://127.0.0.1:{up.getsockname()[1]}"
+          idle_timeout: 1
+"""
+            with running("      - exec: $up", rules) as port:
+                s.connect(("127.0.0.1", port))
+                s.send(query(1))
+                c, _ = up.accept()
+                with c, c.makefile("rb") as reader:
+                    c.settimeout(2)
+                    first = read_reply(reader)
+                    c.sendall(frame(response(first)))
+                    self.assertEqual(s.recv(2048)[1], 1)
+                    s.send(query(2))
+                    second = read_reply(reader)
+                    self.assertNotEqual(first[:2], second[:2])
+                    c.sendall(frame(response(second)))
+                    self.assertEqual(s.recv(2048)[1], 2)
+                s.send(query(3))
+                c, _ = up.accept()
+                with c, c.makefile("rb") as reader:
+                    c.settimeout(3)
+                    c.sendall(frame(response(read_reply(reader))))
+                    self.assertEqual(s.recv(2048)[1], 3)
+                    self.assertEqual(reader.read(1), b"")
+
     def test_truncated_response_uses_tcp(self):
         with local_socket() as up, socket.socket() as tcp, local_socket() as client:
             tcp.bind(up.getsockname())

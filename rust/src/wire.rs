@@ -113,7 +113,8 @@ impl<'a> Query<'a> {
         &self.raw[12..self.end - 4]
     }
     pub fn upstream(&self) -> Vec<u8> {
-        let mut out = self.raw[..self.end].to_vec();
+        let mut out = Vec::with_capacity(self.end + 11);
+        out.extend_from_slice(&self.raw[..self.end]);
         out[..2].copy_from_slice(&rand::random::<u16>().to_be_bytes());
         opt(&mut out, self.dnssec);
         out
@@ -202,8 +203,11 @@ impl<'a> Query<'a> {
         {
             return None;
         }
-        let original = Message::from_vec(sent).ok()?;
-        if m.queries() != original.queries() {
+        // Exact echoes have already been decoded above. Keep Hickory's
+        // semantic comparison for legal case changes and other encodings.
+        if data.get(12..self.end) != Some(&sent[12..self.end])
+            && m.queries() != Message::from_vec(sent).ok()?.queries()
+        {
             return None;
         }
         if u16::from(m.response_code()) > 15 && !self.edns {

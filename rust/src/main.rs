@@ -3,6 +3,7 @@ mod cache;
 mod config;
 mod engine;
 mod forward;
+mod pool;
 mod tcp;
 mod udp;
 mod wire;

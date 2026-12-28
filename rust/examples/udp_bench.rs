@@ -8,14 +8,22 @@ use std::{
 
 const BATCH: u16 = 64;
 const BATCHES: u32 = 4000;
+const WARMUP: u32 = 160;
 
-fn run(socket: &UdpSocket, batches: u32) -> io::Result<()> {
+fn run(socket: &UdpSocket, start: u32, batches: u32, forward: bool) -> io::Result<()> {
     let mut query = *b"\0\0\x01\0\0\x01\0\0\0\0\0\0\x05local\x04test\0\0\x01\0\x01";
     let mut reply = [0; 512];
     for batch in 0..batches {
         let base = (batch as u16).wrapping_mul(BATCH);
         for i in 0..BATCH {
             query[..2].copy_from_slice(&(base + i).to_be_bytes());
+            if forward {
+                // Vary the name as well as the ID so no in-flight requests merge.
+                set_label(
+                    &mut query,
+                    (start + batch) * u32::from(BATCH) + u32::from(i),
+                );
+            }
             socket.send(&query)?;
         }
         let mut seen = 0u64;
@@ -26,6 +34,12 @@ fn run(socket: &UdpSocket, batches: u32) -> io::Result<()> {
             assert!(i < BATCH && seen & (1 << i) == 0, "unexpected response ID");
             seen |= 1 << i;
             assert_eq!(&reply[2..8], &[0x81, 0, 0, 1, 0, 1]);
+            if forward {
+                set_label(
+                    &mut query,
+                    (start + batch) * u32::from(BATCH) + u32::from(i),
+                );
+            }
             assert_eq!(&reply[12..query.len()], &query[12..]);
             assert_eq!(&reply[n - 4..n], &[192, 0, 2, 1]);
         }
@@ -33,15 +47,71 @@ fn run(socket: &UdpSocket, batches: u32) -> io::Result<()> {
     Ok(())
 }
 
+fn set_label(query: &mut [u8], id: u32) {
+    for (n, b) in query[13..18].iter_mut().enumerate() {
+        *b = b'a' + ((id >> (n * 4)) & 15) as u8;
+    }
+}
+
+fn upstream(socket: UdpSocket, count: u32) -> io::Result<()> {
+    let mut buf = [0; 512];
+    let mut seen = vec![false; count as usize];
+    for _ in 0..count {
+        let (len, addr) = socket.recv_from(&mut buf)?;
+        assert_eq!(len, 39);
+        let ordinal = buf[13..18].iter().rev().fold(0usize, |n, &c| {
+            assert!((b'a'..=b'p').contains(&c));
+            (n << 4) | usize::from(c - b'a')
+        });
+        assert!(!seen[ordinal], "duplicate upstream query {ordinal}");
+        seen[ordinal] = true;
+        assert_eq!(&buf[18..28], b"\x04test\0\0\x01\0\x01");
+        buf[2] = 0x81;
+        buf[7] = 1;
+        buf[11] = 0;
+        buf[28..44].copy_from_slice(&[192, 12, 0, 1, 0, 1, 0, 0, 1, 44, 0, 4, 192, 0, 2, 1]);
+        socket.send_to(&buf[..44], addr)?;
+    }
+    socket.set_read_timeout(Some(Duration::from_millis(50)))?;
+    match socket.recv_from(&mut buf) {
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) => {}
+        Err(e) => return Err(e),
+        Ok(_) => panic!("extra upstream request"),
+    }
+    Ok(())
+}
+
 fn main() -> io::Result<()> {
+    let forward = match std::env::args().nth(1).as_deref() {
+        None => false,
+        Some("--forward") => true,
+        _ => panic!("usage: udp_bench [--forward]"),
+    };
+    let batches = if forward { 1000 } else { BATCHES };
+    let responder = if forward {
+        let up = UdpSocket::bind("127.0.0.1:5301")?;
+        up.set_read_timeout(Some(Duration::from_secs(3)))?;
+        Some(std::thread::spawn(move || {
+            upstream(up, (batches + WARMUP) * u32::from(BATCH))
+        }))
+    } else {
+        None
+    };
     let socket = UdpSocket::bind("127.0.0.1:0")?;
     socket.connect("127.0.0.1:5353")?;
     socket.set_read_timeout(Some(Duration::from_secs(2)))?;
-    run(&socket, 160)?;
+    run(&socket, 0, WARMUP, forward)?;
     let start = Instant::now();
-    run(&socket, BATCHES)?;
-    let count = BATCHES * u32::from(BATCH);
+    run(&socket, WARMUP, batches, forward)?;
+    let count = batches * u32::from(BATCH);
     let qps = f64::from(count) / start.elapsed().as_secs_f64();
+    if let Some(thread) = responder {
+        thread.join().unwrap()?;
+    }
     println!("{count} replies, {qps:.0} QPS");
     Ok(())
 }
