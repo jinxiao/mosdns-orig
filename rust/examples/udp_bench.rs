@@ -24,6 +24,26 @@ const TXT: Fixture = Fixture {
     kind: 16,
     body: b"\x03one\x03two\x05three",
 };
+// Keep the estimated size under 512 bytes even for the mixed case.
+// 40 bytes through RDLENGTH + 1 length + 230 octets + 70 * 3 = 481.
+const fn long_text(controls: usize) -> [u8; 231] {
+    let mut body = [b'x'; 231];
+    body[0] = 230;
+    let mut i = 0;
+    while i < controls {
+        body[1 + i * 3] = (i % 32) as u8;
+        i += 1;
+    }
+    body
+}
+const LONG_TXT: Fixture = Fixture {
+    kind: 16,
+    body: &long_text(0),
+};
+const MIXED_TXT: Fixture = Fixture {
+    kind: 16,
+    body: &long_text(70),
+};
 const SRV: Fixture = Fixture {
     kind: 33,
     body: b"\0\x01\0\x02\x01\xbb\x03App\x07example\0",
@@ -168,11 +188,13 @@ fn main() -> io::Result<()> {
         None => (false, 1, A),
         Some("--forward") => (true, 1, A),
         Some("--forward-txt") => (true, 1, TXT),
+        Some("--forward-txt-long") => (true, 1, LONG_TXT),
+        Some("--forward-txt-mixed") => (true, 1, MIXED_TXT),
         Some("--forward-srv") => (true, 1, SRV),
         Some("--forward-naptr") => (true, 1, NAPTR),
         Some("--forward-multi") => (true, 32, A),
         _ => panic!(
-            "usage: udp_bench [--forward|--forward-multi|--forward-txt|--forward-srv|--forward-naptr]"
+            "usage: udp_bench [--forward|--forward-multi|--forward-txt|--forward-txt-long|--forward-txt-mixed|--forward-srv|--forward-naptr]"
         ),
     };
     let batches = if forward { 1000 } else { BATCHES };

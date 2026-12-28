@@ -70,13 +70,16 @@ fn string_overhead(kind: u16, data: &[u8]) -> usize {
         let Some((text, rest)) = rest.split_at_checked(usize::from(len)) else {
             break;
         };
-        for &byte in text {
-            extra += match byte {
-                b'"' | b'\\' => 1,
-                32..=126 => 0,
-                _ => 3,
-            };
-        }
+        // At most 255 octets, each adding at most three bytes. A u16
+        // sum lets the compiler count several characters per instruction.
+        let escaped = text
+            .iter()
+            .map(|&b| {
+                let control = !(32..=126).contains(&b);
+                3 * u16::from(control) + u16::from(matches!(b, b'"' | b'\\'))
+            })
+            .sum::<u16>();
+        extra += usize::from(escaped);
         fields = rest;
     }
     extra
@@ -349,3 +352,25 @@ pub const CERT_TYPES: &[(u16, &str)] = &[
     (253, "URI"),
     (254, "OID"),
 ];
+
+#[test]
+fn string_budget_matches_bytewise_count() {
+    for start in 0..=u8::MAX {
+        let mut data = vec![0];
+        let mut expected = 0;
+        for n in 0..=u8::MAX {
+            data[0] = n;
+            assert_eq!(string_overhead(16, &data), expected);
+            let byte = start.wrapping_add(n);
+            data.push(byte);
+            expected += match byte {
+                b'"' | b'\\' => 1,
+                32..=126 => 0,
+                _ => 3,
+            };
+        }
+    }
+    let mut segment = vec![255];
+    segment.extend([0; 255]);
+    assert_eq!(string_overhead(16, &segment.repeat(255)), 255 * 255 * 3);
+}
