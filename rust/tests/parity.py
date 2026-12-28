@@ -2340,6 +2340,94 @@ $GENERATE 1-2 new$ A (
             self.assertEqual(warnings[0]["level"], "warn")
             self.assertNotIn("private-", log.read_text())
 
+    def test_upstream_address_parsing(self):
+        cases = [dict(addr=v) for v in [
+            "udp://[::1%25lo]:5353", "udp://[::1%lo]:5353", "[fe80::1%25lo]:53",
+            "[::1%251]", "udp://[::1%25]:53", "udp://[::1]:0", "tcp://127.0.0.1:0",
+            "udp://127.0.0.1:", "UDP://127.0.0.1", "udp://127.0.0.1/",
+            "tcp://127.0.0.1/a?foo=q", "tcp://127.0.0.1#info", "tls://DNS.TEST/",
+            "DoQ://dns.test:8853", "HTTPS://resolver.test/dns-query?x=1#bla",
+            "https://resolver.test/dns-query?x=1#bla", "h3://dns.test/", "H3://dns.test/",
+            "udp://[127.0.0.1]:53", "UDP://[::1]:123/path", "udp://127.0.0.1:65536",
+            "udp://127.0.0.1:+123", "udp://127.0.0.1:-3", "udp://[fe80::1%25ETH]:5400",
+            "udp://[fe80::1%25badzone]:5400", "udp://127.0.0.1/%zz", "udp://::1", "tcp://::1",
+            "udp://[::1]", "tcp://[::1]:", "udp://[::1%25lo]",
+        ]]
+        cases.extend(dict(addr="udp://resolver.test:5353", dial_addr=v) for v in [
+            "127.0.0.1:0", "[::1%lo]:5353", "[::1%lo]", "::1%lo", "::1%lo,127.0.0.1",
+            "[::1%lo]:0,127.0.0.1", "[::1%lo],127.0.0.1", ["[::1%lo]:53", "[::1%lo]:53"],
+            ["[::1%lo]", "[::1%lo]"], ["127.0.0.1", "[::1%foo]"],
+            ["127.0.0.1:0", "127.0.0.1:53"], " [::1] ", "[127.0.0.1]", "127.0.0.1:", "127.0.0.1:+2",
+        ])
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "config.json"
+            for up in cases:
+                cfg = dict(plugins=[dict(type="forward", tag="up", args=dict(upstreams=[up]))])
+                path.write_text(json.dumps(cfg))
+                with self.subTest(up=up):
+                    codes = [subprocess.run([binary, "config", "check", "-c", path],
+                                             capture_output=True, env=ENV, timeout=3).returncode
+                             for binary in (GO, RUST)]
+                    self.assertEqual(codes[0], codes[1])
+
+    @unittest.skipUnless(sys.platform == "linux" and socket.has_ipv6, "Linux IPv6 zone")
+    def test_scoped_upstream_exchange(self):
+        q = bytes.fromhex("04746573740000010001")
+        def send(client, addr, i):
+            client.sendto(struct.pack("!6H", i, 256, 1, 0, 0, 0) + q, addr)
+        def reply(packet):
+            self.assertEqual(packet[12:12+len(q)], q)
+            return packet[:2] + struct.pack("!5H", 0x8183, 1, 0, 0, 0) + q
+        def check(client, i):
+            self.assertEqual(client.recv(512), struct.pack("!6H", i, 0x8183, 1, 0, 0, 0) + q)
+        def run(up, exchange):
+            plugins = [dict(type="forward", tag="up", args=dict(upstreams=[up])),
+                       sequence("main", "$up")]
+            for binary in (GO, RUST):
+                def status(port):
+                    for api in ("/upstreams", "/graph"):
+                        code, _, data = self.status_request(port, api)
+                        self.assertEqual(code, 200)
+                        for hidden in (b"private", b"%lo", b"%25lo"):
+                            self.assertNotIn(hidden, data)
+                        if "resolver.test" in up["addr"]:
+                            self.assertIn(b"udp://resolver.test", data)
+                with self.subTest(up=up, binary=binary):
+                    resolve(binary, plugins, [], exchange=exchange, after=status,
+                            api_options=dict(status=True, status_details=True))
+        with socket.socket(socket.AF_INET6, socket.SOCK_DGRAM) as v6, socket.socket(type=socket.SOCK_DGRAM) as v4:
+            v6.bind(("::1", 0))
+            v4.bind(("127.0.0.1", 0))
+            for sock in (v6, v4):
+                sock.settimeout(2)
+            port = v6.getsockname()[1]
+            def datagrams(*peers):
+                def exchange(client, addr):
+                    for i, sock in enumerate(peers, 1):
+                        send(client, addr, i)
+                        packet, peer = sock.recvfrom(512)
+                        sock.sendto(reply(packet), peer)
+                        check(client, i)
+                return exchange
+            run(dict(addr=f"UDP://[::1%25lo]:{port}/private?private#private"), datagrams(v6))
+            run(dict(addr="UDP://resolver.test/private", dial_addr=f"[::1%lo]:{port}"), datagrams(v6))
+            run(dict(addr=f"UDP://resolver.test:{port}",
+                     dial_addr=["[::1%lo]", f"[::1%lo]:{port}", f"127.0.0.1:{v4.getsockname()[1]}"]),
+                datagrams(v6, v4, v6))
+        with socket.socket(socket.AF_INET6) as listener:
+            listener.bind(("::1", 0))
+            listener.settimeout(2)
+            listener.listen()
+            def stream(client, addr):
+                send(client, addr, 1)
+                with listener.accept()[0] as conn, conn.makefile("rb") as reader:
+                    conn.settimeout(2)
+                    n = int.from_bytes(reader.read(2), "big")
+                    data = reply(reader.read(n))
+                    conn.sendall(struct.pack("!H", len(data)) + data)
+                    check(client, 1)
+            run(dict(addr=f"TcP+Pipeline://[::1%25lo]:{listener.getsockname()[1]}/private"), stream)
+
     def test_bootstrap_check(self):
         for valid, options in [
             (False, dict(bootstrap="dns.test")),
@@ -2376,7 +2464,7 @@ $GENERATE 1-2 new$ A (
                 conn.settimeout(1)
                 self.assertEqual(receive(conn, 3), b"\5\1\0")
                 conn.sendall(b"\5\0")
-                expected = b"\5\1\0" + target + struct.pack("!H", 5300)
+                expected = b"\5\1\0" + target + struct.pack("!H", port or 53)
                 self.assertEqual(receive(conn, len(expected)), expected)
                 if reject:
                     conn.sendall(b"\5\5\0\1" + bytes(6))
@@ -2390,19 +2478,20 @@ $GENERATE 1-2 new$ A (
                 self.assertEqual(reply[3] & 15, 2 if reject else 0)
 
         cases = [
-            ("resolver.test", b"\3\rresolver.test", False, False),
-            ("[::ffff:192.0.2.1]", b"\1\xc0\0\2\1", False, False),
-            ("[::1]", b"\4" + bytes(15) + b"\1", True, False),
-            ("127.0.0.1", b"\1\x7f\0\0\1", False, True),
+            ("resolver.test", b"\3\rresolver.test", False, False, 5300),
+            ("resolver.test", b"\3\rresolver.test", False, False, 0),
+            ("[::ffff:192.0.2.1]", b"\1\xc0\0\2\1", False, False, 5300),
+            ("[::1]", b"\4" + bytes(15) + b"\1", True, False, 5300),
+            ("127.0.0.1", b"\1\x7f\0\0\1", False, True, 5300),
         ]
         for binary in (GO, RUST):
-            for host, target, pipeline, reject in cases:
-                with self.subTest(binary=binary, host=host), socket.socket() as listener:
+            for host, target, pipeline, reject, port in cases:
+                with self.subTest(binary=binary, host=host, port=port), socket.socket() as listener:
                     listener.bind(("127.0.0.1", 0))
                     listener.listen()
                     listener.settimeout(2)
                     proxy = "127.0.0.1:%d" % listener.getsockname()[1]
-                    upstream = dict(addr=f"tcp://{host}:5300", enable_pipeline=pipeline)
+                    upstream = dict(addr=f"tcp://{host}:{port}", enable_pipeline=pipeline)
                     opts = dict(socks5=proxy, so_mark=0)
                     if pipeline:
                         upstream.update(socks5=proxy)

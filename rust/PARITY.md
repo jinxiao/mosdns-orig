@@ -55,6 +55,10 @@
 
 [Rust CI](../.github/workflows/rust.yml) 对 GNU 和 musl 两种目标分别执行单测、Go 参考测试、启动检查与两组集成测试。Go 源码和依赖、Rust 代码与共享状态页资源变更都会触发。Linux 上可以用 `cargo test --locked systemd_offline -- --ignored` 独立复测生成的 systemd 单元，所有 systemctl 调用都使用临时根目录。
 
+### 上游地址
+
+用 46 组地址对照两端的配置检查，覆盖协议名大小写、路径和片段、端口范围、IPv6 接口名、数字索引、单目标和多目标。Linux 实测在回环网卡上通过带接口名的 IPv6 地址转发 UDP 和流水线 TCP 查询，核对多地址去重后 IPv6、IPv4、IPv6 的轮换顺序。开启状态详情后另查上游列表和流程图，确认未展示接口名、路径、查询和片段。SOCKS5 测试验证 TCP 上游的 0 端口使用默认 53。Rust 另行拒绝经 SOCKS5 拨号的带接口标识目标，以免丢失接口信息。
+
 ### 状态页请求
 
 通过两端的 `POST /status/trace` 对照 15 条 JSON 请求，检查字段名大小写、重复字段、空值、负零整数、浮点数、非法字段和错误类型。成功时除耗时外比较完整 JSON，失败时比较 HTTP 状态码和错误正文。请求仍限制为 2,048 字节，只接受 A、AAAA、CNAME 和 NS。

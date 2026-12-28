@@ -16,7 +16,6 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{
-    net::{IpAddr, SocketAddr},
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -91,20 +90,23 @@ struct Target {
 }
 
 pub(crate) fn host_port(input: &str, default: u16) -> Result<(&str, u16)> {
-    if input.parse::<IpAddr>().is_ok() {
+    if dial::NumericAddress::from_host(input, default).is_ok() {
         return Ok((input, default));
     }
     let (host, port) = if input.ends_with(']') {
         (input, default)
     } else if let Some((host, port)) = input.rsplit_once(':') {
+        ensure!(
+            port.bytes().all(|b| b.is_ascii_digit()),
+            "invalid upstream port"
+        );
         (host, port.parse::<u16>().context("invalid upstream port")?)
     } else {
         (input, default)
     };
     let host = if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
-        inner
-            .parse::<std::net::Ipv6Addr>()
-            .context("invalid bracketed address")?;
+        ensure!(inner.contains(':'), "invalid bracketed address");
+        dial::NumericAddress::from_host(inner, port).context("invalid bracketed address")?;
         inner
     } else {
         ensure!(
@@ -116,8 +118,51 @@ pub(crate) fn host_port(input: &str, default: u16) -> Result<(&str, u16)> {
         );
         host
     };
-    ensure!(port != 0, "invalid upstream port");
     Ok((host, port))
+}
+
+// Like net/url, validate escapes even for unused paths and fragments.
+// Query strings are opaque at this stage and have their own escaping.
+fn valid_escapes(text: &str) -> bool {
+    text.split('%').skip(1).all(|escaped| {
+        escaped
+            .as_bytes()
+            .get(..2)
+            .is_some_and(|v| v.iter().all(u8::is_ascii_hexdigit))
+    })
+}
+
+fn decode_authority(authority: &str) -> Result<std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
+    // RFC 6874: addr is a URL, dial_addr is a bare socket address. Keep
+    // the zone until the socket is opened, including during offline checks.
+    if !authority.contains('%') {
+        return Ok(Cow::Borrowed(authority));
+    }
+    let (before, zone) = authority
+        .split_once("%25")
+        .context("invalid IPv6 zone escape")?;
+    ensure!(
+        before.starts_with('[') && !before.contains('%') && valid_escapes(zone),
+        "invalid IPv6 zone"
+    );
+    let (zone, rest) = zone.split_once(']').context("invalid IPv6 zone")?;
+    ensure!(
+        rest.is_empty()
+            || rest.strip_prefix(':').is_some_and(|port| {
+                !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())
+            }),
+        "invalid scoped address suffix"
+    );
+    let zone = percent_encoding::percent_decode_str(zone).decode_utf8()?;
+    ensure!(
+        !zone.is_empty()
+            && zone
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-~".contains(&b)),
+        "invalid IPv6 zone"
+    );
+    Ok(Cow::Owned(format!("{before}%{zone}]{rest}")))
 }
 
 impl Target {
@@ -142,8 +187,13 @@ impl Target {
             insecure_skip_verify,
             network,
         } = up;
-        let value = addr.as_str();
-        let (scheme, rest) = value.split_once("://").unwrap_or(("udp", value));
+        ensure!(
+            !addr.bytes().any(|b| b.is_ascii_control()),
+            "invalid upstream URL"
+        );
+        let (scheme, rest) = addr.split_once("://").unwrap_or(("udp", &addr));
+        let scheme = scheme.to_ascii_lowercase();
+        let scheme = scheme.as_str();
         let pipeline = enable_pipeline || scheme.ends_with("+pipeline");
         let scheme = match scheme {
             "tcp+pipeline" => "tcp",
@@ -161,13 +211,28 @@ impl Target {
             "https" | "h3" => 443,
             _ => anyhow::bail!("unsupported upstream protocol"),
         };
-        let authority = rest.split(['/', '?', '#']).next().unwrap();
+        let (rest, fragment) = rest.split_once('#').unwrap_or((rest, ""));
+        let authority = rest.split(['/', '?']).next().unwrap();
+        let path = &rest[authority.len()..];
         ensure!(
-            matches!(scheme, "https" | "h3") || authority == rest,
-            "path requires HTTP"
+            valid_escapes(path.split('?').next().unwrap()) && valid_escapes(fragment),
+            "invalid URL escape"
         );
-        ensure!(!value.contains('#'), "invalid upstream fragment");
-        let (host, port) = host_port(authority, default)?;
+        let authority = decode_authority(authority)?;
+        let (host, port) = host_port(&authority, default)?;
+        let port = if port == 0 { default } else { port };
+        // Interface scopes identify a local route. They are not part of
+        // certificate names or the HTTP Host header.
+        let identity = host.split('%').next().unwrap();
+        let url = if matches!(scheme, "https" | "h3") {
+            if identity != host {
+                format!("https://[{identity}]:{port}{path}")
+            } else {
+                format!("https://{rest}")
+            }
+        } else {
+            String::new()
+        };
         let values = match addresses {
             Some(Addresses::Many(v)) => v,
             Some(Addresses::One(v)) => vec![v],
@@ -184,14 +249,20 @@ impl Target {
             let (dest, port) = if item.is_empty() && raw.len() == 1 {
                 (host, port)
             } else {
-                host_port(item.trim(), if raw.len() > 1 { port } else { default })?
+                let multi = raw.len() > 1;
+                let input = if multi { item.trim() } else { item };
+                let input = input
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .filter(|s| s.parse::<std::net::Ipv4Addr>().is_ok())
+                    .unwrap_or(input);
+                let (dest, port) = host_port(input, if multi { port } else { default })?;
+                ensure!(!multi || port != 0, "invalid dial_addr port");
+                (dest, if port == 0 { default } else { port })
             };
-            let ip = dest.parse::<IpAddr>().ok();
             if raw.len() > 1 {
-                let addr = SocketAddr::new(
-                    ip.context("multiple dial_addr targets require IP addresses")?,
-                    port,
-                );
+                let addr = dial::NumericAddress::from_host(dest, port)
+                    .context("multiple dial_addr targets require IP addresses")?;
                 if !seen.insert(addr) {
                     continue;
                 }
@@ -199,13 +270,13 @@ impl Target {
             let dial = Dial::new(dest, port, scheme, &network, connections.clone())?;
             let endpoint = match scheme {
                 "doq" | "quic" | "h3" => Endpoint::Quic(Box::new(crate::quic::Client::new(
-                    host,
+                    identity,
                     dial,
                     idle,
-                    (scheme == "h3").then_some(value),
+                    (scheme == "h3").then_some(&url),
                 )?)),
                 "tls" => {
-                    let tls = Box::new(Dot::new(host, dial, idle)?);
+                    let tls = Box::new(Dot::new(identity, dial, idle)?);
                     if pipeline {
                         Endpoint::Pipeline(Pipeline::new(Dialer::Tls(tls), idle))
                     } else {
@@ -213,7 +284,7 @@ impl Target {
                     }
                 }
                 "tcp" if pipeline => Endpoint::Pipeline(Pipeline::new(Dialer::Tcp(dial), idle)),
-                "https" => Endpoint::Https(Box::new(Doh::new(value, dial, idle)?)),
+                "https" => Endpoint::Https(Box::new(Doh::new(&url, dial, idle)?)),
                 _ => Endpoint::Plain(Plain::new(dial, scheme == "tcp", idle)),
             };
             endpoints.push(endpoint);
@@ -221,7 +292,7 @@ impl Target {
         Ok(Self {
             index,
             stats: stats.map(Arc::new),
-            address: crate::status::address(value),
+            address: crate::status::address(&addr),
             tag,
             health: monitor.map(health::Health::new),
             endpoints,

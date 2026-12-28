@@ -16,7 +16,7 @@ use tokio::{
     net::{TcpSocket, TcpStream, UdpSocket, lookup_host},
 };
 
-#[derive(Clone)]
+#[derive(Clone, Eq, Hash, PartialEq)]
 pub struct NumericAddress {
     addr: SocketAddr,
     zone: Option<String>,
@@ -35,6 +35,10 @@ impl NumericAddress {
             Some((host, port)) => (host, port.parse::<u16>().context("invalid numeric port")?),
             None => (raw, default),
         };
+        Self::from_host(host, port)
+    }
+
+    pub(crate) fn from_host(host: &str, port: u16) -> Result<Self> {
         let (host, zone) = host
             .split_once('%')
             .map_or((host, None), |(host, zone)| (host, Some(zone)));
@@ -57,7 +61,7 @@ impl NumericAddress {
         Ok(server)
     }
 
-    pub fn address(&self) -> Result<SocketAddr> {
+    pub fn address(&self) -> io::Result<SocketAddr> {
         let mut addr = self.addr;
         if let (SocketAddr::V6(peer), Some(zone)) = (&mut addr, &self.zone) {
             let id = match zone.parse::<u32>() {
@@ -105,7 +109,7 @@ impl Options {
 struct Plan {
     host: String,
     port: u16,
-    literal: Option<SocketAddr>,
+    literal: Option<NumericAddress>,
     proxy: Option<String>,
     bootstrap: Option<Bootstrap>,
     device: String,
@@ -124,9 +128,13 @@ impl Dial {
         opts: &Options,
         connections: Connections,
     ) -> Result<Self> {
-        let literal = host.parse().ok().map(|ip| SocketAddr::new(ip, port));
+        let literal = NumericAddress::from_host(host, port).ok();
         let proxy = (!opts.socks5.is_empty() && matches!(scheme, "tcp" | "tls" | "https"))
             .then(|| opts.socks5.clone());
+        ensure!(
+            proxy.is_none() || literal.as_ref().is_none_or(|addr| addr.zone.is_none()),
+            "SOCKS5 cannot carry an IPv6 interface scope"
+        );
         ensure!(
             literal.is_some() || proxy.is_some() || !matches!(scheme, "udp" | "tcp"),
             "expected numeric UDP/TCP destination"
@@ -181,8 +189,8 @@ impl Dial {
     }
 
     pub async fn addresses(&self) -> io::Result<Vec<SocketAddr>> {
-        if let Some(addr) = self.0.literal {
-            return Ok(vec![addr]);
+        if let Some(addr) = &self.0.literal {
+            return Ok(vec![addr.address()?]);
         }
         if let Some(bootstrap) = &self.0.bootstrap {
             return Ok(vec![SocketAddr::new(bootstrap.get().await?, self.0.port)]);
@@ -227,7 +235,12 @@ impl Dial {
     }
 
     pub async fn udp(&self) -> io::Result<Socket<UdpSocket>> {
-        let peer = self.0.literal.expect("validated UDP destination");
+        let peer = self
+            .0
+            .literal
+            .as_ref()
+            .expect("validated UDP destination")
+            .address()?;
         let socket = UdpSocket::from_std(self.datagram(peer)?)?;
         socket.connect(peer).await?;
         Ok(self.connections().track(socket))
@@ -310,7 +323,7 @@ impl Dial {
             return Err(PermissionDenied.into());
         }
         let mut request = vec![5, 1, 0];
-        match self.0.literal.map(|a| a.ip().to_canonical()) {
+        match self.0.literal.as_ref().map(|a| a.addr.ip().to_canonical()) {
             Some(IpAddr::V4(ip)) => {
                 request.push(1);
                 request.extend(ip.octets());

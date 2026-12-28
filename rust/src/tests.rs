@@ -312,7 +312,7 @@ fn check_upstream_dial_addresses() {
     for bad in [
         "[]",
         "[127.0.0.1, example.test]",
-        "['127.0.0.1:0']",
+        "['127.0.0.1:0', '127.0.0.2']",
         "['[::1]:123456']",
         "'127.0.0.1,'",
     ] {
@@ -322,6 +322,32 @@ fn check_upstream_dial_addresses() {
             "{bad}"
         );
     }
+}
+
+#[test]
+fn scoped_upstream_rejects_ambiguous_routes() {
+    let check = |addr: &str, dest: &str| {
+        config::compile(&format!(
+            "plugins:
+  - type: forward
+    args:
+      socks5: 127.0.0.1:1080
+      upstreams:
+        - addr: '{addr}'
+          dial_addr: '{dest}'"
+        ))
+        .is_ok()
+    };
+    for suffix in ["@evil.test]", "]", ":443]", ":", ":53:53"] {
+        assert!(!check(
+            &format!("https://[::1%25lo]{suffix}/dns-query"),
+            "127.0.0.1"
+        ));
+    }
+    assert!(!check("tcp://[fe80::1%25eth0]", ""));
+    assert!(!check("tls://resolver.test", "[fe80::1%eth0]:853"));
+    assert!(check("udp://[fe80::1%25eth0]", ""));
+    assert!(check("https://[::1%25lo]:443/dns-query", "127.0.0.1"));
 }
 
 #[test]

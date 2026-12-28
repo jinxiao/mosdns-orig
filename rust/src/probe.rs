@@ -36,6 +36,7 @@ pub fn run(mode: &str, addr: &str) -> Result<()> {
                 (TcpStream::connect(peer).await?, peer.ip().to_string())
             } else {
                 let (host, port) = host_port(dest, default)?;
+                ensure!(port != 0, "invalid upstream port");
                 (TcpStream::connect((host, port)).await?, host.to_owned())
             };
             stream.set_nodelay(true)?;

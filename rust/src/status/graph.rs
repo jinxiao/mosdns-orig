@@ -22,6 +22,8 @@ pub struct Builder {
 
 pub fn address(raw: &str) -> String {
     let (scheme, rest) = raw.split_once("://").unwrap_or(("udp", raw));
+    let scheme = scheme.to_ascii_lowercase();
+    let scheme = scheme.as_str();
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     // Only called after the DNS dial target has passed host/port validation.
     if !matches!(
