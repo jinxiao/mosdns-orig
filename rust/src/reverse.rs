@@ -32,7 +32,8 @@ type Shard = RwLock<LruCache<IpAddr, Mapping>>;
 
 pub struct Reverse {
     handle_ptr: bool,
-    ttl: u32,
+    ttl_cap: u32,
+    retention: Duration,
     hash: RandomState,
     shards: Vec<Shard>,
 }
@@ -53,12 +54,12 @@ impl Reverse {
                 RwLock::new(cache)
             })
             .collect();
+        // Go caps the DNS field in seconds, then converts the independent
+        // mapping lifetime to signed nanoseconds. Only the latter wraps.
+        let seconds = if opts.ttl > 0 { opts.ttl } else { 7200 };
         Ok(Self {
-            ttl: if opts.ttl > 0 {
-                opts.ttl.try_into()?
-            } else {
-                7200
-            },
+            ttl_cap: u32::try_from(seconds).unwrap_or(u32::MAX),
+            retention: Duration::from_nanos(crate::config::seconds_ns(seconds).max(0) as u64),
             handle_ptr: opts.handle_ptr,
             shards,
             hash: RandomState::new(),
@@ -70,9 +71,12 @@ impl Reverse {
     }
 
     pub fn save(&self, q: &Query, wire: &mut [u8]) {
+        if self.retention.is_zero() {
+            return;
+        }
         let mut name = None;
         records::visit_addresses(wire, |ip, ttl| {
-            *ttl = (*ttl).min(self.ttl);
+            *ttl = (*ttl).min(self.ttl_cap);
             let name = name
                 .get_or_insert_with(|| Arc::<[u8]>::from(q.name()))
                 .clone();
@@ -92,7 +96,7 @@ impl Reverse {
         let ip = ip.to_canonical();
         let cache = self.shard(ip).read().unwrap();
         let value = cache.peek(&ip)?;
-        (value.saved.elapsed().as_secs() < u64::from(self.ttl)).then(|| value.name.clone())
+        (value.saved.elapsed() < self.retention).then(|| value.name.clone())
     }
 
     // A fixed lifetime and write-only promotion put earliest expiry at the
@@ -103,7 +107,7 @@ impl Reverse {
                 let mut cache = shard.write().unwrap();
                 for _ in 0..128 {
                     if cache.peek_lru().is_none_or(|(_, v)| {
-                        now.saturating_duration_since(v.saved).as_secs() < u64::from(self.ttl)
+                        now.saturating_duration_since(v.saved) < self.retention
                     }) {
                         break 'batch;
                     }

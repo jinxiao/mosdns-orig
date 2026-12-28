@@ -13,7 +13,7 @@ use std::{
     hash::{BuildHasher, RandomState},
     num::NonZeroUsize,
     sync::{Arc, Mutex, Weak},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 pub const MAX_WIRE: usize = 16384;
@@ -54,12 +54,15 @@ pub struct Hit {
 // positions. Only message() is exported to clients and cache dumps.
 struct CachedWire {
     bytes: Box<[u8]>,
-    len: usize,
+    // Keep the DNS lifetime beside the bounded wire length so a
+    // nanosecond retention interval does not enlarge each LRU node.
+    len: u16,
+    lifetime: u32,
 }
 
 impl CachedWire {
-    fn new(mut packet: Vec<u8>, positions: &[u16]) -> Self {
-        let len = packet.len();
+    fn new(mut packet: Vec<u8>, positions: &[u16], lifetime: u32) -> Self {
+        let len = u16::try_from(packet.len()).expect("validated DNS message length");
         packet.reserve_exact(std::mem::size_of_val(positions));
         for pos in positions {
             packet.extend_from_slice(&pos.to_ne_bytes());
@@ -67,15 +70,16 @@ impl CachedWire {
         Self {
             bytes: packet.into_boxed_slice(),
             len,
+            lifetime,
         }
     }
 
     fn message(&self) -> &[u8] {
-        &self.bytes[..self.len]
+        &self.bytes[..usize::from(self.len)]
     }
 
     fn positions(&self) -> impl Iterator<Item = usize> + '_ {
-        self.bytes[self.len..]
+        self.bytes[usize::from(self.len)..]
             .as_chunks::<2>()
             .0
             .iter()
@@ -86,8 +90,7 @@ impl CachedWire {
 struct Entry {
     scope: Option<Arc<[u8]>>,
     saved: Instant,
-    lifetime: u32,
-    retain: u32,
+    retain_ns: u64,
     refresh: Weak<Ticket>,
     wire: Arc<CachedWire>,
     spellings: Option<Arc<crate::zone::Spellings>>,
@@ -118,7 +121,7 @@ pub struct Cache {
     hash: RandomState,
     nx: u32,
     fail: u32,
-    lazy: u32,
+    lazy_ns: Option<u64>,
     explicit_nx: bool,
     explicit_fail: bool,
     file: Option<dump::FileOptions>,
@@ -153,10 +156,11 @@ impl Cache {
             hash: RandomState::new(),
             nx,
             fail,
-            lazy: o.lazy_cache_ttl.max(0).try_into()?,
+            lazy_ns: (o.lazy_cache_ttl > 0)
+                .then(|| crate::config::seconds_ns(o.lazy_cache_ttl).max(0) as u64),
             explicit_nx: o.nxdomain_ttl.is_some(),
             explicit_fail: o.servfail_ttl.is_some(),
-            file: dump::FileOptions::new(o.dump_file, o.dump_interval.max(0).try_into()?),
+            file: dump::FileOptions::new(o.dump_file, o.dump_interval)?,
             updating: RefreshKeys::default(),
         })
     }
@@ -166,7 +170,8 @@ impl Cache {
             let expired: Vec<_> = guard
                 .iter()
                 .filter(|(_, entry)| {
-                    now.saturating_duration_since(entry.saved).as_secs() >= u64::from(entry.retain)
+                    now.saturating_duration_since(entry.saved)
+                        >= Duration::from_nanos(entry.retain_ns)
                 })
                 .map(|(key, _)| key.clone())
                 .collect();
@@ -176,8 +181,8 @@ impl Cache {
                 guard = shard.lock().unwrap();
                 for key in chunk {
                     if guard.peek(key).is_some_and(|entry| {
-                        now.saturating_duration_since(entry.saved).as_secs()
-                            >= u64::from(entry.retain)
+                        now.saturating_duration_since(entry.saved)
+                            >= Duration::from_nanos(entry.retain_ns)
                     }) {
                         removed.push(guard.pop_entry(key));
                     }
@@ -212,12 +217,13 @@ impl Cache {
         let key = q.cache_key(&mut buf, partition)?;
         let mut shard = self.shard(key).lock().unwrap();
         let entry = shard.get_mut(key)?;
-        let age = entry.saved.elapsed().as_secs();
-        if age >= u64::from(entry.retain) {
+        let age = entry.saved.elapsed();
+        if age >= Duration::from_nanos(entry.retain_ns) {
             shard.pop(key);
             return None;
         }
-        let stale = age >= u64::from(entry.lifetime);
+        let age = age.as_secs();
+        let stale = age >= u64::from(entry.wire.lifetime);
         // Only the first stale reader claims a refresh. Dropping the ticket
         // (including on failure or cancellation) allows another attempt.
         let refresh = if stale && entry.refresh.strong_count() == 0 {
@@ -304,11 +310,13 @@ impl Cache {
         if lifetime == 0 {
             return;
         }
-        let retain = if self.lazy > 0 && wire[3] & 15 == 0 && word(wire, 6) != 0 {
-            self.lazy
-        } else {
-            lifetime
+        let retain_ns = match self.lazy_ns {
+            Some(ns) if wire[3] & 15 == 0 && word(wire, 6) != 0 => ns,
+            _ => u64::from(lifetime) * 1_000_000_000,
         };
+        if retain_ns == 0 {
+            return;
+        }
         let len = wire.len() - if opt { 11 } else { 0 };
         let Some(scope) = partition.scope(upstream) else {
             return;
@@ -326,11 +334,10 @@ impl Cache {
         }
         let entry = Entry {
             scope,
-            retain,
+            retain_ns,
             refresh: Weak::new(),
-            wire: Arc::new(CachedWire::new(data, &ttls)),
+            wire: Arc::new(CachedWire::new(data, &ttls, lifetime)),
             spellings: spellings.cloned(),
-            lifetime,
             saved: Instant::now(),
         };
         let mut shard = self.shard(key).lock().unwrap();
@@ -361,7 +368,6 @@ impl Options {
 mod tests {
     use super::*;
     use crate::wire::Query;
-    use std::time::Duration;
 
     #[test]
     fn packed_ttl_positions_stay_out_of_responses() {
@@ -386,7 +392,10 @@ mod tests {
                 // The cached packet has an odd byte length. Its OPT is
                 // restored only after copying, before the TTL rewrite.
                 assert_eq!(packed.message().len(), reply.len() - 11);
-                assert_eq!(packed.bytes.len(), packed.len + 2 * usize::from(count));
+                assert_eq!(
+                    packed.bytes.len(),
+                    usize::from(packed.len) + 2 * usize::from(count)
+                );
                 assert!(
                     packed
                         .positions()

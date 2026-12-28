@@ -78,10 +78,16 @@ fn plugin_delay(ms: i64) -> Option<Duration> {
     (ns > 0).then(|| Duration::from_nanos(ns as u64))
 }
 
+// Keep the Go time.Duration conversion separate from each plugin's
+// policy for a wrapped negative or zero result.
+pub(crate) fn seconds_ns(seconds: i64) -> i64 {
+    seconds.wrapping_mul(1_000_000_000)
+}
+
 // Both listener and upstream options are signed seconds in Go. Convert
 // before selecting the default, so a wrapped positive delay is retained.
 pub(crate) fn idle_timeout(seconds: i64, default_seconds: u64) -> Duration {
-    match seconds.wrapping_mul(1_000_000_000) {
+    match seconds_ns(seconds) {
         ns if ns > 0 => Duration::from_nanos(ns as u64),
         _ => Duration::from_secs(default_seconds),
     }

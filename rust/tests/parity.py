@@ -1559,6 +1559,40 @@ class Parity(unittest.TestCase):
             dict(matches="cname full:dest.local",exec="reject 5"))], [("source.test",1)])
         self.assertEqual(results[0][2],2)
 
+    @unittest.skipUnless(sys.maxsize > 2**32, "requires 64-bit durations in seconds")
+    def test_wide_cache_seconds(self):
+        # The mapping lifetime and lazy retention wrap as signed nanoseconds.
+        # The TTL in the answer is capped in seconds, before that conversion.
+        for seconds, kept in [(1 << 32, True), (9_223_372_037, False),
+                              (18_446_744_104, True), (2**63 - 1, False), (-1, True)]:
+            for binary in (GO, RUST):
+                with self.subTest(binary=binary, seconds=seconds):
+                    plugins = [
+                        dict(type="reverse_lookup", tag="names",
+                             args=dict(ttl=seconds, handle_ptr=True)),
+                        dict(type="cache", tag="store",
+                             args=dict(lazy_cache_ttl=seconds, dump_interval=seconds)),
+                        sequence("main", "$names", "$store", dict(matches="has_resp", exec="accept"),
+                                 "black_hole 192.0.2.1", dict(matches="!has_resp", exec="reject 3")),
+                    ]
+                    def metrics(port):
+                        api = HTTPConnection("127.0.0.1", port, timeout=2)
+                        try:
+                            api.request("GET", "/metrics")
+                            response = api.getresponse()
+                            self.assertEqual(response.status, 200)
+                            lines = response.read().decode().splitlines()
+                            self.assertIn('mosdns_cache_hit_total{tag="store"} %d' % kept, lines)
+                        finally:
+                            api.close()
+                    first, second, ptr = resolve(binary, plugins, [
+                        ("wide.test", 1), ("wide.test", 1), ("1.2.0.192.in-addr.arpa", 12)],
+                        after=metrics)
+                    self.assertEqual(first[-1][0][2], 300)
+                    self.assertEqual(second[-1][1], first[-1][1])
+                    self.assertEqual(ptr[0] & 15, 0 if kept else 3)
+                    self.assertEqual(ptr[2], int(kept))
+
     def test_reverse_lookup(self):
         for binary in (GO, RUST):
             for handle in (True, False):
@@ -2207,7 +2241,8 @@ $GENERATE 1-2 new$ A (
             for label, parent, key, default in fields(name, example):
                 values = [None, "", False, -1, 0, 1, True, "0", "1", "false", "true",
                           "+1", "1_0", "1.1", "08"]
-                if key == "idle_timeout" and sys.maxsize > 2**32:
+                if sys.maxsize > 2**32 and (key in ("idle_timeout", "lazy_cache_ttl", "dump_interval")
+                                             or label == "reverse_lookup.ttl"):
                     values.extend([1 << 32, 9_223_372_037, 18_446_744_074, -18_446_744_073, 1 << 55])
                 if type(default) is int:
                     values.extend(["-1", "0x10", 1.25])

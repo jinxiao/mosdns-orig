@@ -53,13 +53,19 @@ pub(super) struct FileOptions {
 }
 
 impl FileOptions {
-    pub fn new(path: String, interval: u32) -> Option<Self> {
-        (!path.is_empty()).then(|| Self {
+    pub fn new(path: String, interval: i64) -> Result<Option<Self>> {
+        if path.is_empty() {
+            return Ok(None);
+        }
+        let ns = crate::config::seconds_ns(if interval <= 0 { 600 } else { interval });
+        // Go's ticker panics on a nonpositive period. Reject it at setup.
+        ensure!(ns > 0, "invalid cache dump_interval");
+        Ok(Some(Self {
             path: path.into(),
-            interval: Duration::from_secs(if interval == 0 { 600 } else { interval.into() }),
+            interval: Duration::from_nanos(ns as u64),
             changes: AtomicU64::new(0),
             writer: Mutex::new(()),
-        })
+        }))
     }
     pub fn changed(&self) {
         self.changes.fetch_add(1, Ordering::Relaxed);
@@ -129,6 +135,7 @@ impl Cache {
     pub async fn periodic(self: Arc<Self>) -> io::Result<()> {
         let opts = self.file.as_ref().unwrap();
         let mut ticks = tokio::time::interval(opts.interval);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         ticks.tick().await;
         loop {
             ticks.tick().await;
@@ -177,8 +184,8 @@ impl Cache {
                         e.wire.clone(),
                         e.scope.clone(),
                         e.saved,
-                        e.lifetime,
-                        e.retain,
+                        e.wire.lifetime,
+                        Duration::from_nanos(e.retain_ns),
                     )
                 })
                 .collect();
@@ -188,10 +195,11 @@ impl Cache {
             let wall = SystemTime::now().duration_since(UNIX_EPOCH)?;
             for (key, msg, scope, saved, lifetime, retain) in snapshot {
                 let age = mono.saturating_duration_since(saved);
-                if age.as_secs() >= u64::from(retain) {
+                if age >= retain {
                     continue;
                 }
-                let saved = wall.saturating_sub(age).as_secs() as i64;
+                let stored = wall.saturating_sub(age);
+                let saved = stored.as_secs() as i64;
                 let key = dump_key(&key);
                 let mut msg = msg.message().to_vec();
                 if let Some(scope) = scope {
@@ -212,7 +220,7 @@ impl Cache {
                     msg,
                     saved,
                     fresh: saved + i64::from(lifetime),
-                    expires: saved + i64::from(retain),
+                    expires: (stored + retain).as_secs() as i64,
                 });
             }
         }
@@ -304,14 +312,21 @@ impl Cache {
             }
             expires = expires.min(fresh);
         }
-        if self.lazy == 0 || msg.answers().is_empty() {
+        if self.lazy_ns.is_none() || msg.answers().is_empty() {
             expires = expires.min(fresh);
         }
         if expires <= wall || e.saved < 0 || e.saved > wall || fresh <= e.saved {
             return Ok(None);
         }
         let lifetime = u32::try_from(fresh - e.saved)?;
-        let retain = u32::try_from(expires - e.saved)?;
+        // Both timestamps are floored separately. A positive Go duration
+        // just below i64::MAX nanoseconds can round up to 9_223_372_037s.
+        let seconds = (expires - e.saved) as u64;
+        ensure!(
+            seconds <= (i64::MAX as u64).div_ceil(1_000_000_000),
+            "invalid cache duration"
+        );
+        let retain_ns = seconds * 1_000_000_000;
         let saved = mono
             .checked_sub(Duration::from_secs((wall - e.saved) as u64))
             .context("invalid cache time")?;
@@ -324,12 +339,11 @@ impl Cache {
             key,
             Entry {
                 scope,
-                wire: Arc::new(CachedWire::new(wire, &ttls)),
+                wire: Arc::new(CachedWire::new(wire, &ttls, lifetime)),
                 // The Go v3 dump contains only serialized DNS record data.
                 spellings: None,
                 saved,
-                retain,
-                lifetime,
+                retain_ns,
                 refresh: Weak::new(),
             },
         )))
@@ -426,6 +440,55 @@ mod tests {
         plain.key[0] &= !16;
         plain.key.drain(5..11);
         assert!(parse(plain).is_none());
+    }
+
+    #[test]
+    fn wide_retention_round_trip_and_wrapped_dump_period() {
+        let cache = Cache::new(Options {
+            lazy_cache_ttl: 1 << 32,
+            dump_file: "unused".into(),
+            dump_interval: 18_446_744_074,
+            ..Options::default()
+        })
+        .unwrap();
+        assert_eq!(
+            cache.file.as_ref().unwrap().interval,
+            Duration::from_nanos(290_448_384)
+        );
+        assert!(FileOptions::new("unused".into(), 9_223_372_037).is_err());
+        let packet = [0, 42, 1, 16, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'a', 0, 0, 1, 0, 1];
+        let q = Query::parse(&packet).unwrap();
+        cache.put(&q, &q.local(&["192.0.2.1".parse().unwrap()]).unwrap(), None);
+        let mut bytes = Vec::new();
+        cache.write_dump(&mut bytes, u64::MAX).unwrap();
+        let other = Cache::new(Options {
+            lazy_cache_ttl: 60,
+            ..Options::default()
+        })
+        .unwrap();
+        other.read_dump(&bytes[..], u64::MAX).unwrap();
+        let mut buf = [0; 278];
+        let key = q.cache_key(&mut buf, Partition::default()).unwrap();
+        let shard = other.shard(key).lock().unwrap();
+        let entry = shard.peek(key).unwrap();
+        assert_eq!(entry.retain_ns, (1_u64 << 32) * 1_000_000_000);
+        assert_eq!(entry.wire.lifetime, 300);
+        drop(shard);
+
+        let mut rounded = Cached {
+            key: dump_key(key),
+            msg: q.local(&["192.0.2.1".parse().unwrap()]).unwrap(),
+            saved: 1000,
+            fresh: 1300,
+            expires: 1000 + 9_223_372_037,
+        };
+        let (_, entry) = cache
+            .parse_entry(rounded.clone(), 1001, Instant::now())
+            .unwrap()
+            .unwrap();
+        assert_eq!(entry.retain_ns, 9_223_372_037_000_000_000);
+        rounded.expires += 1;
+        assert!(cache.parse_entry(rounded, 1001, Instant::now()).is_err());
     }
 
     #[test]
