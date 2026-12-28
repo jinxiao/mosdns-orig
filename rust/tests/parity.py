@@ -1120,6 +1120,19 @@ $GENERATE 1-2 new$ A (
             ["x+y.test", "oct.test", "1&.test", "11.test", "other.test", "xxxy.test"]])
         self.assertEqual([r[-1][1][-1] for r in results[:2]], [21, 22])
         self.assertEqual([r[0] & 15 for r in results[2:]], [3, 3, 4, 5])
+        groups = [
+            dict(type="hosts", tag="h", args=dict(entries=[
+                r"regexp:^(?P<1>cap)(?<1>ture)[.]test$ 192.0.2.23"])),
+            sequence("main", "$h", dict(matches="has_resp", exec="accept"),
+                     dict(matches=r"qname regexp:^(?ii-m:FOO)(?i-i:bar)[.]test$", exec="reject 3"),
+                     dict(matches=r"qname regexp:^x{01}{}y{1,2}?[.]test$", exec="reject 4"),
+                     dict(matches=r"qname regexp:^a(?i){2}B[.]test$", exec="reject 1"),
+                     dict(matches=r"qname regexp:^a+\Q\E?b[.]test$", exec="reject 2"),
+                     "reject 5")]
+        results = self.compare(groups, [(v, 1) for v in
+            ["capture.test", "foobar.test", "x{01}{}yy.test", "xy.test", "aab.test", "b.test"]])
+        self.assertEqual(results[0][-1][1][-1], 23)
+        self.assertEqual([r[0] & 15 for r in results], [0, 3, 4, 5, 1, 2])
         env = dict(ENV, MOSDNS_REGEX_WORD="汉x字", MOSDNS_REGEX_DIGIT="٢", MOSDNS_REGEX_SPACE="\v",
                    MOSDNS_REGEX_PUNCT=".0", MOSDNS_REGEX_DASH="-")
         rules = [sequence("main", dict(matches=[
@@ -1135,7 +1148,8 @@ $GENERATE 1-2 new$ A (
 
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "regexp.yaml"
-            for pattern in [r"[a--b]", r"[[:bogus:]]", r"\u0061", r"[a-\d]", r"\1"]:
+            for pattern in [r"[a--b]", r"[[:bogus:]]", r"\u0061", r"[a-\d]", r"\1",
+                            "(?x)foo", "(?<a.b>foo)", "x{1001}", "x**", "x{2}+", "(a{501}){2}", r"a{501}\Q\E{2}"]:
                 path.write_text(json.dumps(dict(plugins=[dict(
                     type="domain_set", args=dict(exps=["regexp:" + pattern]))])))
                 for binary in (GO, RUST):

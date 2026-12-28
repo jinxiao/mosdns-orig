@@ -15,8 +15,76 @@ fn translate(pattern: &str) -> Result<String> {
     let mut out = String::with_capacity(pattern.len());
     let mut chars = pattern.chars();
     let mut posix = true;
+    // Track the largest product of counted repetitions in each group.
+    // Siblings are independent. A zero-count subtree contributes nothing.
+    let mut parents = Vec::new();
+    let (mut siblings, mut atom) = (1u32, 1u32);
+    let mut repeated = false;
+    let mut pending = String::new();
     while let Some(ch) = chars.next() {
+        let repeat = match ch {
+            // A lazy suffix is consumed with its quantifier below. Any
+            // independent '?' applies even to a preceding repetition.
+            '?' => {
+                out.push_str("{0,1}");
+                Some(1)
+            }
+            '*' | '+' => {
+                out.push(ch);
+                Some(1)
+            }
+            '{' => count(&mut chars, &mut out),
+            _ => None,
+        };
+        if let Some(n) = repeat {
+            ensure!(!repeated, "stacked regexp repetition");
+            ensure!(
+                n <= 1000 && atom * n <= 1000,
+                "invalid regexp repetition count"
+            );
+            atom *= n;
+            repeated = true;
+            if chars.as_str().starts_with('?') {
+                chars.next();
+                out.push('?');
+            }
+            continue;
+        }
+        repeated = false;
+        // Standalone flags and empty quoted strings create no atom in Go.
+        // A following quantifier still applies to the preceding expression.
+        if ch == '\\'
+            && let Some(rest) = chars.as_str().strip_prefix(r"Q\E")
+        {
+            chars = rest.chars();
+            continue;
+        }
+        if ch == '(' {
+            if group(&mut chars, &mut pending)? {
+                out.push_str(&pending);
+                pending.clear();
+                parents.push(siblings.max(atom));
+                siblings = 1;
+                atom = 1;
+            }
+            continue;
+        }
+        if !pending.is_empty() {
+            out.push_str(&pending);
+            pending.clear();
+        }
+        if ch == ')' {
+            atom = siblings.max(atom);
+            siblings = parents
+                .pop()
+                .ok_or_else(|| anyhow::anyhow!("unexpected ')'"))?;
+            out.push(ch);
+            continue;
+        }
+        siblings = siblings.max(atom);
+        atom = 1;
         match ch {
+            '{' => out.push_str(r"\{"),
             '[' => class(&mut chars, &mut out, &mut posix)?,
             '\\' if chars.as_str().starts_with('Q') => {
                 chars.next();
@@ -31,7 +99,94 @@ fn translate(pattern: &str) -> Result<String> {
             _ => out.push(ch),
         }
     }
+    out.push_str(&pending);
     Ok(out)
+}
+
+// Go treats an incomplete or zero-padded count as a literal opening brace.
+// Consume only a complete repetition, so long runs of '{' stay linear.
+fn count(chars: &mut std::str::Chars<'_>, out: &mut String) -> Option<u32> {
+    fn decimal(text: &str) -> Option<(u32, &str)> {
+        let rest = text.trim_start_matches(|c: char| c.is_ascii_digit());
+        let digits = &text[..text.len() - rest.len()];
+        if digits.is_empty() || (digits.len() > 1 && digits.starts_with('0')) {
+            return None;
+        }
+        Some((digits.parse().unwrap_or(u32::MAX), rest))
+    }
+    let body = chars.as_str();
+    let (min, tail) = decimal(body)?;
+    let (max, tail) = if let Some(upper) = tail.strip_prefix(',') {
+        if upper.starts_with('}') {
+            (min.max(1), upper)
+        } else {
+            decimal(upper)?
+        }
+    } else {
+        (min, tail)
+    };
+    let tail = tail.strip_prefix('}')?;
+    out.push('{');
+    out.push_str(&body[..body.len() - tail.len()]);
+    *chars = tail.chars();
+    Some(if min <= max { max } else { u32::MAX })
+}
+
+// These matchers only use the boolean result. Discard capture names, which
+// Go allows to be repeated or numeric. Normalize repeated or negated flags.
+fn group(chars: &mut std::str::Chars<'_>, out: &mut String) -> Result<bool> {
+    let Some(body) = chars.as_str().strip_prefix('?') else {
+        out.push_str("(?:");
+        return Ok(true);
+    };
+    if let Some(named) = body.strip_prefix("P<").or_else(|| body.strip_prefix('<')) {
+        let Some((name, tail)) = named.split_once('>') else {
+            anyhow::bail!("unterminated capture name")
+        };
+        ensure!(
+            !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+            "invalid capture name"
+        );
+        out.push_str("(?:");
+        *chars = tail.chars();
+        return Ok(true);
+    }
+    let mut enabled = String::new();
+    let mut disabled = String::new();
+    let mut negate = false;
+    chars.next();
+    for flag in chars.by_ref() {
+        match flag {
+            'i' | 's' | 'm' | 'U' => {
+                if negate {
+                    enabled.retain(|c| c != flag);
+                }
+                let flags = if negate { &mut disabled } else { &mut enabled };
+                if !flags.contains(flag) {
+                    flags.push(flag);
+                }
+            }
+            '-' if !negate => negate = true,
+            ':' | ')' => {
+                ensure!(
+                    !negate || !disabled.is_empty(),
+                    "missing negated regexp flag"
+                );
+                if flag == ':' || !enabled.is_empty() || !disabled.is_empty() {
+                    out.push_str("(?");
+                    out.push_str(&enabled);
+                    if negate {
+                        out.push('-');
+                        out.push_str(&disabled);
+                    }
+                    out.push(flag);
+                }
+                return Ok(flag == ':');
+            }
+            _ => anyhow::bail!("invalid regexp group"),
+        }
+    }
+    anyhow::bail!("unterminated regexp group")
 }
 
 // Rust supports nested classes and set operations. Go parses one character
@@ -177,6 +332,45 @@ fn escape(chars: &mut std::str::Chars<'_>, out: &mut String, in_class: bool) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn go_groups_and_counts() {
+        for (pattern, text) in [
+            (r"^a(?i){2}b$", "aaB"),
+            (r"^a+\Q\E?$", ""),
+            (r"^a+(?i)?b$", "B"),
+            (r"^a(?s)(?i){2}(.b)$", "aa!B"),
+            (r"^(?P<1>foo)(?<1>bar)$", "foobar"),
+            (r"^(?ii-m:foo)(?i-i:bar)$", "FOObar"),
+            (r"^x{01}{}y{1,2}?(?)$", "x{01}{}yy"),
+            (r"^x{unfinished$", "x{unfinished"),
+            (r"^x{1,02}$", "x{1,02}"),
+            (r"^(?:a{2}|b{1,4}){2}$", "aabbbb"),
+            (r"^(?:(?:a{500}b{500}){2}|c)$", "c"),
+        ] {
+            assert!(compile([pattern]).unwrap().is_match(text), "{pattern}");
+        }
+        for bad in [
+            r"(?x)foo",
+            r"(?i-:foo)",
+            r"(?<a.b>foo)",
+            r"(?P<>foo)",
+            r"a{501}\Q\E{2}",
+            "x{1001}",
+            "x{1001,}",
+            "x{20,19}",
+            "x{1,1001}",
+            "x{9999999999999999999}",
+            "x**",
+            "x{2}+",
+            "x???",
+            "x++",
+            "(a{501}){2}",
+            "(?:a|b{10}){101}",
+        ] {
+            assert!(compile([bad]).is_err(), "{bad}");
+        }
+    }
+
     #[test]
     fn go_escapes() {
         let is_match = |pattern: &str, text: &str| compile([pattern]).unwrap().is_match(text);

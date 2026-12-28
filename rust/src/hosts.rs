@@ -83,6 +83,9 @@ impl<T> Table<T> {
             return Some(hit);
         }
         if !self.values.is_empty() && self.patterns.is_match(name) {
+            if self.values.len() == 1 {
+                return self.values.first();
+            }
             return self
                 .patterns
                 .matches(name)
