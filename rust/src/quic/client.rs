@@ -77,6 +77,11 @@ impl Client {
     }
     async fn connect(&self) -> Result<Session, Fault> {
         let addresses = self.dial.addresses().await?;
+        timeout(Duration::from_secs(3), self.handshake(addresses))
+            .await
+            .map_err(|_| Fault::Timeout)?
+    }
+    async fn handshake(&self, addresses: Vec<std::net::SocketAddr>) -> Result<Session, Fault> {
         let mut fault = Fault::Other;
         for peer in addresses {
             let endpoint = Endpoint::new(
@@ -201,7 +206,7 @@ impl Client {
             let s = tokio::select! {
                 biased;
                 Some(stream)=&mut credit, if !pool.is_empty()=>return Ok(stream),
-                result=timeout(Duration::from_secs(3),self.connect())=>Arc::new(result.map_err(|_|Fault::Timeout)??),
+                result=self.connect()=>Arc::new(result?),
             };
             self.sessions.lock().unwrap().push(s.clone());
             drop(guard);

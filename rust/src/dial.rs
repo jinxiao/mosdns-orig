@@ -1,7 +1,9 @@
 //! Socket setup is shared by the plain, pipelined and encrypted transports.
 //! A proxy only handles stream transports, never UDP or UDP's TCP fallback.
+mod bootstrap;
 use crate::metrics::{Connections, Socket};
 use anyhow::{Result, ensure};
+use bootstrap::Bootstrap;
 use serde::Deserialize;
 use socket2::{Domain, SockRef, Type};
 use std::{
@@ -17,13 +19,23 @@ use tokio::{
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct Options {
+    #[serde(skip)]
+    pub logger: Option<Arc<crate::logging::Logger>>,
     socks5: String,
+    bootstrap: String,
+    bootstrap_version: i64,
     so_mark: i64,
     bind_to_device: String,
 }
 
 impl Options {
     pub fn inherit(&mut self, global: &Self) {
+        if self.bootstrap.is_empty() {
+            self.bootstrap.clone_from(&global.bootstrap);
+        }
+        if self.bootstrap_version <= 0 {
+            self.bootstrap_version = global.bootstrap_version;
+        }
         if self.socks5.is_empty() {
             self.socks5.clone_from(&global.socks5);
         }
@@ -41,6 +53,7 @@ struct Plan {
     port: u16,
     literal: Option<SocketAddr>,
     proxy: Option<String>,
+    bootstrap: Option<Bootstrap>,
     device: String,
     mark: u32,
     connections: Connections,
@@ -70,7 +83,23 @@ impl Dial {
             opts.bind_to_device.len() < nix::libc::IFNAMSIZ,
             "device name too long"
         );
+        let bootstrap = if opts.bootstrap.is_empty() {
+            None
+        } else {
+            let server = bootstrap::Server::parse(&opts.bootstrap)?;
+            if literal.is_some() || proxy.is_some() {
+                None
+            } else {
+                Some(Bootstrap::new(
+                    host,
+                    server,
+                    opts.bootstrap_version,
+                    opts.logger.clone(),
+                )?)
+            }
+        };
         Ok(Self(Arc::new(Plan {
+            bootstrap,
             host: host.to_owned(),
             port,
             literal,
@@ -89,9 +118,19 @@ impl Dial {
         &self.0.connections
     }
 
+    pub async fn wait_bootstrap(&self) -> io::Result<()> {
+        if let Some(bootstrap) = &self.0.bootstrap {
+            bootstrap.get().await?;
+        }
+        Ok(())
+    }
+
     pub async fn addresses(&self) -> io::Result<Vec<SocketAddr>> {
         if let Some(addr) = self.0.literal {
             return Ok(vec![addr]);
+        }
+        if let Some(bootstrap) = &self.0.bootstrap {
+            return Ok(vec![SocketAddr::new(bootstrap.get().await?, self.0.port)]);
         }
         Ok(lookup_host((self.0.host.as_str(), self.0.port))
             .await?

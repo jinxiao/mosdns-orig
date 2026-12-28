@@ -91,9 +91,11 @@ Linux 集合写入直接使用 netfilter netlink，无需调用外部命令。�
 
 ### 加密上游和多地址拨号
 
-DoT 和 DoQ 默认端口为 853，DoH 和 HTTP/3 默认端口为 443。DoH 用 GET，支持 HTTP/1.1、HTTP/2 和 HTTP/3，保留 URL 上已有的非 dns 参数。加密上游根据 addr 校验证书，默认使用系统信任库，私有 CA 可以通过 SSL_CERT_FILE 指定。设置 SSL_CERT_FILE 或 SSL_CERT_DIR 会替换默认信任来源，若同时需要公共 CA，请提供合并的证书包。未配置 dial_addr 时，域名上游使用系统解析器，请避免指向本服务造成递归。
+DoT 和 DoQ 默认端口为 853，DoH 和 HTTP/3 默认端口为 443。DoH 用 GET，支持 HTTP/1.1、HTTP/2 和 HTTP/3，保留 URL 上已有的非 dns 参数。加密上游根据 addr 校验证书，默认使用系统信任库，私有 CA 可以通过 SSL_CERT_FILE 指定。设置 SSL_CERT_FILE 或 SSL_CERT_DIR 会替换默认信任来源，若同时需要公共 CA，请提供合并的证书包。未配置 bootstrap 时，拨号目标为域名的上游使用系统解析器，请避免指向本服务造成递归。
 
 forward 的 args 和单个 upstream 都支持 socks5（例如 `127.0.0.1:1080`）、so_mark 和 bind_to_device。非空的上游选项优先，正数标记覆盖全局标记。SOCKS5 使用无认证 CONNECT，请求代理解析目标域名，只用于 TCP、DoT 和基于 TCP 的 DoH。UDP 转 TCP 时仍然直连。Linux 在连接前设置套接字标记和网卡，权限不足或网卡不存在会导致该次拨号失败。
+
+可在 forward 或单个上游指定 `bootstrap: 127.0.0.1:5301`，必须是数字 IP，默认端口为 53。加密上游拨号目标为域名时，向该地址发送 UDP 查询。bootstrap_version 默认为 0，与 4 一样查询 A，设置为 6 查询 AAAA。多个请求共用一次解析，按地址及其别名链的最短 TTL 刷新，最短间隔为 300 秒。刷新时继续使用旧地址，失败后间隔 2 秒可重试。IP 目标和经 SOCKS5 的拨号不触发引导解析。
 
 dial_addr 支持单个地址、逗号分隔的地址和 YAML 列表。多地址必须是 IP 或 IP:端口，每个请求轮换起始地址。错误或超时后用剩余预算尝试下一个地址。NXDOMAIN 等有效 DNS 应答不会触发换址。多地址省略端口时继承 addr 的端口，单地址省略端口时使用协议默认端口。使用非标准端口时建议显式指定。示例见 [encrypted.yaml](examples/encrypted.yaml)。
 

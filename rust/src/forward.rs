@@ -472,9 +472,13 @@ impl Forward {
                 });
             }
         }
-        Self::new(options, None)
+        Self::new(options, None, None)
     }
-    pub fn new(o: Options, export: Option<(&prometheus::Registry, &str, bool)>) -> Result<Self> {
+    pub fn new(
+        o: Options,
+        logger: Option<&Arc<crate::logging::Logger>>,
+        export: Option<(&prometheus::Registry, &str, bool)>,
+    ) -> Result<Self> {
         ensure!(
             !o.upstreams.is_empty() && o.timeout_ms <= 60000 && o.retries <= 3,
             "invalid upstream list, timeout or retries"
@@ -493,6 +497,7 @@ impl Forward {
         let mut targets = Vec::new();
         for mut up in o.upstreams {
             up.network.inherit(&o.network);
+            up.network.logger = logger.cloned();
             ensure!(
                 up.tag.is_empty() || tags.insert(up.tag.clone()),
                 "duplicate upstream tag"
@@ -813,7 +818,7 @@ mod tests {
     async fn dispatch_cancellation_and_local_deadline_do_not_eject() {
         let opts=serde_yaml_ng::from_str("upstreams: [{tag: test, addr: '127.0.0.1:1'}]\nhealth_check: {enabled: true, failure_threshold: 1}").unwrap();
         let metrics = prometheus::Registry::new();
-        let f = Forward::new(opts, Some((&metrics, "up", false))).unwrap();
+        let f = Forward::new(opts, None, Some((&metrics, "up", false))).unwrap();
         let target = &f.targets[0];
         let q = Query::probe(&[0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1]).unwrap();
         drop(target.ask(&q, Instant::now(), target.begin()));

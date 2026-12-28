@@ -961,6 +961,107 @@ $GENERATE 1-2 new$ A (
                        check=True, capture_output=True)
         return cert, key
 
+    def test_bootstrap_tls(self):
+        def exercise(client, dest):
+            for i in (1, 2):
+                client.sendto(struct.pack("!6H", i, 256, 1, 0, 0, 0) +
+                              bytes([1, 96+i]) + b"\0\0\1\0\1", dest)
+            packet, peer = bootstrap.recvfrom(1500)
+            question = b"\x04dial\x04test\0" + struct.pack("!HH", ty, 1)
+            self.assertEqual(packet[12:-11], question)
+            self.assertEqual(packet[-11:], struct.pack("!BHHIH", 0, 41, 1200, 0, 0))
+            ip = socket.inet_pton(family, host)
+            alias = b"\x05alias\x04test\0"
+            reply = packet[:2] + struct.pack("!5H", 0x8180, 1, 2, 0, 0) + question
+            reply += alias + struct.pack("!HHIH", ty, 1, 1, len(ip)) + ip
+            reply += b"\xc0\x0c" + struct.pack("!HHIH", 5, 1, 60, len(alias)) + alias
+            bootstrap.sendto(reply, peer)
+            ids = set()
+            for _ in range(2):
+                with listener.accept()[0] as stream:
+                    stream.settimeout(2)
+                    with ctx.wrap_socket(stream, server_side=True) as tls:
+                        with tls.makefile("rb") as src:
+                            frame = src.read(2)
+                            data = src.read(int.from_bytes(frame, "big"))
+                            self.assertIn(data[12:14], (b"\x01a", b"\x01b"))
+                            tls.sendall(frame + data[:2] + b"\x81\x80" + data[4:])
+                resp = client.recv(2048)
+                ids.add(int.from_bytes(resp[:2], "big"))
+                self.assertEqual(resp[3] & 15, 0)
+            self.assertEqual(ids, {1, 2})
+            self.assertFalse(select.select([bootstrap], [], [], 0)[0])
+
+        with tempfile.TemporaryDirectory() as folder:
+            cert, key = self.quic_certificate(folder)
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(cert, key)
+            for binary in (GO, RUST):
+                for family, host, ty in [(socket.AF_INET, "127.0.0.1", 1), (socket.AF_INET6, "::1", 28)]:
+                    with self.subTest(binary=binary, host=host), socket.socket(family) as listener, \
+                            socket.socket(type=socket.SOCK_DGRAM) as bootstrap:
+                        try:
+                            listener.bind((host, 0))
+                        except OSError:
+                            if family == socket.AF_INET6:
+                                continue
+                            raise
+                        listener.listen()
+                        listener.settimeout(2)
+                        bootstrap.bind(("127.0.0.1", 0))
+                        bootstrap.settimeout(2)
+                        server = "127.0.0.1:%d" % bootstrap.getsockname()[1]
+                        up = dict(addr="tls://resolver.test", dial_addr="dial.test:%d" % listener.getsockname()[1])
+                        opts = dict(bootstrap=server, timeout_ms=1500, upstreams=[up])
+                        if ty == 28:
+                            opts.update(bootstrap="127.0.0.1:1", bootstrap_version=4)
+                            up.update(bootstrap=server, bootstrap_version=6)
+                        plugins = [dict(type="forward", tag="up", args=opts), sequence("main", "$up")]
+                        resolve(binary, plugins, [], env=dict(ENV, SSL_CERT_FILE=str(cert)), exchange=exercise)
+
+    def test_bootstrap_warning(self):
+        def invalid(client, dest):
+            client.sendto(struct.pack("!6H", 9, 256, 1, 0, 0, 0) + b"\4test\0\0\1\0\1", dest)
+            packet, peer = bootstrap.recvfrom(1500)
+            bootstrap.sendto(packet + b"private-bad-response", peer)
+            self.assertEqual(client.recv(2048)[3] & 15, 2)
+
+        with tempfile.TemporaryDirectory() as folder, socket.socket(type=socket.SOCK_DGRAM) as bootstrap:
+            bootstrap.bind(("127.0.0.1", 0))
+            bootstrap.settimeout(2)
+            plugins = [
+                dict(type="forward", tag="up", args=dict(timeout_ms=300,
+                    bootstrap="127.0.0.1:%d" % bootstrap.getsockname()[1],
+                    upstreams=[dict(addr="https://resolver.test/dns-query?key=private-url")])),
+                sequence("main", "$up")]
+            log = Path(folder) / "warn.log"
+            resolve(RUST, plugins, [], log=log, exchange=invalid)
+            warnings = [json.loads(line) for line in log.read_text().splitlines()
+                        if "failed to update bootstrap addr" in line]
+            self.assertEqual(len(warnings), 1)
+            self.assertEqual(warnings[0]["level"], "warn")
+            self.assertNotIn("private-", log.read_text())
+
+    def test_bootstrap_check(self):
+        for valid, options in [
+            (False, dict(bootstrap="dns.test")),
+            (False, dict(bootstrap="::1", bootstrap_version=5)),
+            (True, dict(bootstrap="::1", bootstrap_version=6)),
+            (True, dict(bootstrap="fe80::1%lo")),
+            (True, dict(bootstrap="[fe80::1%lo]:53")),
+            (True, dict(bootstrap="::1", bootstrap_version=5, dial_addr="127.0.0.1")),
+            (True, dict(bootstrap="127.0.0.1", bootstrap_version=5, socks5="127.0.0.1:1080")),
+        ]:
+            up = dict(addr="tls://resolver.test", **options)
+            cfg = dict(plugins=[dict(type="forward", tag="up", args=dict(upstreams=[up]))])
+            with tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "config.json"
+                path.write_text(json.dumps(cfg))
+                for binary in (GO, RUST):
+                    proc = subprocess.run([binary, "config", "check", "-c", path],
+                                          capture_output=True, env=ENV, timeout=3)
+                    self.assertEqual(proc.returncode == 0, valid, (binary, up, proc.stderr))
+
     def test_socks5_connect(self):
         def receive(s, n):
             data = b""
@@ -1155,6 +1256,29 @@ $GENERATE 1-2 new$ A (
                         self.assertEqual(result[1][0] & 15, 2)
                         self.assertEqual(result[2][-1][-1], bytes([192, 0, 2, 40]))
                         self.assertEqual(result[3][-1][-1], bytes([192, 0, 2, 40]))
+                # A slow initial lookup must not consume the QUIC handshake budget.
+                with socket.socket(type=socket.SOCK_DGRAM) as bootstrap:
+                    bootstrap.bind(("127.0.0.1", 0))
+                    bootstrap.settimeout(2)
+                    def delayed(client, dest):
+                        client.settimeout(5)
+                        client.sendto(struct.pack("!6H", 7, 256, 1, 0, 0, 0) + b"\4test\0\0\1\0\1", dest)
+                        packet, peer = bootstrap.recvfrom(1500)
+                        for _ in range(3):
+                            self.assertEqual(bootstrap.recvfrom(1500), (packet, peer))
+                        time.sleep(.08)
+                        reply = packet[:2] + struct.pack("!5H", 0x8180, 1, 1, 0, 0) + packet[12:-11]
+                        bootstrap.sendto(reply + b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 60, 4) + b"\x7f\0\0\1", peer)
+                        data = client.recv(2048)
+                        self.assertEqual(data[:2], b"\0\7")
+                        self.assertIn(bytes([192, 0, 2, 40]), data)
+                    plugins = [
+                        dict(type="forward", tag="up", args=dict(timeout_ms=4900,
+                            bootstrap="127.0.0.1:%d" % bootstrap.getsockname()[1],
+                            upstreams=[dict(addr="h3://resolver.test/dns-query?extra=yes",
+                                            dial_addr="alias.test:" + dial.split(":")[1])])),
+                        sequence("main", "$up")]
+                    resolve(RUST, plugins, [], env=env, exchange=delayed)
             finally:
                 server.terminate()
                 server.wait(timeout=5)

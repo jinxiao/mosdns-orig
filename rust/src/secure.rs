@@ -107,7 +107,7 @@ impl Dot {
 }
 
 #[derive(Clone)]
-struct ConnectHttps(HttpsConnector<Dial>);
+struct ConnectHttps(HttpsConnector<Dial>, Dial);
 
 impl Service<Uri> for ConnectHttps {
     type Response = <HttpsConnector<Dial> as Service<Uri>>::Response;
@@ -118,7 +118,13 @@ impl Service<Uri> for ConnectHttps {
     }
     fn call(&mut self, uri: Uri) -> Self::Future {
         let connect = self.0.call(uri);
-        Box::pin(async move { tokio::time::timeout(Duration::from_secs(3), connect).await? })
+        let dial = self.1.clone();
+        Box::pin(async move {
+            // A speculative Hyper connection may outlive the caller.
+            // Bound the initial lookup separately from the TLS handshake.
+            tokio::time::timeout(Duration::from_secs(5), dial.wait_bootstrap()).await??;
+            tokio::time::timeout(Duration::from_secs(3), connect).await?
+        })
     }
 }
 
@@ -164,7 +170,7 @@ impl Doh {
             .https_only()
             .enable_http1()
             .enable_http2()
-            .wrap_connector(dial);
+            .wrap_connector(dial.clone());
         let client = Client::builder(TokioExecutor::new())
             .timer(TokioTimer::new())
             .http2_max_header_list_size(4096)
@@ -180,7 +186,7 @@ impl Doh {
             .pool_max_idle_per_host(8)
             // Hyper may finish a speculative connection after pool checkout.
             // Bound its complete TCP and TLS handshake independently.
-            .build(ConnectHttps(connector));
+            .build(ConnectHttps(connector, dial));
         Ok(Self { prefix, client })
     }
 

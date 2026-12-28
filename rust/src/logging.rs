@@ -73,7 +73,8 @@ impl Config {
     pub fn prepare(mut self) -> Result<Logger> {
         self.level.make_ascii_lowercase();
         let minimum = match self.level.as_str() {
-            "debug" | "info" | "" => Level::Info,
+            "debug" => Level::Debug,
+            "info" | "" => Level::Info,
             "warn" => Level::Warn,
             "error" => Level::Error,
             "dpanic" | "panic" | "fatal" => Level::Off,
@@ -235,6 +236,7 @@ enum Format {
 
 #[derive(Clone, Copy, Hash, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
+    Debug,
     Info,
     Warn,
     Error,
@@ -318,7 +320,7 @@ impl Logger {
         if !self.enabled(level) {
             return;
         }
-        if self.sampling.enabled && level != Level::Info {
+        if self.sampling.enabled && matches!(level, Level::Warn | Level::Error) {
             let mut counts = self.sampled.lock().unwrap();
             let now = Instant::now();
             let (start, count) = counts.entry((level, msg)).or_insert((now, 0));
@@ -345,6 +347,7 @@ impl Logger {
         };
         let now = Timestamp::now();
         let level = match level {
+            Level::Debug => "debug",
             Level::Info => "info",
             Level::Warn => "warn",
             Level::Error => "error",
@@ -480,7 +483,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("test.log");
         let cfg = format!(
-            "file: file://localhost{}\nformat: json\nsampling: {{initial: 2, thereafter: 3}}\nbuffer: {{enabled: true, size: 1, flush_interval: 5s}}",
+            "file: file://localhost{}\nformat: json\nlevel: debug\nsampling: {{initial: 2, thereafter: 3}}\nbuffer: {{enabled: true, size: 1, flush_interval: 5s}}",
             path.display()
         );
         let log = serde_yaml_ng::from_str::<Config>(&cfg)
@@ -490,6 +493,7 @@ mod tests {
         assert!(!path.exists());
         log.start().unwrap();
         for n in 1..=8 {
+            log.event(Level::Debug, "debug", "test", || json!({"n":n}));
             log.event(Level::Warn, "a", "test", || json!({"n":n}));
             log.event(Level::Info, "b", "test", || json!({"n":n}));
         }
@@ -500,7 +504,8 @@ mod tests {
             .lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
-        assert_eq!(records.len(), 12);
+        assert_eq!(records.len(), 20);
+        assert_eq!(records.iter().filter(|r| r["level"] == "debug").count(), 8);
         assert_eq!(
             records
                 .iter()

@@ -576,6 +576,7 @@ fn build(mut cfg: Config) -> Result<Plan> {
             }
             "forward" => Action::Forward(Arc::new(Forward::new(
                 from_value(args)?,
+                Some(&logger),
                 cfg.api.enabled().then_some((
                     &registry.metrics,
                     tag.as_str(),
