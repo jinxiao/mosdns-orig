@@ -11,6 +11,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES = {"cached": [], "local": [], "codes": [], "marks": [], "marks-small": [],
+         "txt": ["--forward-txt"], "srv": ["--forward-srv"], "naptr": ["--forward-naptr"],
          "forward": ["--forward"], "multi": ["--forward-multi"]}
 
 

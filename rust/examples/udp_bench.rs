@@ -10,14 +10,39 @@ const BATCH: u16 = 64;
 const BATCHES: u32 = 4000;
 const WARMUP: u32 = 160;
 
+#[derive(Clone, Copy)]
+struct Fixture {
+    kind: u8,
+    body: &'static [u8],
+}
+
+const A: Fixture = Fixture {
+    kind: 1,
+    body: &[192, 0, 2, 1],
+};
+const TXT: Fixture = Fixture {
+    kind: 16,
+    body: b"\x03one\x03two\x05three",
+};
+const SRV: Fixture = Fixture {
+    kind: 33,
+    body: b"\0\x01\0\x02\x01\xbb\x03App\x07example\0",
+};
+const NAPTR: Fixture = Fixture {
+    kind: 35,
+    body: b"\0\x01\0\x02\x01s\x07SIP+D2U\0\x04_sip\x04_udp\x07example\0",
+};
+
 fn run(
     sockets: &[UdpSocket],
     start: u32,
     batches: u32,
     forward: bool,
+    fixture: Fixture,
     mut timings: Option<&mut Vec<u128>>,
 ) -> io::Result<()> {
     let mut query = *b"\0\0\x01\0\0\x01\0\0\0\0\0\0\x05local\x04test\0\0\x01\0\x01";
+    query[25] = fixture.kind;
     let mut reply = [0; 512];
     for batch in 0..batches {
         let started = timings.is_some().then(Instant::now);
@@ -37,8 +62,9 @@ fn run(
         for j in 0..BATCH {
             let flow = usize::from(j) % sockets.len();
             let n = sockets[flow].recv(&mut reply)?;
+            let fields = 10 + fixture.body.len();
             assert!(
-                n == query.len() + 16 || n == query.len() * 2 - 2,
+                n == query.len() + 2 + fields || n == query.len() * 2 - 16 + fields,
                 "unexpected response length {n}"
             );
             let i = u16::from_be_bytes([reply[0], reply[1]]).wrapping_sub(base);
@@ -58,18 +84,20 @@ fn run(
             }
             assert_eq!(&reply[12..query.len()], &query[12..]);
             // Go may repeat the owner instead of using a compression pointer.
-            let owner = &reply[query.len()..n - 14];
+            let owner = &reply[query.len()..n - fields];
             assert!(
                 owner == [192, 12] || owner == &query[12..query.len() - 4],
                 "unexpected owner name"
             );
-            assert_eq!(&reply[n - 14..n - 10], &[0, 1, 0, 1]);
-            let ttl = u32::from_be_bytes(reply[n - 10..n - 6].try_into().unwrap());
+            let rr = &reply[n - fields..n];
+            assert_eq!(&rr[..4], &[0, fixture.kind, 0, 1]);
+            let ttl = u32::from_be_bytes(rr[4..8].try_into().unwrap());
             assert!(
                 ttl == 300 || !forward && (1..=300).contains(&ttl),
                 "unexpected TTL {ttl}"
             );
-            assert_eq!(&reply[n - 6..n], &[0, 4, 192, 0, 2, 1]);
+            assert_eq!(&rr[8..10], &(fixture.body.len() as u16).to_be_bytes());
+            assert_eq!(&rr[10..], fixture.body);
         }
         if let (Some(t), Some(samples)) = (started, timings.as_deref_mut()) {
             samples.push(t.elapsed().as_nanos());
@@ -84,7 +112,7 @@ fn set_label(query: &mut [u8], id: u32) {
     }
 }
 
-fn upstream(socket: UdpSocket, count: u32) -> io::Result<()> {
+fn upstream(socket: UdpSocket, count: u32, fixture: Fixture) -> io::Result<()> {
     let mut buf = [0; 512];
     let mut seen = vec![false; count as usize];
     for _ in 0..count {
@@ -96,12 +124,16 @@ fn upstream(socket: UdpSocket, count: u32) -> io::Result<()> {
         });
         assert!(!seen[ordinal], "duplicate upstream query {ordinal}");
         seen[ordinal] = true;
-        assert_eq!(&buf[18..28], b"\x04test\0\0\x01\0\x01");
+        assert_eq!(&buf[18..24], b"\x04test\0");
+        assert_eq!(&buf[24..28], &[0, fixture.kind, 0, 1]);
         buf[2] = 0x81;
         buf[7] = 1;
         buf[11] = 0;
-        buf[28..44].copy_from_slice(&[192, 12, 0, 1, 0, 1, 0, 0, 1, 44, 0, 4, 192, 0, 2, 1]);
-        socket.send_to(&buf[..44], addr)?;
+        buf[28..38].copy_from_slice(&[192, 12, 0, fixture.kind, 0, 1, 0, 0, 1, 44]);
+        buf[38..40].copy_from_slice(&(fixture.body.len() as u16).to_be_bytes());
+        let end = 40 + fixture.body.len();
+        buf[40..end].copy_from_slice(fixture.body);
+        socket.send_to(&buf[..end], addr)?;
     }
     socket.set_read_timeout(Some(Duration::from_millis(50)))?;
     match socket.recv_from(&mut buf) {
@@ -132,18 +164,23 @@ fn endpoint(key: &str, default: u16) -> io::Result<std::net::SocketAddrV4> {
 }
 
 fn main() -> io::Result<()> {
-    let (forward, flows) = match std::env::args().nth(1).as_deref() {
-        None => (false, 1),
-        Some("--forward") => (true, 1),
-        Some("--forward-multi") => (true, 32),
-        _ => panic!("usage: udp_bench [--forward|--forward-multi]"),
+    let (forward, flows, fixture) = match std::env::args().nth(1).as_deref() {
+        None => (false, 1, A),
+        Some("--forward") => (true, 1, A),
+        Some("--forward-txt") => (true, 1, TXT),
+        Some("--forward-srv") => (true, 1, SRV),
+        Some("--forward-naptr") => (true, 1, NAPTR),
+        Some("--forward-multi") => (true, 32, A),
+        _ => panic!(
+            "usage: udp_bench [--forward|--forward-multi|--forward-txt|--forward-srv|--forward-naptr]"
+        ),
     };
     let batches = if forward { 1000 } else { BATCHES };
     let responder = if forward {
         let up = UdpSocket::bind(endpoint("MOSDNS_BENCH_UPSTREAM", 5301)?)?;
         up.set_read_timeout(Some(Duration::from_secs(3)))?;
         Some(std::thread::spawn(move || {
-            upstream(up, (batches + WARMUP) * u32::from(BATCH))
+            upstream(up, (batches + WARMUP) * u32::from(BATCH), fixture)
         }))
     } else {
         None
@@ -156,11 +193,18 @@ fn main() -> io::Result<()> {
         socket.set_read_timeout(Some(Duration::from_secs(2)))?;
         sockets.push(socket);
     }
-    run(&sockets, 0, WARMUP, forward, None)?;
+    run(&sockets, 0, WARMUP, forward, fixture, None)?;
     let mut timings = (std::env::var_os("MOSDNS_BENCH_JSON").is_some_and(|v| v == "1"))
         .then(|| Vec::with_capacity(batches as usize));
     let start = Instant::now();
-    run(&sockets, WARMUP, batches, forward, timings.as_mut())?;
+    run(
+        &sockets,
+        WARMUP,
+        batches,
+        forward,
+        fixture,
+        timings.as_mut(),
+    )?;
     let count = batches * u32::from(BATCH);
     let qps = f64::from(count) / start.elapsed().as_secs_f64();
     if let Some(thread) = responder {

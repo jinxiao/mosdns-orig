@@ -89,7 +89,7 @@ pub(super) fn normalize(kind: u16, data: &[u8]) -> Option<Cow<'_, [u8]>> {
     Some(Cow::Borrowed(data))
 }
 
-fn strings(kind: u16, mut data: &[u8]) -> bool {
+pub(super) fn strings(kind: u16, mut data: &[u8]) -> bool {
     let mut n = 0;
     while let Some(&len) = data.first() {
         let Some(rest) = data.get(1 + usize::from(len)..) else {
