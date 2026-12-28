@@ -2259,6 +2259,44 @@ $GENERATE 1-2 new$ A (
                                     proc.kill()
                                     proc.communicate()
 
+    def test_upstream_serial_reuse(self):
+        def exercise(client, dest):
+            query = struct.pack("!6H", 42, 256, 1, 0, 0, 0) + b"\x04test\0\0\1\0\1"
+            client.sendto(query, dest)
+            seen = set()
+            with listener.accept()[0] as raw:
+                raw.settimeout(2)
+                with ctx.wrap_socket(raw, server_side=True) if scheme == "tls" else raw as stream:
+                    with stream.makefile("rb") as src:
+                        for i in range(257):
+                            if i:
+                                client.sendto(query, dest)
+                            size = int.from_bytes(src.read(2), "big")
+                            self.assertEqual(size, len(query) + 11, (binary, scheme, i + 1))
+                            req = src.read(size)
+                            self.assertEqual(req[2:-11], query[2:11] + b"\1" + query[12:])
+                            self.assertEqual(req[-11:], struct.pack("!BHHIH", 0, 41, 1200, 0, 0))
+                            if binary == RUST:
+                                self.assertNotIn(req[:2], seen)
+                                seen.add(req[:2])
+                            answer = b"\x81\x83" + query[4:]
+                            stream.sendall(struct.pack("!H", len(query)) + req[:2] + answer)
+                            self.assertEqual(client.recv(2048), query[:2] + answer)
+
+        with tempfile.TemporaryDirectory() as folder:
+            cert, key = self.quic_certificate(folder)
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(cert, key)
+            for binary in (GO, RUST):
+                for scheme in ("tcp", "tls"):
+                    with self.subTest(binary=binary, scheme=scheme), socket.socket() as listener:
+                        listener.bind(("127.0.0.1", 0))
+                        listener.listen()
+                        listener.settimeout(2)
+                        up = dict(addr=f"{scheme}://resolver.test", dial_addr=f"127.0.0.1:{listener.getsockname()[1]}")
+                        plugins = [dict(type="forward", tag="up", args=dict(upstreams=[up])), sequence("main", "$up")]
+                        resolve(binary, plugins, [], env=dict(ENV, SSL_CERT_FILE=str(cert)), exchange=exercise)
+
     def test_bootstrap_tls(self):
         def exercise(client, dest):
             for i in (1, 2):

@@ -13,18 +13,35 @@ use tokio::{
 // Keep a descriptor budget even with thousands of configured endpoints.
 static IDLE: Semaphore = Semaphore::const_new(256);
 const MAX_IDLE: usize = 64;
-const MAX_EXCHANGES: usize = 64;
+const MAX_DATAGRAMS: usize = 64;
+
+enum Ids {
+    Datagram(Vec<u16>),
+    // Like pipelined streams, start at a random ID and retire before
+    // wrapping back to it. No per-query search or allocation is needed.
+    Stream { last: u16, remaining: u16 },
+}
 
 pub struct Lease<T> {
     pub socket: T,
-    ids: Vec<u16>,
+    ids: Ids,
 }
 
 impl<T> Lease<T> {
-    pub fn new(socket: T, id: u16) -> Self {
+    pub fn datagram(socket: T, id: u16) -> Self {
         Self {
             socket,
-            ids: vec![id],
+            ids: Ids::Datagram(vec![id]),
+        }
+    }
+
+    pub fn stream(socket: T, id: u16) -> Self {
+        Self {
+            socket,
+            ids: Ids::Stream {
+                last: id,
+                remaining: u16::MAX,
+            },
         }
     }
 }
@@ -63,16 +80,27 @@ impl<T: Send + 'static> Pool<T> {
             return None;
         }
         // A late duplicate must not match a later question on this socket.
-        while item.lease.ids.contains(id) {
-            *id = rand::random();
+        match &mut item.lease.ids {
+            Ids::Datagram(ids) => {
+                while ids.contains(id) {
+                    *id = rand::random();
+                }
+                ids.push(*id);
+            }
+            Ids::Stream { last, remaining } => {
+                *last = last.wrapping_add(1);
+                *remaining -= 1;
+                *id = *last;
+            }
         }
-        item.lease.ids.push(*id);
         Some(item.lease)
     }
 
     pub fn put(&self, lease: Lease<T>) {
-        if lease.ids.len() >= MAX_EXCHANGES {
-            return;
+        match &lease.ids {
+            Ids::Datagram(ids) if ids.len() >= MAX_DATAGRAMS => return,
+            Ids::Stream { remaining: 0, .. } => return,
+            _ => {}
         }
         let Ok(slot) = IDLE.try_acquire() else { return };
         let mut state = self.state.lock().unwrap();
@@ -116,10 +144,31 @@ impl<T: Send + 'static> Pool<T> {
 mod tests {
     use super::*;
 
+    #[tokio::test(start_paused = true)]
+    async fn retire_before_reusing_an_id() {
+        let pool = Pool::new(Duration::from_secs(10));
+        let first = 65534;
+        pool.put(Lease::stream(1, first));
+        for offset in 1..=u16::MAX {
+            let mut id = first;
+            let lease = pool.take(&mut id).unwrap();
+            assert_eq!(id, first.wrapping_add(offset));
+            pool.put(lease);
+        }
+        assert!(pool.take(&mut 0).is_none());
+
+        pool.put(Lease::datagram(2, 0));
+        for mut id in 1..64 {
+            let lease = pool.take(&mut id).unwrap();
+            pool.put(lease);
+        }
+        assert!(pool.take(&mut 64).is_none());
+    }
+
     #[tokio::test]
     async fn never_reuse_ids_or_expired_leases() {
         let pool = Pool::new(Duration::from_secs(10));
-        pool.put(Lease::new(1, 42));
+        pool.put(Lease::datagram(1, 42));
         let lease = pool.take(&mut 43).unwrap();
         assert_eq!(lease.socket, 1);
         assert!(pool.take(&mut 44).is_none());
@@ -129,7 +178,7 @@ mod tests {
         assert_ne!(id, 42);
         assert_ne!(id, 43);
         let pool = Pool::new(Duration::ZERO);
-        pool.put(Lease::new(2, 42));
+        pool.put(Lease::datagram(2, 42));
         assert!(pool.take(&mut 43).is_none());
     }
 }

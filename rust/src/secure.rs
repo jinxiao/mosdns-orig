@@ -97,11 +97,14 @@ impl Dot {
                 self.streams.put(lease);
                 return Ok(reply);
             }
+            // Start a replacement stream independently of the stale one.
+            id = rand::random();
+            sent[..2].copy_from_slice(&id.to_be_bytes());
         }
         let mut stream = self.connect().await?;
         let buf = crate::forward::tcp_exchange(&mut stream, &sent).await?;
         let reply = q.validate(&buf, &sent).ok_or(Fault::Invalid)?;
-        self.streams.put(Lease::new(stream, id));
+        self.streams.put(Lease::stream(stream, id));
         Ok(reply)
     }
 }
