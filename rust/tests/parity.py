@@ -2936,6 +2936,26 @@ $GENERATE 1-2 new$ A (
                 ], [("local.test", 1)] * 2)
                 self.assertEqual([r[-1][0][2] for r in results], [60, cached_ttl])
 
+    def test_cache_hit_replaced_before_return(self):
+        # On a hit, a conditional accept may still fall through. A jump
+        # may also resume the caller after the cache's last rule.
+        for jump in (False, True):
+            with self.subTest(jump=jump):
+                steps = [dict(matches=["has_resp", "qtype 28"], exec="accept"),
+                         dict(matches="resp_ip 192.0.2.2", exec="reject 3"),
+                         dict(matches="has_resp", exec="black_hole 192.0.2.2"),
+                         dict(matches="!has_resp", exec="black_hole 192.0.2.1")]
+                results = self.compare([
+                    dict(type="cache", tag="store", args=dict(size=1024)),
+                    sequence("child", "$store"),
+                    sequence("main", "jump child" if jump else "$store", *steps,
+                             dict(matches="resp_ip 192.0.2.2", exec="ttl 60")),
+                ], [("local.test", 1)] * 3)
+                self.assertEqual([r[-1][1] for r in results[:2]],
+                                 [socket.inet_aton(f"192.0.2.{n}") for n in (1, 2)])
+                self.assertEqual([r[-1][0][2] for r in results[:2]], [300, 60])
+                self.assertEqual(results[2][0] & 15, 3)
+
     def test_cache_across_jump(self):
         results = self.compare([
             sequence("child", "cache 1024", dict(matches="has_resp", exec="reject 3")),

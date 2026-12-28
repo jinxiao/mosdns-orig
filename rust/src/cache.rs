@@ -202,13 +202,17 @@ impl Cache {
         let mut out = Vec::with_capacity(entry.wire.len() + 11);
         out.extend_from_slice(&entry.wire);
         q.cache_opt(&mut out);
-        for &pos in &entry.ttls {
-            let v = if stale {
-                5
-            } else {
-                ttl(&out, pos).saturating_sub(age as u32)
-            };
-            out[pos..pos + 4].copy_from_slice(&v.to_be_bytes());
+        // No record has aged in the first second. Lazy entries still
+        // require their synthetic TTL even if loaded already expired.
+        if age != 0 || stale {
+            for &pos in &entry.ttls {
+                let v = if stale {
+                    5
+                } else {
+                    ttl(&out, pos).saturating_sub(age as u32)
+                };
+                out[pos..pos + 4].copy_from_slice(&v.to_be_bytes());
+            }
         }
         Some(Hit {
             stale,
@@ -323,6 +327,7 @@ mod tests {
         let cache = Cache::new(Options::default()).unwrap();
         let reply = q.local(&["192.0.2.1".parse().unwrap()]).unwrap();
         cache.put(&q, &reply, None);
+        assert_eq!(cache.get(&q).unwrap().data, reply);
         let age = |seconds| {
             cache.shard(key).lock().unwrap().get_mut(key).unwrap().saved =
                 Instant::now() - Duration::from_secs(seconds)

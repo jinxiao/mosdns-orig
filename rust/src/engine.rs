@@ -47,6 +47,14 @@ struct Frame {
 }
 
 impl Frame {
+    fn ends_on_hit(&self) -> bool {
+        match self.rules.get(self.next) {
+            Some(rule) => rule.accepts_hit(),
+            // A jump resumes the same cache scope, a caller does not.
+            None => self.jumps.is_empty(),
+        }
+    }
+
     fn remaining(&self) -> Self {
         Self {
             delegated: false,
@@ -329,20 +337,24 @@ impl Request {
                         let Some(partition) = partition else {
                             continue;
                         };
-                        // A hit alone must not refresh its own expiration.
-                        // A miss may already have an answer at entry. Go stores
-                        // it even when subsequent rules only adjust its TTL.
-                        let when = if hit.is_some() {
-                            self.generation + 1
-                        } else {
-                            0
-                        };
-                        self.frame.after.push(After::Cache(Store {
-                            cache: cache.clone(),
-                            partition,
-                            when,
-                            ticket: None,
-                        }));
+                        // A hit cannot refresh its own expiration. When
+                        // the answer cannot be replaced in this frame,
+                        // avoid allocating a callback and cloning the cache.
+                        // Still run the accept rule for tracing and fuel.
+                        if hit.is_none() || !self.frame.ends_on_hit() {
+                            // A miss may already have an answer at entry.
+                            let when = if hit.is_some() {
+                                self.generation + 1
+                            } else {
+                                0
+                            };
+                            self.frame.after.push(After::Cache(Store {
+                                cache: cache.clone(),
+                                partition,
+                                when,
+                                ticket: None,
+                            }));
+                        }
                         if let Some(hit) = hit {
                             if let Some(ticket) = hit.refresh {
                                 self.refresh(listener, q, cache, ticket, partition);
@@ -763,5 +775,28 @@ impl Request {
                 Continue(next) => pending = next,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_cache_hit_needs_no_callback_storage() {
+        let listener = crate::config::compile(include_str!("../examples/core.yaml"))
+            .unwrap()
+            .servers
+            .remove(0);
+        let q =
+            Query::parse(b"\0*\x01\0\0\x01\0\0\0\0\0\0\x05local\x04test\0\0\x01\0\x01").unwrap();
+        let mut miss = request(&listener, &listener.entry);
+        assert!(matches!(miss.advance(&listener, &q), Break(Ok(()))));
+        assert!(miss.frame.after.capacity() > 0);
+        let mut hit = request(&listener, &listener.entry);
+        assert!(matches!(hit.advance(&listener, &q), Break(Ok(()))));
+        assert!(hit.answer.unwrap().ends_with(&[192, 0, 2, 1]));
+        assert_eq!(hit.frame.next, 2);
+        assert_eq!(hit.frame.after.capacity(), 0);
     }
 }

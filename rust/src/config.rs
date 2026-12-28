@@ -180,6 +180,13 @@ pub struct Rule {
     pub action: Action,
 }
 impl Rule {
+    // Do not evaluate matchers speculatively: e.g. a rate limiter can
+    // change state. Only these guards always accept a cached answer.
+    pub fn accepts_hit(&self) -> bool {
+        matches!(self.action, Action::Accept)
+            && matches!(self.tests.as_slice(), [] | [(false, Test::HasResponse)])
+    }
+
     pub fn failed_match(
         &self,
         q: &Query,

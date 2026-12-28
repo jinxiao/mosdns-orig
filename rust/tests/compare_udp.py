@@ -52,7 +52,7 @@ def trial(case, engine, binary, client, cores):
         server = pin(cores[2-workers:2]) + [binary, "start", "--cpu", str(workers), "-c", config.name]
         with subprocess.Popen(server, stdout=log, stderr=subprocess.STDOUT, env=env) as proc:
             try:
-                wait_ready(proc, b"native UDP" if engine == "rust" else b"udp server started", log)
+                wait_ready(proc, b"udp server started" if engine == "go" else b"native UDP", log)
                 out = subprocess.check_output(pin(cores[2:4]) + [client] + CASES[case], env=env,
                                               timeout=30)
                 result = json.loads(out)
@@ -72,7 +72,8 @@ def trial(case, engine, binary, client, cores):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("go")
+    parser.add_argument("baseline", help="Go binary or previous Rust binary with --baseline-rust")
+    parser.add_argument("--baseline-rust", action="store_true", help="compare two Rust builds")
     parser.add_argument("rust")
     parser.add_argument("--client", default=str(ROOT / "target/release/examples/udp_bench"))
     parser.add_argument("--rounds", type=int, default=5)
@@ -81,11 +82,13 @@ def main():
     cores = sorted(os.sched_getaffinity(0))
     if len(cores) < 4 or args.rounds < 1:
         parser.error("requires four available logical CPUs and at least one round")
+    before, after = ("before", "after") if args.baseline_rust else ("go", "rust")
+    binaries = {before: args.baseline, after: args.rust}
     for case in args.cases:
-        runs = {"go": [], "rust": []}
+        runs = {engine: [] for engine in binaries}
         for index in range(args.rounds):
             for engine in (reversed(runs) if index % 2 else runs):
-                result = trial(case, engine, getattr(args, engine), args.client, cores)
+                result = trial(case, engine, binaries[engine], args.client, cores)
                 runs[engine].append(result)
                 print(json.dumps(dict(case=case, engine=engine, trial=index+1, **result)), flush=True)
         summary = {}
@@ -95,8 +98,8 @@ def main():
                 for key in ("qps", "batch_p50_us", "batch_p99_us")
             }
             summary[engine]["mean_cpu_s"] = statistics.mean(row["server_cpu_s"] for row in rows)
-        ratio = summary["rust"]["median_qps"] / summary["go"]["median_qps"]
-        print(json.dumps(dict(case=case, summary=summary, rust_over_go=ratio)), flush=True)
+        ratio = summary[after]["median_qps"] / summary[before]["median_qps"]
+        print(json.dumps({"case": case, "summary": summary, f"{after}_over_{before}": ratio}), flush=True)
 
 
 if __name__ == "__main__":
