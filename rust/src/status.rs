@@ -1,5 +1,6 @@
 //! Status routes use the same in-tree assets and DNS handlers as the main
 //! server. Only the diagnostic request collects events and answer provenance.
+mod assets;
 mod graph;
 use crate::{
     config::{Listener, Rule},
@@ -85,11 +86,17 @@ async fn protect(req: Request, next: Next) -> Response {
             "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
         ),
         ("x-content-type-options", "nosniff"),
-        ("cache-control", "no-store"),
         ("referrer-policy", "no-referrer"),
     ] {
         resp.headers_mut()
             .insert(name, header::HeaderValue::from_static(val));
+    }
+    // ServeFileFS drops cache metadata on a range error.
+    if resp.status() != StatusCode::RANGE_NOT_SATISFIABLE {
+        resp.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("no-store"),
+        );
     }
     resp
 }
@@ -118,7 +125,9 @@ impl Service {
         ] {
             router = router.route(
                 path,
-                get(move || async move { ([(header::CONTENT_TYPE, mime)], data) }),
+                get(move |req: Request| async move {
+                    assets::serve(req.headers(), mime, data.as_bytes())
+                }),
             );
         }
         router

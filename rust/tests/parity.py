@@ -194,6 +194,55 @@ class Parity(unittest.TestCase):
         finally:
             c.close()
 
+    def test_status_asset_ranges(self):
+        paths = ["", "/", "/app.js", "/flow.js", "/style.css"]
+        cases = [{}, {"If-Match": '"absent"'}, {"If-Match": "*"},
+                 {"If-None-Match": "*"}, {"If-None-Match": 'W/"other"'},
+                 {"If-Match": '"abc"', "If-None-Match": "*"},
+                 {"If-None-Match": '"x,y", *', "Range": "bytes=0-1"},
+                 {"If-None-Match": '"*"'},
+                 {"If-None-Match": '"missing"', "Range": "bytes=3-5"},
+                 {"If-Modified-Since": "Sun, 06 Nov 1994 08:49:37 GMT"},
+                 {"If-Range": '"missing"', "Range": "bytes=0-1"},
+                 {"If-Range": "Sun, 06 Nov 1994 08:49:37 GMT", "Range": "bytes=bad"}]
+        cases.extend({"Range": r} for r in [
+            "bytes=0-4", "bytes= 3 - 7 ", "bytes=+3-+7", "bytes=5-",
+            "bytes=0-999999", "bytes=-5", "bytes=-999999", "bytes=-0",
+            "bytes=0-1,5-8", "bytes=2-4,2-4,-3", "bytes=0-,-1", "bytes=,,",
+            "bytes=0-3,999999-", "bytes=999999-", "bytes=999999-,1000000-",
+            "bytes=-", "bytes=-x", "bytes=1-0", "bytes=1", "items=0-3",
+            "bytes=1-9223372036854775808", "bytes=0-1,bad",
+            "bytes=0-1,999999-\xff", "bytes=0-1,4-\xff",
+            "bytes=" + ",".join(["0-1"] * 200), "bytes=" + "0-1," * 200,
+        ])
+
+        def run(binary):
+            result = []
+            def check(port):
+                for path in paths:
+                    for headers in cases:
+                        status, h, body = self.status_request(port, path, headers=headers)
+                        mime = h.get("content-type", "")
+                        if mime.startswith("multipart/byteranges"):
+                            boundary = mime.split("boundary=", 1)[1]
+                            self.assertEqual(len(boundary), 60)
+                            body = body.replace(boundary.encode(), b"B" * 60)
+                            mime = "multipart/byteranges"
+                        fields = tuple(h.get(k) for k in (
+                            "content-length", "accept-ranges", "content-range", "cache-control",
+                            "referrer-policy", "content-security-policy", "x-content-type-options"))
+                        result.append((status, mime, fields, body))
+            resolve(binary, [sequence("main", "reject 3")], [], before=check,
+                    api_options=dict(status=True))
+            return result
+
+        expected, actual = run(GO), run(RUST)
+        self.assertEqual(len(expected), len(paths) * len(cases))
+        for i, (go, rust) in enumerate(zip(expected, actual, strict=True)):
+            with self.subTest(path=paths[i // len(cases)], headers=cases[i % len(cases)]):
+                self.assertEqual(go[:3], rust[:3])
+                self.assertEqual(go[3], rust[3])
+
     def test_status_graph_and_trace(self):
         def run(binary, details):
             results = []
