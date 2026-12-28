@@ -103,7 +103,15 @@ listen 可指定 IP、主机名或带作用域的 IPv6 地址，例如 `localhos
 
 使用 `mosdns-rust help` 或 `mosdns-rust help service install` 查看命令。用 `mosdns-rust completion bash` 输出补全脚本，也支持 zsh、fish 和 powershell。可加 `--no-descriptions` 省略说明。差分测试会在可用时调用 Bash 和 Zsh 检查语法，并通过 Fish 和 PowerShell（`pwsh`）验证实际补全结果。
 
-在运行 systemd 的 Linux 上，`mosdns-rust service install -d /etc/mosdns -c config.yaml` 创建并启用 mosdns.service，默认工作目录为可执行文件所在目录。安装需要系统服务管理权限，只应使用受信任的程序、目录和配置。如已有同名服务或覆盖配置，安装会失败。用 `service start` 启动服务，另有 stop、restart、status。卸载时先停止服务，再用 `service uninstall` 禁用并移除由本程序安装的单元文件。命令操作的服务名和 Go 版相同。
+在 Linux 上执行 `mosdns-rust service install -d /etc/mosdns -c config.yaml` 创建并启用服务，默认工作目录为可执行文件所在目录。安装需要系统服务管理权限，只应使用受信任的程序、目录和配置。已有同名服务时请先核实来源。命令操作的服务名和 Go 版相同，不能覆盖发行包安装的脚本。用 `service start` 启动服务，另有 stop、restart、status。卸载前先停止服务，再用 `service uninstall` 禁用并移除由本程序安装的文件。
+
+| 管理器 | 自动识别和安装行为 |
+| --- | --- |
+| systemd | 检查 /run/systemd/system，创建 mosdns.service 并调用 systemctl。 |
+| OpenWrt procd | 检查 PID 1 和 rc.common，创建 /etc/init.d/mosdns 与 S50、K02 启停链接。标准输出和错误交给 logd。 |
+| OpenRC | 检查 softlevel 和 openrc-run，创建 /etc/init.d/mosdns 并加入 default 运行级别。依赖 supervise-daemon。标准输出和错误分别写入 /var/log/mosdns.log 和 /var/log/mosdns.err，请自行管理日志轮转。 |
+
+procd 和 OpenRC 不会自动替换现有启动链接。OpenRC 安装前也检查 conf.d 下的 mosdns 和 mosdns.* 文件。以上操作不修改 dnsmasq 或系统 DNS 设置。
 
 ### 测试 TCP 和 TLS 服务器
 

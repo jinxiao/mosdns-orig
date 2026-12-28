@@ -1,5 +1,5 @@
-//! Linux systemd integration for the service subcommand. Only an explicit
-//! install or uninstall touches the unit directory.
+//! Linux service managers. Only install and uninstall modify service files.
+mod init;
 use super::Options;
 use anyhow::{Context, Result, bail, ensure};
 use std::{
@@ -36,12 +36,16 @@ fn quoted(value: &str) -> Result<String> {
     Ok(out)
 }
 
-fn render(exe: &Path, opts: &Options) -> Result<String> {
-    let dir = if opts.dir.is_empty() {
+fn working_directory(exe: &Path, opts: &Options) -> Result<PathBuf> {
+    Ok(if opts.dir.is_empty() {
         exe.parent().context("executable has no parent")?.to_owned()
     } else {
         std::path::absolute(&opts.dir)?
-    };
+    })
+}
+
+fn render(exe: &Path, opts: &Options) -> Result<String> {
+    let dir = working_directory(exe, opts)?;
     let path_arg = |p: &Path| quoted(p.to_str().context("service paths must be UTF-8")?);
     let mut command = format!(
         ":{} start --as-service -d {}",
@@ -62,7 +66,14 @@ struct Manager {
     ctl: PathBuf,
 }
 
-impl Manager {
+trait Service {
+    fn install(&self, exe: &Path, options: &Options) -> Result<()>;
+    fn uninstall(&self) -> Result<()>;
+    fn action(&self, action: &str) -> Result<()>;
+    fn status(&self) -> Result<&'static str>;
+}
+
+impl Service for Manager {
     fn action(&self, action: &str) -> Result<()> {
         let mut cmd = Command::new(&self.ctl);
         cmd.arg(action);
@@ -119,14 +130,7 @@ impl Manager {
                 }
             }
         }
-        let mut file = tempfile::NamedTempFile::new_in(&self.directory)?;
-        file.write_all(contents.as_bytes())?;
-        file.as_file()
-            .set_permissions(fs::Permissions::from_mode(0o644))?;
-        file.as_file().sync_all()?;
-        let installed = file
-            .persist_noclobber(&path)
-            .with_context(|| format!("install {}", path.display()))?;
+        let installed = publish(&path, &contents, 0o644)?;
         if let Err(error) = self
             .action("enable")
             .and_then(|_| self.action("daemon-reload"))
@@ -139,41 +143,9 @@ impl Manager {
         Ok(())
     }
 
-    fn remove(&self, file: &fs::File) -> Result<()> {
-        let path = self.directory.join(UNIT);
-        let original = file.metadata()?;
-        let verify = || -> Result<()> {
-            let current = fs::symlink_metadata(&path)?;
-            ensure!(
-                current.dev() == original.dev() && current.ino() == original.ino(),
-                "service unit changed during the operation"
-            );
-            Ok(())
-        };
-        verify()?;
-        let disabled = self.action("disable");
-        verify()?;
-        if let Err(error) = disabled {
-            return Err(error.context("disable failed, leaving the unit in place"));
-        }
-        fs::remove_file(&path)?;
-        self.action("daemon-reload")
-    }
-
     fn uninstall(&self) -> Result<()> {
         let path = self.directory.join(UNIT);
-        let mut file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-            .open(&path)?;
-        ensure!(file.metadata()?.is_file(), "expected regular service unit");
-        let mut marker = [0; MARKER.len()];
-        file.read_exact(&mut marker)
-            .context("unrecognized service unit")?;
-        ensure!(
-            marker == MARKER.as_bytes(),
-            "refusing to uninstall another service's unit"
-        );
+        let file = owned_file(&path, MARKER)?;
         self.remove(&file)
     }
 
@@ -202,14 +174,69 @@ impl Manager {
     }
 }
 
+impl Manager {
+    fn remove(&self, file: &fs::File) -> Result<()> {
+        let path = self.directory.join(UNIT);
+        verify(&path, file)?;
+        let disabled = self.action("disable");
+        verify(&path, file)?;
+        if let Err(error) = disabled {
+            return Err(error.context("disable failed, leaving the unit in place"));
+        }
+        fs::remove_file(&path)?;
+        self.action("daemon-reload")
+    }
+}
+
+fn publish(path: &Path, contents: &str, mode: u32) -> Result<fs::File> {
+    let mut file =
+        tempfile::NamedTempFile::new_in(path.parent().context("missing service directory")?)?;
+    file.write_all(contents.as_bytes())?;
+    file.as_file()
+        .set_permissions(fs::Permissions::from_mode(mode))?;
+    file.as_file().sync_all()?;
+    file.persist_noclobber(path)
+        .with_context(|| format!("install {}", path.display()))
+}
+
+fn owned_file(path: &Path, marker: &str) -> Result<fs::File> {
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)?;
+    ensure!(file.metadata()?.is_file(), "expected regular service file");
+    let mut header = vec![0; marker.len()];
+    file.read_exact(&mut header)
+        .context("unrecognized service file")?;
+    ensure!(
+        header == marker.as_bytes(),
+        "refusing to uninstall another service's file"
+    );
+    Ok(file)
+}
+
+fn verify(path: &Path, file: &fs::File) -> Result<()> {
+    let original = file.metadata()?;
+    let current = fs::symlink_metadata(path)?;
+    ensure!(
+        current.dev() == original.dev() && current.ino() == original.ino(),
+        "service file changed during the operation"
+    );
+    Ok(())
+}
+
 pub(super) fn run(action: &str, options: Options) -> Result<()> {
     ensure!(
-        cfg!(target_os = "linux") && Path::new("/run/systemd/system").is_dir(),
-        "service management requires a running systemd instance"
+        cfg!(target_os = "linux"),
+        "service management requires Linux"
     );
-    let manager = Manager {
-        directory: "/etc/systemd/system".into(),
-        ctl: "/usr/bin/systemctl".into(),
+    let manager: &dyn Service = if Path::new("/run/systemd/system").is_dir() {
+        &Manager {
+            directory: "/etc/systemd/system".into(),
+            ctl: "/usr/bin/systemctl".into(),
+        }
+    } else {
+        &init::Manager::detect().context("no running systemd, procd or OpenRC service manager")?
     };
     match action {
         "install" => manager.install(&std::env::current_exe()?, &options),

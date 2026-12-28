@@ -52,7 +52,7 @@
 - 转义点的文本后缀、精确匹配、正则转义、分组和重复次数已有双端测试。特殊编码和完整正则语法仍有差异。
 - 日志按查询摘要、规则追踪、上游超时和入口报错逐行对照。pretty 与 console 比较查询字段顺序、分隔和文本，忽略时间戳与耗时数值。console 额外检查 UTC 和上海时区的偏移格式。JSON 按字段顺序和解码后的值比较。debug_print 对照 A、AAAA、MX、TXT、CNAME 和 NOTIFY 的完整查询与应答文本，含 DO、ECS 和自定义选项。另验证本地与转发应答及缓存命中时的 ID 和 RA。启动与关闭事件、部分字符转义、特殊记录和少用 EDNS 选项的显示仍有差异。
 - 内核对照在 Linux 6.18.64 运行。Rust 会等待 ipset 内核确认。在两个隔离的网络命名空间之间通过两对 veth 实测 UDP 和 TCP。默认路由、全局 bind_to_device、单个上游向两个方向覆盖全局绑定的源地址依次为 192.0.2.1、192.0.2.5、192.0.2.1、192.0.2.5。
-- 服务管理在临时目录模拟 systemctl，未在真实 systemd 主机启动。其他服务管理器未验证。Bash 和 Zsh 脚本已做语法检查。在 Fish 4.0.2 和 PowerShell 7.7.1 中实际加载了两端生成的脚本，带说明和无说明两种模式均验证了 service、config check 及 start 参数的补全。
+- 服务管理在临时目录模拟 systemctl、procd 调用和 supervise-daemon 进程。用 /bin/sh、BusyBox 1.37.0 的 ash 执行生成的脚本，加载 OpenRC 0.56 的 supervise-daemon.sh，核对含空格、引号和特殊字符的参数。验证启动链接冲突、拒绝第三方覆盖配置和安装失败回滚。尚未在真实系统服务管理器下启动，其他服务管理器未验证。Bash 和 Zsh 脚本已做语法检查。在 Fish 4.0.2 和 PowerShell 7.7.1 中实际加载了两端生成的脚本，带说明和无说明两种模式均验证了 service、config check 及 start 参数的补全。
 - 本机内核拒绝为 Unix 套接字设置 SO_REUSEPORT。抽象套接字的配置检查覆盖两端，TLS 和 HTTP 实际收发只验证了 Rust。
 
 ## 性能复测方法

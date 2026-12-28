@@ -119,7 +119,7 @@ fn commands(descriptions: bool) -> Command {
                 .arg(switch("no-descriptions").help(help("Omit completion descriptions"))),
         );
     }
-    let mut service = cmd("service", "Manage the mosdns systemd service").subcommand(
+    let mut service = cmd("service", "Manage the mosdns system service").subcommand(
         cmd("install", "Install and enable the service")
             .arg(file())
             .arg(directory()),
