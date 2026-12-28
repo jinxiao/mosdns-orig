@@ -26,6 +26,31 @@ use tokio::{sync::Mutex, task::JoinSet};
 ))]
 mod profile;
 
+#[derive(Clone, Copy)]
+enum Profile {
+    Cpu,
+    Heap,
+}
+
+impl Profile {
+    fn configured() -> Self {
+        if heap_active() { Self::Heap } else { Self::Cpu }
+    }
+}
+
+fn heap_active() -> bool {
+    #[cfg(all(
+        feature = "heap-profile",
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if let Some(ctl) = jemalloc_pprof::PROF_CTL.as_ref() {
+        return ctl.try_lock().is_ok_and(|ctl| ctl.activated());
+    }
+    false
+}
+
 pub enum Snapshot<T> {
     Fixed(T),
     Live(ArcSwap<T>),
@@ -191,7 +216,7 @@ impl Registry {
 
     // Build the API directory once. Only include endpoints that were
     // actually registered, and do not publish plugin names on wildcards.
-    fn directory(&self, local: bool, profiling: bool) -> bytes::Bytes {
+    fn directory(&self, local: bool, profile: Option<Profile>) -> bytes::Bytes {
         use std::fmt::Write;
         let mut paths = vec![("/metrics".to_owned(), "GET")];
         let tag = |s: &str| {
@@ -235,8 +260,12 @@ impl Registry {
             }
             paths.push(("/status/trace".to_owned(), "POST"));
         }
-        if profiling {
-            for path in ["", "/", "/cmdline", "/profile", "/symbol", "/trace"] {
+        if let Some(profile) = profile {
+            let analysis: &[&str] = match profile {
+                Profile::Heap => &["/heap"],
+                Profile::Cpu => &["/profile", "/symbol"],
+            };
+            for path in ["", "/", "/cmdline", "/trace"].iter().chain(analysis) {
                 paths.push((format!("/debug/pprof{path}"), "GET"));
             }
         }
@@ -325,10 +354,11 @@ impl Background {
             any(target_arch = "x86_64", target_arch = "aarch64")
         )) && local
             && std::env::var_os("MOSDNS_PPROF").is_some_and(|v| v == "1");
+        let profile = profiling.then(Profile::configured);
         let directory = self
             .socket
             .as_ref()
-            .map(|_| self.registry.directory(local, profiling));
+            .map(|_| self.registry.directory(local, profile));
         let mut caches = self.registry.inline_caches;
         caches.extend(self.registry.caches.values().cloned());
         if !caches.is_empty() {
@@ -394,8 +424,8 @@ impl Background {
                 target_env = "gnu",
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
-            let router = if profiling {
-                router.merge(profile::router(workers))
+            let router = if let Some(profile) = profile {
+                router.merge(profile::router(workers, matches!(profile, Profile::Heap)))
             } else {
                 router
             };
@@ -496,11 +526,11 @@ mod tests {
             let job: Job = Arc::new(Mutex::new(Box::new(|_| Ok(()))));
             registry.manual.insert(name.to_owned(), job);
         }
-        let public = registry.directory(false, false);
+        let public = registry.directory(false, None);
         let public = std::str::from_utf8(&public).unwrap();
         assert!(!public.contains("private"));
         assert_eq!(public.matches("POST /plugins/{tag}/reload").count(), 1);
-        let local = registry.directory(true, false);
+        let local = registry.directory(true, None);
         let local = std::str::from_utf8(&local).unwrap();
         assert!(local.contains("POST /plugins/private%20name%5C%25%25%3F/reload"));
         assert!(local.contains("POST /plugins/a%23b%0A/reload"));

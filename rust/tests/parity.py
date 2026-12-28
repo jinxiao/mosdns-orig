@@ -2095,6 +2095,49 @@ $GENERATE 1-2 new$ A (
         resolve(RUST, plugins, [("local.test", 1)], before=ports.append,
                 exchange=check, env=dict(ENV, MOSDNS_PPROF="1"))
 
+    @unittest.skipUnless(os.getenv("MOSDNS_TEST_HEAP") == "1", "requires --features heap-profile")
+    def test_native_heap_profile(self):
+        def get(port, path, code, headers=None):
+            conn = HTTPConnection("127.0.0.1", port, timeout=30)
+            try:
+                conn.request("GET", path, headers=headers or {})
+                r = conn.getresponse()
+                self.assertEqual(r.status, code, path)
+                if path == "/debug/pprof/heap" and code == 200:
+                    self.assertEqual(r.getheader("Content-Type"), "application/octet-stream")
+                    self.assertEqual(r.getheader("Cache-Control"), "no-store")
+                return r.read()
+            finally:
+                conn.close()
+        def inspect(port):
+            heap = "/debug/pprof/heap"
+            self.assertIn(heap.encode(), get(port, "/", 200))
+            self.assertIn(heap.encode(), get(port, "/debug/pprof/", 200))
+            get(port, heap, 403, {"Host":"other.test"})
+            get(port, heap, 403, {"Origin":"https://other.test"})
+            get(port, "/debug/pprof/profile?seconds=1", 404)
+            with tempfile.NamedTemporaryFile(suffix=".pb.gz") as profile:
+                data = get(port, heap, 200)
+                self.assertEqual(data[:2], bytes.fromhex("1f8b"))
+                profile.write(data)
+                profile.flush()
+                raw = subprocess.check_output(["go", "tool", "pprof", "-raw", profile.name],
+                                              env=ENV, timeout=30)
+                self.assertIn(b"inuse_space/bytes", raw)
+                self.assertIn(b"mosdns_rust::", raw)
+                self.assertRegex(raw, rb"(?m)^\s*[1-9]\d*:\s+\d+")
+        env = dict(ENV, MOSDNS_PPROF="1", _RJEM_MALLOC_CONF="prof:true,prof_active:true,lg_prof_sample:14")
+        rules = [sequence("main", "reject 3")]
+        for disabled in [dict(env, MOSDNS_PPROF="0"), dict(env, _RJEM_MALLOC_CONF="prof:false"),
+                         dict(env, _RJEM_MALLOC_CONF="prof:true,prof_active:false")]:
+            resolve(RUST, rules, [], env=disabled,
+                    before=lambda port: get(port, "/debug/pprof/heap", 404))
+        # Keep a populated hosts table live while profiling.
+        hosts = [f"host{i}.test 192.0.2.91" for i in range(10000)]
+        rules = [dict(type="hosts", tag="h", args=dict(entries=hosts)), sequence("main", "$h")]
+        result = resolve(RUST, rules, [("host1.test", 1)], env=env, before=inspect)
+        self.assertEqual(result[0][-1][1], socket.inet_aton("192.0.2.91"))
+
     def test_api_directory(self):
         def directory(port):
             conn = HTTPConnection("127.0.0.1", port, timeout=2)

@@ -1,4 +1,14 @@
 #![forbid(unsafe_code)]
+
+#[cfg(all(
+    feature = "heap-profile",
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[global_allocator]
+static HEAP: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
 // Diagnostics should never abort service or prevent buffered log shutdown.
 macro_rules! diagnostic {
     ($($arg:tt)*) => {{

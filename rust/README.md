@@ -147,6 +147,20 @@ go tool pprof -top 'http://127.0.0.1:9091/debug/pprof/profile?seconds=10'
 
 通过 `GET /debug/pprof/trace?seconds=1` 下载 Chrome Trace JSON，可用 Perfetto 查看各工作线程的活动任务数、全局队列长度、累计忙碌时间（微秒）和累计休眠次数。常规采样间隔至少 50 毫秒，结束时补采一次。长时间、多线程采集会降低频率。时长默认为 1 秒，允许正小数，最长 60 秒。该接口与 CPU 采样共用一个名额。它记录计数器变化，不包含单个任务的调用栈，不能用 `go tool trace` 打开。
 
+#### 可选堆采样
+
+Linux GNU 的 x86-64 和 AArch64 构建可启用 jemalloc 采样。以下命令在 `rust/` 下执行，构建需要 C 编译器和 make。配置的 `api.http` 必须监听回环地址，示例使用 127.0.0.1 的 9091 端口。
+
+```sh
+cargo build --locked --release --features heap-profile --target-dir target/heap
+MOSDNS_PPROF=1 _RJEM_MALLOC_CONF=prof:true,prof_active:true,lg_prof_sample:19 \
+  target/heap/release/mosdns-rust start -c config.yaml
+```
+
+另一终端执行 `go tool pprof -top http://127.0.0.1:9091/debug/pprof/heap`，查看采样时仍在使用的堆内存及分配调用栈。示例平均每分配 512 KiB 采一次样，结果是估计值。启用堆采样时关闭 CPU 采样和符号查询，避免两种分析器互相干扰。导出在后台线程完成，临时文件包含内存地址和程序路径，需有可写且可信的临时目录。采样和导出会增加 CPU、内存和磁盘开销。开销随采样调用栈数量增长。客户端断开后，已经开始的堆导出仍会运行到结束并占用采样名额。默认构建保留系统分配器。
+
+验证堆采样可执行 `MOSDNS_TEST_HEAP=1 python3 tests/parity.py ../mosdns-go target/heap/release/mosdns-rust -k native_heap_profile`。
+
 ### 过期缓存
 
 在命名 cache 的 args 里设置 lazy_cache_ttl（秒），控制非空成功应答自写入起的总保留时间。省略、零或负值时关闭。原 TTL 用尽但仍在保留期内时，立即返回 TTL 为 5 秒的记录，后台从缓存后的规则继续刷新。相同键一次只运行一个刷新任务，全进程同时最多运行 256 个，独立于监听器的前台并发上限。刷新失败后下次命中可重试。空应答、NXDOMAIN 和 SERVFAIL 不延长保留时间。

@@ -23,16 +23,25 @@ use tokio::sync::Semaphore;
 type Symbols = Arc<RwLock<HashMap<usize, String>>>;
 static AVAILABLE: Semaphore = Semaphore::const_new(1);
 
-pub(super) fn router(workers: Workers) -> Router {
-    Router::new()
-        .route("/debug/pprof", get(index))
-        .route("/debug/pprof/", get(index))
-        .route("/debug/pprof/profile", get(cpu))
+pub(super) fn router(workers: Workers, heap: bool) -> Router {
+    let router = Router::new();
+    // Never interrupt jemalloc's stack sampling with a second profiler.
+    let router = if heap {
+        #[cfg(feature = "heap-profile")]
+        let router = router.route("/debug/pprof/heap", get(heap_snapshot));
+        router
+    } else {
+        router
+            .route("/debug/pprof/profile", get(cpu))
+            .route("/debug/pprof/symbol", get(symbol))
+    };
+    router
+        .route("/debug/pprof", get(move || index(heap)))
+        .route("/debug/pprof/", get(move || index(heap)))
         .route(
             "/debug/pprof/trace",
             get(trace).layer(axum::Extension(workers)),
         )
-        .route("/debug/pprof/symbol", get(symbol))
         .route("/debug/pprof/cmdline", get(cmdline))
         .route_layer(middleware::from_fn(protect))
         .with_state(Symbols::default())
@@ -72,14 +81,38 @@ async fn protect(req: Request, next: Next) -> Response {
     response
 }
 
-async fn index() -> Html<&'static str> {
-    Html(
+async fn index(heap: bool) -> Html<String> {
+    let profile = if heap {
+        r#"<a href="/debug/pprof/heap">Live heap profile</a> (gzip pprof)"#
+    } else {
+        r#"<a href="/debug/pprof/profile?seconds=30">CPU profile</a> (gzip pprof, 30 seconds) · <a href="/debug/pprof/symbol">Sampled symbols</a>"#
+    };
+    Html(format!(
         r#"<!doctype html><title>mosdns-rust profiles</title>
 <h1>mosdns-rust profiles</h1>
-<p><a href="/debug/pprof/profile?seconds=30">CPU profile</a> (gzip pprof, 30 seconds)</p>
+<p>{profile}</p>
 <p><a href="/debug/pprof/trace?seconds=1">Tokio worker trace</a> (Chrome trace JSON, 1 second)</p>
-<p><a href="/debug/pprof/cmdline">Command line</a> · <a href="/debug/pprof/symbol">Sampled symbols</a></p>"#,
+<p><a href="/debug/pprof/cmdline">Command line</a></p>"#
+    ))
+}
+
+#[cfg(feature = "heap-profile")]
+async fn heap_snapshot() -> Result<Response, StatusCode> {
+    let ctl = jemalloc_pprof::PROF_CTL
+        .as_ref()
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let bytes = capture(move |_| ctl.blocking_lock().dump_pprof()).await?;
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (
+                header::CONTENT_DISPOSITION,
+                "attachment; filename=\"heap.pb.gz\"",
+            ),
+        ],
+        bytes,
     )
+        .into_response())
 }
 
 async fn cmdline() -> Response {
