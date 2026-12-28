@@ -20,12 +20,14 @@ use std::{
 use tokio::{fs::File, io::AsyncWriteExt, sync::Semaphore};
 use tokio_util::io::ReaderStream;
 
+pub type ReverseRoutes = HashMap<String, Arc<crate::reverse::Reverse>>;
 pub type Caches = HashMap<String, Arc<Cache>>;
 const ERROR: StatusCode = StatusCode::INTERNAL_SERVER_ERROR;
 const MAX_TRANSFER: u64 = 512 << 20;
 const MAX_DECODED: u64 = 4 << 30;
 
 struct Api {
+    reverse: ReverseRoutes,
     caches: Caches,
     transfers: Arc<Semaphore>,
 }
@@ -42,11 +44,12 @@ impl Api {
     }
 }
 
-pub fn router(caches: Caches) -> Router {
+pub fn router(caches: Caches, reverse: ReverseRoutes) -> Router {
     Router::new()
         .route("/plugins/{*path}", any(handle))
         .with_state(Arc::new(Api {
             caches,
+            reverse,
             transfers: Arc::new(Semaphore::new(2)),
         }))
 }
@@ -55,8 +58,15 @@ async fn handle(
     Path(path): Path<String>,
     State(api): State<Arc<Api>>,
     method: Method,
+    uri: axum::http::Uri,
     body: Body,
 ) -> Result<Response, StatusCode> {
+    if let Some(reverse) = api.reverse.get(path.strip_suffix('/').unwrap_or(&path)) {
+        if method != Method::GET {
+            return Err(StatusCode::METHOD_NOT_ALLOWED);
+        }
+        return reverse.http(&uri).map(IntoResponse::into_response);
+    }
     let (tag, action) = path.rsplit_once('/').ok_or(StatusCode::NOT_FOUND)?;
     let cache = api.cache(tag)?;
     // Do not dispatch HEAD to GET, which would flush a live cache.

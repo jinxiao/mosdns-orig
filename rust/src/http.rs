@@ -113,18 +113,21 @@ fn clean(raw: &str) -> std::borrow::Cow<'_, str> {
     path.into()
 }
 
+pub fn valid_encoding(s: &str) -> bool {
+    s.match_indices('%').all(|(i, _)| {
+        s.as_bytes()
+            .get(i + 1..i + 3)
+            .is_some_and(|bytes| bytes.iter().all(u8::is_ascii_hexdigit))
+    })
+}
+
 fn route_key(path: &str) -> Result<std::borrow::Cow<'_, str>, StatusCode> {
     if !path.contains('%') {
         return Ok(path.into());
     }
     let mut key = String::with_capacity(path.len());
     for part in path.split('/').skip(1) {
-        if part.match_indices('%').any(|(i, _)| {
-            !part
-                .as_bytes()
-                .get(i + 1..i + 3)
-                .is_some_and(|s| s.iter().all(u8::is_ascii_hexdigit))
-        }) {
+        if !valid_encoding(part) {
             return Err(StatusCode::BAD_REQUEST);
         }
         key.push('/');

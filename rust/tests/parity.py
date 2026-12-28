@@ -75,7 +75,13 @@ def resolve(binary, plugins, queries, env=ENV, before=None, after=None):
                     # decoded fields so name compression choices can differ.
                     _, flags, qd, an, ns, ar = struct.unpack_from("!6H", data)
                     rr = None
-                    if an:
+                    if an and qtype == 12:
+                        # This PTR target and reverse question have no suffix
+                        # in common. Compare the TTL, class and target.
+                        offset = 12+len(question)
+                        offset += 2 if data[offset] == 192 else (len(question)-4)
+                        rr = struct.unpack_from("!HHIH", data, offset), data[offset+10:]
+                    elif an:
                         size = 4 if qtype == 1 else 16
                         rr = struct.unpack_from("!HHIH", data, len(data)-size-10), data[-size:]
                     results.append((flags, qd, an, ns, ar, rr))
@@ -182,6 +188,52 @@ class Parity(unittest.TestCase):
             run(RUST, "check", "-c", "loop.yml", ok=False)
             (root / "duplicate.yml").write_text("include: [data.json, data.json]\n")
             run(RUST, "check", "-c", "duplicate.yml", ok=False)
+
+    def test_reverse_lookup(self):
+        for binary in (GO, RUST):
+            for handle in (True, False):
+                plugins = [
+                    dict(type="reverse_lookup", tag="names",
+                         args=dict(ttl=30, size=1024, handle_ptr=handle)),
+                    sequence("main", "$names", "black_hole 192.0.2.1 2001:db8::1",
+                             dict(matches="!has_resp",exec="reject 3")),
+                ]
+                def api(port):
+                    for value, status, want in [
+                            ("192.0.2.1", 200, b"MiXeD.test."),
+                            ("2001%3Adb8%3A%3A1", 200, b"MiXeD.test."),
+                            ("2001%3Adb8%3A%3A1%25eth0", 200, b"MiXeD.test."),
+                            ("2001%3Adb8%3A%3A1%eth0", 400, None),
+                            ("%bad%&ip=192.0.2.1", 200, b"MiXeD.test."),
+                            ("192.0.2.2", 200, b""),
+                            ("192.0.2.999", 400, None), ("", 400, None)]:
+                        conn = HTTPConnection("127.0.0.1", port, timeout=2)
+                        try:
+                            conn.request("GET", "/plugins/names/?ip=" + value)
+                            response = conn.getresponse()
+                            body = response.read()
+                            self.assertEqual(response.status, status, (binary, body))
+                            if want is not None:
+                                self.assertEqual(body, want, binary)
+                        finally:
+                            conn.close()
+                    conn = HTTPConnection("127.0.0.1", port, timeout=2)
+                    try:
+                        conn.request("GET", "/plugins/names/?ip&ip=192.0.2.1")
+                        self.assertEqual(conn.getresponse().status, 400)
+                    finally:
+                        conn.close()
+                queries = [("MiXeD.test",1), ("MiXeD.test",28),
+                           ("1.2.0.192.in-addr.arpa",12),
+                           (ipaddress.ip_address("2001:db8::1").reverse_pointer,12)]
+                answers = resolve(binary, plugins, queries, after=api)
+                for ans in answers[:2]:
+                    self.assertEqual(ans[-1][0][2], 30)
+                for ans in answers[2:]:
+                    if handle:
+                        self.assertEqual(ans[-1], ((12,1,5,12),b"\x05MiXeD\x04test\x00"), binary)
+                    else:
+                        self.assertEqual(ans[0]&15,3)
 
     def test_arbitrary_zone(self):
         with tempfile.TemporaryDirectory() as folder:

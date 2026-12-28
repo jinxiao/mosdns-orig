@@ -11,6 +11,11 @@ use std::{
 };
 use tokio::time::Instant;
 
+enum After {
+    Cache(Store),
+    Reverse(Arc<crate::reverse::Reverse>),
+}
+
 struct Store {
     cache: Arc<Cache>,
     when: usize,
@@ -22,7 +27,7 @@ struct Store {
 struct Frame {
     rules: Arc<Vec<Rule>>,
     next: usize,
-    stores: Vec<Store>,
+    after: Vec<After>,
     // Jump targets share the caller's cache scope. Only a $tag call
     // establishes an independent frame.
     jumps: Vec<(Arc<Vec<Rule>>, usize)>,
@@ -33,7 +38,7 @@ impl Frame {
         Self {
             rules: rules.clone(),
             next: 0,
-            stores: Vec::new(),
+            after: Vec::new(),
             jumps: Vec::new(),
         }
     }
@@ -79,11 +84,11 @@ impl Request {
                 rules: self.frame.rules.clone(),
                 next: self.frame.next,
                 jumps: self.frame.jumps.clone(),
-                stores: vec![Store {
+                after: vec![After::Cache(Store {
                     cache: cache.clone(),
                     when: 0,
                     ticket: Some(ticket),
-                }],
+                })],
             },
             callers: Vec::new(),
             fuel: self.fuel,
@@ -161,6 +166,14 @@ impl Request {
                         }
                         continue;
                     }
+                    Action::Reverse(reverse) => {
+                        if let Some(reply) = reverse.ptr(q) {
+                            self.set_answer(reply);
+                        } else {
+                            self.frame.after.push(After::Reverse(reverse.clone()));
+                            continue;
+                        }
+                    }
                     Action::Cache(cache) => {
                         let hit = cache.get(q);
                         // A hit alone must not refresh its own expiration.
@@ -171,11 +184,11 @@ impl Request {
                         } else {
                             0
                         };
-                        self.frame.stores.push(Store {
+                        self.frame.after.push(After::Cache(Store {
                             cache: cache.clone(),
                             when,
                             ticket: None,
-                        });
+                        }));
                         if let Some(hit) = hit {
                             if let Some(ticket) = hit.refresh {
                                 self.refresh(listener, q, cache, ticket);
@@ -215,10 +228,15 @@ impl Request {
                 self.frame.next = next;
                 continue;
             }
-            if let Some(answer) = &self.answer {
-                for store in self.frame.stores.drain(..).rev() {
-                    if self.cacheable && self.generation > store.when {
-                        store.cache.put(q, answer, store.ticket.as_ref());
+            if let Some(answer) = &mut self.answer {
+                for action in self.frame.after.drain(..).rev() {
+                    match action {
+                        After::Cache(store) => {
+                            if self.cacheable && self.generation > store.when {
+                                store.cache.put(q, answer, store.ticket.as_ref());
+                            }
+                        }
+                        After::Reverse(reverse) => reverse.save(q, answer),
                     }
                 }
             }

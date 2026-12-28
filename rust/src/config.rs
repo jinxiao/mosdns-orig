@@ -94,6 +94,7 @@ pub struct Listener {
 
 #[derive(Clone)]
 pub enum Action {
+    Reverse(Arc<crate::reverse::Reverse>),
     Arbitrary(Arc<crate::zone::Zone>),
     Cache(Arc<Cache>),
     Forward(Arc<Forward>),
@@ -408,6 +409,11 @@ fn build(mut cfg: Config) -> Result<Plan> {
             "arbitrary" => Action::Arbitrary(Arc::new(crate::zone::Zone::new(from_value(args)?)?)),
             "hosts" => Action::Hosts(Arc::new(crate::hosts::Hosts::new(from_value(args)?)?)),
             "sleep" => Action::Sleep(from_value::<Sleep>(args)?.duration),
+            "reverse_lookup" => {
+                let reverse = Arc::new(crate::reverse::Reverse::new(from_value(args)?)?);
+                registry.reverse.insert(tag.clone(), reverse.clone());
+                Action::Reverse(reverse)
+            }
             "cache" => {
                 let cache = Arc::new(Cache::new(from_value(args)?)?);
                 if let Some(path) = cache.path() {

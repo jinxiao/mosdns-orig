@@ -391,14 +391,18 @@ impl Networks {
     }
 
     pub fn ptr(&self, q: &Query) -> bool {
-        let mut buf = [0; 255];
-        q.qtype() == 12
-            && (q.name().ends_with(b"\x07in-addr\x04arpa\0")
-                || q.name().ends_with(b"\x03ip6\x04arpa\0"))
-            && q.dotted(&mut buf)
-                .and_then(reverse)
-                .is_some_and(|ip| self.matches(ip))
+        ptr_addr(q).is_some_and(|ip| self.matches(ip))
     }
+}
+
+pub fn ptr_addr(q: &Query) -> Option<IpAddr> {
+    if q.qtype() != 12
+        || !(q.name().ends_with(b"\x07in-addr\x04arpa\0")
+            || q.name().ends_with(b"\x03ip6\x04arpa\0"))
+    {
+        return None;
+    }
+    q.dotted(&mut [0; 255]).and_then(reverse)
 }
 
 fn reverse(name: &str) -> Option<IpAddr> {

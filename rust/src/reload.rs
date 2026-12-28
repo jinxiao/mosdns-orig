@@ -74,6 +74,7 @@ impl Api {
 
 #[derive(Default)]
 pub struct Registry {
+    pub reverse: crate::cache::api::ReverseRoutes,
     pub limiters: HashMap<String, Arc<crate::limiter::Limiter>>,
     pub caches: crate::cache::api::Caches,
     manual: HashMap<String, Job>,
@@ -146,8 +147,8 @@ impl Registry {
         ensure!(api.status != Some(true), "status API not implemented");
         if !api.http.is_empty() {
             ensure!(
-                !self.manual.is_empty() || !self.caches.is_empty(),
-                "only rule reload and cache API implemented"
+                !self.manual.is_empty() || !self.caches.is_empty() || !self.reverse.is_empty(),
+                "no supported API routes"
             );
             let local = if let Ok(addr) = api.http.parse::<SocketAddr>() {
                 addr.ip().to_canonical().is_loopback()
@@ -219,6 +220,9 @@ pub struct Background {
 
 impl Background {
     pub fn start(self, tasks: &mut JoinSet<std::io::Result<()>>) -> std::io::Result<()> {
+        for reverse in self.registry.reverse.values() {
+            tasks.spawn(reverse.clone().cleanup());
+        }
         for limiter in self.registry.limiters.into_values() {
             tasks.spawn(limiter.cleanup());
         }
@@ -240,7 +244,10 @@ impl Background {
             let router = Router::new()
                 .route("/plugins/{tag}/reload", post(manual))
                 .with_state(Arc::new(self.registry.manual))
-                .fallback_service(crate::cache::api::router(self.registry.caches));
+                .fallback_service(crate::cache::api::router(
+                    self.registry.caches,
+                    self.registry.reverse,
+                ));
             tasks.spawn(async move { axum::serve(listener, router).await });
         }
         Ok(())

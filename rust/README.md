@@ -21,6 +21,7 @@ MOSDNS_WORKERS=2 "$bin" start -c rust/examples/core.yaml
 | http_server | 支持 GET 和 POST，entries 中的 path 与 exec 绑定，默认 HTTP/1.1，配置 cert、key 时支持 HTTPS 和 HTTP/2。支持 idle_timeout、src_ip_header。 |
 | tcp_server | 与 UDP 共用规则和缓存，可用同一端口。支持 idle_timeout（秒，默认 10）和 cert、key（PEM，须同时指定，启用 DoT）。每个监听器最多 4096 条连接，每条连接最多 32 个并行转发。 |
 | sequence | 按顺序执行，支持引用此前定义的 `$tag`、内联 cache、forward、black_hole、reject（0–4095）、accept、return、jump、goto、mark、drop_resp、ttl、sleep。matches 可用字符串或列表，支持 !、_true、_false、has_resp、has_wanted_ans、env、random、mark、数字 qtype、qclass、rcode 以及 qname、cname、client_ip、resp_ip、ptr_ip、string_exp。 |
+| reverse_lookup | 在解析动作前调用，最多保存 size 条地址到域名的映射（默认 65536）。ttl 默认 7200 秒，也限制返回的 A 和 AAAA 记录的最大 TTL。启用 handle_ptr 时可用已保存的域名回答 PTR，TTL 为 5 秒。管理接口为 `GET /plugins/标签/?ip=192.0.2.1`。 |
 | rate_limiter | 命名匹配器，默认每个客户端网段 qps 为 20，burst 为 40，mask4 为 32，mask6 为 48。可用 `matches: "!$limit"` 匹配超额查询，配合 `exec: reject 5` 拒绝。不同协议和工作线程共享同一插件的限额。 |
 | arbitrary | 从 rules 和 files 加载 DNS 区域记录，按完整域名、类型和类别查找。支持 $ORIGIN、$TTL、$GENERATE 和多行记录。每个输入展开的记录文本最多为 64 MiB。默认 TTL 为 3600，不加载 $INCLUDE。示例为 `args: {rules: ["local.test. 60 IN A 192.0.2.1"]}`。 |
 | hosts | entries 和 files，默认完整匹配，可用 full:、domain:、regexp: 和 keyword:。地址记录 TTL 为 10 秒。已配置的主机缺少请求的地址族时，返回带 SOA 的空应答。 |
@@ -75,7 +76,7 @@ TCP 和 DoT 配置 enable_pipeline 为 true，或使用 tcp+pipeline:// 和 tls+
 
 命名集合支持 [auto_reload、manual_reload 和 reload_interval](../docs/rule-reload.md)。定时检查默认每 60 秒执行一次。更新时会在后台构建整个集合，解析失败或文件在加载期间变化时保留原有规则。嵌套的集合引用会自动看到更新。直接写在匹配器里的 &文件名只在启动时读取。
 
-使用手动重载时，请设置顶层 `api: {http: "127.0.0.1:9091", status: false}`。启用 manual_reload 后，`POST /plugins/集合标签/reload` 成功返回 204，失败返回 500。该接口没有身份验证，建议仅监听回环地址。当前原生 API 提供重载和缓存管理，尚无状态页、指标和诊断接口。
+使用手动重载时，请设置顶层 `api: {http: "127.0.0.1:9091", status: false}`。启用 manual_reload 后，`POST /plugins/集合标签/reload` 成功返回 204，失败返回 500。该接口没有身份验证，建议仅监听回环地址。当前原生 API 提供重载、反向查询和缓存管理，尚无状态页、指标和诊断接口。
 
 ### 过期缓存
 

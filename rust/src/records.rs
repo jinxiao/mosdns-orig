@@ -93,22 +93,42 @@ pub fn has_answer(data: &[u8], kind: u16, class: u16) -> bool {
     false
 }
 
+impl Cursor {
+    fn address(&mut self, data: &[u8]) -> Option<(std::net::IpAddr, usize)> {
+        while let Some(record) = self.next(data) {
+            let rdata = &data[record.ttl + 6..self.pos];
+            let ip = match (record.kind, rdata.len()) {
+                (1, 4) => std::net::IpAddr::from(<[u8; 4]>::try_from(rdata).unwrap()),
+                (28, 16) => std::net::IpAddr::from(<[u8; 16]>::try_from(rdata).unwrap()),
+                _ => continue,
+            };
+            return Some((ip, record.ttl));
+        }
+        None
+    }
+}
+
 pub fn any_ip(data: &[u8], mut accept: impl FnMut(std::net::IpAddr) -> bool) -> bool {
     let Some(mut cursor) = Cursor::new(data, true) else {
         return false;
     };
-    while let Some(record) = cursor.next(data) {
-        let rdata = &data[record.ttl + 6..cursor.pos];
-        let ip = match (record.kind, rdata.len()) {
-            (1, 4) => std::net::IpAddr::from(<[u8; 4]>::try_from(rdata).unwrap()),
-            (28, 16) => std::net::IpAddr::from(<[u8; 16]>::try_from(rdata).unwrap()),
-            _ => continue,
-        };
+    while let Some((ip, _)) = cursor.address(data) {
         if accept(ip) {
             return true;
         }
     }
     false
+}
+
+pub fn visit_addresses(data: &mut [u8], mut visit: impl FnMut(std::net::IpAddr, &mut u32)) {
+    let Some(mut cursor) = Cursor::new(data, true) else {
+        return;
+    };
+    while let Some((ip, pos)) = cursor.address(data) {
+        let mut value = ttl(data, pos);
+        visit(ip, &mut value);
+        data[pos..pos + 4].copy_from_slice(&value.to_be_bytes());
+    }
 }
 
 pub fn rcode(data: &[u8]) -> u16 {

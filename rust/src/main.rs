@@ -12,6 +12,7 @@ mod pipeline;
 mod pool;
 mod records;
 mod reload;
+mod reverse;
 mod secure;
 mod sets;
 mod sni;
