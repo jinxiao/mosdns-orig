@@ -19,6 +19,7 @@ mod http;
 mod limiter;
 mod logging;
 mod metrics;
+mod netfilter;
 mod pipeline;
 mod pool;
 mod records;

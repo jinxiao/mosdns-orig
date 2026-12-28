@@ -581,6 +581,26 @@ class Parity(unittest.TestCase):
         ])
         self.assertEqual(result[0][0] & 15, 5)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux netfilter")
+    def test_netfilter_inline(self):
+        # The actions see no answer or no matching address family. Do not
+        # write to any host firewall set, even when running CI as root.
+        self.compare([sequence("main", "ipset first,inet,24", "nftset inet,table,dns,ipv4_addr,0",
+                               "black_hole 192.0.2.1", "ipset second,inet6,48",
+                               "nftset ip6,table,dns6,ipv6_addr,64")])
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "test.yaml"
+            for valid, rule in [(True, "ipset first,inet,24 second,inet6,64"),
+                                (True, "nftset ip,t,v4,ipv4_addr,32 ip6,t,v6,ipv6_addr,128"),
+                                (False, "ipset first,bad,1"), (False, "nftset"),
+                                (False, "nftset inet,t,v4,ipv4_addr,33")]:
+                plugins = [sequence("main", rule), dict(type="udp_server", args=dict(entry="main", listen="127.0.0.1:5353"))]
+                path.write_text(json.dumps(dict(plugins=plugins)))
+                for binary in [GO, RUST]:
+                    result = subprocess.run([binary, "config", "check", "-c", path],
+                                            cwd=folder, env=ENV, capture_output=True, timeout=5)
+                    self.assertEqual(result.returncode == 0, valid, (binary, rule, result.stderr))
+
     def test_config_formats_and_includes(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

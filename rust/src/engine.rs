@@ -69,6 +69,7 @@ impl Frame {
 }
 
 enum Pending {
+    Netfilter(crate::netfilter::Update),
     Prefer(Arc<crate::selector::Selector>),
     Fallback(Arc<crate::config::Fallback>),
     Forward(Arc<Forward>),
@@ -182,6 +183,12 @@ impl Request {
                     continue;
                 }
                 match &rule.action {
+                    Action::Netfilter(sets) => {
+                        if let Some(update) = self.answer.as_deref().and_then(|a| sets.prepare(a)) {
+                            return Continue(Pending::Netfilter(update));
+                        }
+                        continue;
+                    }
                     Action::Metrics(m) => {
                         self.frame.after.push(After::Metrics(m.start()));
                         continue;
@@ -562,7 +569,11 @@ impl Request {
                 && let Some(rule) = frame.next.checked_sub(1).and_then(|i| frame.rules.get(i))
                 && matches!(
                     rule.action,
-                    Action::Call(_) | Action::Forward(_) | Action::Fallback(_) | Action::Sleep(_)
+                    Action::Call(_)
+                        | Action::Forward(_)
+                        | Action::Fallback(_)
+                        | Action::Sleep(_)
+                        | Action::Netfilter(_)
                 )
             {
                 trace.rule(&rule.label, "error", None);
@@ -661,6 +672,19 @@ impl Request {
                 )));
             }
             match pending {
+                Pending::Netfilter(update) => {
+                    if !matches!(
+                        tokio::time::timeout_at(
+                            deadline,
+                            Box::pin(update.apply(deadline.into_std()))
+                        )
+                        .await,
+                        Ok(Ok(()))
+                    ) {
+                        self.failure = "netfilter set update failed";
+                        return Err(());
+                    }
+                }
                 Pending::Prefer(selector) => {
                     let question = self.current.as_ref().unwrap_or(q).clone();
                     let race = Box::pin(self.prefer(listener, &question, deadline, &selector));

@@ -107,6 +107,7 @@ pub struct Listener {
 
 #[derive(Clone)]
 pub enum Action {
+    Netfilter(Arc<crate::netfilter::Sets>),
     Metrics(Arc<crate::metrics::Sequence>),
     Trace,
     Summary(Arc<str>),
@@ -335,6 +336,9 @@ fn step(
             &registry.metrics,
             s.exec.trim()["metrics_collector".len()..].trim(),
         )?)),
+        [kind @ ("ipset" | "nftset"), args @ ..] => {
+            Action::Netfilter(Arc::new(crate::netfilter::Sets::parse(kind, args)?))
+        }
         ["query_trace"] => Action::Trace,
         [kind @ ("query_summary" | "debug_print"), ..] => {
             let title = s.exec.trim()[kind.len()..].trim();
