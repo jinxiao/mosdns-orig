@@ -1,11 +1,11 @@
 //! Domain-to-value lookup with the precedence used by Go's MixMatcher.
 use crate::regexp::Patterns;
 use crate::{
-    sets::{domain_key, lines, normalized, suffixes},
+    sets::{domain_key, expression, lines, normalized, suffixes},
     wire::Query,
 };
 use aho_corasick::AhoCorasick;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, bail};
 use indexmap::IndexMap;
 use serde::Deserialize;
 use std::{collections::HashMap, net::IpAddr};
@@ -45,8 +45,7 @@ impl<T> Table<T> {
             let Some((expr, args)) = words.split_first() else {
                 bail!("empty rule")
             };
-            let (kind, text) = expr.split_once(':').unwrap_or(("full", expr));
-            ensure!(!text.is_empty(), "empty name");
+            let (kind, text) = expression(expr, "full");
             let value = parse(args)?;
             match kind {
                 "full" => full.insert(normalized(text), value),

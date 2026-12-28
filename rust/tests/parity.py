@@ -2873,6 +2873,65 @@ $GENERATE 1-2 new$ A (
                 self.assertEqual(after[2][-1][1], first[2][-1][1])
                 self.assertEqual(after[3][-1][1], bytes([192, 0, 2, 20]))
 
+    def test_empty_domain_patterns(self):
+        # A leading colon selects each plugin's default matcher. An
+        # explicit empty full match is specific to the DNS root.
+        domains = [b"\0", b"\x05local\x04test\0", b"\x01a\x05local\x04test\0", b"\x05other\0"]
+        for expr in ["full:", "domain:", "keyword:", "regexp:", ":", ":local.test", ""]:
+            for mode in ["set", "inline", "hosts", "redirect"]:
+                if not expr and mode != "set":
+                    continue
+                with self.subTest(mode=mode, expr=expr):
+                    exact = mode in ("hosts", "redirect")
+                    if expr == ":local.test":
+                        hits = [False, True, not exact, False]
+                    elif expr == "full:" or (expr == ":" and exact):
+                        hits = [True, False, False, False]
+                    else:
+                        hits = [True] * 4
+                    if mode == "hosts":
+                        plugins = [dict(type="hosts", tag="h", args=dict(entries=[expr + " 192.0.2.1"])),
+                                   sequence("main", "$h", dict(matches="!has_resp", exec="reject 5"))]
+                    elif mode == "redirect":
+                        plugins = [dict(type="redirect", tag="alias", args=dict(rules=[expr + " target.test"])),
+                                   sequence("main", "$alias",
+                                            dict(matches="qname full:target.test", exec="reject 3"), "reject 5")]
+                    else:
+                        plugins = [] if mode == "inline" else [
+                            dict(type="domain_set", tag="d", args=dict(exps=[expr]))]
+                        plugins.append(sequence("main",
+                            dict(matches="qname " + (expr if mode == "inline" else "$d"), exec="reject 3"),
+                            "reject 5"))
+
+                    def exchange(client, addr):
+                        for i, (name, hit) in enumerate(zip(domains, hits)):
+                            query = struct.pack("!6H", i, 256, 1, 0, 0, 0) + name + struct.pack("!HH", 1, 1)
+                            client.sendto(query, addr)
+                            reply, peer = client.recvfrom(2048)
+                            self.assertEqual(peer, addr)
+                            self.assertEqual(reply[:2], query[:2])
+                            self.assertEqual(reply[12:len(query)], query[12:])
+                            self.assertEqual(reply[3] & 15, (0 if mode == "hosts" else 3) if hit else 5)
+                            if hit and mode == "hosts":
+                                self.assertEqual(reply[-4:], socket.inet_aton("192.0.2.1"))
+                    for binary in [GO, RUST]:
+                        resolve(binary, plugins, [], exchange=exchange)
+
+    def test_empty_host_pattern_precedence(self):
+        # Exact and longest suffix matches take priority regardless of
+        # insertion order. Avoid ties between Go map entries.
+        entries = ["full:one.test 192.0.2.1", "domain:test 192.0.2.2",
+                   "domain: 192.0.2.3", "regexp: 192.0.2.4", "keyword: 192.0.2.5"]
+        for start in (0, 3, 4):
+            for rules in (entries[start:], entries[start:][::-1]):
+                with self.subTest(rules=rules):
+                    result = self.compare([
+                        dict(type="hosts", tag="h", args=dict(entries=rules)),
+                        sequence("main", "$h", dict(matches="!has_resp", exec="reject 5")),
+                    ], [("one.test", 1), ("a.one.test", 1), ("other", 1)])
+                    expected = [1, 2, 3] if not start else [start + 1] * 3
+                    self.assertEqual([row[-1][1][-1] for row in result], expected)
+
     def test_domain_and_ip_sets(self):
         with tempfile.TemporaryDirectory() as folder:
             text = Path(folder) / "names"

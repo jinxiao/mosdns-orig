@@ -98,11 +98,20 @@ pub fn domain_key(raw: &str) -> String {
     lower(name.strip_prefix('.').unwrap_or(name)).into_owned()
 }
 
+// Go's MixMatcher uses the plugin default when the kind is absent
+// or empty. The pattern itself can be empty, including after a colon.
+pub(crate) fn expression<'a>(expr: &'a str, default: &'static str) -> (&'a str, &'a str) {
+    match expr.split_once(':') {
+        None => (default, expr),
+        Some(("", raw)) => (default, raw),
+        Some(parts) => parts,
+    }
+}
+
 impl Builder {
     fn add(&mut self, kind: &str, raw: &str) -> Result<()> {
-        ensure!(!raw.is_empty(), "empty domain expression");
         match kind {
-            // A nonempty literal needs no further validation. Offline
+            // A literal needs no further validation. Offline
             // checks never query it. Still compile keywords and regexps.
             "domain" | "full" if self.check => {}
             "domain" => {
@@ -118,7 +127,7 @@ impl Builder {
         Ok(())
     }
     fn parse(&mut self, expr: &str) -> Result<()> {
-        let (kind, raw) = expr.split_once(':').unwrap_or(("domain", expr));
+        let (kind, raw) = expression(expr, "domain");
         self.add(kind, raw)
     }
 }
@@ -480,7 +489,7 @@ mod tests {
                 check,
                 ..Builder::default()
             };
-            for bad in ["", "domain:", "full:", "keyword:", "regexp:", "unknown:x"] {
+            for bad in ["unknown:x", "FULL:", "bogus:"] {
                 assert!(rules.parse(bad).is_err(), "{bad}");
             }
             for good in [
