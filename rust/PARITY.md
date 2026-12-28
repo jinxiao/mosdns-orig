@@ -1,6 +1,6 @@
 # Rust 与 Go main 的兼容性验证
 
-基线为 Go `0b7c332` 和 Rust `400e4ae`，运行环境为 Linux。两端使用相同的配置与测试数据。测试脚本删除 `MOSDNS_GO`，Rust 必须自己处理配置和请求。
+基线为 Go `0b7c332` 和 Rust `400e4ae`，运行环境为 Linux。两端使用相同的配置与测试数据。后续新增场景使用各自提交中的 Rust 构建执行。测试脚本删除 `MOSDNS_GO`，Rust 必须自己处理配置和请求。
 
 ## 插件入口
 
@@ -23,6 +23,7 @@
 | 传输 | UDP、TCP、DoT、DoH、DoQ、HTTP/3、流水线、连接复用、取消、流控、重试、SOCKS5、引导解析 |
 | 缓存与数据 | 缓存命中和过期刷新、ECS 隔离、Go v3 文件互读、管理 API、规则重载、GeoIP 和 GeoSite |
 | 可观测性 | 日志、轮转、追踪、状态页、插件指标、健康检查和查询结果来源 |
+| Linux 内核 | 在两个独立网络命名空间内对照 ipset hash:net、普通与 interval nftables 集合的 IPv4 和 IPv6 写入及重复写入，读取接收端数据包的 SO_MARK |
 | 运维 | 配置生成与转换、命令帮助、四种 Shell 补全、TCP 和 TLS 探测、服务单元生成与模拟安装回滚 |
 
 运行命令见 [README](README.md#验证)。[差分测试](tests/parity.py)包含双端对照和部分 Rust 专项回归。[集成测试](tests/udp.py)检查真实监听器、报文与并发行为。
@@ -33,7 +34,7 @@
 - 加密上游要求验证证书。私有信任根通过 `SSL_CERT_FILE` 配置。
 - Linux GNU 的 x86-64 和 AArch64 构建可在回环接口显式开启 pprof CPU 采样、启动参数和已采样符号查询。Go 运行时专用指标、堆和协程分析、Go 执行追踪仍有差异。
 - DNS 默认按单问题标准查询处理。特殊编码、正则表达式语法、转义点的域名后缀匹配和日志格式仍有差异。
-- ipset 和 nftset 已验证请求编码、应答处理和无需写入的序列。测试容器无网络管理能力，未验证真实集合写入或成功设置 SO_MARK。Rust 会等待 ipset 内核确认。
+- 内核对照在 Linux 6.18.64 运行。Rust 会等待 ipset 内核确认。仅有回环设备时设置了 bind_to_device，未验证多网卡路由选择。
 - 服务管理在临时目录模拟 systemctl，未在真实 systemd 主机启动。其他服务管理器未验证。Bash 和 Zsh 脚本已做语法检查，Fish 和 PowerShell 仅验证生成。
 - 本机内核拒绝为 Unix 套接字设置 SO_REUSEPORT。抽象套接字的配置检查覆盖两端，TLS 和 HTTP 实际收发只验证了 Rust。
 

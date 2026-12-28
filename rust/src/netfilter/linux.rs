@@ -2,7 +2,7 @@
 //! Only GETSET and element insertion are supported. Do not create, flush or
 //! delete sets. Attribute headers are native-endian, payloads are network order.
 use super::{Destination, Sets};
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use nix::sys::socket::{
     self, AddressFamily, MsgFlags, NetlinkAddr, SockFlag, SockProtocol, SockType,
 };
@@ -134,7 +134,8 @@ fn nft_batch(dst: &Destination, ips: &[IpAddr], interval: bool, seq: u32) -> Res
 }
 
 fn interval_flag(mut attributes: &[u8], width: usize) -> Result<bool> {
-    let mut flags = None;
+    // nf_tables omits NFTA_SET_FLAGS on ordinary sets when flags == 0.
+    let mut flags = 0;
     let mut keylen = None;
     let mut key_type = None;
     while !attributes.is_empty() {
@@ -148,7 +149,7 @@ fn interval_flag(mut attributes: &[u8], width: usize) -> Result<bool> {
         if (3..=5).contains(&ty) {
             let n = u32::from_be_bytes(attributes[4..len].try_into()?);
             if ty == 3 {
-                flags = Some(n);
+                flags = n;
             } else if ty == 4 {
                 key_type = Some(n);
             } else {
@@ -161,7 +162,6 @@ fn interval_flag(mut attributes: &[u8], width: usize) -> Result<bool> {
         keylen == Some(width as u32) && matches!((width, key_type), (4, Some(7)) | (16, Some(8))),
         "address family does not match set"
     );
-    let flags = flags.ok_or_else(|| anyhow::anyhow!("missing nft flags"))?;
     ensure!(flags & 1 == 0, "anonymous set");
     Ok(flags & 4 != 0)
 }
@@ -258,7 +258,11 @@ impl Session {
             from.is_some_and(|src| src.pid() == 0 && src.groups() == 0),
             "non-kernel netlink response"
         );
-        response(&self.buf[..n], seq, expected)
+        response(&self.buf[..n], seq, expected).context(match expected {
+            Expected::Ack(IPSET_ADD) => "add ipset element",
+            Expected::Ack(_) => "add nftables elements",
+            Expected::Set(_) => "query nftables set",
+        })
     }
     fn interval(&mut self, dst: &Destination, v6: bool, alive: &Gate) -> Result<bool> {
         let i = usize::from(v6);
@@ -399,6 +403,8 @@ mod tests {
         attr(&mut data, 3, &4u32.to_be_bytes());
         attr(&mut data, 4, &8u32.to_be_bytes());
         attr(&mut data, 5, &16u32.to_be_bytes());
+        assert!(!interval_flag(&data[8..], 16).unwrap());
+        assert!(interval_flag(&data[8..], 4).is_err());
         let mut packet = vec![];
         message(&mut packet, NFT_NEWSET, 0, 4, 1, &data);
         assert!(response(&packet, 4, Expected::Set(16)).unwrap());

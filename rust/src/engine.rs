@@ -673,16 +673,27 @@ impl Request {
             }
             match pending {
                 Pending::Netfilter(update) => {
-                    if !matches!(
-                        tokio::time::timeout_at(
-                            deadline,
-                            Box::pin(update.apply(deadline.into_std()))
-                        )
-                        .await,
-                        Ok(Ok(()))
-                    ) {
-                        self.failure = "netfilter set update failed";
-                        return Err(());
+                    match tokio::time::timeout_at(
+                        deadline,
+                        Box::pin(update.apply(deadline.into_std())),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => {
+                            self.failure = "netfilter set update failed";
+                            listener.logger.event(
+                                Level::Warn,
+                                &listener.tag,
+                                self.failure,
+                                || json!({"error": format!("{error:#}")}),
+                            );
+                            return Err(());
+                        }
+                        Err(_) => {
+                            self.failure = "context deadline exceeded";
+                            return Err(());
+                        }
                     }
                 }
                 Pending::Prefer(selector) => {

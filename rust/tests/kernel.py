@@ -1,0 +1,55 @@
+"""Run via tests/testdata/netfilter in a fresh Linux network namespace."""
+import errno
+import os
+import socket
+import struct
+import sys
+
+from parity import GO, RUST, resolve, sequence
+
+mode = os.environ.get("MOSDNS_TEST_ISOLATED")
+if (not __debug__ or mode not in ("go", "rust") or GO == RUST
+        or not os.readlink("/proc/self/fd/3").startswith("net:[")
+        or os.path.samestat(os.fstat(3), os.stat("/proc/self/ns/net"))
+        or socket.if_nameindex() != [(1, "lo")]):
+    raise SystemExit("Run the netfilter test driver, not this file directly.")
+
+binary = GO if mode == "go" else RUST
+rules = sequence("main", "black_hole 192.0.2.44 2001:db8:1::44",
+                 "ipset ips4,inet,24 ips6,inet6,64",
+                 "nftset inet,dns,host4,ipv4_addr,32 inet,dns,host6,ipv6_addr,128",
+                 "nftset inet,dns,prefix4,ipv4_addr,24 inet,dns,prefix6,ipv6_addr,64")
+results = resolve(binary, [rules], [("test", 1), ("test", 28)] * 2)
+for index, (flags, qd, an, ns, ar, answer) in enumerate(results):
+    assert (flags, qd, an, ns, ar) == (0x8180, 1, 1, 0, 0), results
+    ip = (socket.inet_aton("192.0.2.44") if index % 2 == 0
+          else socket.inet_pton(socket.AF_INET6, "2001:db8:1::44"))
+    assert answer == ((1 if index % 2 == 0 else 28, 1, 300, len(ip)), ip), answer
+
+with socket.socket(type=socket.SOCK_DGRAM) as upstream:
+    upstream.bind(("127.0.0.1", 0))
+    upstream.settimeout(2)
+    # SO_RCVMARK returns the packet's sk_mark as a SOL_SOCKET / SO_MARK cmsg.
+    rcvmark, mark = map(int, sys.argv[1:])
+    try:
+        upstream.setsockopt(socket.SOL_SOCKET, rcvmark, 1)
+    except OSError as error:
+        if error.errno != errno.ENOPROTOOPT:
+            raise
+        print("SO_RCVMARK unavailable on this kernel, skipping packet mark check")
+        sys.exit(0)
+
+    def exchange(client, addr):
+        request = bytes.fromhex("00050100000100000000000001610000010001")
+        client.sendto(request, addr)
+        wire, ancillary, _, peer = upstream.recvmsg(2048, 128)
+        marks = [struct.unpack("=I", data)[0] for level, kind, data in ancillary
+                 if level == socket.SOL_SOCKET and kind == mark]
+        assert marks == [5411], ancillary
+        upstream.sendto(wire[:2] + bytes.fromhex("8183") + wire[4:], peer)
+        assert client.recv(2048) == request[:2] + bytes.fromhex("8183") + request[4:]
+        print("UDP mark", marks)
+
+    target = dict(type="forward", tag="up", args=dict(so_mark=5411, bind_to_device="lo",
+                  upstreams=[dict(addr="127.0.0.1:%d" % upstream.getsockname()[1])]))
+    resolve(binary, [target, sequence("main", "$up")], [], exchange=exchange)
