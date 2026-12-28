@@ -90,6 +90,10 @@ struct Target {
 }
 
 pub(crate) fn host_port(input: &str, default: u16) -> Result<(&str, u16)> {
+    parse_authority(input, default, false)
+}
+
+fn parse_authority(input: &str, default: u16, alias: bool) -> Result<(&str, u16)> {
     if dial::NumericAddress::from_host(input, default).is_ok() {
         return Ok((input, default));
     }
@@ -111,9 +115,9 @@ pub(crate) fn host_port(input: &str, default: u16) -> Result<(&str, u16)> {
     } else {
         ensure!(
             !host.is_empty()
-                && host
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b)),
+                && host.bytes().all(|b| b.is_ascii_alphanumeric()
+                    || b".-_".contains(&b)
+                    || (alias && b"~!$&'()*+,;=".contains(&b))),
             "invalid upstream hostname"
         );
         host
@@ -248,7 +252,21 @@ impl Target {
             "invalid URL escape"
         );
         let authority = decode_authority(authority)?;
-        let (host, port) = host_port(&authority, default)?;
+        let values = match addresses {
+            Some(Addresses::Many(v)) => v,
+            Some(Addresses::One(v)) => vec![v],
+            None => vec![String::new()],
+        };
+        let raw = match values.as_slice() {
+            [] => anyhow::bail!("empty dial_addr list"),
+            [one] => one.split(',').collect::<Vec<_>>(),
+            many => many.iter().map(String::as_str).collect(),
+        };
+        // With a separate dial target, a plaintext upstream's URI name is
+        // just a label. Allow RFC 3986 reg-name punctuation only there,
+        // never for the actual dial address or an encrypted peer identity.
+        let alias = matches!(scheme, "udp" | "tcp") && !raw.contains(&"");
+        let (host, port) = parse_authority(&authority, default, alias)?;
         let port = if port == 0 { default } else { port };
         // Interface scopes identify a local route. They are not part of
         // certificate names or the HTTP Host header.
@@ -262,16 +280,6 @@ impl Target {
             }
         } else {
             String::new()
-        };
-        let values = match addresses {
-            Some(Addresses::Many(v)) => v,
-            Some(Addresses::One(v)) => vec![v],
-            None => vec![String::new()],
-        };
-        let raw = match values.as_slice() {
-            [] => anyhow::bail!("empty dial_addr list"),
-            [one] => one.split(',').collect::<Vec<_>>(),
-            many => many.iter().map(String::as_str).collect(),
         };
         let mut endpoints = Vec::new();
         let mut seen = std::collections::HashSet::new();
@@ -889,6 +897,29 @@ impl Forward {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upstream_alias_is_not_a_dial_address() {
+        for (name, dial, accepted) in [
+            ("+1", "127.0.0.1:53", true),
+            ("tcp://a+b:5353", "127.0.0.1", true),
+            ("udp://a+b", "", false),
+            ("tls://a+b", "127.0.0.1", false),
+            ("udp://a", "a+b:53", false),
+            ("udp://a: +1", "127.0.0.1", false),
+            ("udp://user@host", "127.0.0.1", false),
+        ] {
+            let options = serde_yaml_ng::from_str(&format!(
+                "upstreams: [{{addr: '{name}', dial_addr: '{dial}'}}]"
+            ))
+            .unwrap();
+            assert_eq!(
+                Forward::new(options, None, None).is_ok(),
+                accepted,
+                "{name} {dial}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn dispatch_cancellation_and_local_deadline_do_not_eject() {

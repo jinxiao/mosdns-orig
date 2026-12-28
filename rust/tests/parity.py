@@ -2143,7 +2143,10 @@ $GENERATE 1-2 new$ A (
 
         for name, example in [*named.items(), ("api", config["api"]), ("log", config["log"])]:
             for label, parent, key, default in fields(name, example):
-                values = [None, "", False, -1]
+                values = [None, "", False, -1, 0, 1, True, "0", "1", "false", "true",
+                          "+1", "1_0", "1.1", "08"]
+                if key == "idle_timeout" and sys.maxsize > 2**32:
+                    values.extend([1 << 32, 9_223_372_037, 18_446_744_074, -18_446_744_073, 1 << 55])
                 if type(default) is int:
                     values.extend(["-1", "0x10", 1.25])
                 for value in values:
@@ -2709,6 +2712,8 @@ $GENERATE 1-2 new$ A (
             "udp://[fe80::1%25badzone]:5400", "udp://127.0.0.1/%zz", "udp://::1", "tcp://::1",
             "udp://[::1]", "tcp://[::1]:", "udp://[::1%25lo]",
         ]]
+        cases.extend(dict(addr=f"udp://one{ch}two:53", dial_addr="127.0.0.1:5300")
+                     for ch in "~!$&'()*+,;=^|%{}")
         cases.extend(dict(addr="udp://resolver.test:5353", dial_addr=v) for v in [
             "127.0.0.1:0", "[::1%lo]:5353", "[::1%lo]", "::1%lo", "::1%lo,127.0.0.1",
             "[::1%lo]:0,127.0.0.1", "[::1%lo],127.0.0.1", ["[::1%lo]:53", "[::1%lo]:53"],
@@ -2767,6 +2772,7 @@ $GENERATE 1-2 new$ A (
                 return exchange
             run(dict(addr=f"UDP://[::1%25lo]:{port}/private?private#private"), datagrams(v6))
             run(dict(addr="UDP://resolver.test/private", dial_addr=f"[::1%lo]:{port}"), datagrams(v6))
+            run(dict(addr="+1", dial_addr=f"[::1%lo]:{port}"), datagrams(v6))
             run(dict(addr=f"UDP://resolver.test:{port}",
                      dial_addr=["[::1%lo]", f"[::1%lo]:{port}", f"127.0.0.1:{v4.getsockname()[1]}"]),
                 datagrams(v6, v4, v6))
@@ -2783,6 +2789,7 @@ $GENERATE 1-2 new$ A (
                     conn.sendall(struct.pack("!H", len(data)) + data)
                     check(client, 1)
             run(dict(addr=f"TcP+Pipeline://[::1%25lo]:{listener.getsockname()[1]}/private"), stream)
+            run(dict(addr="tcp://a+b", dial_addr=f"[::1%lo]:{listener.getsockname()[1]}"), stream)
 
     def test_bootstrap_check(self):
         for valid, options in [
