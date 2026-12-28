@@ -1305,6 +1305,41 @@ class UDP(unittest.TestCase):
                 d = client.recv(2048)
                 self.assertEqual((d[1], d[2] & 2, d[7]), (91, 0, 1))
 
+    @unittest.skipUnless(sys.platform == "linux", "Linux wildcard destination information")
+    def test_wildcard_datagram_bursts(self):
+        rules = """      - matches: qname full:slow
+        exec: sleep 5
+      - exec: black_hole 192.0.2.55"""
+        with running(rules, listen="0.0.0.0", workers=1) as port, contextlib.ExitStack() as clients:
+            v4 = clients.enter_context(local_socket())
+            destinations = [(v4, "127.0.0.1"), (v4, "127.0.0.2"), (v4, "127.0.0.3")]
+            if socket.has_ipv6 and socket.has_dualstack_ipv6():
+                v6 = clients.enter_context(socket.socket(socket.AF_INET6, socket.SOCK_DGRAM))
+                v6.settimeout(2)
+                destinations.append((v6, "::1"))
+            pending = {s: {} for s, _ in destinations}
+            for i in range(96):
+                client, host = destinations[i % len(destinations)]
+                wire = query(i, b"slow" if i % 5 == 0 else f"packet{i}".encode())
+                pending[client][i] = (host, wire[12:-11])
+                if i % 7 == 0:
+                    client.sendto(wire[:-2], (host, port))
+                    client.sendto(b"", (host, port))
+                if i in (11, 42):
+                    option = struct.pack("!HH", 65001, 64000) + bytes(64000)
+                    wire = wire[:-2] + struct.pack("!H", len(option)) + option
+                client.sendto(wire, (host, port))
+            for client, expected in pending.items():
+                while expected:
+                    reply, source = client.recvfrom(4096)
+                    key, flags, qd, an, ns, ar = struct.unpack_from("!6H", reply)
+                    self.assertIn(key, expected)
+                    host, question = expected.pop(key)
+                    self.assertEqual(source[:2], (host, port))
+                    self.assertEqual((flags, qd, an, ns, ar), (0x8190, 1, 1, 0, 1))
+                    self.assertEqual(reply[12:12+len(question)], question)
+                    self.assertEqual(reply[-15:-11], socket.inet_aton("192.0.2.55"))
+
     def test_bound_datagram_bursts(self):
         rules = """      - matches: qname full:slow
         exec: sleep 5

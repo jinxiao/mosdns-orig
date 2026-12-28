@@ -26,7 +26,7 @@ def wait_ready(proc, marker, log):
     raise RuntimeError(os.pread(log.fileno(), 65536, 0).decode(errors="replace"))
 
 
-def trial(case, engine, binary, client, cores):
+def trial(case, engine, binary, client, cores, wildcard=False):
     source = "forward.yaml" if CASES[case] else "core.yaml"
     cfg = (ROOT / "examples" / source).read_text().replace("level: warn", "level: info")
     if case == "local":
@@ -38,13 +38,14 @@ def trial(case, engine, binary, client, cores):
     env["MOSDNS_BENCH_JSON"] = "1"
     with socket.socket(type=socket.SOCK_DGRAM) as dns, socket.socket(type=socket.SOCK_DGRAM) as up:
         for sock, default, key in ((dns, 5353, "PORT"), (up, 5301, "UPSTREAM")):
-            sock.bind(("127.0.0.1", 0))
+            host = "0.0.0.0" if wildcard and key == "PORT" else "127.0.0.1"
+            sock.bind((host, 0))
             port = str(sock.getsockname()[1])
             env["MOSDNS_BENCH_" + key] = port
             addr = f"127.0.0.1:{default}"
             if cfg.count(addr) != 1:
                 raise ValueError(f"unexpected address in {source}")
-            cfg = cfg.replace(addr, "127.0.0.1:" + port)
+            cfg = cfg.replace(addr, host + ":" + port)
     workers = 2 if case == "multi" else 1
     with tempfile.NamedTemporaryFile(suffix=".yaml") as config, tempfile.TemporaryFile() as log:
         config.write(cfg.encode())
@@ -76,6 +77,8 @@ def main():
     parser.add_argument("--baseline-rust", action="store_true", help="compare two Rust builds")
     parser.add_argument("rust")
     parser.add_argument("--client", default=str(ROOT / "target/release/examples/udp_bench"))
+    parser.add_argument("--wildcard", action="store_true",
+                        help="listen on all interfaces during each trial (use an isolated network)")
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--cases", nargs="+", choices=CASES, default=list(CASES))
     args = parser.parse_args()
@@ -88,7 +91,9 @@ def main():
         runs = {engine: [] for engine in binaries}
         for index in range(args.rounds):
             for engine in (reversed(runs) if index % 2 else runs):
-                result = trial(case, engine, binaries[engine], args.client, cores)
+                result = trial(case, engine, binaries[engine], args.client, cores, args.wildcard)
+                if args.wildcard:
+                    result["wildcard"] = True
                 runs[engine].append(result)
                 print(json.dumps(dict(case=case, engine=engine, trial=index+1, **result)), flush=True)
         summary = {}
@@ -99,7 +104,10 @@ def main():
             }
             summary[engine]["mean_cpu_s"] = statistics.mean(row["server_cpu_s"] for row in rows)
         ratio = summary[after]["median_qps"] / summary[before]["median_qps"]
-        print(json.dumps({"case": case, "summary": summary, f"{after}_over_{before}": ratio}), flush=True)
+        result = {"case": case, "summary": summary, f"{after}_over_{before}": ratio}
+        if args.wildcard:
+            result["wildcard"] = True
+        print(json.dumps(result), flush=True)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
 //! Linux wildcard listeners must reply from the exact address the client
-//! queried. Bound single-address sockets can receive batches on Linux.
+//! queried. Batch receives on Linux and retain per-datagram routing data.
 use crate::{config::Listener, engine, wire::Query};
 use nix::{
     libc,
@@ -48,14 +48,21 @@ fn receive(sock: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, Peer)> {
         MsgFlags::empty(),
     )?;
     let addr = m.address.ok_or(io::ErrorKind::InvalidData)?;
-    for item in m.cmsgs()? {
+    Ok((m.bytes, routed_peer(addr, m.cmsgs()?)?))
+}
+
+fn routed_peer(
+    addr: SockaddrStorage,
+    messages: impl Iterator<Item = ControlMessageOwned>,
+) -> io::Result<Peer> {
+    for item in messages {
         match item {
             ControlMessageOwned::Ipv4PacketInfo(mut p) => {
                 p.ipi_ifindex = 0;
                 p.ipi_spec_dst = p.ipi_addr;
-                return Ok((m.bytes, Peer::V4(addr, p)));
+                return Ok(Peer::V4(addr, p));
             }
-            ControlMessageOwned::Ipv6PacketInfo(p) => return Ok((m.bytes, Peer::V6(addr, p))),
+            ControlMessageOwned::Ipv6PacketInfo(p) => return Ok(Peer::V6(addr, p)),
             _ => (),
         }
     }
@@ -97,11 +104,9 @@ pub async fn serve(sock: std::net::UdpSocket, listener: Arc<Listener>) -> io::Re
     let address = sock.local_addr()?;
     let wildcard = address.ip().is_unspecified();
     #[cfg(target_os = "linux")]
-    if !wildcard {
-        // If recvmmsg is unavailable, stay on the portable receive path
-        // for the rest of this listener's lifetime.
-        batch::serve(&sock, &listener, address.is_ipv6()).await?;
-    }
+    // If recvmmsg is unavailable, stay on the portable receive path
+    // for the rest of this listener's lifetime.
+    batch::serve(&sock, &listener, address.is_ipv6(), wildcard).await?;
     let mut buf = vec![0; 65535];
     loop {
         let packet = if wildcard {
@@ -190,12 +195,16 @@ mod batch {
         buffers: [Vec<u8>; COUNT],
         v4: MultiHeaders<SockaddrIn>,
         v6: MultiHeaders<SockaddrIn6>,
+        any4: Option<MultiHeaders<SockaddrIn>>,
+        any6: Option<MultiHeaders<SockaddrIn6>>,
     }
     thread_local! {
         static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch {
             buffers: std::array::from_fn(|_| vec![0; 65535]),
             v4: MultiHeaders::preallocate(COUNT, None),
             v6: MultiHeaders::preallocate(COUNT, None),
+            any4: None,
+            any6: None,
         });
     }
 
@@ -318,10 +327,104 @@ mod batch {
         Ok(count)
     }
 
+    fn read_wildcard<A: SockaddrLike + Copy + Into<SocketAddr>>(
+        socket: &Arc<UdpSocket>,
+        listener: &Arc<Listener>,
+        buffers: &mut [Vec<u8>; COUNT],
+        headers: &mut Option<MultiHeaders<A>>,
+    ) -> io::Result<usize> {
+        let mut slices = buffers.each_mut().map(|buf| [IoSliceMut::new(buf)]);
+        let packets = socket::recvmmsg(
+            socket.as_raw_fd(),
+            headers.get_or_insert_with(|| {
+                MultiHeaders::preallocate(
+                    COUNT,
+                    Some(nix::cmsg_space!(libc::in6_pktinfo, libc::in_pktinfo)),
+                )
+            }),
+            &mut slices,
+            MsgFlags::MSG_DONTWAIT,
+            None,
+        )?;
+        let mut count = 0;
+        let mut reset = false;
+        for packet in packets {
+            count += 1;
+            // Linux writes msg_controllen back into the header. Rebuild
+            // the set after missing/truncated ancillary data, so a short
+            // slot cannot lose destination addresses on later receives.
+            let Some(peer) = packet.address.and_then(|address| {
+                let addr: SocketAddr = address.into();
+                routed_peer(addr.into(), packet.cmsgs().ok()?).ok()
+            }) else {
+                reset = true;
+                continue;
+            };
+            if !packet.flags.contains(MsgFlags::MSG_TRUNC)
+                && let Some(wire) = packet.iovs().next()
+            {
+                // Mixed destinations cannot share send-side packet info.
+                process(socket, listener, wire, peer, |peer, reply| {
+                    respond(peer, socket, &reply, &listener.logger);
+                });
+            }
+        }
+        if reset {
+            *headers = None;
+        }
+        Ok(count)
+    }
+
+    #[tokio::test]
+    async fn missing_packet_info_does_not_poison_future_batches() {
+        let listener = crate::config::compile(include_str!("../examples/core.yaml"))
+            .unwrap()
+            .servers
+            .remove(0);
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let client = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        client.set_nonblocking(true).unwrap();
+        let dest = socket.local_addr().unwrap();
+        let mut headers = None;
+        let mut buffers = std::array::from_fn(|_| vec![0; 512]);
+        let mut reply = [0; 512];
+        for id in [1, 2, 3] {
+            if id == 2 {
+                socket::setsockopt(socket.as_ref(), sockopt::Ipv4PacketInfo, &true).unwrap();
+            }
+            let mut query = *b"\x00\x00\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x05local\x04test\x00\x00\x01\x00\x01";
+            query[1] = id;
+            client.send_to(&query, dest).unwrap();
+            let read = read_wildcard::<SockaddrIn>(&socket, &listener, &mut buffers, &mut headers);
+            if let Err(e) = &read
+                && matches!(
+                    e.raw_os_error(),
+                    Some(libc::ENOSYS | libc::EPERM | libc::EOPNOTSUPP)
+                )
+            {
+                return;
+            }
+            assert_eq!(read.unwrap(), 1);
+            assert_eq!(headers.is_some(), id != 1);
+            if id == 1 {
+                assert_eq!(
+                    client.recv(&mut reply).unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+            } else {
+                let (size, from) = client.recv_from(&mut reply).unwrap();
+                assert_eq!(from, dest);
+                assert!(size > query.len());
+                assert_eq!(reply[1], id);
+            }
+        }
+    }
+
     pub(super) async fn serve(
         socket: &Arc<UdpSocket>,
         listener: &Arc<Listener>,
         v6: bool,
+        wildcard: bool,
     ) -> io::Result<()> {
         let mut send_batch = true;
         loop {
@@ -330,7 +433,11 @@ mod batch {
             let result = socket
                 .async_io(Interest::READABLE, || {
                     SCRATCH.with_borrow_mut(|scratch| {
-                        if v6 {
+                        if wildcard && v6 {
+                            read_wildcard(socket, listener, &mut scratch.buffers, &mut scratch.any6)
+                        } else if wildcard {
+                            read_wildcard(socket, listener, &mut scratch.buffers, &mut scratch.any4)
+                        } else if v6 {
                             read(
                                 socket,
                                 listener,
