@@ -15,8 +15,8 @@ MOSDNS_WORKERS=2 "$bin" start -c rust/examples/core.yaml
 
 | 配置 | 支持范围 |
 |---|---|
-| CLI | `start`、`config check` 支持 `-c` 和 `--config`，默认 config.yaml。另有 `version`。 |
-| 顶层 | `plugins`，`log.level` 可省略或用 info、warn、error。只提供基础启动和发送错误日志。 |
+| CLI | `start`、`config check` 支持 `-c` 和 `--config`，自动查找 config.json、config.toml、config.yaml、config.yml。支持 `version`、`config gen`、`config conv`。 |
+| 顶层 | `include`、`plugins`，`log.level` 可省略或用 info、warn、error。只提供基础启动和发送错误日志。 |
 | udp_server | 多监听器，entry 引用已定义的可执行插件，listen 支持 IP 和端口、`:端口` 双栈以及默认 127.0.0.1:53。 |
 | http_server | 支持 GET 和 POST，entries 中的 path 与 exec 绑定，默认 HTTP/1.1，配置 cert、key 时支持 HTTPS 和 HTTP/2。支持 idle_timeout、src_ip_header。 |
 | tcp_server | 与 UDP 共用规则和缓存，可用同一端口。支持 idle_timeout（秒，默认 10）和 cert、key（PEM，须同时指定，启用 DoT）。每个监听器最多 4096 条连接，每条连接最多 32 个并行转发。 |
@@ -44,6 +44,12 @@ MOSDNS_WORKERS=2 "$bin" start -c rust/examples/core.yaml
 `jump child` 在 child 结束或执行 `return` 时继续原序列。执行 `accept` 或 `reject` 会同时结束跳转来源的后续处理。`goto child` 不保留返回位置。`$child` 是独立调用，子序列在返回前写入自己的缓存。TTL 动作接受固定值（如 `ttl 60`）和范围（如 `ttl 30-300`），保留 OPT 中的 EDNS 标志。
 
 可以在 `qname`、`cname`、`client_ip`、`resp_ip` 和 `ptr_ip` 后混合使用内联规则、`$集合标签` 和 `&文本文件`。本地 GeoSite 和 GeoIP 数据源的 `file`、`tags` 及 GeoSite 属性选择见[分组文档](../docs/geodata.md)。请在启动目录下检查相对路径。示例见 [sets.yaml](examples/sets.yaml)。
+
+### 配置文件和工作目录
+
+`mosdns-rust config gen config.yaml` 写入与 Go 相同的模板，会覆盖目标文件。`mosdns-rust config conv -i config.yaml -o config.toml` 可在 YAML、JSON 和 TOML 之间转换，目标文件须不存在。转换不展开 include，不保留注释。检查时可以只校验一部分配置，无需监听器。启动时支持只启用管理 API。
+
+`mosdns-rust start -d /etc/mosdns -c config.yaml --cpu 2` 先切换目录，再读配置。正数 --cpu 优先于 MOSDNS_WORKERS，表示 Rust 工作线程数量。配置内可用 `include: [sets.yaml, rules.yaml]`，先递归加载子文件里的插件，再按顺序加载本文件里的插件。也支持单个文件名或英文逗号分隔的字符串。最多嵌套 8 层，所有相对路径都以工作目录为基准。log 和 api 采用根配置的设置。
 
 ### DoH 入站
 
@@ -77,7 +83,7 @@ TCP 和 DoT 配置 enable_pipeline 为 true，或使用 tcp+pipeline:// 和 tls+
 
 ### 现有完整配置
 
-原生检查会拒绝未实现的字段或插件，例如 include、状态页、DoQ 入站、DoQ/HTTP3 上游、健康检查和 ECS 策略。不会跳过不认识的策略继续解析。需要这些能力时可保留现有 Go 启动方式，或显式提供原版程序的绝对路径。
+原生检查会拒绝未实现的字段或插件，例如状态页、DoQ 入站、DoQ/HTTP3 上游、健康检查和 ECS 策略。不会跳过不认识的策略继续解析。需要这些能力时可保留现有 Go 启动方式，或显式提供原版程序的绝对路径。
 
 ```sh
 go version

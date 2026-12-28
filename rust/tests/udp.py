@@ -92,6 +92,20 @@ def forward(*endpoints, options="", timeout=500):
 
 
 class UDP(unittest.TestCase):
+    def test_fallback_retains_original_working_directory(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "data").mkdir()
+            (root / "data/test.yml").write_text("plugins: []\n")
+            helper = root / "show-dir"
+            helper.write_text('#!/bin/sh\nset -e\ntest -z "$MOSDNS_GO"\ntest "$2" = -d\ncd "$3"\npwd\n')
+            helper.chmod(0o700)
+            result = subprocess.run([BINARY, "start", "-d", "data", "-c", "test.yml"],
+                                    env=dict(ENV, MOSDNS_GO=str(helper)), cwd=root,
+                                    capture_output=True, text=True, timeout=3)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(Path(result.stdout.strip()), root / "data")
+
     def test_shutdown_saves_remaining_caches(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "last.gz"

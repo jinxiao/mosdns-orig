@@ -24,6 +24,9 @@ struct Config {
     log: Log,
     #[serde(default)]
     api: crate::reload::Api,
+    #[serde(default, deserialize_with = "includes")]
+    include: Vec<String>,
+    #[serde(default)]
     plugins: Vec<Plugin>,
 }
 #[derive(Default, Deserialize)]
@@ -39,6 +42,7 @@ struct Plugin {
     tag: String,
     #[serde(rename = "type")]
     kind: String,
+    #[serde(default = "default_args")]
     args: Value,
 }
 #[derive(Deserialize)]
@@ -292,32 +296,83 @@ pub struct Plan {
     pub api: crate::reload::Api,
 }
 
+fn includes<'de, D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Paths {
+        List(Vec<String>),
+        Text(String),
+    }
+    Ok(match Paths::deserialize(de)? {
+        Paths::List(v) => v,
+        Paths::Text(s) if s.is_empty() => vec![],
+        Paths::Text(s) => s.split(',').map(str::to_owned).collect(),
+    })
+}
+
+fn default_args() -> Value {
+    Value::Mapping(Default::default())
+}
+
+// Includes resolve against the process working directory, just like rule
+// files. Only the root file supplies the server-wide log and API options.
+fn expand(
+    cfg: &mut Config,
+    depth: usize,
+    plugins: &mut Vec<Plugin>,
+    tags: &mut HashSet<String>,
+) -> Result<()> {
+    ensure!(depth <= 8, "maximum include depth reached");
+    for path in &cfg.include {
+        let mut child = crate::cli::read(path)?;
+        expand(&mut child, depth + 1, plugins, tags).with_context(|| format!("include {path}"))?;
+    }
+    for mut plugin in cfg.plugins.drain(..) {
+        if plugin.tag.is_empty() {
+            // Preserve the spelling and numbering used by coremain.newPlugin.
+            plugin.tag = format!("anonymouse_{}_{}", plugin.kind, tags.len());
+        }
+        ensure!(
+            tags.insert(plugin.tag.clone()),
+            "duplicate plugin tag {}",
+            plugin.tag
+        );
+        plugins.push(plugin);
+    }
+    Ok(())
+}
+
+pub fn load(path: &str) -> Result<Plan> {
+    build(crate::cli::read(path)?)
+}
+
+#[cfg(test)]
 pub fn compile(yaml: &str) -> Result<Plan> {
+    build(serde_yaml_ng::from_str(yaml)?)
+}
+
+fn build(mut cfg: Config) -> Result<Plan> {
+    let mut ordered = Vec::new();
+    expand(
+        &mut cfg,
+        0,
+        &mut ordered,
+        &mut HashSet::from(["_sleep_500ms".to_owned()]),
+    )?;
     let mut snapshots = Vec::new();
     let mut paths = HashSet::new();
     let mut registry = crate::reload::Registry::default();
-    let cfg: Config = serde_yaml_ng::from_str(yaml)?;
     ensure!(
         matches!(cfg.log.level.as_str(), "" | "info" | "warn" | "error"),
         "unsupported log level"
     );
     let mut plugins = HashMap::from([("_sleep_500ms".to_owned(), Action::Sleep(500))]);
     let mut sets = Sets::default();
-    let mut tags = HashSet::from(["_sleep_500ms".to_owned()]);
     let mut servers = Vec::new();
     let mut needs_sni = false;
     let mut addresses = HashSet::new();
-    for plugin in cfg.plugins {
-        let Plugin {
-            mut tag,
-            kind,
-            args,
-        } = plugin;
-        if tag.is_empty() {
-            // Preserve the spelling and numbering used by coremain.newPlugin.
-            tag = format!("anonymouse_{kind}_{}", tags.len());
-        }
-        ensure!(tags.insert(tag.clone()), "duplicate plugin tag");
+    for plugin in ordered {
+        let Plugin { tag, kind, args } = plugin;
         let action = match kind.as_str() {
             "domain_set" => {
                 sets.add_domains(tag, from_value(args)?, &mut registry)?;
@@ -427,7 +482,6 @@ pub fn compile(yaml: &str) -> Result<Plan> {
         };
         plugins.insert(tag, action);
     }
-    ensure!(!servers.is_empty(), "no DNS listener");
     registry.validate(&cfg.api)?;
     Ok(Plan {
         snapshots,

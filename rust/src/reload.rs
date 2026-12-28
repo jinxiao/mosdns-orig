@@ -66,6 +66,12 @@ pub struct Api {
     status: Option<bool>,
 }
 
+impl Api {
+    pub fn enabled(&self) -> bool {
+        !self.http.is_empty()
+    }
+}
+
 #[derive(Default)]
 pub struct Registry {
     pub caches: crate::cache::api::Caches,

@@ -99,6 +99,90 @@ class Parity(unittest.TestCase):
         self.assertEqual(resolve(RUST, plugins, queries), expected)
         return expected
 
+    def test_config_formats_and_includes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            def run(binary, *args, ok=True):
+                p = subprocess.run([binary, "config", *args], env=ENV, cwd=root,
+                                   capture_output=True, timeout=5)
+                self.assertEqual(p.returncode == 0, ok, (args, p.stdout, p.stderr))
+            run(RUST, "gen", "template")
+            run(RUST, "check", "-c", "template")
+            for ext in ("yaml", "toml", "json", "yml"):
+                for i, binary in enumerate((GO, RUST)):
+                    path = f"template{i}.{ext}"
+                    run(binary, "gen", path)
+                    run(RUST, "check", "--config=" + path)
+                    run(GO, "check", "-c", path)
+            run(RUST, "conv", "-i", "template0.yaml", "-o", "new.toml")
+            run(RUST, "conv", "--in=new.toml", "--out", "new.json")
+            run(RUST, "conv", "-i", "new.json", "-o", "new.yml")
+            run(GO, "check", "-c", "new.yml")
+            before = (root / "new.json").read_bytes()
+            run(RUST, "conv", "-i", "new.toml", "-o", "new.json", ok=False)
+            self.assertEqual((root / "new.json").read_bytes(), before)
+            # Paths start at the working directory, even inside subdirectories.
+            (root / "sub").mkdir()
+            (root / "sub/rules.toml").write_text('include = ["data.json"]\n')
+            (root / "data.json").write_text(json.dumps(dict(plugins=[
+                dict(tag="store", type="cache"),
+                sequence("main", "$store", "black_hole 192.0.2.2")])))
+            with socket.socket(type=socket.SOCK_DGRAM) as probe:
+                probe.bind(("127.0.0.1", 0))
+                addr = probe.getsockname()
+            (root / "config.yml").write_text(json.dumps(dict(
+                include=["sub/rules.toml"], plugins=[
+                    dict(type="udp_server", args=dict(entry="main", listen=f"127.0.0.1:{addr[1]}"))])))
+            for binary in (GO, RUST):
+                run(binary, "check")
+                run(binary, "check", "-c", "data.json")
+            proc = subprocess.Popen([RUST, "start", "-d", root.name, "--cpu=2"],
+                                    cwd=root.parent, stderr=subprocess.PIPE, env=ENV)
+            try:
+                self.assertTrue(select.select([proc.stderr], [], [], 5)[0])
+                self.assertIn(b"native UDP, 2 workers", proc.stderr.readline())
+                with socket.socket(type=socket.SOCK_DGRAM) as s:
+                    s.settimeout(2)
+                    s.sendto(bytes.fromhex("01000100000100000000000001610000010001"), addr)
+                    self.assertEqual(s.recv(2048)[-4:], socket.inet_aton("192.0.2.2"))
+            finally:
+                proc.terminate()
+                proc.wait(timeout=3)
+                proc.stderr.close()
+            (root / "extras.yaml").write_text("plugins: []\n")
+            (root / "scalar.yml").write_text("include: data.json,extras.yaml\n")
+            for binary in (GO, RUST):
+                run(binary, "check", "-c", "scalar.yml")
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = probe.getsockname()[1]
+            (root / "api.yaml").write_text(f'include: data.json\napi: {{http: "127.0.0.1:{port}", status: false}}\n')
+            proc = subprocess.Popen([RUST, "start", "-d", root.name, "-c", "api.yaml", "--cpu=-1"],
+                                    cwd=root.parent, stderr=subprocess.PIPE, env=ENV)
+            try:
+                self.assertTrue(select.select([proc.stderr], [], [], 5)[0])
+                self.assertIn(b"native API", proc.stderr.readline())
+                conn = HTTPConnection("127.0.0.1", port, timeout=2)
+                try:
+                    conn.request("GET", "/plugins/store/dump")
+                    self.assertEqual(conn.getresponse().read()[:2], b"\x1f\x8b")
+                finally:
+                    conn.close()
+            finally:
+                proc.terminate()
+                proc.wait(timeout=3)
+                proc.stderr.close()
+            for depth in [8, 9]:
+                for i in range(depth):
+                    (root / f"{i}.yml").write_text(f"include: [{i+1}.yml]\n")
+                (root / f"{depth}.yml").write_text("plugins: []\n")
+                for binary in (GO, RUST):
+                    run(binary, "check", "-c", "0.yml", ok=depth == 8)
+            (root / "loop.yml").write_text("include: [loop.yml]\n")
+            run(RUST, "check", "-c", "loop.yml", ok=False)
+            (root / "duplicate.yml").write_text("include: [data.json, data.json]\n")
+            run(RUST, "check", "-c", "duplicate.yml", ok=False)
+
     def test_cache_http_api(self):
         def plugins(ip):
             return [dict(type="cache", tag="team/store", args=dict(size=1024)),

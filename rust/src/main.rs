@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 mod cache;
+mod cli;
 mod config;
 mod engine;
 mod forward;
@@ -19,7 +20,7 @@ mod udp;
 mod wire;
 
 use anyhow::{Context, Result, bail, ensure};
-use std::{env, fs, os::unix::process::CommandExt, path::PathBuf, process::Command};
+use std::{env, os::unix::process::CommandExt, path::PathBuf, process::Command};
 
 enum Bound {
     Udp(std::net::UdpSocket),
@@ -28,6 +29,7 @@ enum Bound {
 
 fn run(plan: config::Plan, workers: usize) -> Result<()> {
     let servers = plan.servers;
+    let workers = if servers.is_empty() { 1 } else { workers };
     let mut background = Some(plan.registry.bind(plan.api)?);
     let protocol = match (
         servers.iter().any(|s| s.tcp.is_none()),
@@ -35,7 +37,8 @@ fn run(plan: config::Plan, workers: usize) -> Result<()> {
     ) {
         (true, true) => "UDP/TCP",
         (true, false) => "UDP",
-        _ => "TCP",
+        (false, true) => "TCP",
+        (false, false) => "API",
     };
     let mut groups = Vec::new();
     for _ in 0..workers {
@@ -143,22 +146,20 @@ fn run(plan: config::Plan, workers: usize) -> Result<()> {
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
-    let (check, rest) = match args.as_slice() {
-        [cmd, rest @ ..] if cmd == "start" => (false, rest),
-        [cmd, sub, rest @ ..] if cmd == "config" && sub == "check" => (true, rest),
-        [cmd] if cmd == "version" => {
-            println!("mosdns-rust {}", env!("CARGO_PKG_VERSION"));
-            return Ok(());
-        }
-        _ => bail!("usage: mosdns-rust start|config check [-c config.yaml]"),
+    let Some(options) = cli::parse(&args)? else {
+        return Ok(());
     };
-    let file = match rest {
-        [] => "config.yaml",
-        [flag, name] if flag == "-c" || flag == "--config" => name,
-        _ => bail!("expected -c config.yaml"),
-    };
-    let yaml = fs::read_to_string(file).context("read config")?;
-    let servers = match config::compile(&yaml) {
+    let original = env::current_dir()?;
+    if !options.dir.is_empty() {
+        env::set_current_dir(&options.dir).context("change working directory")?;
+    }
+    let servers = match config::load(options.config()).and_then(|plan| {
+        ensure!(
+            options.check || !plan.servers.is_empty() || plan.api.enabled(),
+            "no DNS or API listener"
+        );
+        Ok(plan)
+    }) {
         Ok(v) => v,
         Err(e) => {
             let Some(go) = env::var_os("MOSDNS_GO") else {
@@ -171,21 +172,26 @@ fn main() -> Result<()> {
             );
             eprintln!("native configuration rejected; executing full configuration with MOSDNS_GO");
             return Err(Command::new(path)
+                .current_dir(original)
                 .args(args)
                 .env_remove("MOSDNS_GO")
                 .exec()
                 .into());
         }
     };
-    let workers = match env::var("MOSDNS_WORKERS") {
-        Ok(s) => s.parse()?,
-        Err(_) => std::thread::available_parallelism()?.get().min(32),
+    let workers = if options.workers != 0 {
+        options.workers
+    } else {
+        match env::var("MOSDNS_WORKERS") {
+            Ok(s) => s.parse()?,
+            Err(_) => std::thread::available_parallelism()?.get().min(32),
+        }
     };
     ensure!(
         (1..=256).contains(&workers),
         "MOSDNS_WORKERS must be in 1..256"
     );
-    if check {
+    if options.check {
         println!("configuration OK (native Rust)");
         return Ok(());
     }
