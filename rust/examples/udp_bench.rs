@@ -44,6 +44,19 @@ const MIXED_TXT: Fixture = Fixture {
     kind: 16,
     body: &long_text(70),
 };
+// SVCB and HTTPS are DNS record types. All fixtures use UDP transport.
+const SVCB: Fixture = Fixture {
+    kind: 64,
+    body: b"\0\x01\0\0\0\0\x04\0\x01\0\x03\0\x01\0\x06\x02h2\x02h3\0\x03\0\x02\x01\xbb\0\x04\0\x04\xc0\0\x02\x01",
+};
+const HTTPS: Fixture = Fixture {
+    kind: 65,
+    body: b"\0\x01\x03Api\x04test\0\0\x01\0\x06\x02h2\x02h3\0\x02\0\0\0\x03\0\x02\x01\xbb",
+};
+const BINARY_ALPN: Fixture = Fixture {
+    kind: 65,
+    body: b"\0\x01\x03Api\x04test\0\0\x01\0\x06\x02\xff\x80\x02h3\0\x02\0\0\0\x03\0\x02\x01\xbb",
+};
 const SRV: Fixture = Fixture {
     kind: 33,
     body: b"\0\x01\0\x02\x01\xbb\x03App\x07example\0",
@@ -190,11 +203,14 @@ fn main() -> io::Result<()> {
         Some("--forward-txt") => (true, 1, TXT),
         Some("--forward-txt-long") => (true, 1, LONG_TXT),
         Some("--forward-txt-mixed") => (true, 1, MIXED_TXT),
+        Some("--forward-svcb") => (true, 1, SVCB),
+        Some("--forward-https") => (true, 1, HTTPS),
+        Some("--forward-alpn") => (true, 1, BINARY_ALPN),
         Some("--forward-srv") => (true, 1, SRV),
         Some("--forward-naptr") => (true, 1, NAPTR),
         Some("--forward-multi") => (true, 32, A),
         _ => panic!(
-            "usage: udp_bench [--forward|--forward-multi|--forward-txt|--forward-txt-long|--forward-txt-mixed|--forward-srv|--forward-naptr]"
+            "usage: udp_bench [--forward|--forward-multi|--forward-txt|--forward-txt-long|--forward-txt-mixed|--forward-srv|--forward-naptr|--forward-svcb|--forward-https|--forward-alpn]"
         ),
     };
     let batches = if forward { 1000 } else { BATCHES };

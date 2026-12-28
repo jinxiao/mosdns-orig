@@ -86,6 +86,7 @@ fn literal_answers(mut records: &[u8], count: usize, fields: &[u8]) -> Option<()
                     return None;
                 }
             }
+            64 | 65 => decode::binding(body, false)?,
             33 | 35 => {
                 let target = if kind == 33 {
                     body.get(6..)?
@@ -862,7 +863,7 @@ impl<'a> Query<'a> {
         let width = match self.qtype() {
             1 => 4,
             28 => 16,
-            16 | 33 | 35 => 0,
+            16 | 33 | 35 | 64 | 65 => 0,
             _ => return None,
         };
         let count = usize::from(word(data, 6));
@@ -1305,6 +1306,13 @@ mod tests {
             (33, b"\0\x01\0\x02\0\x35\x04HoSt\0"),
             (35, b"\0\x01\0\x02\x01s\x03sip\0\x04HoSt\0"),
             (35, b"\0\x01\0\x02\x02!\xff\0\0\0"),
+            (64, b"\0\0\x04HoSt\x01X\0"),
+            (65, b"\0\x01\0\0\x01\0\x06\x02h2\x02h3\0\x03\0\x02\x01\xbb"),
+            (64, b"\0\x01\0\0\x01\0\x03\x02\xff\x80\0\x02\0\0"),
+            (
+                65,
+                b"\0\x01\x01X\0\0\0\0\x02\0\x01\0\x01\0\x03\x02h3\xff\0\0\x02hi",
+            ),
         ] {
             for edns in [false, true] {
                 let mut raw = vec![
