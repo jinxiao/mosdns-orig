@@ -1284,6 +1284,15 @@ $GENERATE 1-2 new$ A (
         root = Path(__file__).resolve().parents[2] / "plugin"
         enabled = re.findall(r'_\s+"[^"]+/plugin/([^"]+)"', (root / "enabled_plugins.go").read_text())
         registrations = {"RegNewPersetPluginFunc":set(), "RegNewPluginFunc":set(), "MustRegExecQuickSetup":set(), "MustRegMatchQuickSetup":set()}
+        def fields(package, name, *examples):
+            source = "\n".join(p.read_text() for p in package.glob("*.go")
+                               if not p.name.endswith("_test.go"))
+            match = re.search(r"(?ms)^type\s+" + name + r"\s+struct\s*\{(.*?)^\}", source)
+            self.assertIsNotNone(match, (package, name))
+            tags = re.findall(r'\byaml:"([^",]+)[^"]*"', match.group(1))
+            self.assertCountEqual([tag for tag in tags if tag != "-"],
+                                  [key for example in examples for key in example], (package, name))
+        packages = {}
         for package in enabled:
             files = (root / package).glob("*.go")
             source = "\n".join(p.read_text() for p in files if not p.name.endswith("_test.go"))
@@ -1296,29 +1305,60 @@ $GENERATE 1-2 new$ A (
                     name = names[0] if token == "PluginType" else json.loads(token)
                     self.assertNotIn(name, keys, (package, kind))
                     keys.add(name)
+                    if kind == "RegNewPluginFunc":
+                        packages[name] = root / package
                     found = True
             self.assertTrue(found, package)
         self.assertTrue(enabled)
         with tempfile.TemporaryDirectory() as folder:
             cert, key = self.quic_certificate(folder)
+            network = dict(socks5="", so_mark=0, bind_to_device="", bootstrap="", bootstrap_version=0)
+            upstream = dict(tag="primary", addr="127.0.0.1:5300", dial_addr=["127.0.0.1:5300"],
+                            idle_timeout=30, max_conns=1, enable_pipeline=False,
+                            enable_http3=False, insecure_skip_verify=False, **network)
+            health = dict(enabled=False, failure_threshold=3, interval_ms=5000,
+                          timeout_ms=2000, domain="test.")
+            # One group named CN containing "test" or 192.0.2.0/24.
+            sites = Path(folder) / "sites.dat"
+            sites.write_bytes(bytes.fromhex("0a0e 0a02434e 1208 0803 120474657374"))
+            nets = Path(folder) / "nets.dat"
+            nets.write_bytes(bytes.fromhex("0a0e 0a02434e 1208 0a04c0000200 1018"))
+            geo = dict(file=str(sites), tags=["CN"])
+            fields(root / "data_provider/geodata", "Source", geo)
+            rules = dict(files=[], sets=[], auto_reload=False, manual_reload=False, reload_interval=60)
+            tls = dict(cert=str(cert), key=str(key), idle_timeout=30)
             named = dict(
-                domain_set=dict(exps=["full:test"]),
-                ip_set=dict(ips=["192.0.2.0/24"]),
-                arbitrary=dict(rules=["test. 60 IN A 192.0.2.1"]),
-                cache=dict(size=1024),
-                ecs_handler=dict(forward=True),
-                forward=dict(upstreams=[dict(addr="127.0.0.1:5300")]),
-                hosts=dict(entries=["test 192.0.2.1"]),
-                rate_limiter=dict(qps=10),
-                redirect=dict(rules=["test dest.test"]),
-                reverse_lookup=dict(size=1024),
-                sequence=[dict(exec="reject 3")],
-                fallback=dict(primary="child",secondary="child"),
+                domain_set=dict(exps=["full:test"], geosite=[geo], **rules),
+                ip_set=dict(ips=["192.0.2.0/24"], geoip=[dict(geo, file=str(nets))], **rules),
+                arbitrary=dict(rules=["test. 60 IN A 192.0.2.1"], files=[]),
+                cache=dict(size=1024, lazy_cache_ttl=7200, nxdomain_ttl=60, servfail_ttl=0,
+                           dump_file="", dump_interval=600),
+                ecs_handler=dict(forward=True, send=True, preset="192.0.2.1", mask4=24, mask6=48),
+                forward=dict(upstreams=[upstream], concurrent=1, strategy="round_robin",
+                             timeout_ms=2000, retries=1, health_check=health, **network),
+                hosts=dict(entries=["test 192.0.2.1"], files=[]),
+                rate_limiter=dict(qps=10, burst=20, mask4=32, mask6=48),
+                redirect=dict(rules=["test dest.test"], files=[]),
+                reverse_lookup=dict(size=1024, ttl=30, handle_ptr=True),
+                sequence=[dict(matches=["_true"], exec="reject 3")],
+                fallback=dict(primary="child", secondary="child", threshold=30, always_standby=False),
                 sleep=dict(duration=1),
-                http_server=dict(listen="127.0.0.1:5353",entries=[dict(path="/dns",exec="child")]),
-                quic_server=dict(listen="127.0.0.1:5354",entry="child",cert=str(cert),key=str(key)),
-                tcp_server=dict(listen="127.0.0.1:5355",entry="child"),
-                udp_server=dict(listen="127.0.0.1:5356",entry="child"))
+                http_server=dict(listen="127.0.0.1:5353", entries=[dict(path="/dns", exec="child")],
+                                 src_ip_header="X-Forwarded-For", **tls),
+                quic_server=dict(listen="127.0.0.1:5354", entry="child", **tls),
+                tcp_server=dict(listen="127.0.0.1:5355", entry="child", **tls),
+                udp_server=dict(listen="127.0.0.1:5356", entry="child"))
+            for kind, args in named.items():
+                # sequence.Args is []RuleArgs. HTTP entries are an anonymous
+                # struct, so the enclosing Args source contains both levels.
+                if kind == "sequence":
+                    fields(packages[kind], "RuleArgs", args[0])
+                elif kind == "http_server":
+                    fields(packages[kind], "Args", args, args["entries"][0])
+                else:
+                    fields(packages[kind], "Args", args)
+            fields(packages["forward"], "UpstreamConfig", upstream)
+            fields(packages["forward"], "HealthCheck", health)
             actions = [
                 "accept", "black_hole 192.0.2.1", "cache 1024", "debug_print", "drop_resp",
                 "ecs 192.0.2.1", "forward 127.0.0.1:5300", "forward_edns0opt 3 15", "goto child",
@@ -1351,7 +1391,18 @@ $GENERATE 1-2 new$ A (
             plugins.append(sequence("inline", "$_sleep_500ms", *(dict(matches="_false",exec=action) for action in actions),
                                     *(dict(matches=match,exec="return") for match in matchers)))
             path = Path(folder) / "all.json"
-            path.write_text(json.dumps(dict(plugins=plugins)))
+            log = dict(level="info", format="json", file="", production=True,
+                       rotation=dict(enabled=False, max_size=20, max_backups=3, max_age=7, compress=True),
+                       buffer=dict(enabled=False, size=64, flush_interval="1s"),
+                       sampling=dict(enabled=False, initial=50, thereafter=100))
+            api = dict(http="127.0.0.1:5357", status=False, status_details=False)
+            config = dict(plugins=plugins, include=[], log=log, api=api)
+            for kind, example in [("Config", config), ("PluginConfig", plugins[0]), ("APIConfig", api)]:
+                fields(root.parent / "coremain", kind, example)
+            fields(root.parent / "mlog", "LogConfig", log)
+            for key in ("rotation", "buffer", "sampling"):
+                fields(root.parent / "mlog", key.title() + "Config", log[key])
+            path.write_text(json.dumps(config))
             for binary in (GO, RUST):
                 proc = subprocess.run([binary,"config","check","-c",path],capture_output=True,env=ENV,timeout=5)
                 self.assertEqual(proc.returncode, 0, (binary, proc.stdout[-500:], proc.stderr[-500:]))
