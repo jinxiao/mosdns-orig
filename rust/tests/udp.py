@@ -40,20 +40,26 @@ def response(data, flags=0x8180, ttl=30):
 
 
 @contextlib.contextmanager
-def running(rules, upstream="", listen="127.0.0.1", limit=64, tcp=None, api=None, ca=None, workers=None, log=None):
-    # An ephemeral UDP port may already be in use by TCP (including
-    # TIME_WAIT). Retry the probe before starting either listener.
+def listener_sockets(require_tcp=True):
+    # An ephemeral UDP port may already be occupied by TCP (including
+    # TIME_WAIT). Keep both sockets reserved through upstream setup.
     for attempt in range(32):
-        with local_socket() as probe, socket.socket() as stream:
-            port = probe.getsockname()[1]
-            if tcp is not None:
+        with local_socket() as udp, socket.socket() as stream:
+            if require_tcp:
                 try:
-                    stream.bind(probe.getsockname())
-                except OSError as e:
-                    if e.errno != errno.EADDRINUSE or attempt == 31:
+                    stream.bind(udp.getsockname())
+                except OSError as error:
+                    if error.errno != errno.EADDRINUSE or attempt == 31:
                         raise
                     continue
-            break
+            yield udp, stream
+            return
+
+
+@contextlib.contextmanager
+def running(rules, upstream="", listen="127.0.0.1", limit=64, tcp=None, api=None, ca=None, workers=None, log=None):
+    with listener_sockets(tcp is not None) as (probe, _):
+        port = probe.getsockname()[1]
     extra = "" if tcp is None else f"""  - type: tcp_server
     args:
       listen: "{listen}:{port}"
@@ -1229,8 +1235,7 @@ class UDP(unittest.TestCase):
                     self.assertEqual(reader.read(1), b"")
 
     def test_truncated_response_uses_tcp(self):
-        with local_socket() as up, socket.socket() as tcp, local_socket() as client:
-            tcp.bind(up.getsockname())
+        with listener_sockets() as (up, tcp), local_socket() as client:
             tcp.listen()
             tcp.settimeout(2)
             with running("      - exec: $up", forward(up, timeout=1500)) as port:
