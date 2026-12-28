@@ -9,6 +9,8 @@ use std::{
     time::Instant,
 };
 
+pub const MAX_WIRE: usize = 16384;
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Options {
@@ -107,7 +109,7 @@ impl Cache {
         Some(out)
     }
     pub fn put(&self, key: &[u8], wire: &[u8]) {
-        if wire[2] & 2 != 0 || key.len() > 4096 || wire.len() > 16384 {
+        if wire[2] & 2 != 0 || key.len() > 4096 || wire.len() > MAX_WIRE {
             return;
         }
         let Some(ttls) = offsets(wire) else { return };

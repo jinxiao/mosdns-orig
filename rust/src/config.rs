@@ -45,6 +45,12 @@ struct Server {
     listen: String,
     #[serde(default)]
     max_concurrent: usize,
+    #[serde(default)]
+    idle_timeout: Option<u32>,
+    #[serde(default)]
+    cert: Option<String>,
+    #[serde(default)]
+    key: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -62,6 +68,7 @@ enum Conditions {
 
 pub struct Listener {
     pub addr: SocketAddr,
+    pub tcp: Option<crate::tcp::Options>,
     pub entry: Arc<Vec<Rule>>,
     pub permits: Semaphore,
     pub warn: bool,
@@ -212,8 +219,21 @@ pub fn compile(yaml: &str) -> Result<Vec<Arc<Listener>>> {
                         .collect::<Result<_>>()?,
                 ))
             }
-            "udp_server" => {
+            "udp_server" | "tcp_server" => {
                 let s: Server = from_value(args)?;
+                let tcp = if kind == "tcp_server" {
+                    Some(crate::tcp::Options::new(
+                        s.idle_timeout.unwrap_or_default(),
+                        s.cert.as_deref().unwrap_or_default(),
+                        s.key.as_deref().unwrap_or_default(),
+                    )?)
+                } else {
+                    ensure!(
+                        s.idle_timeout.is_none() && s.cert.is_none() && s.key.is_none(),
+                        "TCP options on udp_server"
+                    );
+                    None
+                };
                 let addr: SocketAddr = if s.listen.is_empty() {
                     "127.0.0.1:53".parse()?
                 } else if s.listen.starts_with(':') {
@@ -222,8 +242,8 @@ pub fn compile(yaml: &str) -> Result<Vec<Arc<Listener>>> {
                     s.listen.parse()?
                 };
                 ensure!(
-                    addr.port() != 0 && addresses.insert(addr),
-                    "duplicate or ephemeral UDP listener"
+                    addr.port() != 0 && addresses.insert((tcp.is_some(), addr)),
+                    "duplicate or ephemeral listener"
                 );
                 let entry = match plugins.get(&s.entry).context("unknown entry tag")? {
                     Action::Call(rules) => rules.clone(),
@@ -240,6 +260,7 @@ pub fn compile(yaml: &str) -> Result<Vec<Arc<Listener>>> {
                 ensure!(max <= Semaphore::MAX_PERMITS, "max_concurrent too large");
                 servers.push(Arc::new(Listener {
                     addr,
+                    tcp,
                     entry,
                     permits: Semaphore::new(max),
                     warn: cfg.log.level != "error",
@@ -252,6 +273,6 @@ pub fn compile(yaml: &str) -> Result<Vec<Arc<Listener>>> {
             plugins.insert(tag, action);
         }
     }
-    ensure!(!servers.is_empty(), "no UDP listener");
+    ensure!(!servers.is_empty(), "no DNS listener");
     Ok(servers)
 }

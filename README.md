@@ -1,6 +1,6 @@
 # mosdns
 
-本分支提供独立的 [Linux Rust UDP 核心和兼容指南](rust/README.md)。原有 Go 构建和部署入口保持可用。
+本分支提供独立的 [Linux Rust DNS 核心和兼容指南](rust/README.md)。原有 Go 构建和部署入口保持可用。
 
 功能概述、配置方式、教程等，详见: [wiki](https://irine-sistiana.gitbook.io/mosdns-wiki/)
 

@@ -15,6 +15,7 @@ hickory-proto = {version="0.25.2",default-features=false,features=["std"]}
 lru = "0.16"
 rand = "0.9"
 nix = { version="0.31", features=["socket","uio","net"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 
 [profile.release]
 lto = "thin"

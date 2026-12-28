@@ -3,6 +3,7 @@ import contextlib
 import os
 from pathlib import Path
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -35,9 +36,17 @@ def response(data, flags=0x8180, ttl=30):
 
 
 @contextlib.contextmanager
-def running(rules, upstream="", listen="127.0.0.1", limit=64):
-    with local_socket() as probe:
+def running(rules, upstream="", listen="127.0.0.1", limit=64, tcp=None):
+    with local_socket() as probe, socket.socket() as stream:
         port = probe.getsockname()[1]
+        if tcp is not None:
+            stream.bind(probe.getsockname())
+    extra = "" if tcp is None else f"""  - type: tcp_server
+    args:
+      listen: "{listen}:{port}"
+      entry: main
+{tcp}
+"""
     with tempfile.TemporaryDirectory() as folder:
         config = Path(folder) / "test.yaml"
         config.write_text(f"""plugins:
@@ -51,7 +60,7 @@ def running(rules, upstream="", listen="127.0.0.1", limit=64):
       listen: "{listen}:{port}"
       entry: main
       max_concurrent: {limit}
-""")
+{extra}""")
         p = subprocess.Popen([BINARY, "start", "-c", config], env=ENV, stderr=subprocess.PIPE)
         try:
             import select
@@ -217,6 +226,125 @@ class UDP(unittest.TestCase):
                 b.sendto(response(packet), addr)
                 d = s.recv(2048)
                 self.assertEqual((d[1], d[3] & 15), (9, 0))
+
+
+def frame(data):
+    return struct.pack("!H", len(data)) + data
+
+
+def read_reply(reader):
+    n, = struct.unpack("!H", reader.read(2))
+    data = reader.read(n)
+    if len(data) != n:
+        raise AssertionError("partial response")
+    return data
+
+
+class TCP(unittest.TestCase):
+    def test_udp_truncation_then_tcp_same_cache(self):
+        ips = " ".join(f"192.0.2.{i}" for i in range(1, 101))
+        rules = f"""      - exec: cache 100
+      - matches: has_resp
+        exec: accept
+      - exec: black_hole {ips}"""
+        with running(rules, tcp="") as port, local_socket() as udp:
+            addr = ("127.0.0.1", port)
+            with socket.create_connection(addr, 2) as stream, stream.makefile("rb") as reader:
+                for edns in (False, True):
+                    udp.sendto(query(9, edns=edns), addr)
+                    truncated = udp.recv(4096)
+                    self.assertTrue(truncated[2] & 2)
+                    self.assertLessEqual(len(truncated), 1232 if edns else 512)
+                    stream.sendall(frame(query(10, edns=edns)))
+                    data = read_reply(reader)
+                    self.assertEqual((data[1], data[2] & 2, data[7]), (10, 0, 100))
+                    self.assertIn(bytes([192, 0, 2, 100]), data)
+                    udp.sendto(query(11, edns=edns), addr)
+                    self.assertTrue(udp.recv(4096)[2] & 2)
+
+    def test_pipeline_partial_frame_and_out_of_order(self):
+        rules = """      - matches: qname full:slow
+        exec: $up
+      - matches: "!has_resp"
+        exec: black_hole 192.0.2.1"""
+        with local_socket() as up, running(rules, forward(up, timeout=1500), tcp="") as port:
+            with socket.create_connection(("127.0.0.1", port), 2) as s, s.makefile("rb") as reader:
+                third = frame(query(3))
+                s.sendall(frame(query(1, b"slow")) + frame(query(2)) + third[:5])
+                packet, peer = up.recvfrom(2048)
+                self.assertEqual(read_reply(reader)[1], 2)
+                up.sendto(response(packet), peer)
+                self.assertEqual(read_reply(reader)[1], 1)
+                s.sendall(third[5:])
+                self.assertEqual(read_reply(reader)[1], 3)
+
+    def test_pipeline_backpressure(self):
+        with local_socket() as up, running("      - exec: $up", forward(up, timeout=2500), tcp="") as port:
+            with socket.create_connection(("127.0.0.1", port), 3) as s, s.makefile("rb") as reader:
+                s.sendall(b"".join(frame(query(i, str(i).encode())) for i in range(40)))
+                first = [up.recvfrom(2048) for _ in range(32)]
+                up.settimeout(.1)
+                with self.assertRaises(TimeoutError):
+                    up.recvfrom(2048)
+                up.settimeout(2)
+                for packet, peer in first:
+                    up.sendto(response(packet), peer)
+                for _ in range(8):
+                    packet, peer = up.recvfrom(2048)
+                    up.sendto(response(packet), peer)
+                replies = [read_reply(reader) for _ in range(40)]
+                self.assertEqual({(d[1], d[7]) for d in replies}, {(i, 1) for i in range(40)})
+
+    def test_disconnect_does_not_cancel_other_clients(self):
+        with local_socket() as up, running("      - exec: $up", forward(up), tcp="") as port:
+            addr = ("127.0.0.1", port)
+            with local_socket() as udp:
+                with socket.create_connection(addr, 2) as s:
+                    s.sendall(frame(query(6)))
+                    packet, peer = up.recvfrom(2048)
+                    udp.sendto(query(7), addr)
+                    time.sleep(.05)
+                time.sleep(.05)
+                up.sendto(response(packet), peer)
+                reply = udp.recv(2048)
+                self.assertEqual((reply[1], reply[3] & 15, reply[7]), (7, 0, 1))
+
+    def test_inflight_is_not_idle(self):
+        with local_socket() as up, running("      - exec: $up", forward(up, timeout=2500),
+                                           tcp="      idle_timeout: 1") as port:
+            with socket.create_connection(("127.0.0.1", port), 3) as s, s.makefile("rb") as reader:
+                s.sendall(frame(query(8)))
+                packet, peer = up.recvfrom(2048)
+                time.sleep(1.15)
+                up.sendto(response(packet), peer)
+                self.assertEqual(read_reply(reader)[1], 8)
+
+    def test_idle_and_bad_length(self):
+        with running("      - exec: reject 3", tcp="      idle_timeout: 1") as port:
+            addr = ("127.0.0.1", port)
+            with socket.create_connection(addr, 3) as s:
+                s.sendall(b"\0\0")
+                self.assertEqual(s.recv(1), b"")
+            with socket.create_connection(addr, 3) as s, s.makefile("rb") as reader:
+                s.sendall(frame(query(4)))
+                self.assertEqual(read_reply(reader)[3] & 15, 3)
+                self.assertEqual(reader.read(1), b"")
+
+    def test_dns_over_tls(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cert, key = Path(folder) / "cert.pem", Path(folder) / "key.pem"
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                            "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost",
+                            "-days", "1", "-keyout", key, "-out", cert],
+                           check=True, capture_output=True)
+            context = ssl.create_default_context(cafile=str(cert))
+            with running("      - exec: reject 3", tcp=f"      cert: {cert}\n      key: {key}") as port:
+                with socket.create_connection(("127.0.0.1", port), 3) as raw:
+                    with context.wrap_socket(raw, server_hostname="localhost") as tls:
+                        tls.sendall(frame(query(5)))
+                        with tls.makefile("rb") as reader:
+                            data = read_reply(reader)
+                            self.assertEqual((data[1], data[3] & 15), (5, 3))
 
 
 if __name__ == "__main__":

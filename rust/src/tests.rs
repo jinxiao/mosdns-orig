@@ -117,3 +117,18 @@ fn depth_limit_counts_the_entry_sequence() {
         assert_eq!(reply[3] & 15, code);
     }
 }
+
+#[test]
+fn tcp_config_and_tls_checks() {
+    let example = include_str!("../examples/core.yaml");
+    let tcp = example.replace("udp_server", "tcp_server");
+    assert!(config::compile(&tcp).unwrap()[0].tcp.is_some());
+    for extra in [
+        "cert: cert.pem",
+        "key: key.pem",
+        "cert: absent.pem\n      key: absent.key",
+    ] {
+        assert!(config::compile(&format!("{tcp}      {extra}\n")).is_err());
+        assert!(config::compile(&format!("{example}      {extra}\n")).is_err());
+    }
+}

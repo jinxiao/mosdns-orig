@@ -1,0 +1,214 @@
+//! DNS-over-TCP and DNS-over-TLS. A single writer serializes replies, but
+//! independent lookups on the same connection may finish out of order.
+use crate::{config::Listener, engine, wire::Query};
+use anyhow::{Context, Result, ensure};
+use nix::libc;
+use socket2::{Domain, Socket, Type};
+use std::{io, net::SocketAddr, ops::ControlFlow, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    net::TcpListener,
+    sync::Semaphore,
+    task::JoinSet,
+    time::{Instant, sleep, sleep_until, timeout, timeout_at},
+};
+use tokio_rustls::{
+    TlsAcceptor,
+    rustls::{
+        ServerConfig,
+        pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject},
+    },
+};
+
+pub struct Options {
+    idle: Duration,
+    tls: Option<TlsAcceptor>,
+    connections: Arc<Semaphore>,
+}
+
+impl Options {
+    pub fn new(idle: u32, cert: &str, key: &str) -> Result<Self> {
+        let tls = if cert.is_empty() && key.is_empty() {
+            None
+        } else {
+            ensure!(
+                !cert.is_empty() && !key.is_empty(),
+                "TCP TLS requires both cert and key"
+            );
+            let certs = CertificateDer::pem_file_iter(cert)?.collect::<Result<Vec<_>, _>>()?;
+            let key = PrivateKeyDer::from_pem_file(key).context("read TLS key")?;
+            let config = ServerConfig::builder_with_provider(Arc::new(
+                tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)?;
+            Some(TlsAcceptor::from(Arc::new(config)))
+        };
+        Ok(Self {
+            idle: Duration::from_secs(if idle == 0 { 10 } else { idle.into() }),
+            tls,
+            connections: Arc::new(Semaphore::new(4096)),
+        })
+    }
+}
+
+pub fn bind(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
+    let sock = Socket::new(Domain::for_address(addr), Type::STREAM, None)?;
+    sock.set_reuse_address(true)?;
+    sock.set_reuse_port(true)?;
+    sock.set_nonblocking(true)?;
+    if addr.is_ipv6() && addr.ip().is_unspecified() {
+        sock.set_only_v6(false)?;
+    }
+    sock.bind(&addr.into())?;
+    sock.listen(1024)?;
+    Ok(sock.into())
+}
+
+pub async fn serve(socket: std::net::TcpListener, listener: Arc<Listener>) -> io::Result<()> {
+    let socket = TcpListener::from_std(socket)?;
+    let opts = listener.tcp.as_ref().expect("TCP listener");
+    loop {
+        let slot = opts.connections.clone().acquire_owned().await.unwrap();
+        let (stream, _) = match socket.accept().await {
+            Ok(client) => client,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionAborted | io::ErrorKind::Interrupted
+                ) =>
+            {
+                continue;
+            }
+            // Linux may surface pending network errors through accept(). Back
+            // off under descriptor/memory pressure without taking UDP down.
+            Err(e)
+                if matches!(
+                    e.raw_os_error(),
+                    Some(
+                        libc::EMFILE
+                            | libc::ENFILE
+                            | libc::ENOBUFS
+                            | libc::ENOMEM
+                            | libc::ENETDOWN
+                            | libc::EPROTO
+                            | libc::ENOPROTOOPT
+                            | libc::EHOSTDOWN
+                            | libc::ENONET
+                            | libc::EHOSTUNREACH
+                            | libc::EOPNOTSUPP
+                            | libc::ENETUNREACH
+                    )
+                ) =>
+            {
+                sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        let first = Instant::now() + opts.idle.min(Duration::from_secs(2));
+        let listener = listener.clone();
+        tokio::spawn(async move {
+            let _slot = slot;
+            stream.set_nodelay(true)?;
+            let opts = listener.tcp.as_ref().unwrap();
+            if let Some(tls) = &opts.tls {
+                let stream = timeout_at(first, tls.accept(stream)).await??;
+                handle(stream, &listener, first, opts.idle).await
+            } else {
+                handle(stream, &listener, first, opts.idle).await
+            }
+        });
+    }
+}
+
+async fn read_frame(
+    reader: &mut (impl AsyncRead + Unpin),
+    buf: &mut Vec<u8>,
+    idle: Duration,
+) -> io::Result<()> {
+    let hi = reader.read_u8().await?;
+    // Once a frame has started, its deadline cannot be extended by replies.
+    timeout(idle, async {
+        let len = u16::from_be_bytes([hi, reader.read_u8().await?]) as usize;
+        if len < 17 {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        buf.resize(len, 0);
+        reader.read_exact(buf).await?;
+        Ok(())
+    })
+    .await?
+}
+
+async fn write_frame(
+    writer: &mut (impl AsyncWrite + Unpin),
+    data: &[u8],
+    idle: Duration,
+) -> io::Result<()> {
+    let len = u16::try_from(data.len()).map_err(|_| io::ErrorKind::InvalidData)?;
+    timeout(idle, async {
+        writer.write_u16(len).await?;
+        writer.write_all(data).await?;
+        writer.flush().await
+    })
+    .await?
+}
+
+async fn handle(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    listener: &Arc<Listener>,
+    deadline: Instant,
+    idle: Duration,
+) -> io::Result<()> {
+    let mut pending = JoinSet::new();
+    let result = serve_frames(stream, listener, deadline, idle, &mut pending).await;
+    // The disconnected client may lead a shared UDP/TCP lookup. Allow it to
+    // publish its result within the engine deadline, even on read/write errors.
+    pending.detach_all();
+    result
+}
+
+async fn serve_frames(
+    stream: impl AsyncRead + AsyncWrite + Unpin,
+    listener: &Arc<Listener>,
+    mut deadline: Instant,
+    idle: Duration,
+    pending: &mut JoinSet<Vec<u8>>,
+) -> io::Result<()> {
+    let (mut reader, writer) = tokio::io::split(stream);
+    let mut writer = tokio::io::BufWriter::with_capacity(2048, writer);
+    const PIPELINE: usize = 32;
+    let mut buf = Vec::with_capacity(512);
+    loop {
+        // Keep the same read alive while flushing completed forwards. Restarting
+        // read_exact after a partial frame would desynchronize the stream.
+        {
+            let read = read_frame(&mut reader, &mut buf, idle);
+            tokio::pin!(read);
+            loop {
+                tokio::select! {
+                    biased;
+                    Some(done) = pending.join_next(), if !pending.is_empty() => {
+                        write_frame(&mut writer, &done?, idle).await?;
+                        deadline = Instant::now() + idle;
+                    }
+                    _ = sleep_until(deadline), if pending.is_empty() => return Ok(()),
+                    result = &mut read, if pending.len() < PIPELINE => {
+                        result?;
+                        break;
+                    }
+                }
+            }
+        }
+        let q = Query::parse_stream(&buf).ok_or(io::ErrorKind::InvalidData)?;
+        match engine::resolve(listener, q) {
+            ControlFlow::Break(reply) => write_frame(&mut writer, &reply, idle).await?,
+            ControlFlow::Continue(future) => {
+                pending.spawn(future);
+            }
+        }
+        deadline = Instant::now() + idle;
+    }
+}

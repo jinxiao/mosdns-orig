@@ -1,6 +1,6 @@
-# mosdns-rust 实验性 UDP 核心
+# mosdns-rust 实验性 DNS 核心
 
-本分支在 Linux 上提供独立的 Rust 可执行程序。原有 Go CLI、插件和构建方法保持可用。要用 Rust，请显式运行 `mosdns-rust`。以下命令从仓库根目录执行，使用 stable Rust 及系统链接器。
+本分支在 Linux 上提供独立的 Rust 可执行程序。原有 Go CLI、插件和构建方法保持可用。要用 Rust，请显式运行 `mosdns-rust`。以下命令从仓库根目录执行，使用 stable Rust、C 编译器和系统链接器，TLS 集成测试还需要 openssl。
 
 ```sh
 cargo build --release --locked --manifest-path rust/Cargo.toml
@@ -18,15 +18,26 @@ MOSDNS_WORKERS=2 "$bin" start -c rust/examples/core.yaml
 | CLI | `start`、`config check` 支持 `-c` 和 `--config`，默认 config.yaml。另有 `version`。 |
 | 顶层 | `plugins`，`log.level` 可省略或用 info、warn、error。只提供基础启动和发送错误日志。 |
 | udp_server | 多监听器，entry 引用已定义的可执行插件，listen 支持 IP 和端口、`:端口` 双栈以及默认 127.0.0.1:53。 |
+| tcp_server | 与 UDP 共用规则和缓存，可用同一端口。支持 idle_timeout（秒，默认 10）和 cert、key（PEM，须同时指定，启用 DoT）。每个监听器最多 4096 条连接，每条连接最多 32 个并行转发。 |
 | sequence | 按顺序执行，支持引用此前定义的 `$tag`、内联 cache、forward、black_hole、reject（0–15）、accept 和 return。matches 可用字符串或列表，支持 !、has_resp、数字 qtype、qname 的普通 ASCII 域名、domain: 和 full:。 |
 | cache | size、nxdomain_ttl、servfail_ttl。命中后用 has_resp 和 accept 提前结束。 |
 | forward | 数字 IP、可选端口、udp:// 和 tcp://，upstreams 下的 addr 和 tag，strategy、concurrent、timeout_ms、retries。默认 race 每轮一个，显式并发上限 3，round_robin 每轮一个。UDP 收到有效 TC 应答时向同一上游改用 TCP。 |
 
-原生入口只处理标准单问题 UDP QUERY，问题名使用未压缩标签，可带一个 EDNS0 OPT。按原版基础路径重建 OPT，保留 DO，向上游声明 1200 字节，过滤客户端选项。超出客户端限制时返回带问题的 TC 应答。原生程序没有 TCP 入站监听器，需要下游 TCP 重试时请使用完整 Go 配置。支持的语法不代表所有报文编码和日志行为逐字节一致。
+原生入口只处理标准单问题 QUERY，问题名使用未压缩标签，可带一个 EDNS0 OPT。按原版基础路径重建 OPT，保留 DO，向上游声明 1200 字节，过滤客户端选项。UDP 超出客户端限制时返回带问题的 TC 应答，TCP 回复按 16 位帧长限制，不受 EDNS 声明的 UDP 长度影响。支持的语法不代表所有报文编码和日志行为逐字节一致。
+
+在 `examples/core.yaml` 的 plugins 列表末尾追加以下内容即可支持客户端 TCP 重试。首帧和可选的 TLS 握手共用最多 2 秒，后续空闲超时不打断等待中的转发。需要 DoT 时另配监听端口，并提供证书和私钥。
+
+```yaml
+  - type: tcp_server
+    args:
+      entry: resolve
+      listen: "127.0.0.1:5353"
+      idle_timeout: 10
+```
 
 ### 现有完整配置
 
-原生检查会拒绝未实现的字段或插件，例如 include、API、TCP/DoH 入站、加密上游、健康检查、lazy_cache_ttl、持久化缓存、GeoSite、ECS 策略、jump 和 goto。不会跳过不认识的策略继续解析。需要这些能力时可保留现有 Go 启动方式，或显式提供原版程序的绝对路径。
+原生检查会拒绝未实现的字段或插件，例如 include、API、DoH/DoQ 入站、加密上游、健康检查、lazy_cache_ttl、持久化缓存、GeoSite、ECS 策略、jump 和 goto。不会跳过不认识的策略继续解析。需要这些能力时可保留现有 Go 启动方式，或显式提供原版程序的绝对路径。
 
 ```sh
 go version
@@ -37,7 +48,7 @@ MOSDNS_GO="$PWD/mosdns-go" "$bin" config check -c config.yaml
 MOSDNS_GO="$PWD/mosdns-go" "$bin" start -c config.yaml
 ```
 
-设置 MOSDNS_GO 后，如原生配置编译失败，启动器在绑定端口之前通过 exec 把原始 CLI 参数和整份配置交给 Go 校验或运行，终端会明确提示。此时处理请求的是 Go。未设置时直接退出。需要验证 Rust 时请清除 MOSDNS_GO，并检查启动消息中的 native UDP。监听端口绑定失败不会触发回退。
+设置 MOSDNS_GO 后，如原生配置编译失败，启动器在绑定端口之前通过 exec 把原始 CLI 参数和整份配置交给 Go 校验或运行，终端会明确提示。此时处理请求的是 Go。未设置时直接退出。需要验证 Rust 时请清除 MOSDNS_GO，并检查启动消息中的 native UDP 或 native TCP。监听端口绑定失败不会触发回退。
 
 ## 并发、缓存和故障
 
@@ -58,7 +69,7 @@ cargo build --release --locked
 python3 tests/udp.py target/release/mosdns-rust -v
 ```
 
-集成测试仅使用本机回环，覆盖来源地址、IPv6、EDNS、错包过滤、请求合并、过期重查、重试、竞速、TCP 回退、并发上限和超时恢复。
+集成测试仅使用本机回环，覆盖来源地址、IPv6、EDNS、错包过滤、请求合并、过期重查、重试、竞速、TCP 回退、DoT 证书验证、TCP 流水线与半帧、并发上限和超时恢复。
 
 ## 本机 UDP 吞吐量复测
 

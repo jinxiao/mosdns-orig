@@ -3,19 +3,38 @@ mod cache;
 mod config;
 mod engine;
 mod forward;
+mod tcp;
 mod udp;
 mod wire;
 
 use anyhow::{Context, Result, bail, ensure};
 use std::{env, fs, os::unix::process::CommandExt, path::PathBuf, process::Command, sync::Arc};
 
+enum Bound {
+    Udp(std::net::UdpSocket),
+    Tcp(std::net::TcpListener),
+}
+
 fn run(servers: Vec<Arc<config::Listener>>, workers: usize) -> Result<()> {
+    let protocol = match (
+        servers.iter().any(|s| s.tcp.is_none()),
+        servers.iter().any(|s| s.tcp.is_some()),
+    ) {
+        (true, true) => "UDP/TCP",
+        (true, false) => "UDP",
+        _ => "TCP",
+    };
     let mut groups = Vec::new();
     for _ in 0..workers {
         let mut group = Vec::new();
         for s in &servers {
             group.push((
-                udp::bind(s.addr).with_context(|| format!("bind {}", s.addr))?,
+                if s.tcp.is_some() {
+                    tcp::bind(s.addr).map(Bound::Tcp)
+                } else {
+                    udp::bind(s.addr).map(Bound::Udp)
+                }
+                .with_context(|| format!("bind {}", s.addr))?,
                 s.clone(),
             ));
         }
@@ -25,24 +44,29 @@ fn run(servers: Vec<Arc<config::Listener>>, workers: usize) -> Result<()> {
     for group in groups {
         let tx = tx.clone();
         std::thread::spawn(move || {
-            let result = std::panic::catch_unwind(|| -> Result<()> {
-                let rt = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()?;
-                rt.block_on(async move {
-                    let mut listeners = tokio::task::JoinSet::new();
-                    for (socket, s) in group {
-                        listeners.spawn(udp::serve(socket, s));
-                    }
-                    listeners.join_next().await.unwrap()??;
-                    bail!("UDP listener stopped")
-                })
-            });
+            // A panic terminates the server. No worker state is resumed.
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?;
+                    rt.block_on(async move {
+                        let mut listeners = tokio::task::JoinSet::new();
+                        for (socket, s) in group {
+                            match socket {
+                                Bound::Udp(socket) => listeners.spawn(udp::serve(socket, s)),
+                                Bound::Tcp(socket) => listeners.spawn(tcp::serve(socket, s)),
+                            };
+                        }
+                        listeners.join_next().await.unwrap()??;
+                        bail!("DNS listener stopped")
+                    })
+                }));
             let _ = tx.send(result.unwrap_or_else(|_| Err(anyhow::anyhow!("worker panicked"))));
         });
     }
     drop(tx);
-    eprintln!("mosdns-rust native UDP, {workers} workers");
+    eprintln!("mosdns-rust native {protocol}, {workers} workers");
     rx.recv()?
 }
 

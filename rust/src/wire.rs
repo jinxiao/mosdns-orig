@@ -1,4 +1,4 @@
-//! Single-question UDP codec. Only emit pointers into our literal question.
+//! Single-question DNS codec. Only emit pointers into our literal question.
 //! Upstream data is decoded and re-encoded by Hickory before entering the cache.
 use hickory_proto::op::{Edns, Message, MessageType, OpCode};
 use std::{borrow::Cow, net::IpAddr};
@@ -90,6 +90,13 @@ impl<'a> Query<'a> {
             dnssec,
         })
     }
+    pub fn parse_stream(b: &'a [u8]) -> Option<Self> {
+        // OPT advertises UDP capacity only. TCP frames have a 16-bit length.
+        Some(Self {
+            limit: u16::MAX as usize,
+            ..Self::parse(b)?
+        })
+    }
     pub fn into_owned(self) -> Query<'static> {
         Query {
             raw: Cow::Owned(self.raw.into_owned()),
@@ -159,7 +166,8 @@ impl<'a> Query<'a> {
             ]);
             out.extend(data);
             count += 1;
-            if out.len() > self.limit {
+            // Cache complete RRsets before applying the client transport limit.
+            if out.len() > self.limit.max(crate::cache::MAX_WIRE) {
                 break;
             }
         }
