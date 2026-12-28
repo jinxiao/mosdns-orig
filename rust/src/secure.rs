@@ -1,6 +1,7 @@
 //! Encrypted DNS transports. The physical dial target is independent of the
 //! certificate identity, HTTP authority and DoH endpoint path.
 use crate::forward::{Exchange, Fault};
+use crate::metrics::{Connections, Socket};
 use crate::{
     pool::{Lease, Pool},
     wire::{Query, word},
@@ -47,18 +48,18 @@ fn config() -> Result<ClientConfig> {
 }
 
 #[derive(Clone)]
-pub struct Dial(pub Arc<str>, pub u16);
+pub struct Dial(pub Arc<str>, pub u16, pub Connections);
 
 impl Dial {
-    async fn connect(&self) -> io::Result<TcpStream> {
+    async fn connect(&self) -> io::Result<Socket<TcpStream>> {
         let socket = TcpStream::connect((&*self.0, self.1)).await?;
         socket.set_nodelay(true)?;
-        Ok(socket)
+        Ok(self.2.track(socket))
     }
 }
 
 impl Service<Uri> for Dial {
-    type Response = TokioIo<TcpStream>;
+    type Response = TokioIo<Socket<TcpStream>>;
     type Error = io::Error;
     type Future = Pin<Box<dyn Future<Output = io::Result<Self::Response>> + Send>>;
     fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -74,7 +75,7 @@ pub struct Dot {
     tls: TlsConnector,
     name: ServerName<'static>,
     dial: Dial,
-    streams: Pool<TlsStream<TcpStream>>,
+    streams: Pool<TlsStream<Socket<TcpStream>>>,
 }
 
 impl Dot {
@@ -92,7 +93,7 @@ impl Dot {
         })
     }
 
-    pub async fn connect(&self) -> io::Result<TlsStream<TcpStream>> {
+    pub async fn connect(&self) -> io::Result<TlsStream<Socket<TcpStream>>> {
         let stream = self.dial.connect().await?;
         self.tls.connect(self.name.clone(), stream).await
     }

@@ -117,6 +117,55 @@ class Parity(unittest.TestCase):
         self.assertEqual(resolve(RUST, plugins, queries), expected)
         return expected
 
+    def test_metrics_collector(self):
+        def run(binary):
+            with socket.socket(type=socket.SOCK_DGRAM) as upstream:
+                upstream.bind(("127.0.0.1", 0))
+                upstream.settimeout(2)
+                plugins = [
+                    dict(type="cache", tag="store", args=dict(size=1024)),
+                    dict(type="forward", tag="resolver", args=dict(timeout_ms=150, upstreams=[
+                        dict(addr="127.0.0.1:1"),
+                        dict(addr="127.0.0.1:%d" % upstream.getsockname()[1], tag="used")])),
+                    sequence("sub", "metrics_collector inner", "$resolver used"),
+                    sequence("main", 'metrics_collector all "queries"', "$store",
+                             dict(matches="has_resp", exec="accept"), "$sub"),
+                ]
+                metrics = {}
+                def scrape(port):
+                    api = HTTPConnection("127.0.0.1", port, timeout=2)
+                    api.request("GET", "/metrics")
+                    response = api.getresponse()
+                    self.assertEqual(response.status, 200)
+                    self.assertIn("text/plain", response.getheader("Content-Type"))
+                    for line in response.read().decode().splitlines():
+                        if not line.startswith("mosdns_"):
+                            continue
+                        key, value = line.rsplit(" ", 1)
+                        if "_bucket{" in key or "_sum{" in key or "_conn_" in key:
+                            self.assertGreaterEqual(float(value), 0)
+                            if "_opened_total" in key:
+                                self.assertGreaterEqual(float(value), 1)
+                            value = 0
+                        metrics[key] = float(value)
+                    api.close()
+                def exchange(client, dest):
+                    for i, label in enumerate([b"good", b"good", b"fail"]):
+                        pkt = struct.pack("!6H", i, 256, 1, 0, 0, 0) + b"\x04" + label + b"\0\0\x01\0\x01"
+                        client.sendto(pkt, dest)
+                        if i != 1:
+                            data, addr = upstream.recvfrom(4096)
+                            if i == 0:
+                                upstream.sendto(data[:2] + b"\x81\x83" + data[4:], addr)
+                        self.assertEqual(client.recv(4096)[3] & 15, [3, 3, 2][i])
+                resolve(binary, plugins, [], exchange=exchange, after=scrape)
+                self.assertEqual(metrics['mosdns_cache_hit_total{tag="store"}'], 1)
+                self.assertEqual(metrics['mosdns_metrics_collector_err_total{name="inner"}'], 1)
+                self.assertEqual(metrics['mosdns_forward_all_failed_total{tag="resolver"}'], 1)
+                return metrics
+        self.maxDiff = 3000
+        self.assertEqual(run(GO), run(RUST))
+
     def test_query_trace_summary_debug(self):
         with tempfile.TemporaryDirectory() as folder:
             def run(binary):

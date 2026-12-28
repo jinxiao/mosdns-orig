@@ -18,6 +18,7 @@ mod hosts;
 mod http;
 mod limiter;
 mod logging;
+mod metrics;
 mod pipeline;
 mod pool;
 mod records;

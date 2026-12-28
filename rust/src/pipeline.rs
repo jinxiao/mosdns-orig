@@ -23,7 +23,7 @@ const WIDTH: usize = 64;
 static IDLE: Semaphore = Semaphore::const_new(256);
 
 pub enum Dialer {
-    Tcp(SocketAddr),
+    Tcp(SocketAddr, crate::metrics::Connections),
     Tls(Box<Dot>),
 }
 
@@ -189,10 +189,10 @@ impl Dialer {
         state: (Arc<Semaphore>, Arc<Notify>),
     ) -> io::Result<()> {
         let error = match self {
-            Self::Tcp(addr) => match connect(TcpStream::connect(addr), &state).await {
+            Self::Tcp(addr, connections) => match connect(TcpStream::connect(addr), &state).await {
                 Ok(socket) => {
                     socket.set_nodelay(true)?;
-                    return serve(socket, rx, idle, state).await;
+                    return serve(connections.track(socket), rx, idle, state).await;
                 }
                 Err(e) => e,
             },
@@ -375,7 +375,10 @@ mod tests {
 
     #[tokio::test]
     async fn retire_after_last_id_and_release_canceled_slots() {
-        let pipeline = Pipeline::new(Dialer::Tcp("127.0.0.1:1".parse().unwrap()), 10);
+        let pipeline = Pipeline::new(
+            Dialer::Tcp("127.0.0.1:1".parse().unwrap(), Default::default()),
+            10,
+        );
         let end = Instant::now() + Duration::from_secs(1);
         let first = pipeline.reserve(vec![0, 3], end);
         let slots = first.slot.as_ref().unwrap().semaphore().clone();

@@ -118,6 +118,9 @@ impl Health {
                 Err(current) => count = current,
                 Ok(_) => {
                     if next == -1 {
+                        if let Some(stats) = &target.stats {
+                            stats.healthy.set(0);
+                        }
                         let target = target.clone();
                         tokio::spawn(async move {
                             let health = target.health.as_ref().unwrap();
@@ -140,6 +143,9 @@ impl Health {
             if let Ok(Ok(_)) = timeout_at(end, target.exchange(&monitor.question, end)).await
                 && Instant::now() < end
             {
+                if let Some(stats) = &target.stats {
+                    stats.healthy.set(1);
+                }
                 self.failures.store(0, Relaxed);
                 return;
             }

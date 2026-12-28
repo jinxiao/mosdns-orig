@@ -107,6 +107,7 @@ pub struct Listener {
 
 #[derive(Clone)]
 pub enum Action {
+    Metrics(Arc<crate::metrics::Sequence>),
     Trace,
     Summary(Arc<str>),
     Debug(Arc<str>),
@@ -330,6 +331,10 @@ fn step(
                 _ => bail!("unexpected executable arguments"),
             }
         }
+        ["metrics_collector", ..] => Action::Metrics(Arc::new(crate::metrics::Sequence::new(
+            &registry.metrics,
+            s.exec.trim()["metrics_collector".len()..].trim(),
+        )?)),
         ["query_trace"] => Action::Trace,
         [kind @ ("query_summary" | "debug_print"), ..] => {
             let title = s.exec.trim()[kind.len()..].trim();
@@ -542,7 +547,11 @@ fn build(mut cfg: Config) -> Result<Plan> {
                 Action::Reverse(reverse)
             }
             "cache" => {
-                let cache = Arc::new(Cache::new(from_value(args)?)?);
+                let mut cache = Cache::new(from_value(args)?)?;
+                if cfg.api.enabled() {
+                    cache.stats = Some(crate::metrics::CacheStats::new(&registry.metrics, &tag)?);
+                }
+                let cache = Arc::new(cache);
                 if let Some(path) = cache.path() {
                     ensure!(paths.insert(path.to_owned()), "duplicate cache dump path");
                     snapshots.push(cache.clone());
@@ -550,7 +559,12 @@ fn build(mut cfg: Config) -> Result<Plan> {
                 registry.caches.insert(tag.clone(), cache.clone());
                 Action::Cache(cache)
             }
-            "forward" => Action::Forward(Arc::new(Forward::new(from_value(args)?)?)),
+            "forward" => Action::Forward(Arc::new(Forward::new(
+                from_value(args)?,
+                cfg.api
+                    .enabled()
+                    .then_some((&registry.metrics, tag.as_str())),
+            )?)),
             "ecs_handler" => Action::Edns(Arc::new(crate::edns::Rule::Subnet(
                 crate::edns::Handler::new(from_value(args)?)?,
             ))),
@@ -578,6 +592,11 @@ fn build(mut cfg: Config) -> Result<Plan> {
                 let chain_logs = rules.iter().any(|rule| rule.action.logs_queries());
                 for rule in &mut rules {
                     rule.chain_logs = chain_logs;
+                    if let Action::Cache(cache) = &rule.action
+                        && rule.label.exec == "cache"
+                    {
+                        registry.inline_caches.push(cache.clone());
+                    }
                     if let Action::Prefer(selector) = &rule.action {
                         registry.selectors.push(selector.clone());
                     }

@@ -23,6 +23,7 @@ MOSDNS_WORKERS=2 "$bin" start -c rust/examples/core.yaml
 | tcp_server | 与 UDP 共用规则和缓存，可用同一端口。支持 idle_timeout（秒，默认 10）和 cert、key（PEM，须同时指定，启用 DoT）。每个监听器最多 4096 条连接，每条连接最多 32 个并行转发。 |
 | sequence | 按顺序执行，支持引用此前定义的 `$tag`、内联 cache、forward、black_hole、reject（0–4095）、accept、return、jump、goto、mark、drop_resp、ttl、sleep。matches 可用字符串或列表，支持 !、_true、_false、has_resp、has_wanted_ans、env、random、mark、数字 qtype、qclass、rcode 以及 qname、cname、client_ip、resp_ip、ptr_ip、string_exp。 |
 | query_summary、debug_print、query_trace | 在 sequence 中使用。摘要记录下游结束时的结果与耗时，debug_print 输出当前 DNS 报文，二者可追加自定义标题。query_trace 为匹配的查询记录规则、缓存、主备分支、上游选择与最终结果。见[查询追踪](../docs/query-trace.md)。 |
+| metrics_collector | 在 sequence 内联使用，例如 `exec: metrics_collector incoming`。每个采集器的名称必须非空且全局唯一。 |
 | forward_edns0opt | 在 sequence 内联使用，例如 `forward_edns0opt 3 15`。仅传递列表中的客户端和上游 EDNS 选项，保留顺序和重复项。 |
 | ecs_handler | 支持 forward、preset、send，按此顺序选择客户端 ECS、指定地址或客户端地址，默认 mask4 为 24、mask6 为 48。仅转发客户端 ECS 时回显上游作用域。兼容内联 `ecs 192.0.2.1`。 |
 | prefer_ipv4、prefer_ipv6 | 在 sequence 中内联使用。另一地址族的查询会同时检查首选类型，发现首选记录则返回带 SOA 的空应答。原查询完成后最多再等 500 毫秒。每条规则独立缓存命中的域名 1 小时，最多 65536 条，与 fallback 共用分支数量和超时限制。 |
@@ -85,7 +86,9 @@ TCP 和 DoT 配置 enable_pipeline 为 true，或使用 tcp+pipeline:// 和 tls+
 
 命名集合支持 [auto_reload、manual_reload 和 reload_interval](../docs/rule-reload.md)。定时检查默认每 60 秒执行一次。更新时会在后台构建整个集合，解析失败或文件在加载期间变化时保留原有规则。嵌套的集合引用会自动看到更新。直接写在匹配器里的 &文件名只在启动时读取。
 
-使用手动重载时，请设置顶层 `api: {http: "127.0.0.1:9091", status: false}`。启用 manual_reload 后，`POST /plugins/集合标签/reload` 成功返回 204，失败返回 500。该接口没有身份验证，建议仅监听回环地址。当前原生 API 提供重载、反向查询和缓存管理，尚无状态页、指标和诊断接口。
+使用手动重载时，请设置顶层 `api: {http: "127.0.0.1:9091", status: false}`。启用 manual_reload 后，`POST /plugins/集合标签/reload` 成功返回 204，失败返回 500。该接口没有身份验证，建议仅监听回环地址。当前原生 API 提供重载、反向查询、缓存管理和 Prometheus 指标，尚无状态页和诊断接口。
+
+启用 API 后用 `GET /metrics` 抓取指标。命名缓存按 tag 统计，forward 为插件统计整体失败次数，并为有标签的上游按 tag 和 upstream 统计连接、请求、超时、取消、健康状态与延迟。把 `metrics_collector incoming` 放在序列开头，可按 name 统计后续规则的请求量、处理中的请求数、失败数和有应答请求的毫秒延迟分布。Linux 还提供进程指标。Rust 进程没有 Go 运行时指标。
 
 ### 过期缓存
 

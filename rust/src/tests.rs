@@ -74,6 +74,22 @@ fn config_errors_are_explicit() {
 }
 
 #[test]
+fn unique_metric_names() {
+    let yaml = include_str!("../examples/core.yaml");
+    for (exec, ok) in [
+        ("metrics_collector", false),
+        ("metrics_collector repeated", false),
+        ("metrics_collector separate", true),
+    ] {
+        let config = yaml.replace(
+            "      - exec: $local_cache",
+            &format!("      - exec: metrics_collector repeated\n      - exec: {exec}"),
+        );
+        assert_eq!(config::compile(&config).is_ok(), ok);
+    }
+}
+
+#[test]
 fn execute_example() {
     let listener = config::compile(include_str!("../examples/core.yaml"))
         .unwrap()

@@ -103,6 +103,28 @@ def forward(*endpoints, options="", timeout=500):
 """ + "".join(f'        - addr: "127.0.0.1:{s.getsockname()[1]}"\n' for s in endpoints)
 
 
+def api_port():
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def upstream_metrics(port, tag):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
+    try:
+        conn.request("GET", "/metrics")
+        resp = conn.getresponse()
+        assert resp.status == 200
+        result = {}
+        for line in resp.read().decode().splitlines():
+            if line.startswith("mosdns_forward_") and f'upstream="{tag}"' in line:
+                name = line.split("{")[0].removeprefix("mosdns_forward_")
+                result[name] = float(line.rsplit(" ", 1)[1])
+        return result
+    finally:
+        conn.close()
+
+
 class UDP(unittest.TestCase):
     def test_preference_warning_context(self):
         with tempfile.TemporaryDirectory() as folder, local_socket() as up, local_socket() as client:
@@ -1244,11 +1266,13 @@ class UDP(unittest.TestCase):
         exec: $up a
       - matches: "!has_resp"
         exec: $up a b a"""
-            with running(rules, forwarder) as port:
+            api = api_port()
+            with running(rules, forwarder, api=api) as port:
                 client.connect(("127.0.0.1", port))
                 client.send(query(1, b"only"))
                 self.assertEqual(a.recv(2048)[12:17], b"\x04only")
                 self.assertEqual(client.recv(2048)[3] & 15, 2)
+                self.assertEqual(upstream_metrics(api, "a")["healthy"], 0)
                 # All members in the single-tag subset were ejected. A
                 # different subset shares the outage and must skip a.
                 client.send(query(2, b"only"))
@@ -1268,6 +1292,12 @@ class UDP(unittest.TestCase):
                 packet, addr = a.recvfrom(2048)
                 a.sendto(response(packet), addr)
                 self.assertEqual(client.recv(2048)[7], 1)
+
+                stats = upstream_metrics(api, "a")
+                self.assertEqual(stats["healthy"], 1)
+                self.assertEqual(stats["query_total"], 2)  # Exclude probe.
+                self.assertEqual(stats["timeout_total"], 1)
+                self.assertEqual(stats["err_total"], 1)
 
     def test_tagged_round_robin_rotation(self):
         with local_socket() as first, local_socket() as last, local_socket() as s:
@@ -1293,15 +1323,36 @@ class UDP(unittest.TestCase):
     def test_health_race_cancellation(self):
         opts = """      concurrent: 2
       health_check: {enabled: true, failure_threshold: 1, interval_ms: 5000}"""
-        with local_socket() as a, local_socket() as b, local_socket() as client, running(
-                "      - exec: $up", forward(a, b, options=opts)) as port:
-            client.connect(("127.0.0.1", port))
-            for i in range(4):
-                client.send(query(i))
-                a.recv(2048)
-                request, addr = b.recvfrom(2048)
-                b.sendto(response(request), addr)
-                self.assertEqual(client.recv(2048)[7], 1)
+        api = api_port()
+        with local_socket() as a, local_socket() as b, local_socket() as client:
+            providers = forward(a, b, options=opts)
+            for name, sock in [("slow", a), ("fast", b)]:
+                addr = f'"127.0.0.1:{sock.getsockname()[1]}"'
+                providers = providers.replace(addr, addr + "\n          tag: " + name)
+            with running("      - exec: $up", providers, api=api) as port:
+                client.connect(("127.0.0.1", port))
+                for i in range(4):
+                    client.send(query(i))
+                    a.recv(2048)
+                    request, addr = b.recvfrom(2048)
+                    b.sendto(response(request), addr)
+                    self.assertEqual(client.recv(2048)[7], 1)
+                end = time.monotonic() + 2
+                while True:
+                    slow = upstream_metrics(api, "slow")
+                    if slow["canceled_total"] == 4 or time.monotonic() > end:
+                        break
+                    time.sleep(.01)
+                self.assertEqual(slow["query_total"], 4)
+                self.assertEqual(slow["canceled_total"], 4)
+                self.assertEqual(slow["err_total"], 0)
+                self.assertEqual(slow["thread"], 0)
+                self.assertEqual(slow["conn_opened_total"], 4)
+                self.assertEqual(slow["conn_closed_total"], 4)
+                fast = upstream_metrics(api, "fast")
+                self.assertEqual(fast["conn_opened_total"], 1)
+                self.assertEqual(fast["conn_closed_total"], 0)
+                self.assertEqual(fast["response_latency_millisecond_count"], 4)
 
     def test_extended_rcode_race_and_health(self):
         options = """      concurrent: 2

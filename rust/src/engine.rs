@@ -18,6 +18,7 @@ use std::{
 use tokio::time::Instant;
 
 enum After {
+    Metrics(crate::metrics::Timer),
     Summary(Arc<Label>, Arc<str>),
     Edns(Arc<crate::edns::Rule>),
     Remember(Arc<crate::selector::Selector>),
@@ -174,6 +175,10 @@ impl Request {
                     continue;
                 }
                 match &rule.action {
+                    Action::Metrics(m) => {
+                        self.frame.after.push(After::Metrics(m.start()));
+                        continue;
+                    }
                     Action::Trace => {
                         if let Some(log) = &mut self.log {
                             log.enable(&rule.label, q);
@@ -278,6 +283,9 @@ impl Request {
                     Action::Cache(cache) => {
                         let partition = self.edns.partition();
                         let hit = partition.and_then(|p| cache.lookup(q, p));
+                        if let Some(stats) = &cache.stats {
+                            stats.record(hit.as_ref());
+                        }
                         if let Some(trace) = self.trace() {
                             let result = match &hit {
                                 Some(hit) if hit.stale => "lazy_hit",
@@ -368,6 +376,7 @@ impl Request {
             while let Some(action) = self.frame.after.pop() {
                 let q = self.current.as_deref().unwrap_or(original);
                 match action {
+                    After::Metrics(timer) => timer.finish(false, self.answer.is_some()),
                     After::Summary(label, title) => {
                         if let Some(log) = &self.log {
                             log.logger.emit(
@@ -496,10 +505,10 @@ impl Request {
         if Instant::now() >= deadline {
             self.failure = "context deadline exceeded";
         }
-        let Some(log) = &self.log else { return };
-        for frame in std::iter::once(&self.frame).chain(self.callers.iter().rev()) {
+
+        for frame in std::iter::once(&mut self.frame).chain(self.callers.iter_mut().rev()) {
             if !frame.delegated
-                && let Some(trace) = &log.trace
+                && let Some(trace) = self.log.as_ref().and_then(|log| log.trace.as_ref())
                 && let Some(rule) = frame.next.checked_sub(1).and_then(|i| frame.rules.get(i))
                 && matches!(
                     rule.action,
@@ -508,18 +517,20 @@ impl Request {
             {
                 trace.rule(&rule.label, "error", None);
             }
-            for after in frame.after.iter().rev() {
+            for after in frame.after.drain(..).rev() {
                 match after {
+                    After::Metrics(timer) => timer.finish(true, self.answer.is_some()),
                     After::Summary(label, title) => {
+                        let Some(log) = &self.log else { continue };
                         let q = self.current.as_deref().unwrap_or(original);
                         log.logger.emit(
                             Level::Info,
                             &label.logger,
-                            title,
+                            &title,
                             log.summary(q, self.answer.as_deref(), Some(self.failure)),
                         );
                     }
-                    After::Restore(prev) => self.current = prev.clone(),
+                    After::Restore(prev) => self.current = prev,
                     _ => (),
                 }
             }

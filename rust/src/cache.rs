@@ -59,9 +59,27 @@ struct Entry {
     ttls: Vec<usize>,
 }
 
+pub async fn cleanup(mut caches: Vec<Arc<Cache>>) -> std::io::Result<()> {
+    let period = std::time::Duration::from_secs(10);
+    let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        timer.tick().await;
+        caches = tokio::task::spawn_blocking(move || {
+            let now = Instant::now();
+            for cache in &caches {
+                cache.expire(now);
+            }
+            caches
+        })
+        .await?;
+    }
+}
+
 type Shard = Mutex<LruCache<Vec<u8>, Entry>>;
 
 pub struct Cache {
+    pub stats: Option<crate::metrics::CacheStats>,
     shards: Vec<Shard>,
     hash: RandomState,
     nx: u32,
@@ -83,7 +101,8 @@ impl Cache {
             "invalid negative cache TTL"
         );
         ensure!(size <= 10_000_000, "cache too large");
-        let count = (size / 256).clamp(1, 32);
+        // Bound a maintenance pass under any individual shard lock.
+        let count = (size / 256).clamp(1, 32).max(size.div_ceil(4096));
         let shards = (0..count)
             .map(|i| {
                 let cap = size / count + usize::from(i < size % count);
@@ -92,6 +111,7 @@ impl Cache {
             .collect();
         Ok(Self {
             shards,
+            stats: None,
             hash: RandomState::new(),
             nx,
             fail,
@@ -101,6 +121,43 @@ impl Cache {
             file: dump::FileOptions::new(o.dump_file, o.dump_interval),
             updating: RefreshKeys::default(),
         })
+    }
+    fn expire(&self, now: Instant) {
+        for shard in &self.shards {
+            let mut guard = shard.lock().unwrap();
+            let expired: Vec<_> = guard
+                .iter()
+                .filter(|(_, entry)| {
+                    now.saturating_duration_since(entry.saved).as_secs() >= u64::from(entry.retain)
+                })
+                .map(|(key, _)| key.clone())
+                .collect();
+            drop(guard);
+            for chunk in expired.chunks(128) {
+                let mut removed = Vec::with_capacity(chunk.len());
+                guard = shard.lock().unwrap();
+                for key in chunk {
+                    if guard.peek(key).is_some_and(|entry| {
+                        now.saturating_duration_since(entry.saved).as_secs()
+                            >= u64::from(entry.retain)
+                    }) {
+                        removed.push(guard.pop_entry(key));
+                    }
+                }
+                drop(guard);
+                drop(removed);
+            }
+        }
+    }
+    pub fn sample_size(&self) {
+        if let Some(stats) = &self.stats {
+            stats.size.set(
+                self.shards
+                    .iter()
+                    .map(|shard| shard.lock().unwrap().len() as i64)
+                    .sum(),
+            );
+        }
     }
     fn index(&self, key: &[u8]) -> usize {
         self.hash.hash_one(key) as usize % self.shards.len()
@@ -309,6 +366,7 @@ mod tests {
         let new = q.local(&["192.0.2.2".parse().unwrap()]).unwrap();
         cache.put(&q, &old, None);
         age(2);
+        cache.expire(Instant::now());
         let ticket = cache.get(&q).unwrap().refresh.unwrap();
         assert!(cache.get(&q).unwrap().refresh.is_none());
         cache.put(&q, &old, None);
@@ -320,7 +378,8 @@ mod tests {
         cache.put(&q, &old, Some(&ticket));
         assert_eq!(cache.get(&q).unwrap().data, new);
         age(30);
-        assert!(cache.get(&q).is_none());
+        cache.expire(Instant::now());
+        assert!(cache.shard(key).lock().unwrap().is_empty());
         cache.put(&q, &q.error(3), None);
         age(2);
         assert!(cache.get(&q).is_none());

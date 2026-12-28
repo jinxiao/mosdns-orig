@@ -74,10 +74,12 @@ impl Api {
 
 #[derive(Default)]
 pub struct Registry {
+    pub metrics: prometheus::Registry,
     pub selectors: Vec<Arc<crate::selector::Selector>>,
     pub reverse: crate::cache::api::ReverseRoutes,
     pub limiters: HashMap<String, Arc<crate::limiter::Limiter>>,
     pub caches: crate::cache::api::Caches,
+    pub inline_caches: Vec<Arc<crate::cache::Cache>>,
     manual: HashMap<String, Job>,
     timers: Vec<(String, Duration, Job)>,
 }
@@ -147,10 +149,6 @@ impl Registry {
     pub fn validate(&self, api: &Api) -> Result<()> {
         ensure!(api.status != Some(true), "status API not implemented");
         if !api.http.is_empty() {
-            ensure!(
-                !self.manual.is_empty() || !self.caches.is_empty() || !self.reverse.is_empty(),
-                "no supported API routes"
-            );
             let local = if let Ok(addr) = api.http.parse::<SocketAddr>() {
                 addr.ip().to_canonical().is_loopback()
             } else {
@@ -221,6 +219,11 @@ pub struct Background {
 
 impl Background {
     pub fn start(self, tasks: &mut JoinSet<std::io::Result<()>>) -> std::io::Result<()> {
+        let mut caches = self.registry.inline_caches;
+        caches.extend(self.registry.caches.values().cloned());
+        if !caches.is_empty() {
+            tasks.spawn(crate::cache::cleanup(caches));
+        }
         if !self.registry.selectors.is_empty() {
             tasks.spawn(crate::selector::cleanup(self.registry.selectors));
         }
@@ -245,7 +248,12 @@ impl Background {
         }
         if let Some(socket) = self.socket {
             let listener = tokio::net::TcpListener::from_std(socket)?;
+            let scraper = Arc::new(crate::metrics::Scraper::new(
+                self.registry.metrics,
+                self.registry.caches.clone(),
+            ));
             let router = Router::new()
+                .route("/metrics", axum::routing::get(move || scraper.scrape()))
                 .route("/plugins/{tag}/reload", post(manual))
                 .with_state(Arc::new(self.registry.manual))
                 .fallback_service(crate::cache::api::router(

@@ -1,5 +1,6 @@
 mod fault;
 mod health;
+use crate::metrics::{self, Connections, Socket};
 pub(crate) use fault::Fault;
 pub(crate) type Exchange = Result<crate::wire::Reply, Fault>;
 type Trace<'a> = Option<(&'a crate::logging::query::Trace, &'a str)>;
@@ -68,6 +69,7 @@ enum Endpoint {
 }
 
 struct Target {
+    stats: Option<Arc<metrics::Upstream>>,
     index: usize,
     tag: String,
     health: Option<health::Health>,
@@ -108,13 +110,22 @@ fn host_port(input: &str, default: u16) -> Result<(&str, u16)> {
 impl Target {
     fn parse(
         index: usize,
-        value: &str,
-        idle: u32,
-        addresses: Option<Addresses>,
-        enable_pipeline: bool,
-        tag: String,
+        up: Upstream,
         monitor: Option<Arc<health::Monitor>>,
+        stats: Option<metrics::Upstream>,
     ) -> Result<Self> {
+        let connections = stats
+            .as_ref()
+            .map(|stats| stats.connections.clone())
+            .unwrap_or_default();
+        let Upstream {
+            tag,
+            addr,
+            idle_timeout: idle,
+            dial_addr: addresses,
+            enable_pipeline,
+        } = up;
+        let value = addr.as_str();
         let (scheme, rest) = value.split_once("://").unwrap_or(("udp", value));
         let pipeline = enable_pipeline || scheme.ends_with("+pipeline");
         let scheme = match scheme {
@@ -162,7 +173,11 @@ impl Target {
             }
             let endpoint = match scheme {
                 "tls" => {
-                    let tls = Box::new(Dot::new(host, Dial(dest.into(), port), idle)?);
+                    let tls = Box::new(Dot::new(
+                        host,
+                        Dial(dest.into(), port, connections.clone()),
+                        idle,
+                    )?);
                     if pipeline {
                         Endpoint::Pipeline(Pipeline::new(Dialer::Tls(tls), idle))
                     } else {
@@ -172,14 +187,17 @@ impl Target {
                 "tcp" if pipeline => {
                     let addr =
                         SocketAddr::new(ip.context("expected numeric TCP destination")?, port);
-                    Endpoint::Pipeline(Pipeline::new(Dialer::Tcp(addr), idle))
+                    Endpoint::Pipeline(Pipeline::new(Dialer::Tcp(addr, connections.clone()), idle))
                 }
-                "https" => {
-                    Endpoint::Https(Box::new(Doh::new(value, Dial(dest.into(), port), idle)?))
-                }
+                "https" => Endpoint::Https(Box::new(Doh::new(
+                    value,
+                    Dial(dest.into(), port, connections.clone()),
+                    idle,
+                )?)),
                 _ => Endpoint::Plain(Plain::new(
                     SocketAddr::new(ip.context("expected numeric UDP/TCP destination")?, port),
                     scheme == "tcp",
+                    connections.clone(),
                     idle,
                 )),
             };
@@ -187,6 +205,7 @@ impl Target {
         }
         Ok(Self {
             index,
+            stats: stats.map(Arc::new),
             tag,
             health: monitor.map(health::Health::new),
             endpoints,
@@ -198,15 +217,31 @@ impl Target {
         self.health.as_ref().is_none_or(health::Health::healthy)
     }
 
-    async fn ask(self: &Arc<Self>, q: &Query<'_>, deadline: Instant) -> Exchange {
-        if Instant::now() >= deadline {
-            return Err(Fault::Timeout);
-        }
-        let result = match timeout_at(deadline, self.exchange(q, deadline)).await {
-            Ok(outcome) if Instant::now() < deadline => outcome,
-            _ => Err(Fault::Timeout),
+    fn begin(&self) -> Option<metrics::Attempt> {
+        self.stats.as_ref().map(metrics::Upstream::start)
+    }
+
+    async fn ask(
+        self: &Arc<Self>,
+        q: &Query<'_>,
+        deadline: Instant,
+        attempt: Option<metrics::Attempt>,
+    ) -> Exchange {
+        // A local scheduling delay is a timeout for the caller, but tells
+        // us nothing about an upstream we never contacted.
+        let started = Instant::now() < deadline;
+        let result = if !started {
+            Err(Fault::Timeout)
+        } else {
+            match timeout_at(deadline, self.exchange(q, deadline)).await {
+                Ok(outcome) if Instant::now() < deadline => outcome,
+                _ => Err(Fault::Timeout),
+            }
         };
-        if let Some(health) = &self.health {
+        if let Some(attempt) = attempt {
+            attempt.finish(&result);
+        }
+        if started && let Some(health) = &self.health {
             health.record(self, result.is_ok());
         }
         result
@@ -250,15 +285,17 @@ impl Endpoint {
 struct Plain {
     addr: SocketAddr,
     tcp: bool,
-    datagrams: Pool<UdpSocket>,
-    streams: Pool<TcpStream>,
+    connections: Connections,
+    datagrams: Pool<Socket<UdpSocket>>,
+    streams: Pool<Socket<TcpStream>>,
 }
 
 impl Plain {
-    fn new(addr: SocketAddr, tcp: bool, idle: u32) -> Self {
+    fn new(addr: SocketAddr, tcp: bool, connections: Connections, idle: u32) -> Self {
         Self {
             addr,
             tcp,
+            connections,
             datagrams: Pool::new(Duration::from_secs(if idle == 0 {
                 300
             } else {
@@ -286,11 +323,11 @@ impl Plain {
                     };
                     let socket = UdpSocket::bind(bind).await?;
                     socket.connect(self.addr).await?;
-                    Lease::new(socket, id)
+                    Lease::new(self.connections.track(socket), id)
                 }
             };
             sent[..2].copy_from_slice(&id.to_be_bytes());
-            let socket = &lease.socket;
+            let socket = &lease.socket.inner;
             socket.send(&sent).await?;
             // A slow resolver may keep thousands of queries in flight. Share
             // one full-size receive buffer per worker, never across an await.
@@ -326,8 +363,9 @@ impl Plain {
                 return Ok(reply);
             }
         }
-        let mut stream = TcpStream::connect(self.addr).await?;
-        stream.set_nodelay(true)?;
+        let socket = TcpStream::connect(self.addr).await?;
+        socket.set_nodelay(true)?;
+        let mut stream = self.connections.track(socket);
         let buf = tcp_exchange(&mut stream, &sent).await?;
         let reply = q.validate(&buf, &sent).ok_or(Fault::Invalid)?;
         self.streams.put(Lease::new(stream, id));
@@ -379,6 +417,7 @@ impl Drop for Leader<'_> {
 }
 
 pub struct Forward {
+    failed: Option<prometheus::IntCounter>,
     targets: Vec<Arc<Target>>,
     width: usize,
     round_robin: bool,
@@ -405,9 +444,9 @@ impl Forward {
                 });
             }
         }
-        Self::new(options)
+        Self::new(options, None)
     }
-    pub fn new(o: Options) -> Result<Self> {
+    pub fn new(o: Options, export: Option<(&prometheus::Registry, &str)>) -> Result<Self> {
         ensure!(
             !o.upstreams.is_empty() && o.timeout_ms <= 60000 && o.retries <= 3,
             "invalid upstream list, timeout or retries"
@@ -429,14 +468,15 @@ impl Forward {
                 up.tag.is_empty() || tags.insert(up.tag.clone()),
                 "duplicate upstream tag"
             );
+            let stats = export
+                .filter(|_| !up.tag.is_empty())
+                .map(|(reg, tag)| metrics::Upstream::new(reg, tag, &up.tag))
+                .transpose()?;
             targets.push(Arc::new(Target::parse(
                 targets.len(),
-                &up.addr,
-                up.idle_timeout,
-                up.dial_addr,
-                up.enable_pipeline,
-                up.tag,
+                up,
                 monitor.clone(),
+                stats,
             )?));
         }
         let width = (o.concurrent.clamp(1, 3) as usize).min(targets.len());
@@ -446,6 +486,9 @@ impl Forward {
             o.timeout_ms
         });
         Ok(Self {
+            failed: export
+                .map(|(reg, tag)| metrics::all_failed(reg, tag))
+                .transpose()?,
             targets,
             width,
             round_robin: rr,
@@ -475,6 +518,7 @@ impl Forward {
             }
         }
         Ok(Self {
+            failed: self.failed.clone(),
             width: self.width.min(targets.len()),
             targets,
             round_robin: self.round_robin,
@@ -521,6 +565,22 @@ impl Forward {
     }
 
     pub async fn resolve(
+        &self,
+        q: &Arc<Query<'static>>,
+        end: Instant,
+        log: &mut Option<Box<crate::logging::query::Context>>,
+        logger: &Arc<crate::logging::Logger>,
+        plugin: &str,
+    ) -> Outcome {
+        let result = self.resolve_inner(q, end, log, logger, plugin).await;
+        if result.is_err()
+            && let Some(failed) = &self.failed
+        {
+            failed.inc();
+        }
+        result
+    }
+    async fn resolve_inner(
         &self,
         q: &Arc<Query<'static>>,
         end: Instant,
@@ -642,7 +702,7 @@ impl Forward {
             }
             if count == 1 {
                 let target = &self.targets[group[0]];
-                match target.ask(q, deadline).await {
+                match target.ask(q, deadline, target.begin()).await {
                     Ok(reply) => return Ok(selected(group[0], reply)),
                     Err(kind) => {
                         error = kind.category();
@@ -655,7 +715,9 @@ impl Forward {
             for &i in &group[..count] {
                 let target = self.targets[i].clone();
                 let q = q.clone();
-                tasks.spawn(async move { (i, target.ask(&q, deadline).await) });
+                // Count even a loser dropped before Tokio first polls its task.
+                let attempt = target.begin();
+                tasks.spawn(async move { (i, target.ask(&q, deadline, attempt).await) });
             }
             // Each worker enforces the deadline. Let timed-out attempts
             // record their health before selecting the next retry group.
@@ -685,5 +747,39 @@ impl Forward {
             }
         }
         Err(error)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dispatch_cancellation_and_local_deadline_do_not_eject() {
+        let opts=serde_yaml_ng::from_str("upstreams: [{tag: test, addr: '127.0.0.1:1'}]\nhealth_check: {enabled: true, failure_threshold: 1}").unwrap();
+        let metrics = prometheus::Registry::new();
+        let f = Forward::new(opts, Some((&metrics, "up"))).unwrap();
+        let target = &f.targets[0];
+        let q = Query::probe(&[0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1]).unwrap();
+        drop(target.ask(&q, Instant::now(), target.begin()));
+        assert!(matches!(
+            target.ask(&q, Instant::now(), target.begin()).await,
+            Err(Fault::Timeout)
+        ));
+        assert!(target.healthy());
+        let text = prometheus::TextEncoder::new()
+            .encode_to_string(&metrics.gather())
+            .unwrap();
+        for (name, value) in [
+            ("query_total", 2),
+            ("thread", 0),
+            ("timeout_total", 1),
+            ("canceled_total", 1),
+            ("conn_opened_total", 0),
+        ] {
+            assert!(text.contains(&format!(
+                "mosdns_forward_{name}{{tag=\"up\",upstream=\"test\"}} {value}\n"
+            )));
+        }
     }
 }
