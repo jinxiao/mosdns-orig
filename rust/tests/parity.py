@@ -1039,6 +1039,55 @@ $GENERATE 1-2 new$ A (
                                            env=ENV, capture_output=True, timeout=5)
                     self.assertNotEqual(check.returncode, 0, (binary, pattern))
 
+    def test_redirect_text_suffix(self):
+        redirect = dict(type="redirect", tag="alias", args=dict(rules=[r"local.test foo\.bar.test"]))
+        def exchange(client, addr):
+            request = bytes.fromhex("123401000001000000000000056c6f63616c04746573740000010001")
+            client.sendto(request, addr)
+            answer = client.recv(2048)
+            self.assertEqual(answer[3] & 15, 3)
+            self.assertEqual(answer[12:len(request)], request[12:])
+            # The target still has a single first label on the wire.
+            self.assertIn(b"\x07foo.bar", answer[len(request):])
+        for extra in ["", " a b c d"]:
+            rules = sequence("main", "$alias",
+                             dict(matches="qname domain:bar.test" + extra, exec="reject 3"),
+                             "reject 5")
+            for binary in (GO, RUST):
+                resolve(binary, [redirect, rules], [], exchange=exchange)
+
+    def test_text_suffix_boundaries(self):
+        cases = [
+            ([b"a", b"example", b"test"], 4),
+            ([b"a.example", b"test"], 3),
+            ([b"b.eXaMpLe", b"TEST"], 3),
+            ([b"x", b".example", b"test"], 3),
+            ([b"a.example.test"], 5),
+            ([b"a", b"example.test"], 5),
+            ([b"xexample", b"test"], 5),
+            ([b"a.", b"example", b"test"], 3),
+            ([bytes([255]), b"example", b"test"], 3),
+            ([b"example", b"test."], 5),
+        ]
+        def exchange(client, addr):
+            for i, (labels, expected) in enumerate(cases):
+                name = b"".join(bytes([len(label)])+label for label in labels) + bytes(1)
+                wire = struct.pack("!6H", i, 256, 1, 0, 0, 0) + name + struct.pack("!HH", 1, 1)
+                client.sendto(wire, addr)
+                data = client.recv(2048)
+                self.assertEqual(data[3] & 15, expected, (labels, binary, action))
+                self.assertEqual(data[12:], wire[12:])
+        providers = [
+            dict(type="domain_set", tag="names", args=dict(exps=["example.test"])),
+            dict(type="hosts", tag="h", args=dict(entries=["domain:example.test 192.0.2.2"]))]
+        for action in ["qname example.test", "qname $names", "has_resp"]:
+            rules = [dict(matches="qname full:a.example.test", exec="reject 4")]
+            if action == "has_resp":
+                rules.append("$h")
+            rules.extend([dict(matches=action, exec="reject 3"), "reject 5"])
+            for binary in (GO, RUST):
+                resolve(binary, [*providers, sequence("main", *rules)], [], exchange=exchange)
+
     def test_ip_mapping_and_name_syntax(self):
         results = self.compare([
             dict(type="domain_set", tag="names", args=dict(

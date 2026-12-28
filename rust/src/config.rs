@@ -208,25 +208,39 @@ impl Rule {
                 Test::Ptr(nets) => nets.ptr(q),
                 Test::Names(names) => names.iter().any(|(exact, suffix)| {
                     if let Some(text) = &q.spelling {
-                        let mut suffix = suffix.as_slice();
-                        let mut literal = String::new();
-                        while suffix[0] != 0 {
-                            let n = usize::from(suffix[0]);
-                            crate::wire::push_label(&mut literal, &suffix[1..=n]);
-                            suffix = &suffix[1 + n..];
-                        }
-                        return text.as_ref() == literal
-                            || (!exact && crate::sets::suffixes(text).any(|s| s == literal));
+                        return match_text(text, suffix, *exact);
                     }
                     let mut name = q.name();
                     while !exact && name.len() > suffix.len() {
-                        name = &name[1 + name[0] as usize..];
+                        let next = &name[1 + name[0] as usize..];
+                        // A literal '.' inside this label can precede the
+                        // suffix in the Go text matcher. Only construct text
+                        // if the candidate isn't already a wire boundary.
+                        if next.len() < suffix.len() && name[name.len() - suffix.len()] == b'.' {
+                            return match_text(&q.escaped_name(), suffix, false);
+                        }
+                        name = next;
                     }
                     name.eq_ignore_ascii_case(suffix)
                 }),
             };
             yes == *invert
         })
+    }
+}
+
+#[cold]
+fn match_text(text: &str, mut suffix: &[u8], exact: bool) -> bool {
+    let mut literal = String::new();
+    while suffix[0] != 0 {
+        let n = usize::from(suffix[0]);
+        crate::wire::push_label(&mut literal, &suffix[1..=n]);
+        suffix = &suffix[1 + n..];
+    }
+    if exact {
+        text == literal
+    } else {
+        crate::sets::suffixes(text).any(|s| s == literal)
     }
 }
 

@@ -382,7 +382,7 @@ fn forward_rejects_invalid_health_and_tag_selection() {
 }
 
 #[test]
-fn redirect_literal_dot_does_not_split_a_label() {
+fn redirect_uses_go_text_suffix_without_splitting_wire_label() {
     for extra in ["", " a b c d"] {
         let yaml = format!(
             r#"plugins:
@@ -401,7 +401,9 @@ fn redirect_literal_dot_does_not_split_a_label() {
     args: {{entry: main}}
 "#
         );
-        assert_eq!(inline_reply(&yaml)[3] & 15, 5);
+        let reply = inline_reply(&yaml);
+        assert_eq!(reply[3] & 15, 3);
+        assert!(reply.windows(8).any(|part| part == b"\x07foo.bar"));
     }
 }
 

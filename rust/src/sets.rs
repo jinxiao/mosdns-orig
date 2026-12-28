@@ -106,23 +106,12 @@ struct Domains {
 }
 
 pub fn suffixes(name: &str) -> impl Iterator<Item = &str> {
+    // main's ReverseDomainScanner operates on normalized presentation text.
+    // It trims one final dot, then treats every dot as a separator, including
+    // the dot in a DNS escape. Keep the backslash in the preceding component.
+    let name = name.strip_suffix('.').unwrap_or(name);
     std::iter::successors(Some(name), |suffix| {
-        if suffix.is_empty() {
-            return None;
-        }
-        // Only unescaped dots mark a label boundary. The root matches last.
-        let end = suffix
-            .match_indices('.')
-            .find_map(|(pos, _)| {
-                let slashes = suffix.as_bytes()[..pos]
-                    .iter()
-                    .rev()
-                    .take_while(|&&c| c == 92)
-                    .count();
-                slashes.is_multiple_of(2).then_some(pos + 1)
-            })
-            .unwrap_or(suffix.len());
-        Some(&suffix[end..])
+        (!suffix.is_empty()).then(|| suffix.split_once('.').map_or("", |(_, next)| next))
     })
 }
 

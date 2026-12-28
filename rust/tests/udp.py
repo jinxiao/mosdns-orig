@@ -816,7 +816,7 @@ class UDP(unittest.TestCase):
                     self.assertEqual(client.recv(2048)[3] & 15, 2)
                 self.assertIn("connection refused", logfile.read_text())
 
-    def test_dns_label_boundaries(self):
+    def test_go_text_suffix_boundaries(self):
         provider = """  - type: domain_set
     tag: sites
     args:
@@ -827,7 +827,7 @@ class UDP(unittest.TestCase):
       - exec: reject 5"""
             with running(rules, provider) as port, local_socket() as udp:
                 for label, expected in [(b"\x01\xff\x07example", 3),
-                                        (b"\x03a.b\x07example", 3), (b"\x09a.example", 5)]:
+                                        (b"\x03a.b\x07example", 3), (b"\x09a.example", 3)]:
                     packet = struct.pack("!6H", 13, 256, 1, 0, 0, 0) + label + b"\x04test\0"
                     udp.sendto(packet + struct.pack("!HH", 1, 1), ("127.0.0.1", port))
                     self.assertEqual(udp.recv(2048)[3] & 15, expected)
