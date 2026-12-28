@@ -90,6 +90,104 @@ def forward(*endpoints, options="", timeout=500):
 
 
 class UDP(unittest.TestCase):
+    def test_http_service(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            addr = probe.getsockname()
+        provider = f"""  - tag: answer
+    type: sequence
+    args:
+      - matches: ["client_ip 192.0.2.1", "string_exp url_path eq /group/sub"]
+        exec: reject 3
+      - exec: reject 5
+  - tag: host
+    type: sequence
+    args:
+      - exec: black_hole 192.0.2.1
+  - type: http_server
+    args:
+      listen: "127.0.0.1:{addr[1]}"
+      src_ip_header: X-Forwarded-For
+      entries:
+        - path: /group/
+          exec: answer
+        - path: /group/dns-query
+          exec: host"""
+        with running("      - exec: reject", provider), contextlib.closing(http.client.HTTPConnection(*addr, timeout=3)) as c:
+            packet = query(55)
+            wire = base64.urlsafe_b64encode(packet).decode().rstrip("=")
+            media = "application/dns-message"
+            headers = {"Accept": media, "X-Forwarded-For": "192.0.2.1, 127.0.0.1"}
+            for path, expected in [("/group/sub", 3), ("/group/other", 5), ("/group/dns-query", 0)]:
+                c.request("GET", path + "?dns=" + wire, headers=headers)
+                r = c.getresponse()
+                self.assertEqual((r.status, r.getheader("Content-Type")), (200, media))
+                data = r.read()
+                self.assertEqual((data[1], data[3] & 15), (55, expected))
+                if expected == 0:
+                    self.assertEqual(data[-15:-11], bytes([192, 0, 2, 1]))
+            c.request("POST", "/group/sub", packet, {"Content-Type": media})
+            r = c.getresponse()
+            self.assertEqual((r.status, r.read()[3] & 15), (200, 5))
+            for method, path, hdrs, data, status in [
+                ("POST", "/group/sub", {}, packet, 400),
+                ("POST", "/group/sub", {"Content-Type": media}, b"bad", 400),
+                ("GET", "/group/sub", headers, None, 400),
+                ("GET", "/group/sub?dns=!invalid", headers, None, 400),
+                ("GET", "/group/sub?dns&dns="+wire, headers, None, 400),
+                ("GET", "/group/sub?dns="+wire, {}, None, 400),
+                ("GET", "/group/sub?dns="+wire, {"Accept": media, "X-Forwarded-For": "bad"}, None, 400),
+                ("GET", "/other?dns="+wire, headers, None, 404),
+                ("PUT", "/group/sub", {}, None, 400),
+            ]:
+                c.request(method, path, data, hdrs)
+                r = c.getresponse()
+                self.assertEqual(r.status, status, r.read())
+
+    def test_http_example_and_read_timeout(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            addr = probe.getsockname()
+        example = (Path(__file__).resolve().parents[1] / "examples/http.yaml").read_text()
+        provider = example.split("plugins:\n", 1)[1].replace(":8053", f":{addr[1]}")
+        with running("      - exec: reject", provider):
+            with contextlib.closing(http.client.HTTPConnection(*addr, timeout=3)) as c:
+                for i in range(2):
+                    c.request("POST", "/dns-query", query(i), {"Content-Type": "application/dns-message"})
+                    r = c.getresponse()
+                    self.assertEqual((r.status, r.read()[-15:-11]), (200, bytes([192, 0, 2, 1])))
+                    if not i:
+                        before = c.sock
+                        time.sleep(1.1)
+                        self.assertIs(c.sock, before)
+            with socket.create_connection(addr, 3) as slow:
+                slow.sendall(b"GET /dns-query HTTP/1.1\r\n")
+                self.assertEqual(slow.recv(1), b"")
+
+    def test_http_disconnect_shared_lookup(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            addr = probe.getsockname()
+        with local_socket() as up, local_socket() as s:
+            provider = forward(up, timeout=1500) + f"""  - type: http_server
+    args:
+      listen: "127.0.0.1:{addr[1]}"
+      entries: [{{path: /dns-query, exec: up}}]"""
+            with running("      - exec: $up", provider) as port:
+                c = http.client.HTTPConnection(*addr, timeout=2)
+                c.request("POST", "/dns-query", query(21), {"Content-Type": "application/dns-message"})
+                packet, client = up.recvfrom(2048)
+                s.sendto(query(22), ("127.0.0.1", port))
+                time.sleep(.05)
+                c.close()
+                time.sleep(.05)
+                up.sendto(response(packet), client)
+                data = s.recv(2048)
+                self.assertEqual((data[1], data[3] & 15, data[7]), (22, 0, 1))
+                up.settimeout(.1)
+                with self.assertRaises(socket.timeout):
+                    up.recv(2048)
+
     def test_upstream_addresses(self):
         with local_socket() as first, local_socket() as second, local_socket() as s:
             a, b = [f"127.0.0.1:{sock.getsockname()[1]}" for sock in (first, second)]

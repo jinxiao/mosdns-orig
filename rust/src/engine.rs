@@ -172,9 +172,17 @@ pub fn resolve(
     listener: &Arc<Listener>,
     query: Query<'_>,
 ) -> ControlFlow<Vec<u8>, impl Future<Output = Vec<u8>> + use<>> {
+    resolve_at(listener, query, &listener.entry)
+}
+
+pub fn resolve_at(
+    listener: &Arc<Listener>,
+    query: Query<'_>,
+    rules: &Arc<Vec<Rule>>,
+) -> ControlFlow<Vec<u8>, impl Future<Output = Vec<u8>> + use<>> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut req = Request {
-        frame: Frame::new(&listener.entry),
+        frame: Frame::new(rules),
         callers: Vec::new(),
         fuel: 65536,
         answer: None,

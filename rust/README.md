@@ -18,6 +18,7 @@ MOSDNS_WORKERS=2 "$bin" start -c rust/examples/core.yaml
 | CLI | `start`、`config check` 支持 `-c` 和 `--config`，默认 config.yaml。另有 `version`。 |
 | 顶层 | `plugins`，`log.level` 可省略或用 info、warn、error。只提供基础启动和发送错误日志。 |
 | udp_server | 多监听器，entry 引用已定义的可执行插件，listen 支持 IP 和端口、`:端口` 双栈以及默认 127.0.0.1:53。 |
+| http_server | 支持 GET 和 POST，entries 中的 path 与 exec 绑定，默认 HTTP/1.1，配置 cert、key 时支持 HTTPS 和 HTTP/2。支持 idle_timeout、src_ip_header。 |
 | tcp_server | 与 UDP 共用规则和缓存，可用同一端口。支持 idle_timeout（秒，默认 10）和 cert、key（PEM，须同时指定，启用 DoT）。每个监听器最多 4096 条连接，每条连接最多 32 个并行转发。 |
 | sequence | 按顺序执行，支持引用此前定义的 `$tag`、内联 cache、forward、black_hole、reject（0–15）、accept、return、jump、goto、mark、drop_resp、ttl、sleep。matches 可用字符串或列表，支持 !、_true、_false、has_resp、has_wanted_ans、env、random、mark、数字 qtype、qclass、rcode 以及 qname、cname、client_ip、resp_ip、ptr_ip、string_exp。 |
 | hosts | entries 和 files，默认完整匹配，可用 full:、domain:、regexp: 和 keyword:。地址记录 TTL 为 10 秒。已配置的主机缺少请求的地址族时，返回带 SOA 的空应答。 |
@@ -44,6 +45,10 @@ MOSDNS_WORKERS=2 "$bin" start -c rust/examples/core.yaml
 
 可以在 `qname`、`cname`、`client_ip`、`resp_ip` 和 `ptr_ip` 后混合使用内联规则、`$集合标签` 和 `&文本文件`。本地 GeoSite 和 GeoIP 数据源的 `file`、`tags` 及 GeoSite 属性选择见[分组文档](../docs/geodata.md)。请在启动目录下检查相对路径。示例见 [sets.yaml](examples/sets.yaml)。
 
+### DoH 入站
+
+[http.yaml](examples/http.yaml) 在回环地址上提供明文 HTTP 服务。需要 HTTPS 时设置 cert 和 key。GET 需要 Accept 为 application/dns-message，dns 参数使用不带填充的 Base64URL。POST 需要 Content-Type 为 application/dns-message，正文是原始 DNS 报文。path 支持绝对路径和以 / 结尾的子树，优先匹配最长路径。暂不支持 Go ServeMux 的方法、主机和通配模式。只在受信任的代理之后设置 src_ip_header，并让代理覆盖客户端提交的同名请求头，否则客户端可伪造来源地址。
+
 ### 加密上游和多地址拨号
 
 DoT 默认端口为 853，DoH 默认端口为 443。DoH 用 GET，支持 HTTP/1.1 和 HTTP/2，保留 URL 上已有的非 dns 参数。加密上游根据 addr 校验证书，默认使用系统信任库，私有 CA 可以通过 SSL_CERT_FILE 指定。设置 SSL_CERT_FILE 或 SSL_CERT_DIR 会替换默认信任来源，若同时需要公共 CA，请提供合并的证书包。未配置 dial_addr 时，域名上游使用系统解析器，请避免指向本服务造成递归。
@@ -58,7 +63,7 @@ dial_addr 支持单个地址、逗号分隔的地址和 YAML 列表。多地址�
 
 ### 现有完整配置
 
-原生检查会拒绝未实现的字段或插件，例如 include、状态页、DoH/DoQ 入站、DoQ/HTTP3 上游、健康检查、lazy_cache_ttl、持久化缓存和 ECS 策略。不会跳过不认识的策略继续解析。需要这些能力时可保留现有 Go 启动方式，或显式提供原版程序的绝对路径。
+原生检查会拒绝未实现的字段或插件，例如 include、状态页、DoQ 入站、DoQ/HTTP3 上游、健康检查、lazy_cache_ttl、持久化缓存和 ECS 策略。不会跳过不认识的策略继续解析。需要这些能力时可保留现有 Go 启动方式，或显式提供原版程序的绝对路径。
 
 ```sh
 go version

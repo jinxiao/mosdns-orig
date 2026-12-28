@@ -44,7 +44,9 @@ struct Plugin {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Server {
-    entry: String,
+    entry: Option<String>,
+    entries: Option<Vec<crate::http::Entry>>,
+    src_ip_header: Option<String>,
     #[serde(default)]
     listen: String,
     #[serde(default)]
@@ -83,6 +85,7 @@ pub struct Listener {
     pub permits: Semaphore,
     pub warn: bool,
     pub needs_sni: bool,
+    pub http: Option<crate::http::Routes>,
 }
 
 #[derive(Clone)]
@@ -332,13 +335,15 @@ pub fn compile(yaml: &str) -> Result<Plan> {
                     .any(|(_, t)| matches!(t, Test::StringExp(e) if e.needs_sni()));
                 Action::Call(Arc::new(rules))
             }
-            "udp_server" | "tcp_server" => {
+            "udp_server" | "tcp_server" | "http_server" => {
                 let s: Server = from_value(args)?;
-                let tcp = if kind == "tcp_server" {
+                let is_http = kind == "http_server";
+                let tcp = if kind != "udp_server" {
                     Some(crate::tcp::Options::new(
                         s.idle_timeout.unwrap_or_default(),
                         s.cert.as_deref().unwrap_or_default(),
                         s.key.as_deref().unwrap_or_default(),
+                        is_http,
                     )?)
                 } else {
                     ensure!(
@@ -358,12 +363,32 @@ pub fn compile(yaml: &str) -> Result<Plan> {
                     addr.port() != 0 && addresses.insert((tcp.is_some(), addr)),
                     "duplicate or ephemeral listener"
                 );
-                let entry = match plugins.get(&s.entry).context("unknown entry tag")? {
-                    Action::Call(rules) => rules.clone(),
-                    a => Arc::new(vec![Rule {
-                        tests: vec![],
-                        action: a.clone(),
-                    }]),
+                let resolve = |tag: &str| -> Result<_> {
+                    Ok(match plugins.get(tag).context("unknown entry tag")? {
+                        Action::Call(rules) => rules.clone(),
+                        a => Arc::new(vec![Rule {
+                            tests: vec![],
+                            action: a.clone(),
+                        }]),
+                    })
+                };
+                let (entry, http) = if is_http {
+                    ensure!(
+                        s.entry.is_none() && !s.listen.is_empty(),
+                        "http_server needs entries and listen"
+                    );
+                    let routes = crate::http::Routes::new(
+                        s.entries.context("missing HTTP entries")?,
+                        s.src_ip_header.as_deref().unwrap_or_default(),
+                        resolve,
+                    )?;
+                    (Arc::new(Vec::new()), Some(routes))
+                } else {
+                    ensure!(
+                        s.entries.is_none() && s.src_ip_header.is_none(),
+                        "HTTP options require http_server"
+                    );
+                    (resolve(&s.entry.context("missing entry")?)?, None)
                 };
                 let max = if s.max_concurrent == 0 {
                     4096
@@ -378,6 +403,7 @@ pub fn compile(yaml: &str) -> Result<Plan> {
                     permits: Semaphore::new(max),
                     warn: cfg.log.level != "error",
                     needs_sni,
+                    http,
                 }));
                 continue;
             }

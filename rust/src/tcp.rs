@@ -27,7 +27,7 @@ pub struct Options {
 }
 
 impl Options {
-    pub fn new(idle: u32, cert: &str, key: &str) -> Result<Self> {
+    pub fn new(idle: u32, cert: &str, key: &str, http: bool) -> Result<Self> {
         let tls = if cert.is_empty() && key.is_empty() {
             None
         } else {
@@ -37,12 +37,15 @@ impl Options {
             );
             let certs = CertificateDer::pem_file_iter(cert)?.collect::<Result<Vec<_>, _>>()?;
             let key = PrivateKeyDer::from_pem_file(key).context("read TLS key")?;
-            let config = ServerConfig::builder_with_provider(Arc::new(
+            let mut config = ServerConfig::builder_with_provider(Arc::new(
                 tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
             ))
             .with_safe_default_protocol_versions()?
             .with_no_client_auth()
             .with_single_cert(certs, key)?;
+            if http {
+                config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+            }
             Some(TlsAcceptor::from(Arc::new(config)))
         };
         Ok(Self {
@@ -119,8 +122,18 @@ pub async fn serve(socket: std::net::TcpListener, listener: Arc<Listener>) -> io
                 } else {
                     (timeout_at(first, tls.accept(stream)).await??, None)
                 };
+                if listener.http.is_some() {
+                    let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
+                    let idle = opts.idle;
+                    return crate::http::serve(stream, listener, peer.ip(), meta, h2, idle).await;
+                }
                 handle(stream, &listener, first, opts.idle, peer, meta).await
             } else {
+                if listener.http.is_some() {
+                    let idle = opts.idle;
+                    return crate::http::serve(stream, listener, peer.ip(), None, false, idle)
+                        .await;
+                }
                 handle(stream, &listener, first, opts.idle, peer, None).await
             }
         });

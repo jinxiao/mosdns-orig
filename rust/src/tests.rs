@@ -307,3 +307,21 @@ fn check_upstream_dial_addresses() {
         );
     }
 }
+
+#[test]
+fn http_config_errors() {
+    let example = include_str!("../examples/http.yaml");
+    assert!(config::compile(example).is_ok());
+    for bad in [
+        example.replace("path: /dns-query", "path: dns-query"),
+        example.replace("exec: local", "exec: missing"),
+        example.replace("      entries:", "      entry: local"),
+        example.replace(
+            "      entries:",
+            "      entries:\n        - {path: /dns-query, exec: local}",
+        ),
+        example.replace("idle_timeout: 10", "src_ip_header: 'bad name'"),
+    ] {
+        assert!(config::compile(&bad).is_err());
+    }
+}

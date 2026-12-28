@@ -5,6 +5,7 @@ mod engine;
 mod forward;
 mod geo;
 mod hosts;
+mod http;
 mod pool;
 mod records;
 mod reload;

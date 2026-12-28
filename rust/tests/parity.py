@@ -1,9 +1,12 @@
 """Differential tests against the Go CLI. No network access beyond loopback."""
+from http.client import HTTPSConnection
 import ipaddress
 import json
 import os
+import select
 from pathlib import Path
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -25,19 +28,20 @@ def resolve(binary, plugins, queries, env=ENV):
         path = Path(folder) / "test.yaml"
         path.write_text(json.dumps(dict(plugins=[*plugins, server])))
         proc = subprocess.Popen([binary, "start", "-c", path], cwd=folder, env=env,
-                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         try:
             with socket.socket(type=socket.SOCK_DGRAM) as s:
-                # Wait for binding without sending a query that could warm a cache.
-                for _ in range(100):
-                    if proc.poll() is not None:
-                        raise AssertionError(proc.stderr.read())
-                    with socket.socket(type=socket.SOCK_DGRAM) as check:
-                        try:
-                            check.bind(addr)
-                        except OSError:
-                            break
-                    time.sleep(.01)
+                # Don't bind the same address while the server is starting.
+                marker = b"native UDP" if binary == RUST else b"udp server started"
+                logs = bytearray()
+                end = time.monotonic() + 5
+                while marker not in logs:
+                    if not select.select([proc.stdout], [], [], max(0, end-time.monotonic()))[0]:
+                        raise AssertionError(("startup timeout", logs))
+                    data = os.read(proc.stdout.fileno(), 8192)
+                    if not data:
+                        raise AssertionError(logs)
+                    logs.extend(data)
                 s.settimeout(2)
                 results = []
                 for i, (label, qtype) in enumerate(queries):
@@ -61,7 +65,7 @@ def resolve(binary, plugins, queries, env=ENV):
         finally:
             proc.terminate()
             proc.wait(timeout=3)
-            proc.stderr.close()
+            proc.stdout.close()
 
 
 def sequence(tag, *steps):
@@ -159,11 +163,16 @@ class Parity(unittest.TestCase):
             subprocess.run([RUST, "config", "check", "-c", path], check=True, env=ENV, timeout=5,
                            stdout=subprocess.DEVNULL)
 
-    def test_go_tls_servers(self):
+    def test_tls_servers(self):
+        for binary in (GO, RUST):
+            with self.subTest(server=binary):
+                self.check_tls_servers(binary)
+
+    def check_tls_servers(self, binary):
         with tempfile.TemporaryDirectory() as folder:
             cert, key = Path(folder) / "cert.pem", Path(folder) / "key.pem"
             subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-                            "-subj", "/CN=resolver.test", "-addext", "subjectAltName=DNS:resolver.test",
+                            "-subj", "/CN=resolver.test", "-addext", "subjectAltName=DNS:resolver.test,IP:127.0.0.1",
                             "-addext", "basicConstraints=critical,CA:FALSE",
                             "-days", "1", "-keyout", key, "-out", cert],
                            check=True, capture_output=True)
@@ -179,8 +188,8 @@ class Parity(unittest.TestCase):
                                       exec="black_hole 192.0.2.123 2001:db8::a")),
                 dict(type="tcp_server", args=dict(listen=f"127.0.0.1:{dot}", entry="main", **tls)),
                 dict(type="http_server", args=dict(listen=f"127.0.0.1:{doh}", **tls,
-                    entries=[dict(path="/dns-query", exec="main")]))])))
-            server = subprocess.Popen([GO, "start", "-c", cfg], cwd=folder, env=env,
+                    entries=[dict(path="/dns-query", exec="main"), dict(path="/group/", exec="main")]))])))
+            server = subprocess.Popen([binary, "start", "-c", cfg], cwd=folder, env=env,
                                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
             try:
                 for port in (dot, doh):
@@ -192,6 +201,27 @@ class Parity(unittest.TestCase):
                                 break
                         except OSError:
                             time.sleep(.01)
+                ctx = ssl.create_default_context(cafile=str(cert))
+                ctx.set_alpn_protocols(["h2", "http/1.1"])
+                with socket.create_connection(("127.0.0.1", doh), 2) as raw:
+                    with ctx.wrap_socket(raw, server_hostname="resolver.test") as tls_sock:
+                        self.assertEqual(tls_sock.selected_alpn_protocol(), "h2")
+                # Connect to the loopback socket using a trusted IP subject name.
+                ctx.set_alpn_protocols(["http/1.1"])
+                c = HTTPSConnection("127.0.0.1", doh, context=ctx, timeout=2)
+                try:
+                    for path, code, location in [
+                        ("/group%2Fdns", 404, None), ("/group/%2Fdns", 400, None),
+                        ("/group?keep=1", 307, "/group/?keep=1"),
+                        ("/gr%6fup/dns", 400, None), ("/group//dns", 307, "/group/dns"),
+                        ("/group/../dns-query", 307, "/dns-query"),
+                    ]:
+                        c.request("GET", path)
+                        r = c.getresponse()
+                        self.assertEqual((r.status, r.getheader("Location")), (code, location), path)
+                        r.read()
+                finally:
+                    c.close()
                 queries = [("local.test", 1), ("other.test", 28)] * 2
                 for addr, port in [("tls://resolver.test", dot), ("https://resolver.test/dns-query", doh)]:
                     with self.subTest(addr=addr):

@@ -1,0 +1,16 @@
+plugins:
+  - tag: local
+    type: sequence
+    args:
+      - matches: "string_exp url_path eq /dns-query"
+        exec: black_hole 192.0.2.1 2001:db8::1
+      - matches: "!has_resp"
+        exec: reject 5
+  - type: http_server
+    args:
+      listen: "127.0.0.1:8053"
+      entries:
+        - {path: /dns-query, exec: local}
+      idle_timeout: 10
+      # cert: /path/to/cert.pem
+      # key: /path/to/key.pem
