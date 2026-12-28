@@ -239,17 +239,10 @@ impl<'a> Query<'a> {
         Some(q)
     }
 
-    pub fn key(&self) -> Cow<'_, [u8]> {
-        let Some(options) = &self.outgoing else {
-            return Cow::Borrowed(&self.raw[2..]);
-        };
-        // A standard client QUERY never has 0xff in its first flag byte.
-        // Raw query lengths are unambiguous (including the original OPT).
-        let mut key = Vec::with_capacity(self.raw.len() + options.len());
-        key.push(255);
-        key.extend_from_slice(&self.raw[2..]);
-        key.extend_from_slice(options);
-        Cow::Owned(key)
+    // Ignore only the client ID. Keep the original OPT and the outgoing
+    // options separate so forwarded subnets can never share an answer.
+    pub fn flight_key(&self) -> (&[u8], Option<&[u8]>) {
+        (&self.raw[2..], self.outgoing.as_deref().map(Vec::as_slice))
     }
     // Same partitions as the Go v3 cache. Keep the literal wire name on
     // the hot path. Conversion to text is only needed when dumping.

@@ -1,4 +1,4 @@
-//! Local throughput check for examples/core.yaml. One UDP flow, 64 requests
+//! Local throughput check for examples/core.yaml. One or 32 UDP flows, 64 requests
 //! per batch. A lost, invalid or duplicate answer invalidates the run.
 use std::{
     io,
@@ -10,7 +10,7 @@ const BATCH: u16 = 64;
 const BATCHES: u32 = 4000;
 const WARMUP: u32 = 160;
 
-fn run(socket: &UdpSocket, start: u32, batches: u32, forward: bool) -> io::Result<()> {
+fn run(sockets: &[UdpSocket], start: u32, batches: u32, forward: bool) -> io::Result<()> {
     let mut query = *b"\0\0\x01\0\0\x01\0\0\0\0\0\0\x05local\x04test\0\0\x01\0\x01";
     let mut reply = [0; 512];
     for batch in 0..batches {
@@ -24,17 +24,28 @@ fn run(socket: &UdpSocket, start: u32, batches: u32, forward: bool) -> io::Resul
                     (start + batch) * u32::from(BATCH) + u32::from(i),
                 );
             }
-            socket.send(&query)?;
+            sockets[usize::from(i) % sockets.len()].send(&query)?;
         }
         let mut seen = 0u64;
-        for _ in 0..BATCH {
-            let n = socket.recv(&mut reply)?;
+        for j in 0..BATCH {
+            let flow = usize::from(j) % sockets.len();
+            let n = sockets[flow].recv(&mut reply)?;
             assert_eq!(n, query.len() + 16);
             let i = u16::from_be_bytes([reply[0], reply[1]]).wrapping_sub(base);
             assert!(i < BATCH && seen & (1 << i) == 0, "unexpected response ID");
+            assert_eq!(
+                usize::from(i) % sockets.len(),
+                flow,
+                "unexpected response flow"
+            );
             seen |= 1 << i;
             assert_eq!(&reply[2..8], &[0x81, 0x80, 0, 1, 0, 1]);
             if forward {
+                assert_eq!(&reply[8..12], &[0; 4]);
+                assert_eq!(
+                    &reply[query.len()..n - 4],
+                    &[192, 12, 0, 1, 0, 1, 0, 0, 1, 44, 0, 4]
+                );
                 set_label(
                     &mut query,
                     (start + batch) * u32::from(BATCH) + u32::from(i),
@@ -86,10 +97,11 @@ fn upstream(socket: UdpSocket, count: u32) -> io::Result<()> {
 }
 
 fn main() -> io::Result<()> {
-    let forward = match std::env::args().nth(1).as_deref() {
-        None => false,
-        Some("--forward") => true,
-        _ => panic!("usage: udp_bench [--forward]"),
+    let (forward, flows) = match std::env::args().nth(1).as_deref() {
+        None => (false, 1),
+        Some("--forward") => (true, 1),
+        Some("--forward-multi") => (true, 32),
+        _ => panic!("usage: udp_bench [--forward|--forward-multi]"),
     };
     let batches = if forward { 1000 } else { BATCHES };
     let responder = if forward {
@@ -101,12 +113,16 @@ fn main() -> io::Result<()> {
     } else {
         None
     };
-    let socket = UdpSocket::bind("127.0.0.1:0")?;
-    socket.connect("127.0.0.1:5353")?;
-    socket.set_read_timeout(Some(Duration::from_secs(2)))?;
-    run(&socket, 0, WARMUP, forward)?;
+    let mut sockets = Vec::with_capacity(flows);
+    for _ in 0..flows {
+        let socket = UdpSocket::bind("127.0.0.1:0")?;
+        socket.connect("127.0.0.1:5353")?;
+        socket.set_read_timeout(Some(Duration::from_secs(2)))?;
+        sockets.push(socket);
+    }
+    run(&sockets, 0, WARMUP, forward)?;
     let start = Instant::now();
-    run(&socket, WARMUP, batches, forward)?;
+    run(&sockets, WARMUP, batches, forward)?;
     let count = batches * u32::from(BATCH);
     let qps = f64::from(count) / start.elapsed().as_secs_f64();
     if let Some(thread) = responder {

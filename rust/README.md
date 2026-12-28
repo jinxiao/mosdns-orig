@@ -188,3 +188,5 @@ env -u MOSDNS_GO MOSDNS_WORKERS=1 target/release/mosdns-rust start -c examples/c
 ## 无缓存 UDP 转发基准
 
 在 `rust/` 下使用同一套 release 构建，第一终端执行 `MOSDNS_WORKERS=1 target/release/mosdns-rust start -c examples/forward.yaml`。第二终端执行 `target/release/examples/udp_bench --forward`。客户端在本机 UDP 5301 启动测试上游，向本机 UDP 5353 分批发起不同域名的查询，预热后统计 64,000 次转发。程序核对应答 ID、问题、地址和上游收到的请求数。结果仅反映本机转发开销，不包含公网延迟。
+
+多客户端转发测试使用同一份 forward.yaml。将服务端设为 `MOSDNS_WORKERS=2`，运行 `target/release/examples/udp_bench --forward-multi`，用 32 个独立源端口发送每批 64 次查询。除核对完整应答和上游请求数外，还会核对每个应答所在的 UDP 流。每个 forward 的在途请求表分为 16 个分片，比较时忽略客户端 ID，逐字节核对原始查询的其余部分和出站选项。

@@ -1,7 +1,9 @@
 mod fault;
+mod flights;
 mod health;
 use crate::metrics::{self, Socket};
 pub(crate) use fault::Fault;
+use flights::Flights;
 pub(crate) type Exchange = Result<crate::wire::Reply, Fault>;
 type Trace<'a> = Option<(&'a crate::logging::query::Trace, &'a str)>;
 use crate::{
@@ -14,10 +16,9 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{
-    collections::HashMap,
     net::{IpAddr, SocketAddr},
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
@@ -25,7 +26,6 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpStream, UdpSocket},
-    sync::watch,
     task::JoinSet,
     time::{Instant, timeout_at},
 };
@@ -396,30 +396,6 @@ type Outcome = Result<crate::wire::Reply, &'static str>;
 const TIMEOUT: &str = "context deadline exceeded";
 const FAILED: &str = "all upstream servers failed";
 const UNAVAILABLE: &str = "no healthy upstream available";
-type Subscribers = watch::Sender<Outcome>;
-type Flights = Mutex<HashMap<Vec<u8>, Option<Subscribers>>>;
-
-// Also remove the entry when the outer sequence deadline cancels a leader.
-struct Leader<'a> {
-    map: &'a Flights,
-    key: &'a [u8],
-    active: bool,
-}
-impl Leader<'_> {
-    fn finish(mut self) -> Option<Subscribers> {
-        let tx = self.map.lock().unwrap().remove(self.key).flatten();
-        self.active = false;
-        tx
-    }
-}
-impl Drop for Leader<'_> {
-    fn drop(&mut self) {
-        if self.active {
-            self.map.lock().unwrap().remove(self.key);
-        }
-    }
-}
-
 pub struct Forward {
     failed: Option<prometheus::IntCounter>,
     targets: Vec<Arc<Target>>,
@@ -670,35 +646,19 @@ impl Forward {
             }
             return Ok(answer);
         }
-        let key = q.key();
-        let waiter = {
-            let mut map = self.flights.lock().unwrap();
-            if let Some(existing) = map.get_mut(key.as_ref()) {
-                Some(
-                    existing
-                        .get_or_insert_with(|| watch::channel(Err(FAILED)).0)
-                        .subscribe(),
-                )
-            } else {
-                map.insert(key.to_vec(), None);
-                None
+        let guard = match self.flights.join(q) {
+            Ok(guard) => guard,
+            Err(mut rx) => {
+                timeout_at(end, rx.changed())
+                    .await
+                    .map_err(|_| TIMEOUT)?
+                    .map_err(|_| FAILED)?;
+                // A follower may have less time left than the leader.
+                if Instant::now() >= end {
+                    return Err(TIMEOUT);
+                }
+                return rx.borrow().clone();
             }
-        };
-        if let Some(mut rx) = waiter {
-            timeout_at(end, rx.changed())
-                .await
-                .map_err(|_| TIMEOUT)?
-                .map_err(|_| FAILED)?;
-            // A follower may have less time left than the leader.
-            if Instant::now() >= end {
-                return Err(TIMEOUT);
-            }
-            return rx.borrow().clone();
-        }
-        let guard = Leader {
-            map: &self.flights,
-            key: &key,
-            active: true,
         };
         let out = self
             .race(q, end, None, &mut warn)
