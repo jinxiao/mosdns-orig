@@ -117,21 +117,27 @@ pub fn first_subnet(bytes: &[u8]) -> Option<&[u8]> {
 // miekg/dns accepts subnet payloads shorter or longer than the prefix.
 // Repack on both legs so extra bytes and host bits can never escape.
 fn append(out: &mut Vec<u8>, part: &[u8]) -> Option<()> {
-    match word(part, 0) {
+    // Go re-encodes structured options when packing the message. It
+    // drops extra LLQ/EXPIRE octets, zero key leases and zero timeouts.
+    let n = match word(part, 0) {
         ECS => return add_network(out, part[5], &part[8..], part[6], part[7]),
-        1 | 9 if part.len() > 4 => {
-            let n = if word(part, 0) == 1 { 18 } else { 4 };
-            if out.len() + 4 + n > u16::MAX as usize {
-                return None;
-            }
-            out.extend_from_slice(&part[..2]);
-            out.extend_from_slice(&(n as u16).to_be_bytes());
-            out.extend_from_slice(&part[4..4 + n]);
-            return Some(());
-        }
-        _ => {}
+        1 => 18,
+        2 if part.len() == 12 && part[8..] == [0; 4] => 4,
+        9 if part.len() > 4 => 4,
+        11 if part[4..] == [0; 2] => 0,
+        _ => part.len() - 4,
+    };
+    if out.len() + 4 + n > u16::MAX as usize {
+        return None;
     }
-    (out.len() + part.len() <= u16::MAX as usize).then(|| out.extend_from_slice(part))
+    if n == part.len() - 4 {
+        out.extend_from_slice(part);
+    } else {
+        out.extend_from_slice(&part[..2]);
+        out.extend_from_slice(&(n as u16).to_be_bytes());
+        out.extend_from_slice(&part[4..4 + n]);
+    }
+    Some(())
 }
 
 fn add_network(out: &mut Vec<u8>, family: u8, ip: &[u8], bits: u8, scope: u8) -> Option<()> {

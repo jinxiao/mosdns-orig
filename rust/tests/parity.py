@@ -730,6 +730,68 @@ class Parity(unittest.TestCase):
                     with self.subTest(binary=binary, forward=forward):
                         resolve(binary, [sequence("main", action)], [], exchange=exchange)
 
+    def test_edns_option_roundtrip_and_debug(self):
+        def option(code, data):
+            return struct.pack("!HH", code, len(data)) + data
+
+        def opt(body):
+            return bytes.fromhex("00002904d000000000") + struct.pack("!H", len(body)) + body
+
+        groups = [
+            [(1, struct.pack("!HHHQI", 1, 2, 3, 0x0102030405060708, 99) + b"pad"),
+             (2, struct.pack("!II", 5, 0)), (2, struct.pack("!II", 6, 7)), (3, b"abc"),
+             (4, b"sip:me@example.com"), (8, bytes.fromhex("0002300020010db800aa")),
+             (9, b""), (9, struct.pack("!I", 890) + b"pad"), (10, b"12345678"),
+             (11, b""), (11, b"\x00\x00"), (11, b"\x00\x05"), (11, b"\xff\xff"),
+             (12, b"\xaa\xbb"), (18, b"\x03log\x04test\0"), (19, b"\x02\xfahello"),
+             (18, b"\0"), (18, b"\x03a;b\0"), (8, bytes.fromhex("0002800000000000000000000000ffffc0000201")),
+             (100, b"abc"), (65535, b"")],
+            [(code, bytes(range(256))) for code in (5, 6, 7)],
+            [(15, struct.pack("!H", code) + b"test") for code in [*range(32), 65535]],
+        ]
+        with tempfile.TemporaryDirectory() as folder, socket.socket(type=socket.SOCK_DGRAM) as upstream:
+            upstream.bind(("127.0.0.1", 0))
+            upstream.settimeout(2)
+            codes = sorted({code for group in groups for code, _ in group})
+            plugins = [
+                dict(type="forward", tag="up", args=dict(upstreams=[
+                    dict(addr="127.0.0.1:%d" % upstream.getsockname()[1])])),
+                sequence("main", "forward_edns0opt " + " ".join(map(str, codes)), "debug_print query", "$up"),
+            ]
+            def run(binary):
+                log = Path(folder) / ("go.log" if binary == GO else "rust.log")
+                packets = []
+                def exchange(client, addr):
+                    question = b"\x04test\0\0\x01\0\x01"
+                    for i, group in enumerate(groups):
+                        body = b"".join(option(*pair) for pair in group)
+                        packet = struct.pack("!6H", 21+i, 256, 1, 0, 0, 1) + question + opt(body)
+                        client.sendto(packet, addr)
+                        data, peer = upstream.recvfrom(4096)
+                        reply = data[:2] + struct.pack("!5H", 0x8180, 1, 0, 0, 1)
+                        upstream.sendto(reply + question + opt(body), peer)
+                        response = client.recv(4096)
+                        self.assertEqual(response[:4], packet[:2] + b"\x81\x80")
+                        for direction in (data, response):
+                            payload = direction[12 + len(question) + 11:]
+                            self.assertTrue(payload)
+                            packets.append(payload)
+                resolve(binary, plugins, [], log=log, exchange=exchange)
+                events = [json.loads(line) for line in log.read_text().splitlines()]
+                texts = [v["query"] for v in events if v["msg"] == "query" and "query" in v]
+                self.assertEqual(len(texts), len(groups))
+                return packets, texts
+            ref, logs = run(GO)
+            packets, texts = run(RUST)
+            self.assertIn(";; OPT PSEUDOSECTION:", logs[0])
+            self.assertIn("; EDE: 3 (Stale Answer)", logs[2])
+            for i, expected in enumerate(ref):
+                with self.subTest(packet=i):
+                    self.assertEqual(packets[i], expected)
+            for i, expected in enumerate(logs):
+                with self.subTest(log=i):
+                    self.assertEqual(texts[i], expected)
+
     def test_edns_rules(self):
         ecs = bytes.fromhex("0008000700011800c00002")
         scope = bytes.fromhex("0008000700011810c00002")

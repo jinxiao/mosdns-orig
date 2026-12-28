@@ -111,6 +111,17 @@ pub(super) fn message(wire: &[u8], id: u16) -> Option<String> {
     Some(out)
 }
 
+fn absolute(name: &impl domain::base::ToName) -> String {
+    let mut text = String::new();
+    for label in name.iter_labels() {
+        if !label.is_root() {
+            crate::wire::push_literal(&mut text, label.as_slice());
+        }
+    }
+    text.push('.');
+    text
+}
+
 fn options(out: &mut String, mut bytes: &[u8]) -> Option<()> {
     while !bytes.is_empty() {
         if bytes.len() < 4 {
@@ -121,6 +132,38 @@ fn options(out: &mut String, mut bytes: &[u8]) -> Option<()> {
         let value = bytes.get(4..4 + n)?;
         bytes = &bytes[4 + n..];
         match code {
+            1 if n >= 18 => {
+                let id = u64::from_be_bytes(value[6..14].try_into().ok()?);
+                writeln!(
+                    out,
+                    "; LONG LIVED QUERIES: {} {} {} {id} {}",
+                    word(value, 0),
+                    word(value, 2),
+                    word(value, 4),
+                    records::ttl(value, 14)
+                )
+                .ok()?;
+            }
+            2 if matches!(n, 4 | 8) => {
+                let key = if n == 8 { records::ttl(value, 4) } else { 0 };
+                writeln!(out, "; UPDATE LEASE: {} {key}", records::ttl(value, 0)).ok()?;
+            }
+            4 => writeln!(out, "; ESU: {}", String::from_utf8_lossy(value)).ok()?,
+            5..=7 => {
+                out.push_str(match code {
+                    5 => "; DNSSEC ALGORITHM UNDERSTOOD: ",
+                    6 => "; DS HASH UNDERSTOOD: ",
+                    _ => "; NSEC3 HASH UNDERSTOOD: ",
+                });
+                for &id in value {
+                    match algorithm(code, id) {
+                        Some(name) => write!(out, " {name}"),
+                        None => write!(out, " {id}"),
+                    }
+                    .ok()?;
+                }
+                out.push('\n');
+            }
             8 if n >= 4 => {
                 let data = &value[4..];
                 let mut addr = [0u8; 16];
@@ -128,7 +171,12 @@ fn options(out: &mut String, mut bytes: &[u8]) -> Option<()> {
                 addr[..len].copy_from_slice(&data[..len]);
                 out.push_str("; SUBNET: ");
                 if word(value, 0) == 2 {
-                    write!(out, "[{}]", std::net::Ipv6Addr::from(addr)).ok()?;
+                    let ip = std::net::Ipv6Addr::from(addr);
+                    match ip.to_ipv4_mapped() {
+                        Some(v4) => write!(out, "{v4}"),
+                        None => write!(out, "[{ip}]"),
+                    }
+                    .ok()?;
                 } else {
                     write!(
                         out,
@@ -139,13 +187,42 @@ fn options(out: &mut String, mut bytes: &[u8]) -> Option<()> {
                 }
                 writeln!(out, "/{}/{}", value[2], value[3]).ok()?;
             }
+            9 if n == 0 => out.push_str("; EXPIRE: \n"),
+            9 if n >= 4 => writeln!(out, "; EXPIRE: {}", records::ttl(value, 0)).ok()?,
+            11 if matches!(n, 0 | 2) => {
+                let timeout = if n == 0 { 0 } else { word(value, 0) };
+                out.push_str("; KEEPALIVE: use tcp keep-alive, timeout ");
+                if timeout == 0 {
+                    out.push_str("omitted\n");
+                } else {
+                    // Go multiplies the uint16 value before formatting it.
+                    writeln!(out, "{}ms", timeout.wrapping_mul(100)).ok()?;
+                }
+            }
+            15 if n >= 2 => {
+                let id = word(value, 0);
+                write!(out, "; EDE: {id}").ok()?;
+                if let Some(name) = EXTENDED_ERRORS.get(usize::from(id)) {
+                    write!(out, " ({name})").ok()?;
+                }
+                writeln!(out, ": ({})", String::from_utf8_lossy(&value[2..])).ok()?;
+            }
+            18 => {
+                let name = domain::base::Name::from_octets(value).ok()?;
+                writeln!(out, "; REPORT-CHANNEL: {}", absolute(&name)).ok()?;
+            }
+            19 if n >= 2 => writeln!(
+                out,
+                "; ZONEVERSION: {}",
+                String::from_utf8_lossy(&value[2..])
+            )
+            .ok()?,
             _ => {
                 match code {
                     10 => out.push_str("; COOKIE: "),
                     12 => out.push_str("; PADDING: "),
                     3 => out.push_str("; NSID: "),
-                    65001..=65534 => write!(out, "; LOCAL OPT: {code}:0x").ok()?,
-                    _ => write!(out, "; OPT {code}: 0x").ok()?,
+                    _ => write!(out, "; LOCAL OPT: {code}:0x").ok()?,
                 }
                 for byte in value {
                     if code == 12 {
@@ -166,3 +243,72 @@ fn options(out: &mut String, mut bytes: &[u8]) -> Option<()> {
     }
     Some(())
 }
+
+// miekg/dns renders these RFC 6975 option values by name, preserving
+// unknown IDs as decimal numbers and the original order.
+fn algorithm(code: u16, id: u8) -> Option<&'static str> {
+    if code == 5 {
+        Some(match id {
+            1 => "RSAMD5",
+            2 => "DH",
+            3 => "DSA",
+            5 => "RSASHA1",
+            6 => "DSA-NSEC3-SHA1",
+            7 => "RSASHA1-NSEC3-SHA1",
+            8 => "RSASHA256",
+            10 => "RSASHA512",
+            12 => "ECC-GOST",
+            13 => "ECDSAP256SHA256",
+            14 => "ECDSAP384SHA384",
+            15 => "ED25519",
+            16 => "ED448",
+            252 => "INDIRECT",
+            253 => "PRIVATEDNS",
+            254 => "PRIVATEOID",
+            _ => return None,
+        })
+    } else {
+        Some(match id {
+            1 => "SHA1",
+            2 => "SHA256",
+            3 => "GOST94",
+            4 => "SHA384",
+            5 => "SHA512",
+            _ => return None,
+        })
+    }
+}
+
+const EXTENDED_ERRORS: [&str; 31] = [
+    "Other",
+    "Unsupported DNSKEY Algorithm",
+    "Unsupported DS Digest Type",
+    "Stale Answer",
+    "Forged Answer",
+    "DNSSEC Indeterminate",
+    "DNSSEC Bogus",
+    "Signature Expired",
+    "Signature Not Yet Valid",
+    "DNSKEY Missing",
+    "RRSIGs Missing",
+    "No Zone Key Bit Set",
+    "NSEC Missing",
+    "Cached Error",
+    "Not Ready",
+    "Blocked",
+    "Censored",
+    "Filtered",
+    "Prohibited",
+    "Stale NXDOMAIN Answer",
+    "Not Authoritative",
+    "Not Supported",
+    "No Reachable Authority",
+    "Network Error",
+    "Invalid Data",
+    "Signature Expired Before Valid",
+    "Too Early",
+    "Unsupported NSEC3 Iterations Value",
+    "Unable To Conform To Policy",
+    "Synthesized",
+    "Invalid Query Type",
+];
