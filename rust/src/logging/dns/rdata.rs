@@ -127,6 +127,53 @@ pub(super) fn binding(
 // Return false for records where zone presentation already matches.
 pub(super) fn special(out: &mut String, kind: u16, data: &[u8]) -> Option<bool> {
     match kind {
+        18 | 21 | 26 | 36 | 58 | 107 => names(out, kind, data)?,
+        37 if data.len() >= 5 => {
+            let cert = word(data, 0);
+            if let Some((_, name)) = crate::records::CERT_TYPES
+                .iter()
+                .find(|&&(id, _)| id == cert)
+            {
+                out.push_str(name);
+            } else {
+                write!(out, "{cert}").ok()?;
+            }
+            write!(out, " {} ", word(data, 2)).ok()?;
+            if let Some(name) = super::algorithm(5, data[4]) {
+                out.push_str(name);
+            } else {
+                write!(out, "{}", data[4]).ok()?;
+            }
+            out.push(' ');
+            STANDARD.encode_string(&data[5..], out);
+        }
+        42 => prefixes(out, data)?,
+        49 => STANDARD.encode_string(data, out),
+        53 if data.len() >= 3 => {
+            write!(out, "{} {} {}", data[0], data[1], data[2]).ok()?;
+            for chunk in data[3..].chunks(512) {
+                out.push(' ');
+                hex(out, chunk, false);
+            }
+        }
+        62 => csync(out, data)?,
+        101 | 102 if data.len() == 4 => write!(out, "{}", crate::records::ttl(data, 0)).ok()?,
+        104 | 106 if data.len() == 10 => {
+            write!(out, "{} ", word(data, 0)).ok()?;
+            for (i, pair) in data[2..].as_chunks::<2>().0.iter().enumerate() {
+                if i != 0 {
+                    out.push(':');
+                }
+                hex(out, pair, kind == 106);
+            }
+        }
+        105 if data.len() == 6 => write!(
+            out,
+            "{} {}",
+            word(data, 0),
+            Ipv4Addr::from(crate::records::ttl(data, 2))
+        )
+        .ok()?,
         43 | 59 | 32768 | 32769 if data.len() >= 4 => {
             write!(out, "{} {} {} ", word(data, 0), data[2], data[3]).ok()?;
             hex(out, &data[4..], true);
@@ -139,7 +186,7 @@ pub(super) fn special(out: &mut String, kind: u16, data: &[u8]) -> Option<bool> 
             write!(out, "{} {} {} ", data[0], data[1], data[2]).ok()?;
             hex(out, &data[3..], false);
         }
-        16 | 99 => strings(out, data, false)?,
+        16 | 20 | 56 | 99 | 100 | 258 | 261 => strings(out, data, false)?,
         108 | 109 => {
             for (i, b) in data.iter().enumerate() {
                 if i != 0 {
@@ -150,7 +197,7 @@ pub(super) fn special(out: &mut String, kind: u16, data: &[u8]) -> Option<bool> 
         }
         256 if data.len() >= 4 => {
             write!(out, "{} {} \"", word(data, 0), word(data, 2)).ok()?;
-            for (b, dot) in crate::wire::uri_octets(&data[4..]) {
+            for (b, dot) in crate::wire::escaped_octets(&data[4..]) {
                 if dot {
                     out.push('\\');
                 }
@@ -161,4 +208,74 @@ pub(super) fn special(out: &mut String, kind: u16, data: &[u8]) -> Option<bool> 
         _ => return Some(false),
     }
     Some(true)
+}
+
+// The generic zone parser does not interpret these RDATA formats. Bound
+// every read by RDLENGTH and never follow pointers in unregistered data.
+fn names(out: &mut String, kind: u16, data: &[u8]) -> Option<()> {
+    let mut src = octseq::parse::Parser::from_ref(data);
+    if kind != 58 {
+        write!(out, "{} ", src.parse_u16_be().ok()?).ok()?;
+    }
+    let first = domain::base::Name::parse(&mut src).ok()?;
+    out.push_str(&super::absolute(&first));
+    if matches!(kind, 26 | 58) {
+        let second = domain::base::Name::parse(&mut src).ok()?;
+        out.push(' ');
+        out.push_str(&super::absolute(&second));
+    }
+    (src.remaining() == 0).then_some(())
+}
+
+fn prefixes(out: &mut String, mut data: &[u8]) -> Option<()> {
+    while !data.is_empty() {
+        let header = data.get(..4)?;
+        let family = word(header, 0);
+        let (prefix, tail) = data[4..].split_at_checked(usize::from(header[3] & 127))?;
+        if header[3] & 128 != 0 {
+            out.push('!');
+        }
+        match family {
+            1 if header[2] <= 32 && prefix.len() <= 4 => {
+                let mut ip = [0; 4];
+                ip[..prefix.len()].copy_from_slice(prefix);
+                write!(out, "1:{}/{}", Ipv4Addr::from(ip), header[2]).ok()?;
+            }
+            2 if header[2] <= 128 && prefix.len() <= 16 => {
+                let mut ip = [0; 16];
+                ip[..prefix.len()].copy_from_slice(prefix);
+                write!(out, "2:{}/{}", Ipv6Addr::from(ip), header[2]).ok()?;
+            }
+            _ => return None,
+        }
+        data = tail;
+        if !data.is_empty() {
+            out.push(' ');
+        }
+    }
+    Some(())
+}
+
+fn csync(out: &mut String, mut data: &[u8]) -> Option<()> {
+    data.get(..6)?;
+    write!(out, "{} {}", crate::records::ttl(data, 0), word(data, 4)).ok()?;
+    data = &data[6..];
+    while !data.is_empty() {
+        let header = data.get(..2)?;
+        let len = usize::from(header[1]);
+        if !(1..=32).contains(&len) {
+            return None;
+        }
+        let (block, tail) = data[2..].split_at_checked(len)?;
+        for (idx, b) in block.iter().enumerate() {
+            for bit in 0..8 {
+                if b & (128 >> bit) != 0 {
+                    let kind = u16::from_be_bytes([header[0], (idx * 8 + bit) as u8]);
+                    write!(out, " {}", domain::base::iana::Rtype::from_int(kind)).ok()?;
+                }
+            }
+        }
+        data = tail;
+    }
+    Some(())
 }

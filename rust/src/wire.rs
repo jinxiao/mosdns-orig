@@ -105,9 +105,9 @@ fn flat_record(kind: u16, mut data: &[u8]) -> bool {
     }
 }
 
-// Go's URI field is unpacked as a raw octet string, but its writer
-// interprets DNS escapes. Only the presentation form retains an escaped dot.
-pub fn uri_octets(mut data: &[u8]) -> impl Iterator<Item = (u8, bool)> {
+// Decode DNS escapes in zone text and Go URI octet fields. Only the
+// presentation form of a URI needs to retain an escaped dot.
+pub fn escaped_octets(mut data: &[u8]) -> impl Iterator<Item = (u8, bool)> {
     std::iter::from_fn(move || {
         let (&first, tail) = data.split_first()?;
         data = tail;
@@ -160,7 +160,7 @@ impl Query<'static> {
         let mut q = self.clone();
         let packet = q.raw.to_mut();
         packet.truncate(offset + 4);
-        packet.extend(uri_octets(target).map(|(byte, _)| byte));
+        packet.extend(escaped_octets(target).map(|(byte, _)| byte));
         let len = (packet.len() - offset) as u16;
         packet[offset - 2..offset].copy_from_slice(&len.to_be_bytes());
         Ok(Some(q))

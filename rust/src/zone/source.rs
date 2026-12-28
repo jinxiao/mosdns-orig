@@ -1,5 +1,5 @@
 //! Normalize Go zone syntax before handing complete records to the parser.
-//! Only rewrite TTL fields, including the four SOA timers.
+//! Normalize TTL fields and records missing a native text scanner.
 use anyhow::{Context, Result, bail, ensure};
 use domain::zonefile::inplace::Zonefile;
 use std::io::BufRead;
@@ -86,7 +86,7 @@ fn range(s: &str) -> Result<impl Iterator<Item = i64>> {
 
 // Scan unquoted header fields and SOA names. Escaped spaces and
 // parentheses belong to their names. Stop before any other record data.
-fn next_field<'a>(input: &mut &'a str) -> Option<&'a str> {
+pub(super) fn next_field<'a>(input: &mut &'a str) -> Option<&'a str> {
     let separator = |c: char| c.is_ascii_whitespace() || matches!(c, '(' | ')');
     let token = input.trim_start_matches(separator);
     if token.is_empty() {
@@ -105,7 +105,8 @@ fn next_field<'a>(input: &mut &'a str) -> Option<&'a str> {
     Some(token)
 }
 
-fn header(line: &str, parser: &mut Zonefile) -> Result<()> {
+fn header(line: &str, parser: &mut Zonefile) -> Result<usize> {
+    let mut length = line.len() + 1;
     let mut input = line;
     let mut written = 0;
     let mut emit_ttl = |field: &str, remaining: usize| -> Result<()> {
@@ -113,12 +114,15 @@ fn header(line: &str, parser: &mut Zonefile) -> Result<()> {
             ensure!(field.as_bytes()[0].is_ascii_digit(), "invalid TTL");
             let end = line.len() - remaining;
             parser.extend_from_slice(&line.as_bytes()[written..end - field.len()]);
-            parser.extend_from_slice(ttl(field)?.to_string().as_bytes());
+            let normalized = ttl(field)?.to_string();
+            length = length - field.len() + normalized.len();
+            parser.extend_from_slice(normalized.as_bytes());
             written = end;
         }
         Ok(())
     };
     let mut soa = false;
+    let mut extra = None;
     if !line.starts_with(char::is_whitespace) {
         next_field(&mut input);
     }
@@ -141,6 +145,8 @@ fn header(line: &str, parser: &mut Zonefile) -> Result<()> {
             {
                 if field.eq_ignore_ascii_case("SOA") {
                     soa = true;
+                } else {
+                    extra = Some((field, input));
                 }
                 break;
             }
@@ -159,9 +165,18 @@ fn header(line: &str, parser: &mut Zonefile) -> Result<()> {
             }
         }
     }
-    parser.extend_from_slice(&line.as_bytes()[written..]);
+    if let Some((kind, fields)) = extra
+        && let Some(text) = super::extra::encode(parser, kind, fields)?
+    {
+        let pos = line.len() - fields.len() - kind.len();
+        parser.extend_from_slice(&line.as_bytes()[written..pos]);
+        length = length - fields.len() - kind.len() + text.len();
+        parser.extend_from_slice(text.as_bytes());
+    } else {
+        parser.extend_from_slice(&line.as_bytes()[written..]);
+    }
     parser.extend_from_slice(b"\n");
-    Ok(())
+    Ok(length.max(line.len() + 1))
 }
 
 #[derive(Default)]
@@ -185,12 +200,16 @@ impl LogicalLine {
                 }
                 '"' => self.quoted = !self.quoted,
                 ';' if !self.quoted => break,
-                '(' if !self.quoted => self.depth += 1,
+                '(' if !self.quoted => {
+                    self.depth += 1;
+                    continue;
+                }
                 ')' if !self.quoted => {
                     self.depth = self
                         .depth
                         .checked_sub(1)
-                        .context("unmatched zone parenthesis")?
+                        .context("unmatched zone parenthesis")?;
+                    continue;
                 }
                 _ => (),
             }
@@ -248,16 +267,39 @@ pub(super) fn parse(
                 .context("missing template")?;
             for n in range(spec)? {
                 let rr = expand(template.trim_start(), n)?;
-                generated = generated.saturating_add(rr.len() + 1);
+                // Charge the larger representation. In particular sparse
+                // CSYNC bitmaps can be much larger than the input tokens.
+                generated = generated.saturating_add(header(&rr, &mut child)?);
                 ensure!(generated <= 64 << 20, "$GENERATE exceeds 64 MiB");
-                header(&rr, &mut child)?;
             }
             load(&mut child)?;
         } else {
             header(line, &mut parser)?;
+            if line
+                .split_ascii_whitespace()
+                .next()
+                .is_some_and(|s| s.eq_ignore_ascii_case("$ORIGIN"))
+            {
+                // Resolve relative names for extra record scanners as well.
+                load(&mut parser)?;
+            }
         }
         record.data.clear();
     }
     ensure!(record.data.is_empty(), "unterminated zone record");
     load(&mut parser)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn charge_expanded_bitmap_and_original_line() {
+        let mut zone = zonefile();
+        let line = "s. CSYNC 1 0 TYPE255 TYPE511 TYPE767 TYPE1023";
+        // Four 32-byte blocks, two header bytes each and six fixed bytes.
+        assert!(header(line, &mut zone).unwrap() >= 2 * (4 * 34 + 6));
+        let original = "other. 0000000000000001m IN A 192.0.2.1";
+        assert_eq!(header(original, &mut zone).unwrap(), original.len() + 1);
+    }
 }

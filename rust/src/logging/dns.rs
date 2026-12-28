@@ -285,25 +285,9 @@ fn options(out: &mut String, mut bytes: &[u8]) -> Option<()> {
 // unknown IDs as decimal numbers and the original order.
 fn algorithm(code: u16, id: u8) -> Option<&'static str> {
     if code == 5 {
-        Some(match id {
-            1 => "RSAMD5",
-            2 => "DH",
-            3 => "DSA",
-            5 => "RSASHA1",
-            6 => "DSA-NSEC3-SHA1",
-            7 => "RSASHA1-NSEC3-SHA1",
-            8 => "RSASHA256",
-            10 => "RSASHA512",
-            12 => "ECC-GOST",
-            13 => "ECDSAP256SHA256",
-            14 => "ECDSAP384SHA384",
-            15 => "ED25519",
-            16 => "ED448",
-            252 => "INDIRECT",
-            253 => "PRIVATEDNS",
-            254 => "PRIVATEOID",
-            _ => return None,
-        })
+        records::ALGORITHMS
+            .iter()
+            .find_map(|&(value, name)| (value == id).then_some(name))
     } else {
         Some(match id {
             1 => "SHA1",

@@ -1438,6 +1438,66 @@ class Parity(unittest.TestCase):
                     else:
                         self.assertEqual(ans[0]&15,3)
 
+    def test_arbitrary_extra_record_formats(self):
+        records = [
+            (18, "AFSDB 1 db"), (20, 'ISDN "1234 56"'), (21, "RT 2 router"), (26, "PX 5 x y"), (36, "KX 10 key"),
+            (37, "CERT PKIX 100 ED25519 YWJj"), (42, "APL 1:192.0.2.0/24 !2:2001:db8::/32 1:0.0.0.0/0"),
+            (49, "DHCID ( YWJj ZGVm )"), (53, "SMIMEA 3 1 1 0123abcd"), (56, 'NINFO "hi" "there"'),
+            (58, "TALINK first last"), (62, "CSYNC 123456 3 A MX AAAA URI"),
+            (99, 'sPf "v=spf1 -all" "another;one"'), (100, 'UINFO "user name"'),
+            (101, "UID 4294967295"), (102, "GID 5000"), (104, "NID 20 1234:5678:abcd:ef00"),
+            (105, "L32 9 192.0.2.1"), (106, "L64 20 1234:5678:abcd:ef00"), (107, "LP 10 locator"),
+            (108, "EUI48 01-02-03-04-05-ff"), (109, "EUI64 F1-02-03-04-05-06-07-08"),
+            (256, r'URI ( 10 20 "https://h.test/(p);\097" )'), (258, 'AVC "app=voice"'),
+            (261, 'RESINFO "qnamemin" "exterr=15,16"'), (32768, "TA 4660 8 2 abcd"),
+            (32769, "DLV 4660 8 2 1234"),
+        ]
+        lines = ["$ORIGIN zone.test.", "$TTL 15m", "host IN A 192.0.2.1"]
+        lines.extend("  IN " + line for _, line in records)
+        lines.extend(["$ORIGIN second.test.", "host 1h LP 20 other",
+                      "$GENERATE 1-2 node$ 15m URI 1 1 https://h.test/$",
+                      "(more IN 15m SPF a(b)c)", r'  ISDN "1234\03256"',
+                      "  LP 10 @", "  AFSDB 1 @", "  RT 5 @", "  PX 20 @ remote",
+                      r"  KX 10 \@", "  TALINK prev @"])
+        long_types = [(16, "TXT"), (56, "NINFO"), (99, "SPF"), (100, "UINFO"), (258, "AVC"), (261, "RESINFO")]
+        for n in (255, 256):
+            segment = "a" * 254 + r"\098" + "c" * (n-255)
+            lines.extend(f'long{n} 5m {name} "{segment}" ""' for _, name in long_types)
+        plugins = [dict(type="arbitrary", tag="zone", args=dict(rules=["\n".join(lines)])),
+                   sequence("main", "$zone", "debug_print packet", dict(matches="!has_resp", exec="reject 3"))]
+        cases = [("host.zone.test", kind, 900) for kind, _ in records]
+        cases.extend([("host.second.test", 107, 3600), ("node2.second.test", 256, 900)])
+        cases.extend(("more.second.test", kind, 900) for kind in (99, 20, 107, 18, 21, 26, 36, 58))
+        cases.extend((f"long{n}.second.test", kind, 300) for n in (255, 256) for kind, _ in long_types)
+        def run(binary):
+            results = []
+            def exchange(client, addr):
+                for i, (host, kind, ttl) in enumerate(cases):
+                    name = b"".join(bytes([len(label)]) + label.encode() for label in host.split(".")) + b"\0"
+                    q = name + struct.pack("!HH", kind, 1)
+                    client.sendto(struct.pack("!6H", i, 256, 1, 0, 0, 0) + q, addr)
+                    reply = client.recv(4096)
+                    header = struct.pack("!6H", i, 0x8180, 1, 1, 0, 0) + q
+                    self.assertEqual(reply[:len(header)], header, (binary, kind))
+                    rr = reply[len(header):]
+                    owner = b"\xc0\x0c" if rr.startswith(b"\xc0\x0c") else name
+                    self.assertTrue(rr.startswith(owner))
+                    payload = rr[len(owner)+10:]
+                    self.assertEqual(rr[len(owner):len(owner)+10], struct.pack("!HHIH", kind, 1, ttl, len(payload)))
+                    self.assertTrue(payload)
+                    results.append(payload)
+            with tempfile.TemporaryDirectory() as folder:
+                log = Path(folder) / "debug.log"
+                resolve(binary, plugins, [], log=log, exchange=exchange)
+                events = [json.loads(line) for line in log.read_text().splitlines()]
+                texts = [v["response"] for v in events if "response" in v and v["msg"] == "packet"]
+                self.assertEqual(len(texts), len(cases))
+                return list(zip(results, texts))
+        expected, actual = run(GO), run(RUST)
+        for case, a, b in zip(cases, expected, actual):
+            with self.subTest(case=case):
+                self.assertEqual(a, b)
+
     def test_arbitrary_zone(self):
         with tempfile.TemporaryDirectory() as folder:
             zone = Path(folder) / "data.zone"

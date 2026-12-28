@@ -55,6 +55,10 @@
 
 [Rust CI](../.github/workflows/rust.yml) 对 GNU 和 musl 两种目标分别执行单测、Go 参考测试、启动检查与两组集成测试。Go 源码和依赖、Rust 代码与共享状态页资源变更都会触发。Linux 上可以用 `cargo test --locked systemd_offline -- --ignored` 独立复测生成的 systemd 单元，所有 systemctl 调用都使用临时根目录。
 
+### arbitrary 区域记录
+
+新增 27 种文本格式的 Go 对照，包括 AFSDB、ISDN、RT、PX、KX、CERT、APL、DHCID、SMIMEA、NINFO、TALINK、CSYNC、SPF、UINFO、UID、GID、NID、L32、L64、LP、EUI48、EUI64、URI、AVC、RESINFO、TA 和 DLV。测试从同一配置启动两个服务，逐项核对问题、应答数量、类型、类别、TTL、数据长度、记录内容和 debug_print 的应答文本。49 个样例包括第二个 `$ORIGIN`、`$GENERATE`、`@` 引用与转义、括号连接、ISDN 转义空格，以及六类字符串记录在 255 和 256 字节处的分段。SMIMEA 从二进制恢复时统一输出小写，Go 对本地记录可能保留输入时的大小写。本地 URI 日志也可能丢失输入中的原始反斜杠转义。只验证了所列样例，尚不能保证所有区域文件的语法和错误处理一致。
+
 ## 配置文件格式
 
 Go 与 Rust 用相同样例验证了 YAML、YML、TOML、JSON、ENV 和 DOTENV。两种 dotenv 扩展名对照模板生成、默认文件发现、点分键、变量优先级、单引号、双引号、多行值、带 BOM 的 UTF-8 与 UTF-16 以及无效输入。另用环境变量指定 include 引用的 YAML 规则，在两端启动真实 UDP 服务并核对应答。模板中的插件列表在两端都无法从 dotenv 文本还原。Rust 拒绝冲突键和过度展开。极端浮点数的文本表示、键名大小写冲突和部分转义仍可能有差异。

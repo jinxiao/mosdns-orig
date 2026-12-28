@@ -1,5 +1,6 @@
 //! The arbitrary plugin matches exact (name, type, class) questions.
 //! Compile record data once, preserving order and per-record TTLs.
+mod extra;
 mod source;
 use crate::wire::{Query, word};
 use anyhow::{Context, Result, bail, ensure};
@@ -218,6 +219,21 @@ mod tests {
             "bad. A bad",
             r"x. IN A \# 1 ff",
             "x. A 192.0.2.1 trailing",
+            "x. UID 4294967296",
+            "x. GID -1",
+            "x. APL 1:192.0.2.8/24",
+            "x. APL !1:2001:db8::/32",
+            "x. APL 1:192.0.2.0/33",
+            "x. CERT UNKNOWN 0 0 YWJj",
+            "x. CERT PKIX 0 256 YWJj",
+            "x. DHCID ###",
+            "x. L64 65536 0000:1111:2222:3333",
+            "x. NID 1 1234:567:abcd:ef00",
+            "x. L32 10 2001:db8::1",
+            "x. EUI48 00-11-22-33-44-ff-ff",
+            "x. EUI64 00:11:22:33:44:55:66:77",
+            r#"x. URI 10 20 "two" "targets""#,
+            r"x. PX 2 \# 2 c00c",
         ] {
             assert!(
                 Zone::new(Options {
