@@ -1,6 +1,7 @@
 """Run against a built native binary on Linux. Uses only loopback sockets."""
 import contextlib
 import os
+import json
 from pathlib import Path
 import socket
 import ssl
@@ -85,6 +86,78 @@ def forward(*endpoints, options="", timeout=500):
 
 
 class UDP(unittest.TestCase):
+    def test_dns_label_boundaries(self):
+        provider = """  - type: domain_set
+    tag: sites
+    args:
+      exps: [example.test]"""
+        for match in ("$sites", "example.test"):
+            rules = f"""      - matches: qname {match}
+        exec: reject 3
+      - exec: reject 5"""
+            with running(rules, provider) as port, local_socket() as udp:
+                for label, expected in [(b"\x01\xff\x07example", 3),
+                                        (b"\x03a.b\x07example", 3), (b"\x09a.example", 5)]:
+                    packet = struct.pack("!6H", 13, 256, 1, 0, 0, 0) + label + b"\x04test\0"
+                    udp.sendto(packet + struct.pack("!HH", 1, 1), ("127.0.0.1", port))
+                    self.assertEqual(udp.recv(2048)[3] & 15, expected)
+
+    def test_bad_data_sets(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "rules.dat"
+            cfg = Path(folder) / "test.yaml"
+            for kind, tag, wire in [
+                ("geosite", "cn", "0a80"),
+                ("geosite", "cn", "0a80200a02636e"),
+                ("geosite", "cn", "0a060a02636e127f"),
+                ("geosite", "cn", "0a040a02636e"),
+                ("geosite", "cn", "0a0b0a02636e1205080112015b"),
+                ("geoip", "cn", "0a060a02636e1801"),
+                ("geoip", "cn", "0a0e0a02636e12080a04c00002001021"),
+                ("geoip", "cn@ads", "0a0e0a02636e12080a04c00002001018"),
+            ]:
+                path.write_bytes(bytes.fromhex(wire))
+                cfg.write_text(json.dumps(dict(plugins=[
+                    dict(type="domain_set" if kind == "geosite" else "ip_set", tag="geo",
+                         args={kind: [dict(file=str(path), tags=[tag])]}),
+                    dict(type="sequence", tag="main", args=[dict(exec="reject")]),
+                    dict(type="udp_server", args=dict(entry="main"))])))
+                result = subprocess.run([BINARY, "config", "check", "-c", cfg], env=ENV,
+                                        capture_output=True, timeout=3)
+                self.assertEqual(result.returncode, 1, (kind, wire, result.stderr))
+
+    def test_client_address_on_udp_and_tcp(self):
+        rules = """      - matches: client_ip 127.0.0.1
+        exec: reject 3
+      - exec: reject 5"""
+        for listen in ("0.0.0.0", ""):
+            with running(rules, listen=listen, tcp="") as port, local_socket() as udp:
+                addr = ("127.0.0.2", port)
+                udp.sendto(query(11), addr)
+                self.assertEqual(udp.recv(2048)[3] & 15, 3)
+                with socket.create_connection(addr, 2, source_address=("127.0.0.1", 0)) as s:
+                    s.sendall(frame(query(12)))
+                    with s.makefile("rb") as reader:
+                        self.assertEqual(read_reply(reader)[3] & 15, 3)
+                with socket.create_connection(addr, 2, source_address=("127.0.0.3", 0)) as s:
+                    s.sendall(frame(query(13)))
+                    with s.makefile("rb") as reader:
+                        self.assertEqual(read_reply(reader)[3] & 15, 5)
+
+    def test_cname_response_matching(self):
+        rules = """      - exec: $up
+      - matches: cname full:alias.test full:a+b.test full:\\255.test
+        exec: reject 3"""
+        with local_socket() as up, running(rules, forward(up)) as port, local_socket() as s:
+            for i, target in enumerate((b"alias", b"other", b"a+b", b"\xff")):
+                s.sendto(query(i), ("127.0.0.1", port))
+                packet, peer = up.recvfrom(2048)
+                rdata = bytes([len(target)]) + target + bytes([192, 12])
+                data = (packet[:2] + struct.pack("!5H", 0x8180, 1, 1, 0, 0) + packet[12:-11] +
+                        struct.pack("!HHHIH", 0xc00c, 5, 1, 30, len(rdata)) + rdata)
+                up.sendto(data, peer)
+                self.assertEqual(s.recv(2048)[3] & 15, 0 if i == 1 else 3)
+
     def test_source_flags_and_rules(self):
         rules = """      - matches: ["qname domain:test", "!qtype 16"]
         exec: black_hole 192.0.2.1 2001:db8::1

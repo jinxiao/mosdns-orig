@@ -13,6 +13,7 @@ pub struct Query<'a> {
     limit: usize,
     edns: bool,
     dnssec: bool,
+    pub client: Option<IpAddr>,
 }
 
 fn opt(out: &mut Vec<u8>, dnssec: bool) {
@@ -30,6 +31,27 @@ fn opt(out: &mut Vec<u8>, dnssec: bool) {
         0,
     ]);
     out[11] = 1;
+}
+
+fn special(b: u8) -> bool {
+    matches!(b, b'.' | b' ' | 39 | b'@' | b';' | b'(' | b')' | b'"' | 92)
+}
+
+pub fn push_label(name: &mut String, label: &[u8]) {
+    use std::fmt::Write;
+    if !name.is_empty() {
+        name.push('.');
+    }
+    for &b in label {
+        if special(b) {
+            name.push('\\');
+            name.push(char::from(b));
+        } else if !b.is_ascii_graphic() {
+            write!(name, "\\{b:03}").unwrap();
+        } else {
+            name.push(char::from(b.to_ascii_lowercase()));
+        }
+    }
 }
 
 impl<'a> Query<'a> {
@@ -88,6 +110,7 @@ impl<'a> Query<'a> {
             limit,
             edns,
             dnssec,
+            client: None,
         })
     }
     pub fn parse_stream(b: &'a [u8]) -> Option<Self> {
@@ -115,6 +138,39 @@ impl<'a> Query<'a> {
     pub fn name(&self) -> &[u8] {
         &self.raw[12..self.end - 4]
     }
+    // Convert a validated QNAME without treating a literal dot inside a
+    // binary label as a separator between labels.
+    pub fn dotted<'b>(&self, buf: &'b mut [u8; 255]) -> Option<&'b str> {
+        let mut wire = self.name();
+        let mut used = 0;
+        while wire[0] != 0 {
+            let n = wire[0] as usize;
+            let label = &wire[1..=n];
+            if label.iter().any(|&b| !b.is_ascii_graphic() || special(b)) {
+                return None;
+            }
+            if used != 0 {
+                buf[used] = b'.';
+                used += 1;
+            }
+            buf[used..used + n].copy_from_slice(label);
+            used += n;
+            wire = &wire[1 + n..];
+        }
+        buf[..used].make_ascii_lowercase();
+        std::str::from_utf8(&buf[..used]).ok()
+    }
+    pub fn escaped_name(&self) -> String {
+        let mut wire = self.name();
+        let mut name = String::new();
+        while wire[0] != 0 {
+            let n = wire[0] as usize;
+            push_label(&mut name, &wire[1..=n]);
+            wire = &wire[1 + n..];
+        }
+        name
+    }
+
     pub fn upstream(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.end + 11);
         out.extend_from_slice(&self.raw[..self.end]);

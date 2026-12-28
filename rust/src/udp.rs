@@ -63,6 +63,17 @@ fn receive(sock: &UdpSocket, buf: &mut [u8]) -> io::Result<(usize, Peer)> {
 }
 
 impl Peer {
+    fn ip(&self) -> Option<std::net::IpAddr> {
+        Some(
+            match self {
+                Self::Simple(addr) => addr.ip(),
+                Self::V4(addr, _) => addr.as_sockaddr_in()?.ip().into(),
+                Self::V6(addr, _) => addr.as_sockaddr_in6()?.ip().into(),
+            }
+            .to_canonical(),
+        )
+    }
+
     fn send(self, sock: &UdpSocket, wire: &[u8]) -> io::Result<usize> {
         let (addr, control) = match &self {
             Self::Simple(addr) => {
@@ -111,9 +122,10 @@ pub async fn serve(sock: std::net::UdpSocket, listener: Arc<Listener>) -> io::Re
             }
             Err(e) => return Err(e),
         };
-        let Some(q) = Query::parse(&buf[..n]) else {
+        let Some(mut q) = Query::parse(&buf[..n]) else {
             continue;
         };
+        q.client = peer.ip();
         let warn = listener.warn;
         let send = move |socket: &UdpSocket, reply: &[u8]| {
             if let Err(e) = peer.send(socket, reply)

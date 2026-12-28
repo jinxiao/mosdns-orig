@@ -1,4 +1,5 @@
 """Differential tests against the Go CLI. No network access beyond loopback."""
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -73,6 +74,83 @@ class Parity(unittest.TestCase):
         expected = resolve(GO, plugins, queries)
         self.assertEqual(resolve(RUST, plugins, queries), expected)
         return expected
+
+    def test_domain_and_ip_sets(self):
+        with tempfile.TemporaryDirectory() as folder:
+            text = Path(folder) / "names"
+            text.write_text("# mixed text list\nfull:text.test # comment\n")
+            ips = Path(folder) / "ips"
+            ips.write_text("192.0.2.0/24\n2001:db8::/32\n")
+            providers = [
+                dict(type="domain_set", tag="base", args=dict(files=[str(text)],
+                     exps=["keyword:needle", "domain:example.test", "regexp:^x[0-9]+[.]test$"])),
+                dict(type="domain_set", tag="sites", args=dict(sets=["base"], exps=["full:local.test"])),
+                dict(type="ip_set", tag="client", args=dict(ips=["127.0.0.0/8"])),
+                dict(type="ip_set", tag="answer", args=dict(files=[str(ips)])),
+            ]
+            names = ["a.example.test", "local.test", "tExt.test", "x51.test", "ANeedle.test",
+                     "a.local.test", "a.text.test", "notexample.test", "xA.test"]
+            results = self.compare([*providers, sequence("main",
+                dict(matches=["client_ip $client", "qname $sites"], exec="black_hole 192.0.2.1 2001:db8::1"),
+                dict(matches="resp_ip $answer", exec="accept"), "reject 3")],
+                [(name, qt) for name in names for qt in (1, 28)])
+            self.assertEqual([r[0] & 15 for r in results], [0] * 10 + [3] * 8)
+
+    def test_ip_mapping_and_name_syntax(self):
+        results = self.compare([
+            dict(type="domain_set", tag="names", args=dict(
+                exps=["domain:.example.test", "regexp:^a[ b]c[.]test$"])),
+            sequence("main",
+                     dict(matches=["client_ip ::/0", "client_ip ::ffff:127.0.0.0/104",
+                                   "qname $names"], exec="reject 3"),
+                     dict(matches="qname full:*.test", exec="reject 4"), "reject 5"),
+        ], [(v, 1) for v in ["abc.test", "x.example.test", "*.test", "x.test"]])
+        self.assertEqual([r[0] & 15 for r in results], [3, 3, 4, 5])
+
+    def test_geo_and_ptr(self):
+        def field(n, data):
+            size = len(data)
+            length = bytearray()
+            while size >= 128:
+                length.append(128 | (size & 127))
+                size >>= 7
+            length.append(size)
+            return bytes([n * 8 + 2]) + length + data
+
+        def site(kind, value, *attrs):
+            return field(2, bytes([8, kind]) + field(2, value) +
+                         b"".join(field(3, field(1, k)) for k in attrs))
+
+        def cidr(address, prefix):
+            return field(2, field(1, address) + bytes([16, prefix]))
+
+        with tempfile.TemporaryDirectory() as folder:
+            sites = Path(folder) / "geosite.dat"
+            padding = site(3, b"skip.test") * 400
+            sites.write_bytes(field(1, field(1, b"other") + padding) +
+                              field(1, field(1, b"CN") + padding + site(2, b"cn.test", b"cn") +
+                                    site(3, b"omit.test", b"CN", b"ads") +
+                                    site(3, b"exact.test", b"cn")) +
+                              field(1, field(1, b"unused") + bytes([18, 127])))
+            nets = Path(folder) / "geoip.dat"
+            nets.write_bytes(field(1, cidr(bytes([192, 0, 2, 0]), 24) +
+                                   cidr(socket.inet_pton(socket.AF_INET6, "2001:db8::"), 32) +
+                                   field(1, b"TEST")) +
+                             field(1, field(1, b"V6") + cidr(bytes(16), 0)))
+            results = self.compare([
+                dict(type="domain_set", tag="geo", args=dict(geosite=[
+                    dict(file=str(sites), tags=["cn@CN@!ads"])])),
+                dict(type="ip_set", tag="ip", args=dict(geoip=[dict(file=str(nets), tags=["test"])])),
+                dict(type="ip_set", tag="v6", args=dict(geoip=[dict(file=str(nets), tags=["v6"])])),
+                sequence("main", dict(matches="client_ip $v6", exec="reject 5"),
+                         dict(matches="ptr_ip $ip", exec="reject 4"),
+                         dict(matches="qname $geo", exec="black_hole 192.0.2.1 2001:db8::1"),
+                         dict(matches="resp_ip $ip", exec="accept"), "reject 3"),
+            ], [("sub.cn.test", 1), ("EXACT.test", 28), ("omit.test", 1), ("other.test", 1),
+                ("+2.2.0.192.in-addr.arpa", 12), ("2.2.0.192.IN-ADDR.ARPA", 12),
+                ("2.2.0.192.in-addr.arpa", 12), ("3.2.0.198.in-addr.arpa", 12),
+                (ipaddress.ip_address("2001:db8::1").reverse_pointer, 12)])
+            self.assertEqual([r[0] & 15 for r in results], [0, 0, 3, 3, 3, 3, 4, 3, 4])
 
     def test_control_flow(self):
         for op in ("jump child", "goto child", "$child"):

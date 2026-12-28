@@ -4,6 +4,7 @@ use crate::{
     cache::{self, Cache},
     forward::Forward,
     records::{self, Ttl},
+    sets::{Names, Networks, Sets},
     wire::Query,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -101,6 +102,11 @@ enum Test {
     Mark(Vec<u32>),
     Type(Vec<u16>),
     Names(Vec<(bool, Vec<u8>)>),
+    Domains(Names),
+    Cname(Names),
+    Client(Networks),
+    Response(Networks),
+    Ptr(Networks),
 }
 pub struct Rule {
     tests: Vec<(bool, Test)>,
@@ -120,6 +126,11 @@ impl Rule {
                 Test::Random(p) => rand::random::<f64>() < *p,
                 Test::Mark(values) => values.iter().any(|m| marks.contains(m)),
                 Test::Type(values) => values.contains(&q.qtype()),
+                Test::Domains(names) => names.query(q),
+                Test::Cname(names) => answer.is_some_and(|a| names.cname(a)),
+                Test::Client(nets) => q.client.is_some_and(|ip| nets.matches(ip)),
+                Test::Response(nets) => answer.is_some_and(|a| nets.response(a)),
+                Test::Ptr(nets) => nets.ptr(q),
                 Test::Names(names) => names.iter().any(|(exact, suffix)| {
                     let mut name = q.name();
                     while !exact && name.len() > suffix.len() {
@@ -165,7 +176,7 @@ where
     Ok(args.iter().map(|s| s.parse()).collect::<Result<_, _>>()?)
 }
 
-fn condition(s: &str) -> Result<(bool, Test)> {
+fn condition(s: &str, sets: &Sets) -> Result<(bool, Test)> {
     let s = s.trim();
     let inv = s.starts_with('!');
     let words: Vec<_> = s
@@ -186,20 +197,34 @@ fn condition(s: &str) -> Result<(bool, Test)> {
         ["rcode", v @ ..] => Test::Rcode(numbers(v)?),
         ["mark", v @ ..] => Test::Mark(numbers(v)?),
         ["qname", v @ ..] if !v.is_empty() => {
-            Test::Names(v.iter().map(|s| domain(s)).collect::<Result<_>>()?)
+            // Keep the direct wire comparison for a few simple literals.
+            if v.len() <= 4
+                && let Ok(literals) = v.iter().map(|s| domain(s)).collect::<Result<_>>()
+            {
+                Test::Names(literals)
+            } else {
+                Test::Domains(sets.domains(v)?)
+            }
         }
+        ["cname", v @ ..] => Test::Cname(sets.domains(v)?),
+        ["client_ip", v @ ..] => Test::Client(sets.ips(v)?),
+        ["resp_ip", v @ ..] => Test::Response(sets.ips(v)?),
+        ["ptr_ip", v @ ..] => Test::Ptr(sets.ips(v)?),
         _ => bail!("unsupported matcher"),
     };
     Ok((inv, test))
 }
 
-fn step(s: Step, plugins: &HashMap<String, Action>) -> Result<Rule> {
+fn step(s: Step, plugins: &HashMap<String, Action>, sets: &Sets) -> Result<Rule> {
     let terms = match s.matches {
         None => vec![],
         Some(Conditions::One(t)) => vec![t],
         Some(Conditions::Many(v)) => v,
     };
-    let tests = terms.iter().map(|x| condition(x)).collect::<Result<_>>()?;
+    let tests = terms
+        .iter()
+        .map(|x| condition(x, sets))
+        .collect::<Result<_>>()?;
     let words: Vec<_> = s.exec.split_whitespace().collect();
     let action = match words.as_slice() {
         [tag] if tag.starts_with('$') => plugins
@@ -247,6 +272,7 @@ pub fn compile(yaml: &str) -> Result<Vec<Arc<Listener>>> {
         "unsupported log level"
     );
     let mut plugins = HashMap::new();
+    let mut sets = Sets::default();
     let mut tags = HashSet::new();
     let mut servers = Vec::new();
     let mut addresses = HashSet::new();
@@ -257,6 +283,14 @@ pub fn compile(yaml: &str) -> Result<Vec<Arc<Listener>>> {
             "duplicate plugin tag"
         );
         let action = match kind.as_str() {
+            "domain_set" => {
+                sets.add_domains(tag, from_value(args)?)?;
+                continue;
+            }
+            "ip_set" => {
+                sets.add_ips(tag, from_value(args)?)?;
+                continue;
+            }
             "cache" => Action::Cache(Arc::new(Cache::new(from_value(args)?)?)),
             "forward" => Action::Forward(Arc::new(Forward::new(from_value(args)?)?)),
             "sequence" => {
@@ -264,7 +298,7 @@ pub fn compile(yaml: &str) -> Result<Vec<Arc<Listener>>> {
                 Action::Call(Arc::new(
                     steps
                         .into_iter()
-                        .map(|s| step(s, &plugins))
+                        .map(|s| step(s, &plugins, &sets))
                         .collect::<Result<_>>()?,
                 ))
             }

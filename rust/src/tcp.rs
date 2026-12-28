@@ -71,7 +71,7 @@ pub async fn serve(socket: std::net::TcpListener, listener: Arc<Listener>) -> io
     let opts = listener.tcp.as_ref().expect("TCP listener");
     loop {
         let slot = opts.connections.clone().acquire_owned().await.unwrap();
-        let (stream, _) = match socket.accept().await {
+        let (stream, peer) = match socket.accept().await {
             Ok(client) => client,
             Err(e)
                 if matches!(
@@ -115,9 +115,9 @@ pub async fn serve(socket: std::net::TcpListener, listener: Arc<Listener>) -> io
             let opts = listener.tcp.as_ref().unwrap();
             if let Some(tls) = &opts.tls {
                 let stream = timeout_at(first, tls.accept(stream)).await??;
-                handle(stream, &listener, first, opts.idle).await
+                handle(stream, &listener, first, opts.idle, peer).await
             } else {
-                handle(stream, &listener, first, opts.idle).await
+                handle(stream, &listener, first, opts.idle, peer).await
             }
         });
     }
@@ -161,9 +161,10 @@ async fn handle(
     listener: &Arc<Listener>,
     deadline: Instant,
     idle: Duration,
+    peer: SocketAddr,
 ) -> io::Result<()> {
     let mut pending = JoinSet::new();
-    let result = serve_frames(stream, listener, deadline, idle, &mut pending).await;
+    let result = serve_frames(stream, listener, deadline, idle, peer, &mut pending).await;
     // The disconnected client may lead a shared UDP/TCP lookup. Allow it to
     // publish its result within the engine deadline, even on read/write errors.
     pending.detach_all();
@@ -175,6 +176,7 @@ async fn serve_frames(
     listener: &Arc<Listener>,
     mut deadline: Instant,
     idle: Duration,
+    peer: SocketAddr,
     pending: &mut JoinSet<Vec<u8>>,
 ) -> io::Result<()> {
     let (mut reader, writer) = tokio::io::split(stream);
@@ -202,7 +204,8 @@ async fn serve_frames(
                 }
             }
         }
-        let q = Query::parse_stream(&buf).ok_or(io::ErrorKind::InvalidData)?;
+        let mut q = Query::parse_stream(&buf).ok_or(io::ErrorKind::InvalidData)?;
+        q.client = Some(peer.ip().to_canonical());
         match engine::resolve(listener, q) {
             ControlFlow::Break(reply) => write_frame(&mut writer, &reply, idle).await?,
             ControlFlow::Continue(future) => {

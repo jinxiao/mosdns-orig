@@ -60,6 +60,24 @@ pub fn has_answer(data: &[u8], kind: u16, class: u16) -> bool {
     false
 }
 
+pub fn any_ip(data: &[u8], mut accept: impl FnMut(std::net::IpAddr) -> bool) -> bool {
+    let Some(mut cursor) = Cursor::new(data, true) else {
+        return false;
+    };
+    while let Some(record) = cursor.next(data) {
+        let rdata = &data[record.ttl + 6..cursor.pos];
+        let ip = match (record.kind, rdata.len()) {
+            (1, 4) => std::net::IpAddr::from(<[u8; 4]>::try_from(rdata).unwrap()),
+            (28, 16) => std::net::IpAddr::from(<[u8; 16]>::try_from(rdata).unwrap()),
+            _ => continue,
+        };
+        if accept(ip) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn rcode(data: &[u8]) -> u16 {
     let low = u16::from(data[3] & 15);
     if word(data, 10) != 0
