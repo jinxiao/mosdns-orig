@@ -25,6 +25,10 @@ pub struct Options {
 pub enum Spelling {
     StringOverhead(usize),
     LocalCaa,
+    Binding {
+        keys: Box<[u16]>,
+        mandatory: Box<[u16]>,
+    },
     Smimea(Box<str>),
     Uri(Box<str>),
 }

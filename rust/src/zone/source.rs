@@ -189,6 +189,9 @@ fn expand_origin<'a>(line: &'a str, parser: &Zonefile) -> Result<std::borrow::Co
 // from the packed length once, including zero for unescaped UTF-8. RFC 3597
 // data, like upstream data, is unpacked from wire instead.
 fn string_spelling(kind: &str, mut fields: &str) -> Option<super::Spelling> {
+    if kind.eq_ignore_ascii_case("SVCB") || kind.eq_ignore_ascii_case("HTTPS") {
+        return super::extra::binding_order(fields);
+    }
     if !fields
         .bytes()
         .any(|b| b == b'\\' || !(32..=126).contains(&b))

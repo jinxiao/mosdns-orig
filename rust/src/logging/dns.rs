@@ -143,6 +143,15 @@ pub(super) fn message(
                     type_name(kind)
                 )
                 .ok()?;
+                // A redirect may prepend CNAMEs and drop records
+                // from the tail. Count only the original RRset.
+                let spelling = if label == answer && matches!(kind, 53 | 64 | 65 | 256) {
+                    let hint = saved.next_if(|(i, _)| *i == ordinal);
+                    ordinal += 1;
+                    hint.map(|(_, text)| text)
+                } else {
+                    None
+                };
                 match record.data() {
                     // Use Go's escaping for embedded names too, including
                     // names decoded from compression pointers.
@@ -213,22 +222,21 @@ pub(super) fn message(
                         .ok()?;
                         rdata::bitmap(&mut out, v.types().as_slice())?;
                     }
-                    ZoneRecordData::Svcb(v) => {
-                        rdata::binding(&mut out, v.priority(), v.target(), v.params().as_slice())?
-                    }
-                    ZoneRecordData::Https(v) => {
-                        rdata::binding(&mut out, v.priority(), v.target(), v.params().as_slice())?
-                    }
+                    ZoneRecordData::Svcb(v) => rdata::binding(
+                        &mut out,
+                        v.priority(),
+                        v.target(),
+                        v.params().as_slice(),
+                        spelling,
+                    )?,
+                    ZoneRecordData::Https(v) => rdata::binding(
+                        &mut out,
+                        v.priority(),
+                        v.target(),
+                        v.params().as_slice(),
+                        spelling,
+                    )?,
                     v => {
-                        // A redirect may prepend CNAMEs and drop records
-                        // from the tail. Count only the original RRset.
-                        let spelling = if label == answer && matches!(kind, 53 | 256) {
-                            let hint = saved.next_if(|(i, _)| *i == ordinal);
-                            ordinal += 1;
-                            hint.map(|(_, text)| text)
-                        } else {
-                            None
-                        };
                         if !rdata::special(&mut out, kind, data, spelling)? {
                             write!(out, "{v}").ok()?;
                         }

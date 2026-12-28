@@ -2,6 +2,7 @@
 //! uncompressed RFC 3597 data at load time. Leave the header, owner, class
 //! and TTL in the original parser so omitted fields keep their normal scope.
 mod binding;
+pub(super) use binding::binding_order;
 mod legacy;
 use super::source::next_field;
 use anyhow::{Context, Result, bail, ensure};

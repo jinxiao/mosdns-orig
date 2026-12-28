@@ -77,12 +77,55 @@ fn key(out: &mut String, code: u16) {
     }
 }
 
+// Reorder only for debug_print, using the current answer's checked values.
+// Discard a stale hint if its key set no longer matches the packet.
+fn binding_order(mut params: &[u8], keys: &[u16], mandatory: &[u16]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(params.len());
+    let mut by_key = std::collections::BTreeMap::new();
+    while !params.is_empty() {
+        let header = params.get(..4)?;
+        let (field, tail) = params.split_at_checked(4 + usize::from(word(header, 2)))?;
+        if by_key.insert(word(header, 0), field).is_some() {
+            return None;
+        }
+        params = tail;
+    }
+    if keys.len() != by_key.len() {
+        return None;
+    }
+    for key in keys {
+        let field = by_key.remove(key)?;
+        if *key == 0 && !mandatory.is_sorted() {
+            let mut sorted = mandatory.to_vec();
+            sorted.sort_unstable();
+            if !sorted
+                .into_iter()
+                .flat_map(u16::to_be_bytes)
+                .eq(field[4..].iter().copied())
+            {
+                return None;
+            }
+            out.extend_from_slice(&field[..4]);
+            out.extend(mandatory.iter().copied().flat_map(u16::to_be_bytes));
+        } else {
+            out.extend_from_slice(field);
+        }
+    }
+    Some(out)
+}
+
 pub(super) fn binding(
     out: &mut String,
     priority: u16,
     target: &impl domain::base::ToName,
-    mut params: &[u8],
+    params: &[u8],
+    spelling: Option<&Spelling>,
 ) -> Option<()> {
+    let ordered = match spelling {
+        Some(Spelling::Binding { keys, mandatory }) => binding_order(params, keys, mandatory),
+        _ => None,
+    };
+    let mut params = ordered.as_deref().unwrap_or(params);
     write!(out, "{priority} {}", super::absolute(target)).ok()?;
     while !params.is_empty() {
         let header = params.get(..4)?;

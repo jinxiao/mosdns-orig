@@ -5,6 +5,39 @@ use anyhow::{Context, Result, bail, ensure};
 use domain::zonefile::inplace::Zonefile;
 use octseq::parse::Parser;
 
+// Sorting is required on the wire. Keep only key numbers for the few
+// local records whose debug output needs a different order.
+pub(in crate::zone) fn binding_order(mut fields: &str) -> Option<crate::zone::Spelling> {
+    let key = |s: &str| {
+        s.parse::<domain::base::iana::SvcParamKey>()
+            .ok()
+            .map(|k| k.to_int())
+    };
+    if next_field(&mut fields)? == r"\#" {
+        return None;
+    }
+    next_field(&mut fields)?;
+    let mut keys = smallvec::SmallVec::<[u16; 8]>::new();
+    let mut mandatory = smallvec::SmallVec::<[u16; 8]>::new();
+    while let Some(token) = next_field(&mut fields) {
+        let (name, value) = token.split_once('=').unwrap_or((token, ""));
+        let code = key(name)?;
+        keys.push(code);
+        if code == 0 {
+            for name in value.trim_matches('"').split(',') {
+                mandatory.push(key(name)?);
+            }
+        }
+    }
+    if keys.is_sorted() && mandatory.is_sorted() {
+        return None;
+    }
+    Some(crate::zone::Spelling::Binding {
+        keys: keys.into_boxed_slice(),
+        mandatory: mandatory.into_boxed_slice(),
+    })
+}
+
 fn protocols(value: &str) -> Result<Vec<u8>> {
     let text = if let Some(rest) = value.strip_prefix('"') {
         rest.strip_suffix('"').context("unterminated ALPN value")?

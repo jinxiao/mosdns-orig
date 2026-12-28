@@ -2261,6 +2261,49 @@ class Parity(unittest.TestCase):
                                                     env=ENV, capture_output=True, timeout=5)
                             self.assertNotEqual(result.returncode, 0, (binary, result.stdout))
 
+    def test_binding_parameter_order(self):
+        # Go writes sorted wire keys but prints the zone's original order.
+        for params in ['port=443 alpn="h2,h3"', 'mandatory=port,alpn alpn=h2 port=8443',
+                       'mandatory=port,alpn ipv4hint=192.0.2.3 port=443 alpn=h2',
+                       'key65400="hi there;d" alpn=h3 port=443',
+                       'alpn=h3 ech=AAECAw== no-default-alpn',
+                       r'port=443 alpn="foo\\,bar,h2" mandatory="port,alpn"',
+                       'ohttp dohpath="/dns-query{?dns}" alpn=h2',
+                       'key65000=hi mandatory=key65000,port,alpn alpn=h2 port=53']:
+            with self.subTest(params=params):
+                self.compare_zone_samples({64: "SVCB 1 @ " + params, 65: "HTTPS 2 MiXeD.site. " + params})
+
+    def test_binding_order_after_redirect(self):
+        records = [
+            "target.test. 300 IN {kind} 1 . alpn=h3 port=443",
+            'target.test. 300 IN {kind} 2 . port=8443 alpn=h2 mandatory="port,alpn"',
+            "target.test. 300 IN {kind} 3 . key65400=hi alpn=h2",
+        ]
+        zone = dict(type="arbitrary", tag="zone", args=dict(rules=[
+            line.format(kind=kind) for kind in ("SVCB","HTTPS") for line in records]))
+        plugins = [
+            zone, dict(type="cache", tag="store", args=dict(size=64)),
+            dict(type="redirect", tag="alias", args=dict(rules=["start.test target.test"])),
+            sequence("chain", "$alias", "$zone"),
+            sequence("main", "$store", dict(matches="has_resp", exec="debug_print hit"),
+                     dict(matches="!has_resp", exec="$chain"), "debug_print packet"),
+        ]
+        def run(binary):
+            with tempfile.TemporaryDirectory() as folder:
+                log = Path(folder) / "order.log"
+                resolve(binary, plugins, [("start.test",kind) for kind in (64,65)]*2, log=log)
+                events = [json.loads(line) for line in log.read_text().splitlines()]
+                self.assertEqual(sum("response" in v and v["msg"]=="hit" for v in events), 2)
+                return [v["response"] for v in events if "response" in v and v["msg"]=="packet"]
+        expected, actual = run(GO),run(RUST)
+        self.assertEqual(len(expected), 4)
+        for i, (a,b) in enumerate(zip(expected,actual,strict=True)):
+            with self.subTest(index=i):
+                self.assertIn("\tCNAME\t",a)
+                self.assertIn('2 . port="8443" alpn="h2" mandatory="port,alpn"',a)
+                self.assertIn('3 . key65400="hi" alpn="h2"',a)
+                self.assertEqual(a,b)
+
     def test_arbitrary_record_inventory(self):
         # Choose owners with no common suffix with RDATA names. This makes the
         # payload independent of any owner-name compression in the DNS header.
