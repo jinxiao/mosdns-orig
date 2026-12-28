@@ -22,6 +22,8 @@ aho-corasick = "1"
 prost = "0.14"
 arc-swap = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+tokio-util = { version = "0.7", features = ["io"] }
+tls-parser = "0.12"
 
 [profile.release]
 lto = "thin"

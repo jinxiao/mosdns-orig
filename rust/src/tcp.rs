@@ -114,10 +114,14 @@ pub async fn serve(socket: std::net::TcpListener, listener: Arc<Listener>) -> io
             stream.set_nodelay(true)?;
             let opts = listener.tcp.as_ref().unwrap();
             if let Some(tls) = &opts.tls {
-                let stream = timeout_at(first, tls.accept(stream)).await??;
-                handle(stream, &listener, first, opts.idle, peer).await
+                let (stream, meta) = if listener.needs_sni {
+                    timeout_at(first, crate::sni::accept(tls, stream)).await??
+                } else {
+                    (timeout_at(first, tls.accept(stream)).await??, None)
+                };
+                handle(stream, &listener, first, opts.idle, peer, meta).await
             } else {
-                handle(stream, &listener, first, opts.idle, peer).await
+                handle(stream, &listener, first, opts.idle, peer, None).await
             }
         });
     }
@@ -162,9 +166,10 @@ async fn handle(
     deadline: Instant,
     idle: Duration,
     peer: SocketAddr,
+    meta: Option<Arc<crate::wire::Meta>>,
 ) -> io::Result<()> {
     let mut pending = JoinSet::new();
-    let result = serve_frames(stream, listener, deadline, idle, peer, &mut pending).await;
+    let result = serve_frames(stream, listener, deadline, idle, peer, meta, &mut pending).await;
     // The disconnected client may lead a shared UDP/TCP lookup. Allow it to
     // publish its result within the engine deadline, even on read/write errors.
     pending.detach_all();
@@ -177,6 +182,7 @@ async fn serve_frames(
     mut deadline: Instant,
     idle: Duration,
     peer: SocketAddr,
+    meta: Option<Arc<crate::wire::Meta>>,
     pending: &mut JoinSet<Vec<u8>>,
 ) -> io::Result<()> {
     let (mut reader, writer) = tokio::io::split(stream);
@@ -206,6 +212,7 @@ async fn serve_frames(
         }
         let mut q = Query::parse_stream(&buf).ok_or(io::ErrorKind::InvalidData)?;
         q.client = Some(peer.ip().to_canonical());
+        q.meta = meta.clone();
         match engine::resolve(listener, q) {
             ControlFlow::Break(reply) => write_frame(&mut writer, &reply, idle).await?,
             ControlFlow::Continue(future) => {

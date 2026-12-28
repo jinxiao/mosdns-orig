@@ -19,7 +19,10 @@ MOSDNS_WORKERS=2 "$bin" start -c rust/examples/core.yaml
 | 顶层 | `plugins`，`log.level` 可省略或用 info、warn、error。只提供基础启动和发送错误日志。 |
 | udp_server | 多监听器，entry 引用已定义的可执行插件，listen 支持 IP 和端口、`:端口` 双栈以及默认 127.0.0.1:53。 |
 | tcp_server | 与 UDP 共用规则和缓存，可用同一端口。支持 idle_timeout（秒，默认 10）和 cert、key（PEM，须同时指定，启用 DoT）。每个监听器最多 4096 条连接，每条连接最多 32 个并行转发。 |
-| sequence | 按顺序执行，支持引用此前定义的 `$tag`、内联 cache、forward、black_hole、reject（0–15）、accept、return、jump、goto、mark、drop_resp、ttl。matches 可用字符串或列表，支持 !、_true、_false、has_resp、has_wanted_ans、env、random、mark、数字 qtype、qclass、rcode 以及 qname、cname、client_ip、resp_ip、ptr_ip。 |
+| sequence | 按顺序执行，支持引用此前定义的 `$tag`、内联 cache、forward、black_hole、reject（0–15）、accept、return、jump、goto、mark、drop_resp、ttl、sleep。matches 可用字符串或列表，支持 !、_true、_false、has_resp、has_wanted_ans、env、random、mark、数字 qtype、qclass、rcode 以及 qname、cname、client_ip、resp_ip、ptr_ip、string_exp。 |
+| hosts | entries 和 files，默认完整匹配，可用 full:、domain:、regexp: 和 keyword:。地址记录 TTL 为 10 秒。已配置的主机缺少请求的地址族时，返回带 SOA 的空应答。 |
+| sleep | 可用 duration 配置毫秒数，或在序列中使用 sleep 50 和 $_sleep_500ms。 |
+| string_exp | 支持 $环境变量、server_name 和 url_path。可用 zl、eq、prefix、suffix、contains、regexp。DoT 提供 TLS SNI，UDP 和普通 TCP 的 server_name 为空。 |
 | domain_set | exps、files、sets、geosite。匹配普通 ASCII 域名、domain:、full:、keyword: 和 regexp:。正则使用 Rust regex 语法。后缀匹配按 DNS 标签划分，单个标签内的字面点不作为分隔符，这一点与 Go 文本匹配器有差异。 |
 | ip_set | ips、files、sets、geoip，支持 IPv4 和 IPv6 单地址与 CIDR。 |
 | cache | size、nxdomain_ttl、servfail_ttl。命中后用 has_resp 和 accept 提前结束。 |
@@ -67,7 +70,7 @@ MOSDNS_GO="$PWD/mosdns-go" "$bin" start -c config.yaml
 - 每个工作线程有一个 Tokio 事件循环，使用 SO_REUSEPORT 按流分配请求。默认按可用 CPU 数选择，最多 32。MOSDNS_WORKERS 可设为 1 至 256。单个客户端源端口可能始终落在同一线程。通配监听通过 IP_PKTINFO 或 IPV6_PKTINFO 选择回复源地址。
 - 各线程共享分片 LRU，容量为各分片之和。缓存键保留除 ID 以外的原始问题、标志和 EDNS 数据，大小写或选项不同时会分开缓存。缓存中保存验证过的编码结果及各记录 TTL 偏移。命中时更新 ID、按单调时钟扣减 TTL，保留 OPT 标志。跳过 TC、超长消息和本地产生的超时错误。默认 NXDOMAIN 保存 30 秒，收到的 SERVFAIL 保存 5 秒，设为 0 可分别禁用。
 - 每个 forward 实例只合并除 ID 外逐字节一致的在途请求。独立联网查询使用随机 ID，独占连接到指定对端的套接字，验证应答方向、ID、问题和报文结构。竞速取先到的 NOERROR 或 NXDOMAIN，其他有效应答留作本轮后备。整条处理链预算 5 秒，转发预算按剩余轮数分配。成功校验后才将连接放回池中，取消和超时都会关闭连接。
-- Rust 的 udp_server.args.max_concurrent 只限制每个监听器等待转发的请求，包括合并后的等待者。默认 4096。满额时新的转发请求快速返回 SERVFAIL，本地应答和缓存命中继续工作。zero 同名选项限制所有处理中的请求，触顶丢包。要三版共用配置，请省略该字段。
+- Rust 的 udp_server.args.max_concurrent 只限制每个监听器等待转发或 sleep 的请求，包括合并后的等待者。默认 4096。满额时新的等待请求快速返回 SERVFAIL，本地应答和缓存命中继续工作。zero 同名选项限制所有处理中的请求，触顶丢包。要三版共用配置，请省略该字段。
 - 每个上游每种传输最多保留 64 条空闲连接，全进程最多保留 256 条。UDP 默认空闲 300 秒，TCP 默认 10 秒。配置 idle_timeout 可覆盖两者。同一套接字最多处理 64 次查询，事务 ID 不重复。UDP 源端口可能连续复用。
 - 每个等待中的独立上游尝试会占用文件描述符，部署时按监听器数、并发、竞速宽度设置文件描述符限制及临时端口余量。共享接收缓冲按工作线程分配。非阻塞 UDP 发送遇到内核拥塞可能丢包。不要将未设置访问控制的递归服务暴露到公网。
 
@@ -88,7 +91,7 @@ python3 tests/parity.py ../mosdns-go target/release/mosdns-rust -v
 
 ## 本机 UDP 吞吐量复测
 
-本地应答和缓存命中直接在接收循环中执行，查询借用接收缓冲。只有规则实际走到 forward 时才复制查询、创建异步任务。转发完成后从下一条规则继续，子序列返回时写入该层缓存。
+本地应答和缓存命中直接在接收循环中执行，查询借用接收缓冲。只有规则实际走到 forward 或非零 sleep 时才复制查询、创建异步任务。转发完成后从下一条规则继续，子序列返回时写入该层缓存。
 
 在 `rust/` 目录用 release 模式构建服务和压测客户端。确保回环 UDP 5353 端口空闲，第一终端启动单工作线程服务。
 

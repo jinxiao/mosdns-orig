@@ -48,6 +48,39 @@ impl Cursor {
     }
 }
 
+// The native writer and Hickory only emit backward compression pointers.
+// Keep a prefix of complete records and the final response OPT, if present.
+pub fn truncate(data: &mut Vec<u8>, limit: usize, edns: bool) -> Option<()> {
+    let mut cursor = Cursor::new(data, false)?;
+    let opt_len = if edns { 11 } else { 0 };
+    let end = data.len().checked_sub(opt_len)?;
+    if edns && data.get(end..end + 3)? != [0, 0, 41] {
+        return None;
+    }
+    let mut keep = cursor.pos;
+    let mut counts = [0u16; 3];
+    'records: for (idx, n) in counts.iter_mut().enumerate() {
+        for _ in 0..word(data, 6 + idx * 2) {
+            let rr = cursor.next(data)?;
+            if rr.kind == 41 || cursor.pos + opt_len > limit {
+                break 'records;
+            }
+            *n += 1;
+            keep = cursor.pos;
+        }
+    }
+    if edns {
+        data.copy_within(end.., keep);
+        counts[2] += 1;
+    }
+    data.truncate(keep + opt_len);
+    for (dst, n) in data[6..12].as_chunks_mut::<2>().0.iter_mut().zip(counts) {
+        dst.copy_from_slice(&n.to_be_bytes());
+    }
+    data[2] |= 2;
+    Some(())
+}
+
 pub fn has_answer(data: &[u8], kind: u16, class: u16) -> bool {
     let Some(mut c) = Cursor::new(data, true) else {
         return false;

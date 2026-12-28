@@ -70,12 +70,19 @@ enum Conditions {
     Many(Vec<String>),
 }
 
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct Sleep {
+    duration: u64,
+}
+
 pub struct Listener {
     pub addr: SocketAddr,
     pub tcp: Option<crate::tcp::Options>,
     pub entry: Arc<Vec<Rule>>,
     pub permits: Semaphore,
     pub warn: bool,
+    pub needs_sni: bool,
 }
 
 #[derive(Clone)]
@@ -83,6 +90,8 @@ pub enum Action {
     Cache(Arc<Cache>),
     Forward(Arc<Forward>),
     Local(Vec<IpAddr>),
+    Hosts(Arc<crate::hosts::Hosts>),
+    Sleep(u64),
     Reject(u8),
     Accept,
     Return,
@@ -98,6 +107,7 @@ enum Test {
     HasResponse,
     HasWantedAnswer,
     Constant(bool),
+    StringExp(Box<crate::string_exp::Expression>),
     Random(f64),
     Class(Vec<u16>),
     Rcode(Vec<u16>),
@@ -125,6 +135,7 @@ impl Rule {
                 Test::Class(values) => values.contains(&q.qclass()),
                 Test::Rcode(values) => answer.is_some_and(|b| values.contains(&records::rcode(b))),
                 Test::Constant(v) => *v,
+                Test::StringExp(expr) => expr.matches(q),
                 Test::Random(p) => rand::random::<f64>() < *p,
                 Test::Mark(values) => values.iter().any(|m| marks.contains(m)),
                 Test::Type(values) => values.contains(&q.qtype()),
@@ -191,6 +202,9 @@ fn condition(s: &str, sets: &Sets) -> Result<(bool, Test)> {
         ["has_wanted_ans"] => Test::HasWantedAnswer,
         ["_true"] => Test::Constant(true),
         ["_false"] => Test::Constant(false),
+        ["string_exp", source, op, args @ ..] => Test::StringExp(Box::new(
+            crate::string_exp::Expression::new(source, op, args)?,
+        )),
         ["random", p] => Test::Random(p.parse()?),
         ["env", key] => Test::Constant(std::env::var_os(key).is_some()),
         ["env", key, value] => Test::Constant(std::env::var(key).as_deref() == Ok(*value)),
@@ -233,6 +247,7 @@ fn step(s: Step, plugins: &HashMap<String, Action>, sets: &Sets) -> Result<Rule>
             .get(&tag[1..])
             .context("unknown executable tag")?
             .clone(),
+        ["sleep", ms] => Action::Sleep(ms.parse::<i64>()?.max(0) as u64),
         ["accept"] => Action::Accept,
         ["return"] => Action::Return,
         ["drop_resp"] => Action::DropResponse,
@@ -280,10 +295,11 @@ pub fn compile(yaml: &str) -> Result<Plan> {
         matches!(cfg.log.level.as_str(), "" | "info" | "warn" | "error"),
         "unsupported log level"
     );
-    let mut plugins = HashMap::new();
+    let mut plugins = HashMap::from([("_sleep_500ms".to_owned(), Action::Sleep(500))]);
     let mut sets = Sets::default();
-    let mut tags = HashSet::new();
+    let mut tags = HashSet::from(["_sleep_500ms".to_owned()]);
     let mut servers = Vec::new();
+    let mut needs_sni = false;
     let mut addresses = HashSet::new();
     for plugin in cfg.plugins {
         let Plugin { tag, kind, args } = plugin;
@@ -300,16 +316,21 @@ pub fn compile(yaml: &str) -> Result<Plan> {
                 sets.add_ips(tag, from_value(args)?, &mut registry)?;
                 continue;
             }
+            "hosts" => Action::Hosts(Arc::new(crate::hosts::Hosts::new(from_value(args)?)?)),
+            "sleep" => Action::Sleep(from_value::<Sleep>(args)?.duration),
             "cache" => Action::Cache(Arc::new(Cache::new(from_value(args)?)?)),
             "forward" => Action::Forward(Arc::new(Forward::new(from_value(args)?)?)),
             "sequence" => {
                 let steps: Vec<Step> = from_value(args)?;
-                Action::Call(Arc::new(
-                    steps
-                        .into_iter()
-                        .map(|s| step(s, &plugins, &sets))
-                        .collect::<Result<_>>()?,
-                ))
+                let rules = steps
+                    .into_iter()
+                    .map(|s| step(s, &plugins, &sets))
+                    .collect::<Result<Vec<_>>>()?;
+                needs_sni |= rules
+                    .iter()
+                    .flat_map(|r| &r.tests)
+                    .any(|(_, t)| matches!(t, Test::StringExp(e) if e.needs_sni()));
+                Action::Call(Arc::new(rules))
             }
             "udp_server" | "tcp_server" => {
                 let s: Server = from_value(args)?;
@@ -356,6 +377,7 @@ pub fn compile(yaml: &str) -> Result<Plan> {
                     entry,
                     permits: Semaphore::new(max),
                     warn: cfg.log.level != "error",
+                    needs_sni,
                 }));
                 continue;
             }

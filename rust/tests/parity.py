@@ -152,6 +152,38 @@ class Parity(unittest.TestCase):
                 (ipaddress.ip_address("2001:db8::1").reverse_pointer, 12)])
             self.assertEqual([r[0] & 15 for r in results], [0, 0, 3, 3, 3, 3, 4, 3, 4])
 
+    def test_hosts(self):
+        with tempfile.TemporaryDirectory() as folder:
+            text = Path(folder) / "hosts"
+            text.write_text("domain:local.test 192.0.2.3\nlocal.test 192.0.2.4 # full\n")
+            results = self.compare([
+                dict(type="hosts", tag="h", args=dict(files=[str(text)], entries=[
+                    "domain:... 192.0.2.9", "domain:..a.net 192.0.2.9",
+                    "domain:test 192.0.2.1", "local.test 192.0.2.2",
+                    "keyword:host 192.0.2.5", "regexp:^host[.]net$ 192.0.2.6",
+                    "v6.test 2001:db8::1", "empty.test"])),
+                sequence("main", "$h", dict(matches="!has_resp", exec="reject 3")),
+            ], [("LOCAL.test", 1), ("child.local.test", 1), ("x.test", 1), ("xhost.net", 1),
+                ("host.net", 1), ("host.test", 1), ("v6.test", 1), ("v6.test", 28),
+                ("local.test", 28), ("x.test", 16), ("empty.test", 1), ("a.net", 1)])
+            self.assertEqual([r[-1][1][-1] for r in results[:6]], [4, 3, 1, 5, 6, 1])
+            self.assertEqual(results[0][-1][0][2], 10)
+            self.assertEqual([r[3] for r in results[6:9]], [1, 0, 1])
+            self.assertEqual([r[0] & 15 for r in results[9:]], [3, 3, 3])
+
+    def test_string_exp_and_sleep(self):
+        checks = ["url_path zl", "server_name zl", "$MOSDNS_TEST_MODE eq none compare",
+                  "$MOSDNS_TEST_MODE prefix co", "$MOSDNS_TEST_MODE suffix re",
+                  "$MOSDNS_TEST_MODE contains mpa", "$MOSDNS_TEST_MODE regexp ^c.*e$",
+                  "$MOSDNS_MISSING_VALUE zl"]
+        result = self.compare([
+            dict(type="sleep", tag="wait", args=dict(duration=1)),
+            sequence("main", "mark 4", "$wait", "sleep 1",
+                     dict(matches=["mark 4"] + ["string_exp " + s for s in checks], exec="reject 3"),
+                     "reject 5")
+        ])
+        self.assertEqual(result[0][0] & 15, 3)
+
     def test_control_flow(self):
         for op in ("jump child", "goto child", "$child"):
             for end in ("return", "accept", "reject 3", "goto other", "mark 4"):

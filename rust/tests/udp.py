@@ -104,6 +104,41 @@ class UDP(unittest.TestCase):
                     udp.sendto(packet + struct.pack("!HH", 1, 1), ("127.0.0.1", port))
                     self.assertEqual(udp.recv(2048)[3] & 15, expected)
 
+    def test_sleep_yields(self):
+        rules = """      - matches: qname delay
+        exec: $_sleep_500ms
+      - exec: reject 3"""
+        with running(rules) as port, local_socket() as s:
+            start = time.monotonic()
+            for i, name in enumerate((b"delay", b"immediate")):
+                s.sendto(query(i, name), ("127.0.0.1", port))
+            self.assertEqual(s.recv(2048)[1], 1)
+            self.assertEqual(s.recv(2048)[1], 0)
+            self.assertGreaterEqual(time.monotonic()-start, .45)
+
+    def test_hosts_records(self):
+        provider = """  - type: hosts
+    tag: local
+    args:
+      entries: ["test 192.0.2.1 192.0.2.2"]"""
+        with running("      - exec: $local", provider) as port, local_socket() as s:
+            for qt in [1, 28]:
+                packet = query(qt, qtype=qt)
+                s.sendto(packet, ("127.0.0.1", port))
+                data = s.recv(2048)
+                self.assertEqual(data[-11:], bytes.fromhex("00002904b0000080000000"))
+                payload = data[len(packet)-11:-11]
+                if qt == 1:
+                    self.assertEqual(payload, b"".join(
+                        struct.pack("!HHHIH4B", 0xc00c, 1, 1, 10, 4, 192, 0, 2, n)
+                        for n in [1, 2]))
+                else:
+                    self.assertEqual(struct.unpack_from("!HHH", data, 6), (0, 1, 1))
+                    self.assertEqual(struct.unpack_from("!HHHIH", payload), (0xc00c, 6, 1, 300, len(payload)-12))
+                    self.assertEqual(payload[12:-20], b"\x07fake-ns\x06mosdns\x04fake\x04root\0"
+                                     b"\x09fake-mbox\x06mosdns\x04fake\x04root\0")
+                    self.assertEqual(struct.unpack("!5I", payload[-20:]), (2021110400, 1800, 900, 604800, 86400))
+
     def test_rule_reload(self):
         with tempfile.TemporaryDirectory() as folder:
             names = Path(folder) / "names"
@@ -484,6 +519,7 @@ class TCP(unittest.TestCase):
                     udp.sendto(query(9, edns=edns), addr)
                     truncated = udp.recv(4096)
                     self.assertTrue(truncated[2] & 2)
+                    self.assertEqual(truncated[7], 74 if edns else 30)
                     self.assertLessEqual(len(truncated), 1232 if edns else 512)
                     stream.sendall(frame(query(10, edns=edns)))
                     data = read_reply(reader)
@@ -568,13 +604,17 @@ class TCP(unittest.TestCase):
                             "-days", "1", "-keyout", key, "-out", cert],
                            check=True, capture_output=True)
             context = ssl.create_default_context(cafile=str(cert))
-            with running("      - exec: reject 3", tcp=f"      cert: {cert}\n      key: {key}") as port:
-                with socket.create_connection(("127.0.0.1", port), 3) as raw:
-                    with context.wrap_socket(raw, server_hostname="localhost") as tls:
-                        tls.sendall(frame(query(5)))
-                        with tls.makefile("rb") as reader:
-                            data = read_reply(reader)
-                            self.assertEqual((data[1], data[3] & 15), (5, 3))
+            rules = """      - matches: string_exp server_name eq localhost
+        exec: reject 3
+      - exec: reject 5"""
+            with running(rules, tcp=f"      cert: {cert}\n      key: {key}") as port:
+                for name, code in [("localhost", 3), ("LoCaLhOsT", 5)]:
+                    with socket.create_connection(("127.0.0.1", port), 3) as raw:
+                        with context.wrap_socket(raw, server_hostname=name) as tls:
+                            tls.sendall(frame(query(5)))
+                            with tls.makefile("rb") as reader:
+                                data = read_reply(reader)
+                                self.assertEqual((data[1], data[3] & 15), (5, code))
 
 
 if __name__ == "__main__":

@@ -7,6 +7,11 @@ pub fn word(b: &[u8], at: usize) -> u16 {
     u16::from_be_bytes([b[at], b[at + 1]])
 }
 
+pub struct Meta {
+    pub server_name: String,
+    pub url_path: String,
+}
+
 pub struct Query<'a> {
     raw: Cow<'a, [u8]>,
     end: usize,
@@ -14,6 +19,7 @@ pub struct Query<'a> {
     edns: bool,
     dnssec: bool,
     pub client: Option<IpAddr>,
+    pub meta: Option<std::sync::Arc<Meta>>,
 }
 
 fn opt(out: &mut Vec<u8>, dnssec: bool) {
@@ -111,6 +117,7 @@ impl<'a> Query<'a> {
             edns,
             dnssec,
             client: None,
+            meta: None,
         })
     }
     pub fn parse_stream(b: &'a [u8]) -> Option<Self> {
@@ -193,7 +200,41 @@ impl<'a> Query<'a> {
         }
         out
     }
+    pub fn no_data(&self) -> Vec<u8> {
+        // Same synthetic authority record as dnsutils.FakeSOA.
+        let mut out = self.header(0);
+        out[9] = 1;
+        let ns = b"\x07fake-ns\x06mosdns\x04fake\x04root\0";
+        let mbox = b"\x09fake-mbox\x06mosdns\x04fake\x04root\0";
+        out.extend([
+            192,
+            12,
+            0,
+            6,
+            0,
+            1,
+            0,
+            0,
+            1,
+            44,
+            0,
+            (ns.len() + mbox.len() + 20) as u8,
+        ]);
+        out.extend(ns);
+        out.extend(mbox);
+        for value in [2021110400u32, 1800, 900, 604800, 86400] {
+            out.extend(value.to_be_bytes());
+        }
+        if self.edns {
+            opt(&mut out, self.dnssec);
+        }
+        out
+    }
+
     pub fn local(&self, ips: &[IpAddr]) -> Option<Vec<u8>> {
+        self.addresses(ips, 300)
+    }
+    pub fn addresses(&self, ips: &[IpAddr], ttl: u32) -> Option<Vec<u8>> {
         let mut out = self.header(0);
         let mut count = 0u16;
         for ip in ips {
@@ -210,20 +251,9 @@ impl<'a> Query<'a> {
                 }
                 _ => continue,
             };
-            out.extend([
-                192,
-                12,
-                0,
-                self.qtype() as u8,
-                0,
-                1,
-                0,
-                0,
-                1,
-                44,
-                0,
-                data.len() as u8,
-            ]);
+            out.extend([192, 12, 0, self.qtype() as u8, 0, 1]);
+            out.extend(ttl.to_be_bytes());
+            out.extend([0, data.len() as u8]);
             out.extend(data);
             count += 1;
             // Cache complete RRsets before applying the client transport limit.
@@ -244,7 +274,9 @@ impl<'a> Query<'a> {
         // Match the Go entry handler: this server provides recursion even
         // when the selected upstream omits RA.
         out[3] |= 128;
-        if out.len() > self.limit {
+        if out.len() > self.limit
+            && crate::records::truncate(&mut out, self.limit, self.edns).is_none()
+        {
             let mut short = self.error(out[3] & 15);
             short[2] = out[2] | 2;
             short[3] = out[3];

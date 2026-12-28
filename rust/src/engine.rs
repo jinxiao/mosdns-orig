@@ -33,6 +33,11 @@ impl Frame {
     }
 }
 
+enum Pending {
+    Forward(Arc<Forward>),
+    Sleep(Duration),
+}
+
 struct Request {
     frame: Frame,
     callers: Vec<Frame>,
@@ -50,7 +55,7 @@ impl Request {
 
     // Run until completion or the next network operation. Never replay a
     // prefix after a cache miss: it may already have changed the answer.
-    fn advance(&mut self, q: &Query) -> ControlFlow<Vec<u8>, Arc<Forward>> {
+    fn advance(&mut self, q: &Query) -> ControlFlow<Vec<u8>, Pending> {
         loop {
             if let Some(rule) = self.frame.rules.get(self.frame.next) {
                 if self.fuel == 0 {
@@ -131,7 +136,17 @@ impl Request {
                         self.callers.push(std::mem::replace(&mut self.frame, child));
                         continue;
                     }
-                    Action::Forward(up) => return Continue(up.clone()),
+                    Action::Hosts(hosts) => {
+                        if let Some(reply) = hosts.answer(q) {
+                            self.set_answer(reply);
+                        }
+                        continue;
+                    }
+                    Action::Sleep(0) => continue,
+                    Action::Sleep(ms) => {
+                        return Continue(Pending::Sleep(Duration::from_millis(*ms)));
+                    }
+                    Action::Forward(up) => return Continue(Pending::Forward(up.clone())),
                 }
             } else if let Some((rules, next)) = self.frame.jumps.pop() {
                 self.frame.rules = rules;
@@ -166,25 +181,34 @@ pub fn resolve(
         generation: 0,
         marks: Vec::new(),
     };
-    let mut up = req.advance(&query)?;
-    // Only forwards outlive the receive buffer and need a task and a permit.
+    let mut pending = req.advance(&query)?;
+    // Only suspended queries outlive the receive buffer and need a task and a permit.
     let q = Arc::new(query.into_owned());
     let listener = listener.clone();
     Continue(async move {
         loop {
-            let reply = {
-                let Ok(_slot) = listener.permits.try_acquire() else {
-                    return q.error(2);
-                };
-                up.resolve(q.clone(), deadline).await
-            };
-            let Some(reply) = reply else {
+            let Ok(_slot) = listener.permits.try_acquire() else {
                 return q.error(2);
             };
-            req.set_answer(reply);
+            match pending {
+                Pending::Forward(up) => {
+                    let Some(reply) = up.resolve(q.clone(), deadline).await else {
+                        return q.error(2);
+                    };
+                    req.set_answer(reply);
+                }
+                Pending::Sleep(delay) => {
+                    if delay >= deadline.saturating_duration_since(Instant::now()) {
+                        tokio::time::sleep_until(deadline).await;
+                        return q.error(2);
+                    }
+                    tokio::time::sleep(delay).await;
+                }
+            }
+            drop(_slot);
             match req.advance(&q) {
                 Break(reply) => return reply,
-                Continue(next) => up = next,
+                Continue(next) => pending = next,
             }
         }
     })

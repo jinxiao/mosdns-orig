@@ -43,7 +43,7 @@ pub struct IpOptions {
     geoip: Vec<Source>,
 }
 
-fn lines(paths: &[String], mut add: impl FnMut(&str) -> Result<()>) -> Result<()> {
+pub fn lines(paths: &[String], mut add: impl FnMut(&str) -> Result<()>) -> Result<()> {
     for path in paths {
         let text = fs::read_to_string(path).with_context(|| format!("read {path}"))?;
         for (n, line) in text.lines().enumerate() {
@@ -64,15 +64,24 @@ struct Builder {
     regex: Vec<String>,
 }
 
+pub fn domain_key(raw: &str) -> String {
+    // Go normalizes once, then the reverse label scanner trims one more
+    // trailing dot. A remaining empty label must not become a wildcard.
+    let name = raw.strip_suffix('.').unwrap_or(raw);
+    let name = name.strip_suffix('.').unwrap_or(name);
+    if name == "." {
+        return name.to_owned();
+    }
+    name.strip_prefix('.').unwrap_or(name).to_ascii_lowercase()
+}
+
 impl Builder {
     fn add(&mut self, kind: &str, raw: &str) -> Result<()> {
         ensure!(!raw.is_empty(), "empty domain expression");
         let normalized = || raw.strip_suffix('.').unwrap_or(raw).to_ascii_lowercase();
         match kind {
             "domain" => {
-                let name = normalized();
-                self.domains
-                    .insert(name.strip_prefix('.').unwrap_or(&name).to_owned());
+                self.domains.insert(domain_key(raw));
             }
             "full" => {
                 self.full.insert(normalized());
@@ -96,30 +105,33 @@ struct Domains {
     regex: Option<RegexSet>,
 }
 
+pub fn suffixes(name: &str) -> impl Iterator<Item = &str> {
+    std::iter::successors(Some(name), |suffix| {
+        if suffix.is_empty() {
+            return None;
+        }
+        // Only unescaped dots mark a label boundary. The root matches last.
+        let end = suffix
+            .match_indices('.')
+            .find_map(|(pos, _)| {
+                let slashes = suffix.as_bytes()[..pos]
+                    .iter()
+                    .rev()
+                    .take_while(|&&c| c == 92)
+                    .count();
+                slashes.is_multiple_of(2).then_some(pos + 1)
+            })
+            .unwrap_or(suffix.len());
+        Some(&suffix[end..])
+    })
+}
+
 impl Domains {
     fn matches(&self, name: &str) -> bool {
-        if self.full.contains(name) || self.domains.contains("") {
+        if self.full.contains(name)
+            || (!self.domains.is_empty() && suffixes(name).any(|s| self.domains.contains(s)))
+        {
             return true;
-        }
-        if !self.domains.is_empty() {
-            let mut suffix = name;
-            loop {
-                if self.domains.contains(suffix) {
-                    return true;
-                }
-                // Only unescaped dots mark a label boundary.
-                let Some(end) = suffix.match_indices('.').find_map(|(pos, _)| {
-                    let slashes = suffix.as_bytes()[..pos]
-                        .iter()
-                        .rev()
-                        .take_while(|&&c| c == 92)
-                        .count();
-                    slashes.is_multiple_of(2).then_some(pos)
-                }) else {
-                    break;
-                };
-                suffix = &suffix[end + 1..];
-            }
         }
         self.keywords.as_ref().is_some_and(|m| m.is_match(name))
             || self.regex.as_ref().is_some_and(|m| m.is_match(name))

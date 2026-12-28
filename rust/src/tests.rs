@@ -47,7 +47,7 @@ fn truncate_at_client_limit() {
     let m = Message::from_vec(&answer).unwrap();
     assert!(m.truncated());
     assert_eq!(m.id(), 42);
-    assert!(m.answers().is_empty());
+    assert_eq!(m.answers().len(), 30);
     assert_eq!(m.queries().len(), 1);
 }
 
@@ -227,7 +227,7 @@ fn truncated_response_keeps_extended_rcode() {
     let short = query.finish(reply);
     assert_eq!(crate::records::rcode(&short), 16);
     assert_ne!(short[2] & 2, 0);
-    assert_eq!(word(&short, 6), 0);
+    assert_eq!(word(&short, 6), 29);
     assert_ne!(short[3] & 128, 0);
 }
 
