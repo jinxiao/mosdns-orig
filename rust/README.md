@@ -93,6 +93,12 @@ Linux 集合写入直接使用 netfilter netlink，无需调用外部命令。�
 
 将 tcp_server 或 http_server 的 listen 写为 `"@mosdns-local"` 可以在抽象命名空间监听，支持 TLS，进程退出后名称自动释放。每个抽象套接字只由一个工作线程监听。对端没有可用的客户端 IP，client_ip 不匹配。HTTP 可以使用 src_ip_header 提供地址。抽象套接字不受文件权限限制，同一网络命名空间的其他进程也可能访问它，只有能保证调用者可信时才使用来源地址头。
 
+### 命令补全与系统服务
+
+使用 `mosdns-rust help` 或 `mosdns-rust help service install` 查看命令。用 `mosdns-rust completion bash` 输出补全脚本，也支持 zsh、fish 和 powershell。可加 `--no-descriptions` 省略说明。
+
+在运行 systemd 的 Linux 上，`mosdns-rust service install -d /etc/mosdns -c config.yaml` 创建并启用 mosdns.service，默认工作目录为可执行文件所在目录。安装需要系统服务管理权限，只应使用受信任的程序、目录和配置。如已有同名服务或覆盖配置，安装会失败。用 `service start` 启动服务，另有 stop、restart、status。卸载时先停止服务，再用 `service uninstall` 禁用并移除由本程序安装的单元文件。命令操作的服务名和 Go 版相同。
+
 ### 测试 TCP 和 TLS 服务器
 
 `mosdns-rust probe conn-reuse tcp://127.0.0.1:5353` 在同一连接上依次查询三次。把 conn-reuse 改为 pipeline 可连续发送两条 NS 查询，观察能否乱序应答。按顺序收到应答时无法判断服务器是否支持流水线。idle-timeout 会发送一次查询并等待对端关闭连接，可能长时间运行。三个命令都支持 `tls://` 和系统信任库。

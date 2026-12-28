@@ -52,7 +52,7 @@ enum Bound {
     Tcp(std::net::TcpListener),
 }
 
-fn run(plan: config::Plan, workers: usize) -> Result<()> {
+fn run(plan: config::Plan, workers: usize, as_service: bool) -> Result<()> {
     let logger = plan.logger;
     let servers = plan.servers;
     // A QUIC endpoint owns its connection IDs and handles migration on
@@ -117,7 +117,7 @@ fn run(plan: config::Plan, workers: usize) -> Result<()> {
     for group in groups {
         let ready = ready.clone();
         let background = background.take();
-        let flush = background.is_some() && logger.file;
+        let handle_signals = background.is_some() && (logger.file || as_service);
         let periodic = periodic.take().unwrap_or_default();
         let shutdown = stop.clone();
         let mut stopped = stop.subscribe();
@@ -142,7 +142,7 @@ fn run(plan: config::Plan, workers: usize) -> Result<()> {
                                 Bound::Tcp(socket) => listeners.spawn(tcp::serve(socket, s)),
                             };
                         }
-                        if flush || !periodic.is_empty() {
+                        if handle_signals || !periodic.is_empty() {
                             use tokio::signal::unix::{SignalKind, signal};
                             let mut term = signal(SignalKind::terminate())?;
                             let mut interrupt = signal(SignalKind::interrupt())?;
@@ -267,7 +267,7 @@ fn main() -> Result<()> {
     }
     let logger = servers.logger.clone();
     logger.start().context("open log file")?;
-    let result = run(servers, workers);
+    let result = run(servers, workers, options.as_service);
     if let Err(e) = &result {
         logger.event(
             Level::Error,

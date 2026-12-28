@@ -6,6 +6,7 @@ import ipaddress
 import json
 import os
 import select
+import shutil
 from pathlib import Path
 import socket
 import ssl
@@ -603,6 +604,36 @@ class Parity(unittest.TestCase):
                                             cwd=folder, env=ENV, capture_output=True, timeout=5)
                     self.assertEqual(result.returncode == 0, valid, (binary, rule, result.stderr))
 
+    def test_cli_help_completion(self):
+        for binary in (GO,RUST):
+            def run(*args):
+                proc = subprocess.run([binary, *args], capture_output=True, timeout=4, env=ENV)
+                self.assertEqual(proc.returncode, 0, (binary, args, proc.stderr))
+                return proc.stdout.decode()
+            help_text = run("--help")
+            for command in ("start", "config", "service", "completion", "probe", "version"):
+                self.assertIn(command, help_text)
+            for command in ("install","status","start","restart","stop","uninstall"):
+                self.assertIn(command, run("help","service"))
+            self.assertIn("--dir", run("service","install","--help"))
+            for shell in ("bash","zsh","fish","powershell"):
+                for args in [(), ("--no-descriptions",)]:
+                    script = run("completion", shell, *args)
+                    if binary == RUST:
+                        self.assertIn("probe", script)
+                        self.assertIn("service", script)
+                    else:
+                        self.assertIn("__complete", script)
+                    self.assertIn("mosdns", script)
+                    if shell in ("bash","zsh") and shutil.which(shell):
+                        subprocess.run([shell, "-n"], input=script, text=True, check=True, timeout=3)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "config.yaml"
+            path.write_text("plugins: []")
+            invalid = subprocess.run([RUST, "config", "check", "-c", path, "--unknown"],
+                                     env=ENV, capture_output=True, timeout=3)
+            self.assertNotEqual(invalid.returncode, 0)
+
     def test_config_formats_and_includes(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -640,7 +671,7 @@ class Parity(unittest.TestCase):
             for binary in (GO, RUST):
                 run(binary, "check")
                 run(binary, "check", "-c", "data.json")
-            proc = subprocess.Popen([RUST, "start", "-d", root.name, "--cpu=2"],
+            proc = subprocess.Popen([RUST, "start", "--as-service", "-d", root.name, "--cpu=2"],
                                     cwd=root.parent, stderr=subprocess.PIPE, env=ENV)
             try:
                 self.assertTrue(select.select([proc.stderr], [], [], 5)[0])
@@ -653,6 +684,7 @@ class Parity(unittest.TestCase):
                 proc.terminate()
                 proc.wait(timeout=3)
                 proc.stderr.close()
+            self.assertEqual(proc.returncode, 0)
             (root / "extras.yaml").write_text("plugins: []\n")
             (root / "scalar.yml").write_text("include: data.json,extras.yaml\n")
             for binary in (GO, RUST):
