@@ -89,6 +89,10 @@ Linux 集合写入直接使用 netfilter netlink，无需调用外部命令。�
 
 [http.yaml](examples/http.yaml) 在回环地址上提供明文 HTTP 服务。需要 HTTPS 时设置 cert 和 key。GET 需要 Accept 为 application/dns-message，dns 参数使用不带填充的 Base64URL。POST 需要 Content-Type 为 application/dns-message，正文是原始 DNS 报文。path 可按 HTTP 方法、主机和路径匹配，例如 `POST resolver.test/dns/{name}`。以 / 或 `{rest...}` 结尾时匹配子树，`/dns/{$}` 只匹配 /dns/ 本身。有主机名的模式优先，其余模式选择更具体的一项。配置检查会拒绝重复或相互冲突的模式。只在受信任的代理之后设置 src_ip_header，并让代理覆盖客户端提交的同名请求头，否则客户端可伪造来源地址。
 
+### 监听地址与动态端口
+
+listen 可指定 IP、主机名或带作用域的 IPv6 地址，例如 `localhost:5353`、`[fe80::1%eth0]:5353`。配置检查不查询 DNS，启动时解析一次地址和服务名。使用 `127.0.0.1:0` 可让系统分配空闲端口，所有工作线程复用同一端口，实际地址记录在启动日志中。UDP 和 TCP 省略 listen 时默认监听 127.0.0.1:53。HTTP 和 DoQ 省略 listen 时使用通配地址和动态端口。系统支持 IPv4 映射时，`:端口` 和 `0.0.0.0:端口` 都会监听 IPv4 与 IPv6。只允许本机访问时应显式设置回环地址。
+
 ### Linux 抽象 Unix 套接字
 
 将 tcp_server 或 http_server 的 listen 写为 `"@mosdns-local"` 可以在抽象命名空间监听，支持 TLS，进程退出后名称自动释放。每个抽象套接字只由一个工作线程监听。对端没有可用的客户端 IP，client_ip 不匹配。HTTP 可以使用 src_ip_header 提供地址。抽象套接字不受文件权限限制，同一网络命名空间的其他进程也可能访问它，只有能保证调用者可信时才使用来源地址头。

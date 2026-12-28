@@ -95,8 +95,7 @@ impl Peer {
 pub async fn serve(sock: std::net::UdpSocket, listener: Arc<Listener>) -> io::Result<()> {
     let sock = Arc::new(UdpSocket::from_std(sock)?);
     let mut buf = vec![0; 65535];
-    let wildcard =
-        matches!(listener.addr,crate::config::Address::Inet(a) if a.ip().is_unspecified());
+    let wildcard = sock.local_addr()?.ip().is_unspecified();
     loop {
         let packet = if wildcard {
             tokio::task::consume_budget().await;

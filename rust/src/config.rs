@@ -12,7 +12,7 @@ use serde::Deserialize;
 use serde_yaml_ng::{Value, from_value};
 use std::{
     collections::{HashMap, HashSet},
-    net::{IpAddr, SocketAddr},
+    net::IpAddr,
     sync::Arc,
 };
 use tokio::sync::Semaphore;
@@ -94,20 +94,8 @@ pub struct Fallback {
     pub always_standby: bool,
 }
 
-#[derive(Clone, Hash, PartialEq, Eq)]
-pub enum Address {
-    Inet(SocketAddr),
-    Abstract(String),
-}
-
-impl std::fmt::Display for Address {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Inet(addr) => addr.fmt(f),
-            Self::Abstract(name) => write!(f, "@{name}"),
-        }
-    }
-}
+mod address;
+pub use address::Address;
 
 pub struct Listener {
     pub addr: Address,
@@ -648,7 +636,6 @@ fn build(mut cfg: Config) -> Result<Plan> {
                 let s: Server = from_value(args)?;
                 let is_http = kind == "http_server";
                 let quic = if kind == "quic_server" {
-                    ensure!(!s.listen.is_empty(), "quic_server needs listen");
                     Some(crate::quic::Server::new(
                         s.idle_timeout.unwrap_or_default(),
                         s.cert.as_deref().unwrap_or_default(),
@@ -674,26 +661,14 @@ fn build(mut cfg: Config) -> Result<Plan> {
                     );
                     None
                 };
-                let addr = if let Some(name) = s.listen.strip_prefix('@') {
-                    ensure!(
-                        tcp.is_some() && cfg!(target_os = "linux"),
-                        "abstract sockets require a Linux TCP or HTTP listener"
-                    );
-                    ensure!(name.len() <= 107, "invalid abstract socket name");
-                    Address::Abstract(name.to_owned())
-                } else {
-                    let socket: SocketAddr = if s.listen.is_empty() {
-                        "127.0.0.1:53".parse()?
-                    } else if s.listen.starts_with(':') {
-                        format!("[::]{}", s.listen).parse()?
-                    } else {
-                        s.listen.parse()?
-                    };
-                    ensure!(socket.port() != 0, "ephemeral listener");
-                    Address::Inet(socket)
+                let listen = match s.listen.as_str() {
+                    "" if is_http || quic.is_some() => ":0",
+                    "" => "127.0.0.1:53",
+                    value => value,
                 };
+                let addr = Address::parse(listen, tcp.is_some())?;
                 ensure!(
-                    addresses.insert((tcp.is_some(), addr.clone())),
+                    addr.ephemeral() || addresses.insert((tcp.is_some(), addr.clone())),
                     "duplicate listener"
                 );
                 let mut bindings = Vec::new();
@@ -706,12 +681,9 @@ fn build(mut cfg: Config) -> Result<Plan> {
                     }
                 }
                 let (entry, http) = if is_http {
-                    ensure!(
-                        s.entry.is_none() && !s.listen.is_empty(),
-                        "http_server needs entries and listen"
-                    );
+                    ensure!(s.entry.is_none(), "http_server does not support entry");
                     let routes = crate::http::Routes::new(
-                        s.entries.context("missing HTTP entries")?,
+                        s.entries.unwrap_or_default(),
                         s.src_ip_header.as_deref().unwrap_or_default(),
                         resolve,
                     )?;

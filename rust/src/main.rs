@@ -79,23 +79,51 @@ fn run(plan: config::Plan, workers: usize, as_service: bool) -> Result<()> {
         protocols.push("API");
     }
     let protocol = protocols.join("/");
+    let mut bound = std::collections::HashSet::new();
+    let mut actual = servers
+        .iter()
+        .map(|s| {
+            s.addr
+                .resolve(s.tcp.is_some())
+                .with_context(|| format!("resolve listener {}", s.addr))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut groups = Vec::new();
     for worker in 0..workers {
         let mut group = Vec::new();
-        for s in &servers {
+        for (s, endpoint) in servers.iter().zip(&mut actual) {
             if single_socket(s) && worker != 0 {
                 continue;
             }
-            group.push((
-                match &s.addr {
-                    Address::Abstract(name) => tcp::bind_unix(name).map(Bound::Unix),
-                    Address::Inet(addr) if s.quic.is_some() => quic::bind(*addr).map(Bound::Quic),
-                    Address::Inet(addr) if s.tcp.is_some() => tcp::bind(*addr).map(Bound::Tcp),
-                    Address::Inet(addr) => udp::bind(*addr).map(Bound::Udp),
+            let socket = match (&s.addr, *endpoint) {
+                (Address::Abstract(name), _) => tcp::bind_unix(name).map(Bound::Unix),
+                (_, Some(addr)) if s.quic.is_some() => quic::bind(addr).map(Bound::Quic),
+                (_, Some(addr)) if s.tcp.is_some() => tcp::bind(addr).map(Bound::Tcp),
+                (_, Some(addr)) => udp::bind(addr).map(Bound::Udp),
+                _ => unreachable!("resolved Internet listener"),
+            }
+            .with_context(|| format!("bind {}", s.addr))?;
+            let local = match &socket {
+                Bound::Unix(_) => None,
+                Bound::Udp(sock) | Bound::Quic(sock) => Some(sock.local_addr()?),
+                Bound::Tcp(sock) => Some(sock.local_addr()?),
+            };
+            if worker == 0 {
+                // Reuse the kernel-selected port on all subsequent workers.
+                *endpoint = local;
+                if let Some(addr) = local {
+                    ensure!(
+                        bound.insert((s.tcp.is_some(), addr)),
+                        "duplicate listener {addr}"
+                    );
                 }
-                .with_context(|| format!("bind {}", s.addr))?,
-                s.clone(),
-            ));
+            } else {
+                ensure!(
+                    local == *endpoint,
+                    "inconsistent listener address for worker {worker}"
+                );
+            }
+            group.push((socket, s.clone()));
         }
         groups.push(group);
     }
@@ -180,7 +208,7 @@ fn run(plan: config::Plan, workers: usize, as_service: bool) -> Result<()> {
         }
     }
     diagnostic!("mosdns-rust native {protocol}, {workers} workers");
-    for s in &servers {
+    for (s, endpoint) in servers.iter().zip(actual) {
         let msg = if s.quic.is_some() {
             "quic server started"
         } else if s.http.is_some() {
@@ -194,7 +222,7 @@ fn run(plan: config::Plan, workers: usize, as_service: bool) -> Result<()> {
             Level::Info,
             &s.tag,
             msg,
-            || serde_json::json!({"addr": s.addr.to_string()}),
+            || serde_json::json!({"addr": endpoint.map_or_else(||s.addr.to_string(), |a|a.to_string())}),
         );
     }
     // Wait for all workers and in-progress periodic writes before saving.

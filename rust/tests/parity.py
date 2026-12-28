@@ -1447,6 +1447,61 @@ $GENERATE 1-2 new$ A (
                     if binary == RUST or reuse:
                         resolve(binary, plugins, [], env=dict(ENV, MOSDNS_WORKERS="2"), exchange=check)
 
+    def test_dynamic_listeners(self):
+        def check(_, __):
+            until = time.monotonic()+2
+            while True:
+                lines = log.read_text().splitlines()
+                if sum("server started" in s for s in lines) >= 4:
+                    break
+                self.assertLess(time.monotonic(), until, lines)
+                time.sleep(.01)
+            addresses = {}
+            for line in lines:
+                row = json.loads(line)
+                if "server started" in row["msg"]:
+                    host, port = row["addr"].rsplit(":", 1)
+                    self.assertNotEqual(port, "0")
+                    addresses.setdefault(row["msg"], []).append((host.strip("[]"), int(port)))
+            wire = struct.pack("!6H", 35, 256, 1, 0, 0, 0) + b"\4test\0\0\1\0\1"
+            udp = addresses["udp server started"]
+            self.assertEqual(len(set(udp)), 2)
+            for host,port in udp:
+                family = socket.AF_INET6 if ":" in host else socket.AF_INET
+                for _ in range(8):
+                    with socket.socket(family, socket.SOCK_DGRAM) as client:
+                        client.settimeout(1)
+                        client.sendto(wire, (host, port))
+                        data, peer = client.recvfrom(2048)
+                        self.assertEqual(peer[:2], (host, port))
+                        self.assertEqual(data[-4:], b"\xc0\0\2\1")
+            with socket.create_connection(addresses["tcp server started"][0], timeout=1) as client:
+                client.sendall(struct.pack("!H", len(wire)) + wire)
+                with client.makefile("rb") as reader:
+                    data = reader.read(int.from_bytes(reader.read(2), "big"))
+                self.assertEqual(data[-4:], b"\xc0\0\2\1")
+            c = HTTPConnection(*addresses["http server started"][0], timeout=2)
+            try:
+                c.request("POST", "/dns", wire, {"Content-Type": "application/dns-message"})
+                r = c.getresponse()
+                self.assertEqual(r.status, 200)
+                self.assertEqual(r.read()[-4:], b"\xc0\0\2\1")
+            finally:
+                c.close()
+
+        with tempfile.TemporaryDirectory() as folder:
+            plugins = [
+                sequence("main", "black_hole 192.0.2.1"),
+                dict(type="http_server", args=dict(listen="localhost:0",
+                                                   entries=[dict(path="/dns", exec="main")])),
+                dict(type="tcp_server", args=dict(listen="127.0.0.1:0", entry="main")),
+                dict(type="udp_server", args=dict(listen="localhost:0", entry="main")),
+            ]
+            for binary in (GO, RUST):
+                log = Path(folder) / (Path(binary).name + ".log")
+                with self.subTest(binary=binary):
+                    resolve(binary, plugins, [], log=log, exchange=check, env=dict(ENV, MOSDNS_WORKERS="3"))
+
     def test_serve_mux(self):
         wire = struct.pack("!6H", 13, 256, 1, 0, 0, 0) + b"\4test\0\0\1\0\1"
         def check(_, __):
