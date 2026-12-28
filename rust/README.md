@@ -175,6 +175,21 @@ curl -fsS 'http://127.0.0.1:9091/debug/pprof/trace?format=chrome&seconds=1' -o t
 
 常规采样间隔至少 50 毫秒，结束时补采一次。长时间、多线程采集会降低频率。时长默认为 1 秒，允许正小数，最长 60 秒。两种格式与其他采样请求共用一个名额。
 
+### 线程创建分析
+
+Linux GNU x86-64 和 AArch64 构建可用以下命令查看服务启动后创建的 DNS 工作线程、缓冲日志线程和 Tokio 阻塞池线程。需要在启动时启用 `MOSDNS_PPROF=1`，并让 API 实际绑定在回环地址。
+
+```sh
+go tool pprof -top http://127.0.0.1:9091/debug/pprof/threadcreate
+curl -fsS 'http://127.0.0.1:9091/debug/pprof/threadcreate?debug=1'
+curl -fsS 'http://127.0.0.1:9091/debug/pprof/threadcreate?seconds=5' -o threadcreate-delta.pb.gz
+go tool pprof -top threadcreate-delta.pb.gz
+```
+
+线程成功启动后才计数，退出后保留累计值。标签 `worker`、`log-output` 和 `blocking` 分别对应上述三种来源。计数包括处理诊断请求本身所需的阻塞池线程，不含程序主线程及外部库自行创建的线程。每个来源最多回溯 48 帧，合计保留 256 种创建调用栈，超出后仅按来源累加。符号解析在导出时执行，裁剪符号的构建可能只显示地址。
+
+`debug=1` 或 `debug=2` 返回文本。用 `seconds` 指定 1 至 60 的整数可下载该时间段内新增的线程，结果包含采样结束时间与实际时长。增量采样与文本模式不能组合。此接口与 CPU、堆和追踪共用采集名额。
+
 ### 异步任务与堆分析
 
 使用以下单独构建可在相同的本地访问限制下查看 Tokio 异步任务栈。此选项使用 Tokio 不稳定接口，默认构建未启用。保留调试信息有助于定位内联函数。

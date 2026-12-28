@@ -29,6 +29,12 @@ enum Profile {
     Heap,
 }
 
+pub fn profiling_enabled(address: Option<SocketAddr>) -> bool {
+    cfg!(all(target_os = "linux", target_has_atomic = "64"))
+        && address.is_some_and(|a| a.ip().to_canonical().is_loopback())
+        && std::env::var_os("MOSDNS_PPROF").is_some_and(|v| v == "1")
+}
+
 impl Profile {
     const SAMPLING: bool = cfg!(all(
         target_os = "linux",
@@ -282,6 +288,9 @@ impl Registry {
                 Profile::Cpu => &["/profile", "/symbol"],
                 Profile::Trace => &[],
             };
+            if Profile::SAMPLING {
+                paths.push(("/debug/pprof/threadcreate".to_owned(), "GET"));
+            }
             if Profile::TASKS {
                 paths.push(("/debug/pprof/goroutine".to_owned(), "GET"));
             }
@@ -365,12 +374,9 @@ impl Background {
         tasks: &mut JoinSet<std::io::Result<()>>,
         workers: crate::metrics::Workers,
     ) -> std::io::Result<()> {
-        let local = self
-            .local_addr()?
-            .is_some_and(|addr| addr.ip().to_canonical().is_loopback());
-        let profiling = cfg!(all(target_os = "linux", target_has_atomic = "64"))
-            && local
-            && std::env::var_os("MOSDNS_PPROF").is_some_and(|v| v == "1");
+        let address = self.local_addr()?;
+        let local = address.is_some_and(|addr| addr.ip().to_canonical().is_loopback());
+        let profiling = profiling_enabled(address);
         let profile = profiling.then(Profile::configured);
         let directory = self
             .socket

@@ -82,6 +82,11 @@ async fn index(mode: super::Profile) -> Html<String> {
     } else {
         r#"<a href="/debug/pprof/profile?seconds=30">CPU profile</a> (gzip pprof, 30 seconds) · <a href="/debug/pprof/symbol">Sampled symbols</a>"#
     };
+    let threads = if super::Profile::SAMPLING {
+        r#"<p><a href="/debug/pprof/threadcreate">Thread creation profile</a> · <a href="/debug/pprof/threadcreate?debug=1">Creation stacks</a></p>"#
+    } else {
+        ""
+    };
     let tasks = if super::Profile::TASKS {
         r#"<p><a href="/debug/pprof/goroutine">Tokio task profile</a> · <a href="/debug/pprof/goroutine?debug=2">Task stacks</a></p>"#
     } else {
@@ -90,7 +95,7 @@ async fn index(mode: super::Profile) -> Html<String> {
     Html(format!(
         r#"<!doctype html><title>mosdns-rust profiles</title>
 <h1>mosdns-rust profiles</h1>
-<p>{profile}</p>{tasks}
+<p>{profile}</p>{threads}{tasks}
 <p>Tokio worker counters (1 second): <a href="/debug/pprof/trace?seconds=1">Go trace</a> · <a href="/debug/pprof/trace?format=chrome&amp;seconds=1">Chrome trace JSON</a></p>
 <p><a href="/debug/pprof/cmdline">Command line</a></p>"#
     ))

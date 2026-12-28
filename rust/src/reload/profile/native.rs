@@ -10,13 +10,14 @@ use std::{
 mod allocs;
 #[cfg(tokio_unstable)]
 mod tasks;
+mod threads;
 
 use flate2::{Compression, write::GzEncoder};
 use pprof::protos::{Function, Label, Line, Location, Message, Profile, Sample};
 type Symbols = Arc<RwLock<HashMap<usize, String>>>;
 
 pub(super) fn routes(router: Router, _workers: &Workers, heap: bool) -> Router {
-    let sampling = Router::new();
+    let sampling = Router::new().route("/debug/pprof/threadcreate", get(threads::snapshot));
     #[cfg(tokio_unstable)]
     let sampling = sampling.route(
         "/debug/pprof/goroutine",
@@ -143,6 +144,10 @@ fn collect(
     drop(guard);
     let (profile, names) = symbolize(report)?;
     *symbols.write().unwrap_or_else(|e| e.into_inner()) = names;
+    compressed(&profile)
+}
+
+fn compressed(profile: &Profile) -> anyhow::Result<Vec<u8>> {
     let mut output = GzEncoder::new(Vec::new(), Compression::fast());
     output.write_all(&profile.encode_to_vec())?;
     Ok(output.finish()?)
@@ -176,6 +181,28 @@ fn symbolize(report: pprof::UnresolvedReport) -> anyhow::Result<(Profile, HashMa
         data: Default::default(),
     }
     .pprof()?;
+    let period = profile.period;
+    let stacks = report.data.iter().map(|(stack, count)| Stack {
+        frames: &stack.frames,
+        thread: String::from_utf8_lossy(&stack.thread_name[..stack.thread_name_length])
+            .into_owned(),
+        values: vec![*count as i64, *count as i64 * period],
+    });
+    let names = fill_stacks(&mut profile, stacks, false);
+    Ok((profile, names))
+}
+
+struct Stack<'a> {
+    frames: &'a [backtrace::Frame],
+    thread: String,
+    values: Vec<i64>,
+}
+
+fn fill_stacks<'a>(
+    profile: &mut Profile,
+    stacks: impl Iterator<Item = Stack<'a>>,
+    creation: bool,
+) -> HashMap<usize, String> {
     let mut strings: HashMap<_, _> = profile
         .string_table
         .iter()
@@ -187,10 +214,10 @@ fn symbolize(report: pprof::UnresolvedReport) -> anyhow::Result<(Profile, HashMa
     let mut locations = HashMap::new();
     let mut names = HashMap::new();
     let mut functions = HashMap::new();
-    for (stack, count) in report.data {
+    for stack in stacks {
         let mut ids = Vec::new();
         let mut signal = false;
-        for frame in &stack.frames {
+        for frame in stack.frames {
             if signal {
                 signal = false;
                 continue;
@@ -212,6 +239,7 @@ fn symbolize(report: pprof::UnresolvedReport) -> anyhow::Result<(Profile, HashMa
                 if name.starts_with("backtrace::backtrace::")
                     || name.contains("pprof::profiler::perf_signal_handler")
                     || name.contains("pprof::backtrace::")
+                    || (creation && name.contains("mosdns_rust::thread_profile::prepare"))
                 {
                     internal = true;
                     return;
@@ -235,7 +263,7 @@ fn symbolize(report: pprof::UnresolvedReport) -> anyhow::Result<(Profile, HashMa
                     line: i64::from(symbol.lineno()),
                 });
             });
-            if !line.is_empty() && !signal && !internal {
+            if (creation || !line.is_empty()) && !signal && !internal {
                 let id = profile.location.len() as u64 + 1;
                 profile.location.push(Location {
                     id,
@@ -247,18 +275,17 @@ fn symbolize(report: pprof::UnresolvedReport) -> anyhow::Result<(Profile, HashMa
                 ids.push(id);
             }
         }
-        if !ids.is_empty() {
-            let thread = String::from_utf8_lossy(&stack.thread_name[..stack.thread_name_length]);
+        if creation || !ids.is_empty() {
             profile.sample.push(Sample {
                 location_id: ids,
-                value: vec![count as i64, count as i64 * profile.period],
+                value: stack.values,
                 label: vec![Label {
                     key: text("thread".into()),
-                    str: text(thread.into_owned()),
+                    str: text(stack.thread),
                     ..Default::default()
                 }],
             });
         }
     }
-    Ok((profile, names))
+    names
 }

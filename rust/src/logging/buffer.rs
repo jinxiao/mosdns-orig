@@ -44,9 +44,11 @@ impl Buffer {
     pub fn new(mut sink: Sink, size: usize, interval: Duration) -> io::Result<Self> {
         let queue = Arc::new(Queue::default());
         let input = queue.clone();
+        let site = crate::thread_profile::prepare("log-output");
         let writer = thread::Builder::new()
             .name("log-output".into())
             .spawn(move || {
+                crate::thread_profile::started(site);
                 let _exit = Exit(input.clone());
                 let mut spare = Vec::with_capacity(size);
                 let mut error = None;

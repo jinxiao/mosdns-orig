@@ -48,6 +48,25 @@ mod sni;
 mod status;
 mod string_exp;
 mod tcp;
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod thread_profile;
+#[cfg(not(all(
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)))]
+mod thread_profile {
+    pub fn enable() {}
+    pub fn prepare(_: &'static str) -> Option<usize> {
+        None
+    }
+    pub fn started(_: Option<usize>) {}
+    pub fn configure(_: &mut tokio::runtime::Builder) {}
+}
 mod udp;
 mod wire;
 mod zone;
@@ -76,8 +95,20 @@ fn run(plan: config::Plan, workers: usize, as_service: bool) -> Result<()> {
     } else {
         workers
     };
-    let background = plan.registry.bind(plan.api)?;
-    let api_addr = background.local_addr()?;
+    // Check the bound address before starting the optional log writer.
+    // Still open the configured logger to report a bind failure.
+    let binding = plan
+        .registry
+        .bind(plan.api)
+        .and_then(|bg| Ok((bg.local_addr()?, bg)));
+    if binding
+        .as_ref()
+        .is_ok_and(|(addr, _)| reload::profiling_enabled(*addr))
+    {
+        thread_profile::enable();
+    }
+    logger.start().context("open log file")?;
+    let (api_addr, background) = binding?;
     let mut background = Some(background);
     let mut protocols = Vec::new();
     if servers.iter().any(|s| s.tcp.is_none() && s.quic.is_none()) {
@@ -166,13 +197,15 @@ fn run(plan: config::Plan, workers: usize, as_service: bool) -> Result<()> {
         let shutdown = stop.clone();
         let mut stopped = stop.subscribe();
         let tx = tx.clone();
+        let site = thread_profile::prepare("worker");
         std::thread::spawn(move || {
+            thread_profile::started(site);
             // A panic terminates the server. No worker state is resumed.
             let result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<()> {
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()?;
+                    let mut builder = tokio::runtime::Builder::new_current_thread();
+                    thread_profile::configure(&mut builder);
+                    let rt = builder.enable_all().build()?;
                     metrics[index].get_or_init(|| rt.handle().clone());
                     rt.block_on(async move {
                         let mut listeners = tokio::task::JoinSet::new();
@@ -319,7 +352,6 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let logger = servers.logger.clone();
-    logger.start().context("open log file")?;
     let result = run(servers, workers, options.as_service);
     if let Err(e) = &result {
         logger.event(

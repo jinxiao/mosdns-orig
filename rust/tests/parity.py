@@ -3296,7 +3296,7 @@ $GENERATE 1-2 new$ A (
             self.assertIn(path.encode(), root)
             self.assertEqual(get("/debug/pprof/cmdline", 200).split(b"\0")[0], os.fsencode(RUST))
             if not GNU_PROFILER:
-                for kind in ("profile", "heap", "allocs", "symbol", "goroutine"):
+                for kind in ("profile", "heap", "allocs", "symbol", "goroutine", "threadcreate"):
                     endpoint = "/debug/pprof/" + kind
                     self.assertNotIn(endpoint.encode(), root)
                     get(endpoint, 404)
@@ -3399,6 +3399,84 @@ $GENERATE 1-2 new$ A (
         resolve(RUST, [sequence("main", "reject 3")], [], env=dict(ENV, MOSDNS_WORKERS="2",
                 MOSDNS_PPROF="1"), before=ports.append, exchange=check)
 
+    @unittest.skipUnless(GNU_PROFILER, "GNU/Linux thread creation stacks")
+    def test_native_thread_creation(self):
+        path = "/debug/pprof/threadcreate"
+        def get(port, target, status=200, headers=None):
+            conn = HTTPConnection("127.0.0.1", port, timeout=15)
+            try:
+                conn.request("GET", target, headers=headers or {})
+                r = conn.getresponse()
+                self.assertEqual(r.status, status)
+                if status == 200 and target.startswith(path):
+                    self.assertEqual(r.getheader("Cache-Control"), "no-store")
+                return r.read()
+            finally:
+                conn.close()
+
+        def parse(data):
+            with tempfile.NamedTemporaryFile(suffix=".pb.gz") as f:
+                self.assertEqual(data[:2], b"\x1f\x8b")
+                f.write(data)
+                f.flush()
+                raw = subprocess.check_output(["go", "tool", "pprof", "-raw", f.name],
+                                              timeout=120, text=True, env=ENV)
+            self.assertIn("threadcreate/count", raw)
+            self.assertIn("PeriodType: threadcreate count", raw)
+            self.assertIn("Period: 1", raw)
+            self.assertIn("Time: ", raw)
+            return raw
+
+        def inspect(port):
+            self.assertIn(path.encode(), get(port, "/debug/pprof/"))
+            get(port, path, 403, {"Host": "other.test"})
+            get(port, path, 403, {"Origin": "https://other.test"})
+            for suffix in ("?seconds=0", "?seconds=61", "?seconds=1&debug=1", "?debug=bad"):
+                get(port, path + suffix, 400)
+            # Collect the interval first, with no spare blocking threads.
+            # /metrics then requests another one on the API worker.
+            conn = HTTPConnection("127.0.0.1", port, timeout=15)
+            try:
+                conn.request("GET", path + "?seconds=1")
+                time.sleep(.1)
+                get(port, path, 409)
+                get(port, "/metrics")
+                response = conn.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.getheader("Content-Disposition"),
+                                 'attachment; filename="threadcreate-delta"')
+                delta = parse(response.read())
+            finally:
+                conn.close()
+            seconds = re.search(r"Duration: ([0-9.]+)", delta)
+            self.assertIsNotNone(seconds)
+            self.assertGreaterEqual(float(seconds.group(1)), 1)
+            self.assertRegex(delta, r"(?m)^\s*1: [0-9 ]+\n\s*thread:\[blocking\]")
+            self.assertNotIn("thread:[worker]", delta)
+            self.assertNotIn("thread:[log-output]", delta)
+
+            raw = parse(get(port, path))
+            self.assertIn("mosdns_rust::", raw)
+            for role, count in (("worker", 2), ("log-output", 1)):
+                self.assertRegex(raw, rf"(?m)^\s*{count}: [0-9 ]+\n\s*thread:\[{role}\]")
+            self.assertIn("thread:[blocking]", raw)
+            for mode in (1, 2):
+                text = get(port, path + f"?debug={mode}").decode()
+                self.assertIn("threadcreate profile: total ", text)
+                self.assertIn("# thread: log-output", text)
+                self.assertIn("# thread: worker", text)
+                self.assertIn("# thread: blocking", text)
+
+        plugins = [sequence("main", "reject 3")]
+        resolve(RUST, plugins, [], env=dict(ENV, MOSDNS_PPROF="0"),
+                before=lambda port: get(port, path, 404))
+        with tempfile.TemporaryDirectory() as tmp:
+            result = resolve(RUST, plugins, [("thread.test", 1)], before=inspect,
+                             env=dict(ENV, MOSDNS_PPROF="1", MOSDNS_WORKERS="2"),
+                             log=Path(tmp) / "thread.log",
+                             log_options=dict(buffer=dict(enabled=True, flush_interval="20ms")))
+            self.assertEqual(result[0][0] & 15, 3)
+
     @unittest.skipUnless(GNU_PROFILER, "GNU/Linux profiler")
     def test_native_cpu_profile(self):
         plugins = [sequence("main", "reject 3")]
@@ -3439,6 +3517,15 @@ $GENERATE 1-2 new$ A (
                 time.sleep(.1)
                 request(port, "profile?seconds=1", 409)
                 request(port, "trace?seconds=0.1", 409)
+                request(port, "threadcreate", 409)
+                # /metrics must still be able to start a blocking thread
+                # while CPU profiling holds the only capture permit.
+                metrics = HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    metrics.request("GET", "/metrics")
+                    self.assertEqual(metrics.getresponse().status, 200)
+                finally:
+                    metrics.close()
             finally:
                 c.close()
             # Disconnect cancels the 30s profile and releases the only slot.
@@ -3480,6 +3567,9 @@ $GENERATE 1-2 new$ A (
                 self.assertIn(address + b" ", symbols)
                 name = symbols.split(address + b" ", 1)[1].splitlines()[0]
                 self.assertIn(name, result.stdout)
+            text = request(port, "threadcreate?debug=1", 200)
+            counts = re.findall(rb"(?m)^(\d+) @[^\n]*\n# thread: blocking$", text)
+            self.assertGreaterEqual(sum(map(int, counts)), 2)
         step = dict(matches="qname full:sample.test", exec="accept")
         plugins = [sequence("main", *([step]*512), "reject 3")]
         resolve(RUST, plugins, [("local.test", 1)], before=ports.append,
@@ -3624,6 +3714,7 @@ $GENERATE 1-2 new$ A (
                 self.assertEqual("POST /status/trace" in entries, status)
                 if binary == RUST:
                     self.assertEqual("GET /debug/pprof/profile" in lines, profile)
+                    self.assertEqual("GET /debug/pprof/threadcreate" in lines, profile)
                     self.assertEqual("GET /debug/pprof/trace" in lines, status and WORKER_TRACE)
                     self.assertEqual("GET /debug/pprof/cmdline" in lines, status and WORKER_TRACE)
                 results.append(entries)
