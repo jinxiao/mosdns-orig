@@ -183,7 +183,7 @@ pub(super) fn pretty<'a>(key: &str, value: &'a Value) -> Cow<'a, str> {
     }
     if let Some(n) = value.as_u64().and_then(|v| u16::try_from(v).ok()) {
         let mnemonic = match key {
-            "qtype" => domain::base::iana::Rtype::from_int(n).to_mnemonic_str(),
+            "qtype" => crate::wire::type_mnemonic(n),
             "qclass" => domain::base::iana::Class::from_int(n).to_mnemonic_str(),
             "rcode" => return crate::records::rcode_text(n),
             _ => None,

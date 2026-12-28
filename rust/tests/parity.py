@@ -1443,12 +1443,22 @@ class Parity(unittest.TestCase):
         # payload independent of any owner-name compression in the DNS header.
         samples = json.loads((Path(__file__).parent / "testdata" / "zone.json").read_text())
         self.compare_zone_samples(samples)
+        bitmap = "TYPE11 TYPE22 TYPE23 TYPE38 TYPE40 TYPE54 TYPE66 TYPE259 TYPE262"
+        self.compare_zone_samples({
+            30: f"NXT next. {bitmap}", 46: "RRSIG TYPE66 8 2 300 20300101000000 20200101000000 123 test. YWJj",
+            47: f"NSEC next. {bitmap}", 50: f"NSEC3 1 0 2 abcd AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA {bitmap}",
+            62: f"CSYNC 1 0 {bitmap}",
+        })
         self.compare_zone_samples({
             "23": "NSAP-PTR @", "29": "LOC 5 30 10.501 S 11 0 0.001 E -50.51m .10m 123m 25.1m",
             "30": "NXT @ A AAAA", "55": "HIP 2 abcd YWJj first. last.", "57": "RKEY 0 2 1 YWJj",
             "260": "AMTRELAY 42 0 3 gateway",
         })
-        self.compare_zone_samples({"29": "LOC 40 N 7 W 5m", "260": "AMTRELAY 42 0 2 2001:db8::1"})
+        self.compare_zone_samples({29: "LOC 40 N 7 W 5m", 45: "IPSECKEY 20 0 0 .", 260: "AMTRELAY 42 0 2 2001:db8::1"})
+        self.compare_zone_samples({
+            29: "LOC 0 N 0 E -0.10m 0.01m 0.10m 100m",
+            45: "IPSECKEY 1 2 1 2001:db8::1 YWJj", 260: "AMTRELAY 3 0 0 .",
+        })
 
         self.compare_zone_samples({
             2: "NS @", 3: "MD @", 4: "MF @", 5: "CNAME @", 6: "SOA @ @ 1 2 3 4 5",
@@ -1468,7 +1478,7 @@ class Parity(unittest.TestCase):
     def compare_zone_samples(self, samples):
         rules = [f"$ORIGIN zone.test.\ninventory.example. 60 IN {body}" for body in samples.values()]
         plugins = [dict(type="arbitrary", tag="zone", args=dict(rules=rules)),
-                   sequence("main", "$zone", dict(matches="!has_resp", exec="reject 3"))]
+                   sequence("main", "$zone", "debug_print packet", dict(matches="!has_resp", exec="reject 3"))]
         def read_name(wire, pos):
             labels = []
             end = None
@@ -1518,8 +1528,14 @@ class Parity(unittest.TestCase):
                         results[kind] = (first, second, reply[pos:])
                     else:
                         results[kind] = payload
-            resolve(binary, plugins, [], exchange=exchange)
-            return results
+            with tempfile.TemporaryDirectory() as folder:
+                log = Path(folder) / "debug.log"
+                resolve(binary, plugins, [], log=log, exchange=exchange)
+                events = [json.loads(line) for line in log.read_text().splitlines()]
+                packets = [v for v in events if v["msg"] == "packet"]
+                self.assertEqual(len(packets), 2 * len(samples))
+                return {kind: (results[kind], packets[2*i]["query"], packets[2*i+1]["response"])
+                        for i, kind in enumerate(results)}
         expected, actual = run(GO), run(RUST)
         for kind in expected:
             with self.subTest(kind=kind):

@@ -83,7 +83,7 @@ pub(super) fn message(wire: &[u8], id: u16) -> Option<String> {
         "\n;; {question} SECTION:\n;{}\t{}\t {}",
         absolute(question_rr.qname()),
         question_rr.qclass(),
-        question_rr.qtype()
+        type_name(question_rr.qtype().to_int())
     )
     .ok()?;
     for (count, label) in [(an, answer), (ns, n), (records_ar, "ADDITIONAL")] {
@@ -100,6 +100,9 @@ pub(super) fn message(wire: &[u8], id: u16) -> Option<String> {
             let end = src.pos();
             let data = &wire[end - usize::from(rr.rdlen())..end];
             let kind = rr.rtype().to_int();
+            if kind == 10 {
+                out.push(';');
+            }
             write!(
                 out,
                 "{}\t{}\t",
@@ -107,7 +110,9 @@ pub(super) fn message(wire: &[u8], id: u16) -> Option<String> {
                 record.ttl().as_secs()
             )
             .ok()?;
-            if crate::wire::opaque_type(kind) && matches!(record.data(), ZoneRecordData::Unknown(_))
+            if matches!(kind, 34 | 103)
+                || (crate::wire::opaque_type(kind)
+                    && matches!(record.data(), ZoneRecordData::Unknown(_)))
             {
                 write!(
                     out,
@@ -118,7 +123,7 @@ pub(super) fn message(wire: &[u8], id: u16) -> Option<String> {
                 .ok()?;
                 rdata::hex(&mut out, data, false);
             } else {
-                write!(out, "{}\t{}\t", record.class(), record.rtype()).ok()?;
+                write!(out, "{}\t{}\t", record.class(), type_name(kind)).ok()?;
                 match record.data() {
                     ZoneRecordData::Srv(v) => write!(
                         out,
@@ -129,6 +134,23 @@ pub(super) fn message(wire: &[u8], id: u16) -> Option<String> {
                         absolute(v.target())
                     )
                     .ok()?,
+                    ZoneRecordData::Nsec(v) => {
+                        out.push_str(&absolute(v.next_name()));
+                        rdata::bitmap(&mut out, v.types().as_slice())?;
+                    }
+                    ZoneRecordData::Nsec3(v) => {
+                        write!(
+                            out,
+                            "{} {} {} {} {}",
+                            v.hash_algorithm(),
+                            v.flags(),
+                            v.iterations(),
+                            v.salt(),
+                            v.next_owner()
+                        )
+                        .ok()?;
+                        rdata::bitmap(&mut out, v.types().as_slice())?;
+                    }
                     ZoneRecordData::Svcb(v) => {
                         rdata::binding(&mut out, v.priority(), v.target(), v.params().as_slice())?
                     }
@@ -146,6 +168,13 @@ pub(super) fn message(wire: &[u8], id: u16) -> Option<String> {
         }
     }
     Some(out)
+}
+
+fn type_name(kind: u16) -> impl std::fmt::Display {
+    std::fmt::from_fn(move |f| match crate::wire::type_mnemonic(kind) {
+        Some(name) => f.write_str(name),
+        None => write!(f, "TYPE{kind}"),
+    })
 }
 
 fn absolute(name: &impl domain::base::ToName) -> String {

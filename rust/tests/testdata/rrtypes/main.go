@@ -18,7 +18,7 @@ func main() {
 		types = append(types, kind)
 	}
 	slices.Sort(types)
-	if err := json.NewEncoder(os.Stdout).Encode(slices.Compact(types)); err != nil {
+	if err := json.NewEncoder(os.Stdout).Encode([]any{slices.Compact(types), dns.TypeToString}); err != nil {
 		panic(err)
 	}
 }

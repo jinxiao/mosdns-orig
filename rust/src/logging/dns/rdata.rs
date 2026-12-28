@@ -1,7 +1,8 @@
 //! Presentation differences between domain's zone output and Go debug_print.
 //! Only called for logging, after the DNS parser has checked the record.
-use crate::wire::word;
+use crate::{records::ttl, wire::word};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use octseq::parse::Parser;
 use std::{
     fmt::Write,
     net::{Ipv4Addr, Ipv6Addr},
@@ -127,7 +128,44 @@ pub(super) fn binding(
 // Return false for records where zone presentation already matches.
 pub(super) fn special(out: &mut String, kind: u16, data: &[u8]) -> Option<bool> {
     match kind {
+        10 => printable(out, data),
         18 | 21 | 26 | 36 | 58 | 107 => names(out, kind, data)?,
+        19 | 27 => {
+            let mut src = Parser::from_ref(data);
+            for i in 0..if kind == 19 { 1 } else { 3 } {
+                if i != 0 {
+                    out.push(' ');
+                }
+                let len = src.parse_u8().ok()?;
+                printable(out, src.parse_octets(usize::from(len)).ok()?);
+            }
+            if src.remaining() != 0 {
+                return None;
+            }
+        }
+        23 | 30 => {
+            let mut src = Parser::from_ref(data);
+            name(out, &mut src)?;
+            if kind == 30 {
+                bitmap(out, src.peek_all())?;
+            } else if src.remaining() != 0 {
+                return None;
+            }
+        }
+        24 | 46 => signature(out, data)?,
+        25 | 57 if data.len() >= 4 => {
+            write!(out, "{} {} {} ", word(data, 0), data[2], data[3]).ok()?;
+            STANDARD.encode_string(&data[4..], out);
+        }
+        29 if data.len() == 16 => location(out, data)?,
+        31 | 32 => hex(out, data, true),
+        45 | 260 => gateway(out, kind, data)?,
+        55 => hip(out, data)?,
+        63 if data.len() >= 6 => {
+            write!(out, "{} {} {} ", ttl(data, 0), data[4], data[5]).ok()?;
+            hex(out, &data[6..], false);
+        }
+        128 if data.is_empty() => {}
         37 if data.len() >= 5 => {
             let cert = word(data, 0);
             if let Some((_, name)) = crate::records::CERT_TYPES
@@ -148,7 +186,7 @@ pub(super) fn special(out: &mut String, kind: u16, data: &[u8]) -> Option<bool> 
             STANDARD.encode_string(&data[5..], out);
         }
         42 => prefixes(out, data)?,
-        49 => STANDARD.encode_string(data, out),
+        49 | 61 => STANDARD.encode_string(data, out),
         53 if data.len() >= 3 => {
             write!(out, "{} {} {}", data[0], data[1], data[2]).ok()?;
             for chunk in data[3..].chunks(512) {
@@ -156,8 +194,11 @@ pub(super) fn special(out: &mut String, kind: u16, data: &[u8]) -> Option<bool> 
                 hex(out, chunk, false);
             }
         }
-        62 => csync(out, data)?,
-        101 | 102 if data.len() == 4 => write!(out, "{}", crate::records::ttl(data, 0)).ok()?,
+        62 if data.len() >= 6 => {
+            write!(out, "{} {}", ttl(data, 0), word(data, 4)).ok()?;
+            bitmap(out, &data[6..])?;
+        }
+        101 | 102 if data.len() == 4 => write!(out, "{}", ttl(data, 0)).ok()?,
         104 | 106 if data.len() == 10 => {
             write!(out, "{} ", word(data, 0)).ok()?;
             for (i, pair) in data[2..].as_chunks::<2>().0.iter().enumerate() {
@@ -167,13 +208,9 @@ pub(super) fn special(out: &mut String, kind: u16, data: &[u8]) -> Option<bool> 
                 hex(out, pair, kind == 106);
             }
         }
-        105 if data.len() == 6 => write!(
-            out,
-            "{} {}",
-            word(data, 0),
-            Ipv4Addr::from(crate::records::ttl(data, 2))
-        )
-        .ok()?,
+        105 if data.len() == 6 => {
+            write!(out, "{} {}", word(data, 0), Ipv4Addr::from(ttl(data, 2))).ok()?
+        }
         43 | 59 | 32768 | 32769 if data.len() >= 4 => {
             write!(out, "{} {} {} ", word(data, 0), data[2], data[3]).ok()?;
             hex(out, &data[4..], true);
@@ -213,16 +250,14 @@ pub(super) fn special(out: &mut String, kind: u16, data: &[u8]) -> Option<bool> 
 // The generic zone parser does not interpret these RDATA formats. Bound
 // every read by RDLENGTH and never follow pointers in unregistered data.
 fn names(out: &mut String, kind: u16, data: &[u8]) -> Option<()> {
-    let mut src = octseq::parse::Parser::from_ref(data);
+    let mut src = Parser::from_ref(data);
     if kind != 58 {
         write!(out, "{} ", src.parse_u16_be().ok()?).ok()?;
     }
-    let first = domain::base::Name::parse(&mut src).ok()?;
-    out.push_str(&super::absolute(&first));
+    name(out, &mut src)?;
     if matches!(kind, 26 | 58) {
-        let second = domain::base::Name::parse(&mut src).ok()?;
         out.push(' ');
-        out.push_str(&super::absolute(&second));
+        name(out, &mut src)?;
     }
     (src.remaining() == 0).then_some(())
 }
@@ -256,12 +291,14 @@ fn prefixes(out: &mut String, mut data: &[u8]) -> Option<()> {
     Some(())
 }
 
-fn csync(out: &mut String, mut data: &[u8]) -> Option<()> {
-    data.get(..6)?;
-    write!(out, "{} {}", crate::records::ttl(data, 0), word(data, 4)).ok()?;
-    data = &data[6..];
+pub(super) fn bitmap(out: &mut String, mut data: &[u8]) -> Option<()> {
+    let mut previous = None;
     while !data.is_empty() {
         let header = data.get(..2)?;
+        if previous.is_some_and(|window| window >= header[0]) {
+            return None;
+        }
+        previous = Some(header[0]);
         let len = usize::from(header[1]);
         if !(1..=32).contains(&len) {
             return None;
@@ -271,11 +308,172 @@ fn csync(out: &mut String, mut data: &[u8]) -> Option<()> {
             for bit in 0..8 {
                 if b & (128 >> bit) != 0 {
                     let kind = u16::from_be_bytes([header[0], (idx * 8 + bit) as u8]);
-                    write!(out, " {}", domain::base::iana::Rtype::from_int(kind)).ok()?;
+                    write!(out, " {}", super::type_name(kind)).ok()?;
                 }
             }
         }
         data = tail;
     }
     Some(())
+}
+
+// Preserve printable bytes without allowing binary RDATA to insert log lines.
+fn printable(out: &mut String, bytes: &[u8]) {
+    for &byte in bytes {
+        if (32..=126).contains(&byte) {
+            out.push(char::from(byte));
+        } else {
+            write!(out, "\\{byte:03}").unwrap();
+        }
+    }
+}
+
+fn name(out: &mut String, src: &mut Parser<'_, [u8]>) -> Option<()> {
+    let value = domain::base::Name::parse(src).ok()?;
+    out.push_str(&super::absolute(&value));
+    Some(())
+}
+
+fn signature(out: &mut String, data: &[u8]) -> Option<()> {
+    data.get(..18)?;
+    write!(
+        out,
+        "{} {} {} {} ",
+        super::type_name(word(data, 0)),
+        data[2],
+        data[3],
+        ttl(data, 4)
+    )
+    .ok()?;
+    for pos in [8, 12] {
+        let stamp = jiff::Timestamp::from_second(i64::from(ttl(data, pos))).ok()?;
+        write!(out, "{} ", stamp.strftime("%Y%m%d%H%M%S")).ok()?;
+    }
+    write!(out, "{} ", word(data, 16)).ok()?;
+    let mut src = Parser::from_ref(&data[18..]);
+    name(out, &mut src)?;
+    out.push(' ');
+    STANDARD.encode_string(src.peek_all(), out);
+    Some(())
+}
+
+fn hip(out: &mut String, data: &[u8]) -> Option<()> {
+    let mut src = Parser::from_ref(data);
+    let hit = src.parse_u8().ok()?;
+    let alg = src.parse_u8().ok()?;
+    let key = src.parse_u16_be().ok()?;
+    write!(out, "{alg} ").ok()?;
+    hex(out, src.parse_octets(usize::from(hit)).ok()?, false);
+    out.push(' ');
+    STANDARD.encode_string(src.parse_octets(usize::from(key)).ok()?, out);
+    while src.remaining() != 0 {
+        out.push(' ');
+        name(out, &mut src)?;
+    }
+    Some(())
+}
+
+fn gateway(out: &mut String, kind: u16, data: &[u8]) -> Option<()> {
+    let mut src = Parser::from_ref(data);
+    let precedence = src.parse_u8().ok()?;
+    let code = src.parse_u8().ok()?;
+    let family = if kind == 260 {
+        write!(out, "{precedence} {} {} ", code >> 7, code & 127).ok()?;
+        code & 127
+    } else {
+        let alg = src.parse_u8().ok()?;
+        write!(out, "{precedence} {code} {alg} ").ok()?;
+        code
+    };
+    match family {
+        0 => out.push('.'),
+        1 => write!(out, "{}", Ipv4Addr::from(src.parse_u32_be().ok()?)).ok()?,
+        2 => {
+            let mut ip = [0; 16];
+            src.parse_buf(&mut ip).ok()?;
+            write!(
+                out,
+                "{}",
+                std::net::IpAddr::V6(Ipv6Addr::from(ip)).to_canonical()
+            )
+            .ok()?;
+        }
+        3 => name(out, &mut src)?,
+        _ => return None,
+    }
+    if kind == 45 {
+        out.push(' ');
+        STANDARD.encode_string(src.peek_all(), out);
+    } else if src.remaining() != 0 {
+        return None;
+    }
+    Some(())
+}
+
+// RFC 1876 encodes angles in thousandths of an arcsecond and lengths in cm.
+fn location(out: &mut String, data: &[u8]) -> Option<()> {
+    for (pos, positive, negative) in [(4, 'N', 'S'), (8, 'E', 'W')] {
+        let value = ttl(data, pos);
+        let angle = value.abs_diff(1 << 31);
+        let direction = if value > 1 << 31 { positive } else { negative };
+        write!(
+            out,
+            "{:02} {:02} {}.{:03} {direction} ",
+            angle / 3_600_000,
+            angle / 60_000 % 60,
+            angle / 1000 % 60,
+            angle % 1000
+        )
+        .ok()?;
+    }
+    let altitude = i64::from(ttl(data, 12)) - 10_000_000;
+    if altitude % 100 == 0 {
+        write!(out, "{}m", altitude / 100).ok()?;
+    } else {
+        write!(out, "{:.2}m", altitude as f64 / 100.0).ok()?;
+    }
+    for b in &data[1..4] {
+        let (mantissa, exponent) = (b >> 4, b & 15);
+        if exponent < 2 {
+            write!(out, " 0.{:02}m", mantissa * 10u8.pow(u32::from(exponent))).ok()?;
+        } else {
+            write!(out, " {mantissa}").ok()?;
+            out.extend(std::iter::repeat_n('0', usize::from(exponent - 2)));
+            out.push('m');
+        }
+    }
+    Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_log_fields_stay_in_the_record() {
+        // Length-prefixed fields, missing names, compression pointers in
+        // uncompressed names and malformed type bitmaps.
+        for (kind, raw) in [
+            (19, &[255, 1][..]),
+            (23, &[192, 12]),
+            (24, &[0; 18]),
+            (27, &[1, b'0', 0]),
+            (30, &[0, 0, 33]),
+            (30, &[0, 1, 1, 128, 1, 1, 128]),
+            (30, &[0, 1, 1, 128, 0, 1, 128]),
+            (45, &[1, 2, 1, 0]),
+            (46, &[0; 17]),
+            (55, &[1, 2, 255, 255, 1]),
+            (55, &[0, 2, 0, 0, 192, 12]),
+            (260, &[42, 3, 1]),
+            (260, &[42, 0, 0]),
+        ] {
+            assert_eq!(special(&mut String::new(), kind, raw), None, "{kind}");
+        }
+        for (kind, raw) in [(10, &b"a\n\xff"[..]), (19, b"\x03a\n\xff")] {
+            let mut value = String::new();
+            assert_eq!(special(&mut value, kind, raw), Some(true));
+            assert_eq!(value, r"a\010\255");
+        }
+    }
 }

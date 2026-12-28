@@ -85,6 +85,18 @@ pub(crate) fn opaque_type(kind: u16) -> bool {
     matches!(kind, 66..=98 | 110..=127 | 129..=248 | 259 | 262..=32767 | 32770..=65534)
 }
 
+// Logging follows the Go registry, which differs from the zone parser's.
+pub(crate) fn type_mnemonic(kind: u16) -> Option<&'static str> {
+    match kind {
+        0 => Some("None"),
+        23 => Some("NSAP-PTR"),
+        65535 => Some("Reserved"),
+        11 | 22 | 38 | 40 | 54 => None,
+        _ if opaque_type(kind) => None,
+        _ => domain::base::iana::Rtype::from_int(kind).to_mnemonic_str(),
+    }
+}
+
 // Additional structured types without embedded names that the current
 // domain crate stores as Unknown. Validate their framing before forwarding.
 fn flat_record(kind: u16, mut data: &[u8]) -> bool {
@@ -874,7 +886,8 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        let known: Vec<u16> = serde_json::from_slice(&result.stdout).unwrap();
+        let (known, names): (Vec<u16>, std::collections::BTreeMap<u16, String>) =
+            serde_json::from_slice(&result.stdout).unwrap();
         // Exercise one arbitrary answer per registered type, excluding
         // reserved values, OPT, transaction records and QTYPE-only codes.
         let samples: std::collections::BTreeMap<u16, String> =
@@ -889,6 +902,11 @@ mod tests {
         for kind in 0..=u16::MAX {
             let expected = (66..65535).contains(&kind) && known.binary_search(&kind).is_err();
             assert_eq!(opaque_type(kind), expected, "type {kind}");
+            assert_eq!(
+                type_mnemonic(kind),
+                names.get(&kind).map(String::as_str),
+                "mnemonic {kind}"
+            );
         }
     }
 
