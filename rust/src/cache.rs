@@ -50,14 +50,46 @@ pub struct Hit {
     pub refresh: Option<Arc<Ticket>>,
 }
 
+// One allocation holds the serialized reply followed by compact TTL
+// positions. Only message() is exported to clients and cache dumps.
+struct CachedWire {
+    bytes: Box<[u8]>,
+    len: usize,
+}
+
+impl CachedWire {
+    fn new(mut packet: Vec<u8>, positions: &[u16]) -> Self {
+        let len = packet.len();
+        packet.reserve_exact(std::mem::size_of_val(positions));
+        for pos in positions {
+            packet.extend_from_slice(&pos.to_ne_bytes());
+        }
+        Self {
+            bytes: packet.into_boxed_slice(),
+            len,
+        }
+    }
+
+    fn message(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+
+    fn positions(&self) -> impl Iterator<Item = usize> + '_ {
+        self.bytes[self.len..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&p| usize::from(u16::from_ne_bytes(p)))
+    }
+}
+
 struct Entry {
     scope: Option<Arc<[u8]>>,
     saved: Instant,
     lifetime: u32,
     retain: u32,
     refresh: Weak<Ticket>,
-    wire: Arc<Vec<u8>>,
-    ttls: Box<[usize]>,
+    wire: Arc<CachedWire>,
     spellings: Option<Arc<crate::zone::Spellings>>,
 }
 
@@ -205,13 +237,14 @@ impl Cache {
         } else {
             None
         };
-        let mut out = Vec::with_capacity(entry.wire.len() + 11);
-        out.extend_from_slice(&entry.wire);
+        let message = entry.wire.message();
+        let mut out = Vec::with_capacity(message.len() + 11);
+        out.extend_from_slice(message);
         q.cache_opt(&mut out);
         // No record has aged in the first second. Lazy entries still
         // require their synthetic TTL even if loaded already expired.
         if age != 0 || stale {
-            for &pos in &entry.ttls {
+            for pos in entry.wire.positions() {
                 let v = if stale {
                     5
                 } else {
@@ -255,7 +288,11 @@ impl Cache {
             2 => self.fail,
             3 => self.nx,
             0 => {
-                let min = ttls.iter().map(|&p| ttl(wire, p)).min().unwrap_or(0);
+                let min = ttls
+                    .iter()
+                    .map(|&p| ttl(wire, usize::from(p)))
+                    .min()
+                    .unwrap_or(0);
                 if word(wire, 6) == 0 {
                     min.min(300)
                 } else {
@@ -272,25 +309,26 @@ impl Cache {
         } else {
             lifetime
         };
-        let mut data = wire[..wire.len() - if opt { 11 } else { 0 }].to_vec();
-        if opt {
-            data[10..12].copy_from_slice(&(word(wire, 10) - 1).to_be_bytes());
-        }
+        let len = wire.len() - if opt { 11 } else { 0 };
         let Some(scope) = partition.scope(upstream) else {
             return;
         };
         if scope
             .as_ref()
-            .is_some_and(|opt| data.len() + 11 + opt.len() > MAX_WIRE)
+            .is_some_and(|opt| len + 11 + opt.len() > MAX_WIRE)
         {
             return;
+        }
+        let mut data = Vec::with_capacity(len + std::mem::size_of_val(ttls.as_slice()));
+        data.extend_from_slice(&wire[..len]);
+        if opt {
+            data[10..12].copy_from_slice(&(word(wire, 10) - 1).to_be_bytes());
         }
         let entry = Entry {
             scope,
             retain,
             refresh: Weak::new(),
-            wire: Arc::new(data),
-            ttls: ttls.into_boxed_slice(),
+            wire: Arc::new(CachedWire::new(data, &ttls)),
             spellings: spellings.cloned(),
             lifetime,
             saved: Instant::now(),
@@ -324,6 +362,49 @@ mod tests {
     use super::*;
     use crate::wire::Query;
     use std::time::Duration;
+
+    #[test]
+    fn packed_ttl_positions_stay_out_of_responses() {
+        let raw =
+            b"\0\x01\x01\0\0\x01\0\0\0\0\0\x01\x01x\0\0\x01\0\x01\0\0\x29\x04\xd0\0\0\0\0\0\0";
+        let q = Query::parse(raw).unwrap();
+        let mut scratch = [0; 278];
+        let key = q.cache_key(&mut scratch, Partition::default()).unwrap();
+        let rr = [192, 12, 0, 1, 0, 1, 0, 0, 1, 44, 0, 4, 192, 0, 2, 1];
+        let cache = Cache::new(Options::default()).unwrap();
+        for count in [1, 8, 9, 1022] {
+            let mut reply = q.records(count, &rr.repeat(count.into()));
+            let (positions, opt) = offsets(&reply).unwrap();
+            assert!(opt);
+            assert_eq!(positions.spilled(), count > 8);
+            cache.put(&q, &reply, None);
+            assert_eq!(cache.get(&q).unwrap().data, reply);
+            {
+                let mut shard = cache.shard(key).lock().unwrap();
+                let entry = shard.get_mut(key).unwrap();
+                let packed = &entry.wire;
+                // The cached packet has an odd byte length. Its OPT is
+                // restored only after copying, before the TTL rewrite.
+                assert_eq!(packed.message().len(), reply.len() - 11);
+                assert_eq!(packed.bytes.len(), packed.len + 2 * usize::from(count));
+                assert!(
+                    packed
+                        .positions()
+                        .eq((0..usize::from(count)).map(|i| 25 + 16 * i))
+                );
+                entry.saved = Instant::now() - Duration::from_secs(5);
+            }
+            for pos in (0..usize::from(count)).map(|i| 25 + 16 * i) {
+                reply[pos..pos + 4].copy_from_slice(&295u32.to_be_bytes());
+            }
+            assert_eq!(cache.get(&q).unwrap().data, reply);
+        }
+        let old = cache.get(&q).unwrap().data;
+        let large = q.records(1023, &rr.repeat(1023));
+        assert!(large.len() > MAX_WIRE);
+        cache.put(&q, &large, None);
+        assert_eq!(cache.get(&q).unwrap().data, old);
+    }
 
     #[test]
     fn decrement_real_records_preserve_do_and_expire() {

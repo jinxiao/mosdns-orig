@@ -165,14 +165,18 @@ pub fn options(data: &[u8]) -> Option<std::ops::Range<usize>> {
     None
 }
 
-pub fn offsets(b: &[u8]) -> Option<(Vec<usize>, bool)> {
+// Cacheable DNS messages fit in 16 bits. Keep the common case on the
+// stack while validating a response before committing it to the cache.
+pub type Offsets = smallvec::SmallVec<[u16; 8]>;
+
+pub fn offsets(b: &[u8]) -> Option<(Offsets, bool)> {
     let mut opt = false;
     let mut cursor = Cursor::new(b, false)?;
-    let mut result = Vec::new();
+    let mut result = Offsets::new();
     while cursor.remaining > 0 {
         let record = cursor.next(b)?;
         if record.kind != 41 {
-            result.push(record.ttl);
+            result.push(u16::try_from(record.ttl).ok()?);
         } else {
             if b[record.ttl] != 0
                 || cursor.remaining != 0

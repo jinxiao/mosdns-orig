@@ -1,6 +1,6 @@
 //! Go mosdns_cache_v3. The gzip stream contains length-prefixed protobuf
 //! blocks. Never publish a partially written file or a partially read dump.
-use super::{Cache, Entry, MAX_WIRE, Partition};
+use super::{Cache, CachedWire, Entry, MAX_WIRE, Partition};
 use crate::{
     records::offsets,
     wire::{push_literal, word},
@@ -193,7 +193,7 @@ impl Cache {
                 }
                 let saved = wall.saturating_sub(age).as_secs() as i64;
                 let key = dump_key(&key);
-                let mut msg = msg.as_ref().clone();
+                let mut msg = msg.message().to_vec();
                 if let Some(scope) = scope {
                     let count = word(&msg, 10) + 1;
                     msg[10..12].copy_from_slice(&count.to_be_bytes());
@@ -315,18 +315,16 @@ impl Cache {
         let saved = mono
             .checked_sub(Duration::from_secs((wall - e.saved) as u64))
             .context("invalid cache time")?;
-        let mut wire = msg.to_vec()?;
+        let wire = msg.to_vec()?;
         if wire.len() > MAX_WIRE || wire[2] & 2 != 0 {
             return Ok(None);
         }
-        wire.shrink_to_fit();
         let (ttls, _) = offsets(&wire).context("invalid cache record")?;
         Ok(Some((
             key,
             Entry {
                 scope,
-                wire: Arc::new(wire),
-                ttls: ttls.into_boxed_slice(),
+                wire: Arc::new(CachedWire::new(wire, &ttls)),
                 // The Go v3 dump contains only serialized DNS record data.
                 spellings: None,
                 saved,
@@ -467,7 +465,7 @@ mod tests {
         assert!(other.get(&q).is_none());
         other.read_dump(&bytes[..], u64::MAX).unwrap();
         let mut restored = other.get(&q).unwrap().data;
-        let pos = offsets(&original).unwrap().0[0];
+        let pos = usize::from(offsets(&original).unwrap().0[0]);
         let ttl = crate::records::ttl;
         assert!((299..=300).contains(&ttl(&restored, pos)));
         restored[pos..pos + 4].copy_from_slice(&original[pos..pos + 4]);
