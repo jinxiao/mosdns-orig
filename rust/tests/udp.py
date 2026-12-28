@@ -170,6 +170,33 @@ class UDP(unittest.TestCase):
             self.assertEqual(lines[0]["logger"], "dns")
             self.assertEqual(log.stat().st_mode & 0o777, 0o600)
 
+    def test_query_flags_and_extended_rcode_cache_isolation(self):
+        rules = """      - exec: cache 512
+      - matches: has_resp
+        exec: accept
+      - exec: $up"""
+        with local_socket() as up, local_socket() as client, running(rules, forward(up)) as port:
+            client.connect(("127.0.0.1", port))
+            # First return BADVERS alongside a compressed A record. A
+            # following ordinary query must still reach the upstream.
+            client.send(query(10))
+            data, addr = up.recvfrom(4096)
+            answer = response(data)
+            up.sendto(answer[:11] + bytes([1]) + answer[12:] +
+                      bytes.fromhex("00002904b0010080000000"), addr)
+            self.assertEqual(client.recv(4096)[-6], 1)
+            for index, mask, address in [(2, 2, 7), (3, 1, 8), (-6, 1, 9), (2, 0, 2),
+                                         (-6, 1, 10), (2, 4, 11)]:
+                packet = bytearray(query(20+address))
+                packet[index] ^= mask
+                client.send(packet)
+                data, addr = up.recvfrom(4096)
+                self.assertEqual(data[index], packet[index])
+                up.sendto(response(data)[:-1] + bytes([address]), addr)
+                self.assertEqual(client.recv(4096)[-12], address)
+            client.send(query(42))
+            self.assertEqual(client.recv(4096)[-12], 2)
+
     def test_ecs_cache_skips_ambiguous_and_changed_subnets(self):
         first = bytes.fromhex("0008000700011800c00002")
         second = first[:-1] + b"\x03"

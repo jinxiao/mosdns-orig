@@ -81,13 +81,10 @@ pub fn push_literal(name: &mut String, label: &[u8]) {
 
 impl<'a> Query<'a> {
     pub fn parse(b: &'a [u8]) -> Option<Self> {
-        // Standard QUERY with RD, AD and CD allowed. A first QNAME cannot
-        // legitimately reference an earlier name in the packet.
-        if b.len() < 17
-            || word(b, 2) & !0x0130 != 0
-            || b[4..10] != [0, 1, 0, 0, 0, 0]
-            || word(b, 10) > 1
-        {
+        // Like the Go handler, accept flag bits on a standard QUERY without
+        // copying response-only flags into locally generated answers. A first
+        // QNAME cannot legitimately reference an earlier name in the packet.
+        if b.len() < 17 || b[2] & 0xf8 != 0 || b[4..10] != [0, 1, 0, 0, 0, 0] || word(b, 10) > 1 {
             return None;
         }
         let mut p = 12;
@@ -112,7 +109,6 @@ impl<'a> Query<'a> {
         if edns {
             if tail.len() < 11
                 || tail[..3] != [0, 0, 41]
-                || tail[5..7] != [0, 0]
                 || tail.len() != 11 + word(tail, 9) as usize
             {
                 return None;
@@ -251,7 +247,12 @@ impl<'a> Query<'a> {
         dst: &'b mut [u8; 278],
         partition: crate::edns::Partition,
     ) -> Option<&'b [u8]> {
-        if self.spelling.is_some() {
+        // The v3 key has no space for other flags or extended RCODEs.
+        // Never mix those upstream requests with ordinary cached queries.
+        if self.spelling.is_some()
+            || word(&self.raw, 2) & !0x0130 != 0
+            || (self.edns && self.raw[self.end + 5] != 0)
+        {
             return None;
         }
         let subnet = partition.bytes();
@@ -358,6 +359,11 @@ impl<'a> Query<'a> {
         out[..2].copy_from_slice(&rand::random::<u16>().to_be_bytes());
         if !self.probe {
             opt(&mut out, self.dnssec);
+            // Go replaces the client OPT with a version-zero OPT. The high
+            // RCODE bits belong to the message, so packing restores them.
+            if self.edns {
+                out[self.end + 5] = self.raw[self.end + 5];
+            }
             if let Some(options) = &self.outgoing {
                 out[self.end + 9..].copy_from_slice(&(options.len() as u16).to_be_bytes());
                 out.extend_from_slice(options);
@@ -648,6 +654,27 @@ impl<'a> Query<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nonstandard_query_fields_bypass_cache() {
+        let mut raw = vec![0, 1, 1, 0x30, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1];
+        opt(&mut raw, true);
+        let keyed = |b: &[u8]| {
+            Query::parse(b)
+                .unwrap()
+                .cache_key(&mut [0; 278], crate::edns::Partition::default())
+                .is_some()
+        };
+        assert!(keyed(&raw));
+        for (index, mask) in [(2, 2), (2, 4), (3, 0x40), (3, 0x80), (3, 1), (22, 1)] {
+            raw[index] ^= mask;
+            assert!(!keyed(&raw));
+            raw[index] ^= mask;
+        }
+        // The upstream OPT is normalized to version zero.
+        raw[23] = 1;
+        assert!(keyed(&raw));
+    }
 
     #[test]
     fn root_owners_fit_within_udp_limit() {

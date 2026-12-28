@@ -472,6 +472,35 @@ class Parity(unittest.TestCase):
                     ask(c, a, 3, False)
                 resolve(reader, plugins, [], exchange=restore)
 
+    def test_query_flags_and_edns_version(self):
+        question = bytes.fromhex("04636173650000010001")
+        cases = [(0x100, 0, 1, 0), (0x110, 3, 2, 0x8000),
+                 (0x170, 0, 255, 0xffff), (0x7ff, 0, 0, 0x4000)]
+        with socket.socket(type=socket.SOCK_DGRAM) as upstream:
+            upstream.bind(("127.0.0.1", 0))
+            upstream.settimeout(2)
+            def opt(size, extended, version, bits):
+                return struct.pack("!BHHBBHH", 0, 41, size, extended, version, bits, 0)
+            def exchange(client, addr):
+                for i, (flags, ext, version, bits) in enumerate(cases):
+                    query = struct.pack("!6H", i, flags, 1, 0, 0, 1) + question
+                    client.sendto(query + opt(1400, ext, version, bits), addr)
+                    normalized = opt(1200, 0, 0, bits & 0x8000)
+                    if forward:
+                        sent, peer = upstream.recvfrom(4096)
+                        self.assertEqual(sent[2:], query[2:] + opt(1200, ext, 0, bits & 0x8000))
+                        response = struct.pack("!5H", 0x8183, 1, 0, 0, 1) + question + normalized
+                        upstream.sendto(sent[:2] + response, peer)
+                    else:
+                        response = struct.pack("!5H", 0x8083 | (flags & 0x110), 1, 0, 0, 1)
+                        response += question + normalized
+                    self.assertEqual(client.recv(4096), query[:2] + response)
+            for binary in (GO, RUST):
+                for forward in (False, True):
+                    action = f"forward 127.0.0.1:{upstream.getsockname()[1]}" if forward else "reject 3"
+                    with self.subTest(binary=binary, forward=forward):
+                        resolve(binary, [sequence("main", action)], [], exchange=exchange)
+
     def test_edns_rules(self):
         ecs = bytes.fromhex("0008000700011800c00002")
         scope = bytes.fromhex("0008000700011810c00002")
