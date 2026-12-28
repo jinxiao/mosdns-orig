@@ -189,6 +189,30 @@ class Parity(unittest.TestCase):
             (root / "duplicate.yml").write_text("include: [data.json, data.json]\n")
             run(RUST, "check", "-c", "duplicate.yml", ok=False)
 
+    def test_redirect_chain(self):
+        plugins = [
+            dict(type="redirect",tag="redirect1",args=dict(rules=["domain:test alias.local"])),
+            dict(type="redirect",tag="redirect2",args=dict(rules=["alias.local dest.local"])),
+            sequence("child", "$redirect1", "$redirect2",
+                     dict(matches="qname full:dest.local",exec="black_hole 192.0.2.10 2001:db8::1")),
+            sequence("main","cache 1024",dict(matches="has_resp",exec="accept"), "$child",
+                     dict(matches=["qname full:source.test","cname full:dest.local"],exec="ttl 120"),
+                     dict(matches="!has_resp",exec="reject 3")),
+        ]
+        records = self.compare(plugins,[("Source.test",1),("Source.test",1),
+                                        ("Source.test",28),("unknown.net",1)])
+        self.assertEqual([r[2] for r in records],[3,3,3,0])
+        self.assertEqual(records[0][-1][0][2],120)
+        self.assertEqual(records[-1][0]&15,3)
+
+    def test_redirect_decimal_escape(self):
+        rule = dict(type="redirect", tag="rewrite", args=dict(rules=[r"source.test d\101st.local"]))
+        child = sequence("child","$rewrite",dict(matches="qname full:dest.local",exec="reject 5"),
+                         "black_hole 192.0.2.1")
+        results = self.compare([rule,child,sequence("main","$child",
+            dict(matches="cname full:dest.local",exec="reject 5"))], [("source.test",1)])
+        self.assertEqual(results[0][2],2)
+
     def test_reverse_lookup(self):
         for binary in (GO, RUST):
             for handle in (True, False):

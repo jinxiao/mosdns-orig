@@ -21,6 +21,7 @@ MOSDNS_WORKERS=2 "$bin" start -c rust/examples/core.yaml
 | http_server | 支持 GET 和 POST，entries 中的 path 与 exec 绑定，默认 HTTP/1.1，配置 cert、key 时支持 HTTPS 和 HTTP/2。支持 idle_timeout、src_ip_header。 |
 | tcp_server | 与 UDP 共用规则和缓存，可用同一端口。支持 idle_timeout（秒，默认 10）和 cert、key（PEM，须同时指定，启用 DoT）。每个监听器最多 4096 条连接，每条连接最多 32 个并行转发。 |
 | sequence | 按顺序执行，支持引用此前定义的 `$tag`、内联 cache、forward、black_hole、reject（0–4095）、accept、return、jump、goto、mark、drop_resp、ttl、sleep。matches 可用字符串或列表，支持 !、_true、_false、has_resp、has_wanted_ans、env、random、mark、数字 qtype、qclass、rcode 以及 qname、cname、client_ip、resp_ip、ptr_ip、string_exp。 |
+| redirect | rules 与 files 使用和 hosts 相同的匹配语法，例如 `args: {rules: ["domain:old.test new.test"]}`。后续规则使用新域名，返回时还原原问题并在答案开头插入 TTL 为 1 秒的 CNAME。嵌套改名最多 32 层，保留的每份原始查询按 8 KiB 向上取整，总计最多 256 KiB。包含反斜杠转义的目标名在规则匹配中保留原文本，跳过这些改名结果的缓存写入。 |
 | reverse_lookup | 在解析动作前调用，最多保存 size 条地址到域名的映射（默认 65536）。ttl 默认 7200 秒，也限制返回的 A 和 AAAA 记录的最大 TTL。启用 handle_ptr 时可用已保存的域名回答 PTR，TTL 为 5 秒。管理接口为 `GET /plugins/标签/?ip=192.0.2.1`。 |
 | rate_limiter | 命名匹配器，默认每个客户端网段 qps 为 20，burst 为 40，mask4 为 32，mask6 为 48。可用 `matches: "!$limit"` 匹配超额查询，配合 `exec: reject 5` 拒绝。不同协议和工作线程共享同一插件的限额。 |
 | arbitrary | 从 rules 和 files 加载 DNS 区域记录，按完整域名、类型和类别查找。支持 $ORIGIN、$TTL、$GENERATE 和多行记录。每个输入展开的记录文本最多为 64 MiB。默认 TTL 为 3600，不加载 $INCLUDE。示例为 `args: {rules: ["local.test. 60 IN A 192.0.2.1"]}`。 |

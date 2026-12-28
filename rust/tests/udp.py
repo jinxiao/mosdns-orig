@@ -146,6 +146,51 @@ class UDP(unittest.TestCase):
                     s.sendto(query(i, f"cache{i}".encode()), ("127.0.0.1", port))
                     self.assertEqual(s.recv(2048)[-12], 1 if i < 1024 else 2)
 
+    def test_redirect_decimal_wire(self):
+        provider=r"""  - tag: rewrite
+    type: redirect
+    args: {rules: ['test d\101st.local']}"""
+        with running("      - exec: $rewrite\n      - exec: black_hole 192.0.2.1",provider) as port,local_socket() as client:
+            client.sendto(query(32),("127.0.0.1",port))
+            self.assertIn(b"\x04dest\x05local\x00",client.recv(2048))
+
+    def test_redirected_forward_with_inner_and_outer_cache(self):
+        with local_socket() as up, local_socket() as client:
+            plugins=forward(up,timeout=150)+"""  - tag: change
+    type: redirect
+    args: {rules: ["from destination"]}
+  - tag: inner
+    type: cache
+    args: {size: 1024}"""
+            rules="""      - exec: cache 1024
+      - matches: has_resp
+        exec: accept
+      - exec: $change
+      - exec: $inner
+      - matches: has_resp
+        exec: accept
+      - exec: $up"""
+            with running(rules,plugins) as port:
+                client.connect(("127.0.0.1",port))
+                for i, name in enumerate([b"from",b"from",b"destination"]):
+                    sent=query(i,name)
+                    client.send(sent)
+                    if i==0:
+                        packet,addr=up.recvfrom(2048)
+                        self.assertEqual(packet[12:-11],query(i,b"destination")[12:-11])
+                        up.sendto(response(packet),addr)
+                    reply=client.recv(2048)
+                    self.assertEqual(reply[12:len(sent)-11],sent[12:-11])
+                    self.assertEqual(reply[7], 2 if i<2 else 1)
+                    self.assertEqual(reply[-15:-11],bytes([192,0,2,2]))
+                    if i==0:
+                        pos=len(sent)-11
+                        self.assertEqual(struct.unpack_from("!HHI",reply,pos+2),(5,1,1))
+                        self.assertEqual(reply[pos+12:pos+25],b"\x0bdestination\0")
+                up.settimeout(.1)
+                with self.assertRaises(socket.timeout):
+                    up.recv(2048)
+
     def test_cache_partitions_opt_and_subnet(self):
         rules = """      - exec: cache 1024
       - matches: has_resp

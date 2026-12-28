@@ -11,6 +11,7 @@ mod limiter;
 mod pipeline;
 mod pool;
 mod records;
+mod redirect;
 mod reload;
 mod reverse;
 mod secure;

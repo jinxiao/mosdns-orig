@@ -356,10 +356,13 @@ impl Names {
         }
     }
 
-    pub fn cname(&self, data: &[u8]) -> bool {
+    pub fn cname(&self, data: &[u8], aliases: &crate::redirect::Aliases) -> bool {
         Message::from_vec(data).is_ok_and(|msg| {
-            msg.answers().iter().any(|r| {
+            msg.answers().iter().enumerate().any(|(i, r)| {
                 if let RData::CNAME(name) = r.data() {
+                    if let Some(text) = aliases.get(i) {
+                        return self.matches(text);
+                    }
                     let mut target = String::new();
                     for label in name.iter() {
                         crate::wire::push_label(&mut target, label);

@@ -364,3 +364,27 @@ fn forward_rejects_invalid_health_and_tag_selection() {
         .is_err()
     );
 }
+
+#[test]
+fn redirect_literal_dot_does_not_split_a_label() {
+    for extra in ["", " a b c d"] {
+        let yaml = format!(
+            r#"plugins:
+  - tag: alias
+    type: redirect
+    args:
+      rules: ['local.test foo\.bar.test']
+  - tag: main
+    type: sequence
+    args:
+      - exec: $alias
+      - matches: qname domain:bar.test{extra}
+        exec: reject 3
+      - exec: reject 5
+  - type: udp_server
+    args: {{entry: main}}
+"#
+        );
+        assert_eq!(inline_reply(&yaml)[3] & 15, 5);
+    }
+}

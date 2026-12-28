@@ -152,7 +152,7 @@ impl Cache {
         let Some(key) = q.cache_key(&mut buf) else {
             return;
         };
-        if wire[2] & 2 != 0 || key.len() > 4096 || wire.len() > MAX_WIRE {
+        if wire[2] & 2 != 0 || wire.len() > MAX_WIRE || !q.matches_question(wire) {
             return;
         }
         let Some((ttls, opt)) = offsets(wire) else {

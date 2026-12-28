@@ -12,6 +12,7 @@ use std::{
 use tokio::time::Instant;
 
 enum After {
+    Restore(Option<Arc<Query<'static>>>),
     Cache(Store),
     Reverse(Arc<crate::reverse::Reverse>),
 }
@@ -50,6 +51,8 @@ enum Pending {
 }
 
 struct Request {
+    aliases: crate::redirect::Aliases,
+    current: Option<Arc<Query<'static>>>,
     frame: Frame,
     callers: Vec<Frame>,
     fuel: usize,
@@ -62,6 +65,7 @@ struct Request {
 impl Request {
     fn set_answer(&mut self, answer: Vec<u8>) {
         self.answer = Some(answer);
+        self.aliases = Default::default();
         self.cacheable = true;
         self.generation += 1;
     }
@@ -80,6 +84,8 @@ impl Request {
         // Resume at the rule after this cache, before installing the stale
         // answer. Jumps continue, but a $tag caller is outside this scope.
         let request = Request {
+            aliases: self.aliases.clone(),
+            current: None,
             frame: Frame {
                 rules: self.frame.rules.clone(),
                 next: self.frame.next,
@@ -109,15 +115,20 @@ impl Request {
 
     // Run until completion or the next network operation. Never replay a
     // prefix after a cache miss: it may already have changed the answer.
-    fn advance(&mut self, listener: &Arc<Listener>, q: &Query) -> ControlFlow<Vec<u8>, Pending> {
+    fn advance(
+        &mut self,
+        listener: &Arc<Listener>,
+        original: &Query,
+    ) -> ControlFlow<Vec<u8>, Pending> {
         loop {
+            let q = self.current.as_deref().unwrap_or(original);
             if let Some(rule) = self.frame.rules.get(self.frame.next) {
                 if self.fuel == 0 {
-                    return Break(q.error(2));
+                    return Break(original.error(2));
                 }
                 self.fuel -= 1;
                 self.frame.next += 1;
-                if !rule.matches(q, self.answer.as_deref(), &self.marks) {
+                if !rule.matches(q, self.answer.as_deref(), &self.marks, &self.aliases) {
                     continue;
                 }
                 match &rule.action {
@@ -166,6 +177,17 @@ impl Request {
                         }
                         continue;
                     }
+                    Action::Redirect(redirect) => {
+                        if let Some(target) = redirect.target(q) {
+                            let Some(mut next) = q.renamed(&target.name) else {
+                                return Break(original.error(2));
+                            };
+                            next.spelling = target.spelling.clone();
+                            let previous = self.current.replace(Arc::new(next));
+                            self.frame.after.push(After::Restore(previous));
+                        }
+                        continue;
+                    }
                     Action::Reverse(reverse) => {
                         if let Some(reply) = reverse.ptr(q) {
                             self.set_answer(reply);
@@ -199,7 +221,7 @@ impl Request {
                     }
                     Action::Call(chain) => {
                         if self.callers.len() == 31 {
-                            return Break(q.error(2));
+                            return Break(original.error(2));
                         }
                         let child = Frame::new(chain);
                         self.callers.push(std::mem::replace(&mut self.frame, child));
@@ -228,20 +250,40 @@ impl Request {
                 self.frame.next = next;
                 continue;
             }
-            if let Some(answer) = &mut self.answer {
-                for action in self.frame.after.drain(..).rev() {
-                    match action {
-                        After::Cache(store) => {
-                            if self.cacheable && self.generation > store.when {
-                                store.cache.put(q, answer, store.ticket.as_ref());
-                            }
+            for action in self.frame.after.drain(..).rev() {
+                let q = self.current.as_deref().unwrap_or(original);
+                match action {
+                    After::Restore(previous) => {
+                        if let Some(answer) = &mut self.answer {
+                            let before = previous.as_deref().unwrap_or(original);
+                            let Some(restored) = crate::redirect::restore(answer, before, q) else {
+                                return Break(original.error(2));
+                            };
+                            *answer = restored;
+                            self.aliases.prepend(q.spelling.as_ref());
+                            self.cacheable &= q.spelling.is_none();
                         }
-                        After::Reverse(reverse) => reverse.save(q, answer),
+                        self.current = previous;
+                    }
+                    After::Cache(store) => {
+                        if self.cacheable
+                            && self.generation > store.when
+                            && let Some(answer) = &self.answer
+                        {
+                            store.cache.put(q, answer, store.ticket.as_ref());
+                        }
+                    }
+                    After::Reverse(reverse) => {
+                        if let Some(answer) = &mut self.answer {
+                            reverse.save(q, answer);
+                        }
                     }
                 }
             }
             let Some(parent) = self.callers.pop() else {
-                return Break(q.finish(self.answer.take().unwrap_or_else(|| q.error(5))));
+                return Break(
+                    original.finish(self.answer.take().unwrap_or_else(|| original.error(5))),
+                );
             };
             self.frame = parent;
         }
@@ -261,6 +303,8 @@ pub fn resolve_at(
     rules: &Arc<Vec<Rule>>,
 ) -> ControlFlow<Vec<u8>, impl Future<Output = Vec<u8>> + use<>> {
     let req = Request {
+        aliases: Default::default(),
+        current: None,
         frame: Frame::new(rules),
         callers: Vec::new(),
         fuel: 65536,
@@ -294,7 +338,8 @@ fn drive(
             };
             match pending {
                 Pending::Forward(up) => {
-                    let Some(reply) = up.resolve(q.clone(), deadline).await else {
+                    let question = req.current.as_ref().unwrap_or(&q).clone();
+                    let Some(reply) = up.resolve(question, deadline).await else {
                         return q.error(2);
                     };
                     req.set_answer(reply.data);

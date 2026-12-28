@@ -27,6 +27,8 @@ pub struct Query<'a> {
     edns: bool,
     dnssec: bool,
     probe: bool,
+    rewrites: u8,
+    pub spelling: Option<std::sync::Arc<str>>,
     pub client: Option<IpAddr>,
     pub meta: Option<std::sync::Arc<Meta>>,
 }
@@ -132,6 +134,8 @@ impl<'a> Query<'a> {
             edns,
             dnssec,
             probe: false,
+            rewrites: 0,
+            spelling: None,
             client: None,
             meta: None,
         })
@@ -149,12 +153,81 @@ impl<'a> Query<'a> {
             ..self
         }
     }
+    pub fn renamed(&self, name: &[u8]) -> Option<Query<'static>> {
+        // Nested redirects retain the previous packet until the chain
+        // unwinds. Charge at least 8 KiB per level to bound both depth and
+        // memory, including unusually large EDNS options.
+        let cost = self.raw.len().div_ceil(8192) as u8;
+        if self.rewrites + cost > 32 {
+            return None;
+        }
+        let mut packet = Vec::with_capacity(self.raw.len() - self.name().len() + name.len());
+        packet.extend_from_slice(&self.raw[..12]);
+        packet.extend_from_slice(name);
+        packet.extend_from_slice(&self.raw[self.end - 4..]);
+        if packet.len() > usize::from(u16::MAX) {
+            return None;
+        }
+        Some(Query {
+            raw: Cow::Owned(packet),
+            end: 12 + name.len() + 4,
+            client: self.client,
+            meta: self.meta.clone(),
+            limit: self.limit,
+            edns: self.edns,
+            dnssec: self.dnssec,
+            probe: self.probe,
+            rewrites: self.rewrites + cost,
+            spelling: None,
+        })
+    }
+
+    pub fn matches_question(&self, reply: &[u8]) -> bool {
+        reply.get(12..self.end).is_some_and(|question| {
+            let n = self.end - 16;
+            question[..n].eq_ignore_ascii_case(self.name())
+                && question[n..] == self.raw[self.end - 4..self.end]
+        }) && word(reply, 4) == 1
+    }
+
+    pub fn encode_restored(&self, mut message: Message) -> Option<Vec<u8>> {
+        let data = message.to_vec().ok()?;
+        let has_opt = message.extensions().is_some();
+        if word(&data, 6) as usize == message.answers().len()
+            && word(&data, 8) as usize == message.name_servers().len()
+            && word(&data, 10) as usize == message.additionals().len() + usize::from(has_opt)
+        {
+            return Some(data);
+        }
+        // Adding an alias can exceed the DNS frame length. Do not send a
+        // partial stream response, or let an omitted OPT discard UDP answers.
+        if self.limit == usize::from(u16::MAX) {
+            return None;
+        }
+        if !has_opt {
+            return Some(data);
+        }
+        *message.extensions_mut() = None;
+        message.set_truncated(true);
+        let mut data = message.to_vec().ok()?;
+        crate::records::truncate(&mut data, self.limit - 11, false)?;
+        let count = word(&data, 10) + 1;
+        opt(&mut data, self.dnssec);
+        data[10..12].copy_from_slice(&count.to_be_bytes());
+        let ext = data.len() - 6;
+        data[ext] = (u16::from(message.response_code()) >> 4) as u8;
+        Some(data)
+    }
+
     pub fn key(&self) -> &[u8] {
         &self.raw[2..]
     }
     // Same partitions as the Go v3 cache. Keep the literal wire name on
     // the hot path. Conversion to text is only needed when dumping.
     pub fn cache_key<'b>(&self, dst: &'b mut [u8; 260]) -> Option<&'b [u8]> {
+        if self.spelling.is_some() {
+            return None;
+        }
         if self.edns {
             let mut options = &self.raw[self.end + 11..];
             while !options.is_empty() {
@@ -194,7 +267,10 @@ impl<'a> Query<'a> {
     }
     // Convert a validated QNAME without treating a literal dot inside a
     // binary label as a separator between labels.
-    pub fn dotted<'b>(&self, buf: &'b mut [u8; 255]) -> Option<&'b str> {
+    pub fn dotted<'b>(&'b self, buf: &'b mut [u8; 255]) -> Option<&'b str> {
+        if let Some(name) = &self.spelling {
+            return Some(name);
+        }
         let mut wire = self.name();
         let mut used = 0;
         while wire[0] != 0 {

@@ -15,23 +15,10 @@ use std::{collections::HashMap, fs::File};
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Options {
-    #[serde(deserialize_with = "list")]
+    #[serde(deserialize_with = "crate::config::string_list")]
     rules: Vec<String>,
-    #[serde(deserialize_with = "list")]
+    #[serde(deserialize_with = "crate::config::string_list")]
     files: Vec<String>,
-}
-
-fn list<'de, D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Vec<String>, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Values {
-        List(Vec<String>),
-        One(String),
-    }
-    Ok(match Values::deserialize(de)? {
-        Values::List(v) => v,
-        Values::One(s) => vec![s],
-    })
 }
 
 type Builders = HashMap<Vec<u8>, (StaticCompressor<Vec<u8>>, u16)>;

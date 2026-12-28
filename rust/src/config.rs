@@ -94,6 +94,7 @@ pub struct Listener {
 
 #[derive(Clone)]
 pub enum Action {
+    Redirect(Arc<crate::redirect::Redirect>),
     Reverse(Arc<crate::reverse::Reverse>),
     Arbitrary(Arc<crate::zone::Zone>),
     Cache(Arc<Cache>),
@@ -135,7 +136,13 @@ pub struct Rule {
     pub action: Action,
 }
 impl Rule {
-    pub fn matches(&self, q: &Query, answer: Option<&[u8]>, marks: &[u32]) -> bool {
+    pub fn matches(
+        &self,
+        q: &Query,
+        answer: Option<&[u8]>,
+        marks: &[u32],
+        aliases: &crate::redirect::Aliases,
+    ) -> bool {
         self.tests.iter().all(|(invert, t)| {
             let yes = match t {
                 Test::Rate(limiter) => q.client.is_none_or(|ip| limiter.allow(ip)),
@@ -151,11 +158,22 @@ impl Rule {
                 Test::Mark(values) => values.iter().any(|m| marks.contains(m)),
                 Test::Type(values) => values.contains(&q.qtype()),
                 Test::Domains(names) => names.query(q),
-                Test::Cname(names) => answer.is_some_and(|a| names.cname(a)),
+                Test::Cname(names) => answer.is_some_and(|a| names.cname(a, aliases)),
                 Test::Client(nets) => q.client.is_some_and(|ip| nets.matches(ip)),
                 Test::Response(nets) => answer.is_some_and(|a| nets.response(a)),
                 Test::Ptr(nets) => nets.ptr(q),
                 Test::Names(names) => names.iter().any(|(exact, suffix)| {
+                    if let Some(text) = &q.spelling {
+                        let mut suffix = suffix.as_slice();
+                        let mut literal = String::new();
+                        while suffix[0] != 0 {
+                            let n = usize::from(suffix[0]);
+                            crate::wire::push_label(&mut literal, &suffix[1..=n]);
+                            suffix = &suffix[1 + n..];
+                        }
+                        return text.as_ref() == literal
+                            || (!exact && crate::sets::suffixes(text).any(|s| s == literal));
+                    }
                     let mut name = q.name();
                     while !exact && name.len() > suffix.len() {
                         name = &name[1 + name[0] as usize..];
@@ -329,6 +347,21 @@ fn includes<'de, D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Vec<
     })
 }
 
+pub fn string_list<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> std::result::Result<Vec<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Values {
+        List(Vec<String>),
+        One(String),
+    }
+    Ok(match Values::deserialize(de)? {
+        Values::List(v) => v,
+        Values::One(s) => vec![s],
+    })
+}
+
 fn default_args() -> Value {
     Value::Mapping(Default::default())
 }
@@ -409,6 +442,9 @@ fn build(mut cfg: Config) -> Result<Plan> {
             "arbitrary" => Action::Arbitrary(Arc::new(crate::zone::Zone::new(from_value(args)?)?)),
             "hosts" => Action::Hosts(Arc::new(crate::hosts::Hosts::new(from_value(args)?)?)),
             "sleep" => Action::Sleep(from_value::<Sleep>(args)?.duration),
+            "redirect" => {
+                Action::Redirect(Arc::new(crate::redirect::Redirect::new(from_value(args)?)?))
+            }
             "reverse_lookup" => {
                 let reverse = Arc::new(crate::reverse::Reverse::new(from_value(args)?)?);
                 registry.reverse.insert(tag.clone(), reverse.clone());
