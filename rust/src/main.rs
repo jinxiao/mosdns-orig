@@ -22,6 +22,7 @@ mod metrics;
 mod netfilter;
 mod pipeline;
 mod pool;
+mod quic;
 mod records;
 mod redirect;
 mod reload;
@@ -42,6 +43,7 @@ use logging::Level;
 use std::{env, os::unix::process::CommandExt, path::PathBuf, process::Command};
 
 enum Bound {
+    Quic(std::net::UdpSocket),
     Udp(std::net::UdpSocket),
     Tcp(std::net::TcpListener),
 }
@@ -49,23 +51,39 @@ enum Bound {
 fn run(plan: config::Plan, workers: usize) -> Result<()> {
     let logger = plan.logger;
     let servers = plan.servers;
-    let workers = if servers.is_empty() { 1 } else { workers };
-    let mut background = Some(plan.registry.bind(plan.api)?);
-    let protocol = match (
-        servers.iter().any(|s| s.tcp.is_none()),
-        servers.iter().any(|s| s.tcp.is_some()),
-    ) {
-        (true, true) => "UDP/TCP",
-        (true, false) => "UDP",
-        (false, true) => "TCP",
-        (false, false) => "API",
+    // A QUIC endpoint owns its connection IDs and handles migration on
+    // one socket. Do not distribute its packets across SO_REUSEPORT sockets.
+    let workers = if servers.iter().all(|s| s.quic.is_some()) {
+        1
+    } else {
+        workers
     };
+    let mut background = Some(plan.registry.bind(plan.api)?);
+    let mut protocols = Vec::new();
+    if servers.iter().any(|s| s.tcp.is_none() && s.quic.is_none()) {
+        protocols.push("UDP");
+    }
+    if servers.iter().any(|s| s.tcp.is_some()) {
+        protocols.push("TCP");
+    }
+    if servers.iter().any(|s| s.quic.is_some()) {
+        protocols.push("QUIC");
+    }
+    if protocols.is_empty() {
+        protocols.push("API");
+    }
+    let protocol = protocols.join("/");
     let mut groups = Vec::new();
-    for _ in 0..workers {
+    for worker in 0..workers {
         let mut group = Vec::new();
         for s in &servers {
+            if s.quic.is_some() && worker != 0 {
+                continue;
+            }
             group.push((
-                if s.tcp.is_some() {
+                if s.quic.is_some() {
+                    quic::bind(s.addr).map(Bound::Quic)
+                } else if s.tcp.is_some() {
                     tcp::bind(s.addr).map(Bound::Tcp)
                 } else {
                     udp::bind(s.addr).map(Bound::Udp)
@@ -113,6 +131,7 @@ fn run(plan: config::Plan, workers: usize) -> Result<()> {
                         }
                         for (socket, s) in group {
                             match socket {
+                                Bound::Quic(socket) => listeners.spawn(quic::serve(socket, s)),
                                 Bound::Udp(socket) => listeners.spawn(udp::serve(socket, s)),
                                 Bound::Tcp(socket) => listeners.spawn(tcp::serve(socket, s)),
                             };
@@ -156,7 +175,9 @@ fn run(plan: config::Plan, workers: usize) -> Result<()> {
     }
     diagnostic!("mosdns-rust native {protocol}, {workers} workers");
     for s in &servers {
-        let msg = if s.http.is_some() {
+        let msg = if s.quic.is_some() {
+            "quic server started"
+        } else if s.http.is_some() {
             "http server started"
         } else if s.tcp.is_some() {
             "tcp server started"

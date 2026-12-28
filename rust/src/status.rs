@@ -182,7 +182,7 @@ impl Service {
                 "当前追踪请求过多，请稍后重试\n",
             )
         })?;
-        let mut q = if entry.listener.tcp.is_none() {
+        let mut q = if entry.listener.tcp.is_none() && entry.listener.quic.is_none() {
             Query::parse(&wire)
         } else {
             Query::parse_stream(&wire)

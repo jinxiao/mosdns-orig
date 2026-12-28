@@ -31,7 +31,7 @@ use tokio_rustls::{
 };
 use tower_service::Service;
 
-fn config() -> Result<ClientConfig> {
+pub fn config() -> Result<ClientConfig> {
     static ROOTS: OnceLock<Arc<RootCertStore>> = OnceLock::new();
     let roots = ROOTS.get_or_init(|| {
         let mut roots = RootCertStore::empty();
@@ -133,6 +133,35 @@ impl Service<Uri> for ConnectHttps {
     }
 }
 
+pub fn doh_prefix(addr: &str) -> Result<String> {
+    let uri: Uri = addr
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid HTTPS URL"))?;
+    let host = uri
+        .host()
+        .ok_or_else(|| anyhow::anyhow!("missing DoH host"))?;
+    ServerName::try_from(host.trim_start_matches('[').trim_end_matches(']'))?;
+    let mut prefix = format!(
+        "https://{}{}?",
+        uri.authority()
+            .ok_or_else(|| anyhow::anyhow!("missing DoH authority"))?,
+        uri.path()
+    );
+    for arg in uri
+        .query()
+        .unwrap_or_default()
+        .split('&')
+        .filter(|s| !s.is_empty())
+    {
+        let key = arg.split_once('=').map_or(arg, |(k, _)| k);
+        if !percent_decode_str(key).eq(b"dns".iter().copied()) {
+            prefix.push_str(arg);
+            prefix.push('&');
+        }
+    }
+    prefix.push_str("dns=");
+    Ok(prefix)
+}
 pub struct Doh {
     prefix: String,
     client: Client<ConnectHttps, Empty<axum::body::Bytes>>,
@@ -140,32 +169,7 @@ pub struct Doh {
 
 impl Doh {
     pub fn new(addr: &str, dial: Dial, idle: u32) -> Result<Self> {
-        let uri: Uri = addr
-            .parse()
-            .map_err(|_| anyhow::anyhow!("invalid HTTPS URL"))?;
-        let host = uri
-            .host()
-            .ok_or_else(|| anyhow::anyhow!("missing DoH host"))?;
-        ServerName::try_from(host.trim_start_matches('[').trim_end_matches(']'))?;
-        let mut prefix = format!(
-            "https://{}{}?",
-            uri.authority()
-                .ok_or_else(|| anyhow::anyhow!("missing DoH authority"))?,
-            uri.path()
-        );
-        for arg in uri
-            .query()
-            .unwrap_or_default()
-            .split('&')
-            .filter(|s| !s.is_empty())
-        {
-            let key = arg.split_once('=').map_or(arg, |(k, _)| k);
-            if !percent_decode_str(key).eq(b"dns".iter().copied()) {
-                prefix.push_str(arg);
-                prefix.push('&');
-            }
-        }
-        prefix.push_str("dns=");
+        let prefix = doh_prefix(addr)?;
         let connector = HttpsConnectorBuilder::new()
             .with_tls_config(config()?)
             .https_only()

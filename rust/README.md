@@ -20,6 +20,7 @@ MOSDNS_WORKERS=2 "$bin" start -c rust/examples/core.yaml
 | log | 支持 level、file、format（pretty、console 或 json）、production、rotation、buffer、sampling。文件权限、备份保留、异步写入和告警采样参数见[日志配置](../docs/logging.md)。启动就绪提示另写标准错误。 |
 | udp_server | 多监听器，entry 引用已定义的可执行插件，listen 支持 IP 和端口、`:端口` 双栈以及默认 127.0.0.1:53。 |
 | http_server | 支持 GET 和 POST，entries 中的 path 与 exec 绑定，默认 HTTP/1.1，配置 cert、key 时支持 HTTPS 和 HTTP/2。支持 idle_timeout、src_ip_header。 |
+| quic_server | DoQ 使用 TLS 1.3 和 doq ALPN，配置 entry、listen、cert、key 和 idle_timeout（默认 30 秒）。 |
 | tcp_server | 与 UDP 共用规则和缓存，可用同一端口。支持 idle_timeout（秒，默认 10）和 cert、key（PEM，须同时指定，启用 DoT）。每个监听器最多 4096 条连接，每条连接最多 32 个并行转发。 |
 | sequence | 按顺序执行，支持引用此前定义的 `$tag`、内联 cache、forward、black_hole、reject（0–4095）、accept、return、jump、goto、mark、drop_resp、ttl、sleep。matches 可用字符串或列表，支持 !、_true、_false、has_resp、has_wanted_ans、env、random、mark、数字 qtype、qclass、rcode 以及 qname、cname、client_ip、resp_ip、ptr_ip、string_exp。 |
 | query_summary、debug_print、query_trace | 在 sequence 中使用。摘要记录下游结束时的结果与耗时，debug_print 输出当前 DNS 报文，二者可追加自定义标题。query_trace 为匹配的查询记录规则、缓存、主备分支、上游选择与最终结果。见[查询追踪](../docs/query-trace.md)。 |
@@ -39,7 +40,7 @@ MOSDNS_WORKERS=2 "$bin" start -c rust/examples/core.yaml
 | ipset、nftset | Linux 内联动作，例如 `ipset dns4,inet,24 dns6,inet6,48` 或 `nftset inet,filter,dns4,ipv4_addr,24`。仅把当前应答区匹配的地址写入已有集合。需要对应的网络管理权限。 |
 | ip_set | ips、files、sets、geoip，支持 IPv4 和 IPv6 单地址与 CIDR。 |
 | cache | size、lazy_cache_ttl、nxdomain_ttl、servfail_ttl、dump_file、dump_interval。命中后用 has_resp 和 accept 提前结束。 |
-| forward | udp://、tcp://、tls:// 和 https://，upstreams 下的 addr、tag、dial_addr、enable_pipeline 和 idle_timeout（秒），strategy、concurrent、timeout_ms、retries、health_check。默认 race 每轮一个，显式并发上限 3，round_robin 每轮一个。UDP 收到有效 TC 应答时向同一上游改用 TCP。 |
+| forward | udp://、tcp://、tls://、https://、doq://、quic:// 和 h3://，upstreams 下的 addr、tag、dial_addr、enable_pipeline、enable_http3 和 idle_timeout（秒），strategy、concurrent、timeout_ms、retries、health_check。默认 race 每轮一个，显式并发上限 3，round_robin 每轮一个。UDP 收到有效 TC 应答时向同一上游改用 TCP。 |
 
 Linux 集合写入直接使用 netfilter netlink，无需调用外部命令。掩码为 0 时，ipset 的 IPv4、IPv6 默认前缀分别是 24 和 32，nftset 分别是 24 和 48。普通 nftables 集合写入单个地址，interval 集合使用前缀范围。Rust 等待内核确认，写入失败时终止本次规则执行并返回 SERVFAIL。Go 的 ipset 插件只检查发送是否成功。
 
@@ -69,13 +70,28 @@ Linux 集合写入直接使用 netfilter netlink，无需调用外部命令。�
 
 `mosdns-rust start -d /etc/mosdns -c config.yaml --cpu 2` 先切换目录，再读配置。正数 --cpu 优先于 MOSDNS_WORKERS，表示 Rust 工作线程数量。配置内可用 `include: [sets.yaml, rules.yaml]`，先递归加载子文件里的插件，再按顺序加载本文件里的插件。也支持单个文件名或英文逗号分隔的字符串。最多嵌套 8 层，所有相对路径都以工作目录为基准。log 和 api 采用根配置的设置。
 
+### DoQ 入站与 QUIC 上游
+
+在 `examples/core.yaml` 中加入以下监听器。证书和私钥需使用 PEM 格式。每个 DoQ 监听器由一个工作线程接收所有连接，最多同时处理 4096 个查询流。每个 QUIC 流只处理一个带长度前缀的 DNS 请求，首次等待及读取限时各 2 秒，不接受 0-RTT。
+
+```yaml
+  - type: quic_server
+    args:
+      entry: resolve
+      listen: "127.0.0.1:8853"
+      cert: server.pem
+      key: server.key
+```
+
+上游使用 `doq://dns.example` 或 `quic://dns.example`。HTTP/3 使用 `h3://dns.example/dns-query`，也可以为 HTTPS 上游设置 `enable_http3: true`。DoQ 优先复用已有连接，流额度耗尽时每个拨号地址最多建立 4 条连接。HTTP/3 收到 GOAWAY 后会为尚未发送的新请求重建连接。
+
 ### DoH 入站
 
 [http.yaml](examples/http.yaml) 在回环地址上提供明文 HTTP 服务。需要 HTTPS 时设置 cert 和 key。GET 需要 Accept 为 application/dns-message，dns 参数使用不带填充的 Base64URL。POST 需要 Content-Type 为 application/dns-message，正文是原始 DNS 报文。path 支持绝对路径和以 / 结尾的子树，优先匹配最长路径。暂不支持 Go ServeMux 的方法、主机和通配模式。只在受信任的代理之后设置 src_ip_header，并让代理覆盖客户端提交的同名请求头，否则客户端可伪造来源地址。
 
 ### 加密上游和多地址拨号
 
-DoT 默认端口为 853，DoH 默认端口为 443。DoH 用 GET，支持 HTTP/1.1 和 HTTP/2，保留 URL 上已有的非 dns 参数。加密上游根据 addr 校验证书，默认使用系统信任库，私有 CA 可以通过 SSL_CERT_FILE 指定。设置 SSL_CERT_FILE 或 SSL_CERT_DIR 会替换默认信任来源，若同时需要公共 CA，请提供合并的证书包。未配置 dial_addr 时，域名上游使用系统解析器，请避免指向本服务造成递归。
+DoT 和 DoQ 默认端口为 853，DoH 和 HTTP/3 默认端口为 443。DoH 用 GET，支持 HTTP/1.1、HTTP/2 和 HTTP/3，保留 URL 上已有的非 dns 参数。加密上游根据 addr 校验证书，默认使用系统信任库，私有 CA 可以通过 SSL_CERT_FILE 指定。设置 SSL_CERT_FILE 或 SSL_CERT_DIR 会替换默认信任来源，若同时需要公共 CA，请提供合并的证书包。未配置 dial_addr 时，域名上游使用系统解析器，请避免指向本服务造成递归。
 
 dial_addr 支持单个地址、逗号分隔的地址和 YAML 列表。多地址必须是 IP 或 IP:端口，每个请求轮换起始地址。错误或超时后用剩余预算尝试下一个地址。NXDOMAIN 等有效 DNS 应答不会触发换址。多地址省略端口时继承 addr 的端口，单地址省略端口时使用协议默认端口。使用非标准端口时建议显式指定。示例见 [encrypted.yaml](examples/encrypted.yaml)。
 

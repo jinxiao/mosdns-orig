@@ -952,6 +952,150 @@ $GENERATE 1-2 new$ A (
             subprocess.run([RUST, "config", "check", "-c", path], check=True, env=ENV, timeout=5,
                            stdout=subprocess.DEVNULL)
 
+    def quic_certificate(self, folder):
+        cert, key = Path(folder) / "cert.pem", Path(folder) / "key.pem"
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                        "-subj", "/CN=resolver.test", "-addext", "subjectAltName=DNS:resolver.test",
+                        "-addext", "basicConstraints=critical,CA:FALSE",
+                        "-days", "1", "-keyout", key, "-out", cert],
+                       check=True, capture_output=True)
+        return cert, key
+
+    def test_doq_interop(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cert, key = self.quic_certificate(folder)
+            env = dict(ENV, SSL_CERT_FILE=str(cert), MOSDNS_WORKERS="2")
+            for server, client, scheme in [(GO, RUST, "quic"), (RUST, GO, "doq"), (RUST, RUST, "doq")]:
+                with self.subTest(server=server, client=client, scheme=scheme):
+                    with socket.socket(type=socket.SOCK_DGRAM) as probe:
+                        probe.bind(("127.0.0.1", 0))
+                        dial = f"127.0.0.1:{probe.getsockname()[1]}"
+                    hostname="ReSolver.Test" if client==GO else "resolver.test"
+                    service = [
+                        sequence("main", dict(matches=[f"string_exp server_name eq {hostname}",
+                                                       "client_ip 127.0.0.1"], exec="black_hole 192.0.2.7 2001:db8::7")),
+                        dict(type="quic_server", args=dict(listen=dial, entry="main",
+                             cert=str(cert), key=str(key), idle_timeout=10))]
+                    def exercise(*_):
+                        def through(host):
+                            return [
+                                dict(type="forward", tag="up", args=dict(timeout_ms=1000,
+                                     upstreams=[dict(addr=f"{scheme}://{host}", tag="test", dial_addr=dial)])),
+                                sequence("main", "$up")]
+                        def many(sock, dest):
+                            seen = set()
+                            for i in range(1, 25):
+                                question = bytes([1, 96+i]) + b"\x04test\0\0\x01\0\x01"
+                                sock.sendto(struct.pack("!6H", i, 256, 1, 0, 0, 0) + question, dest)
+                            for _ in range(24):
+                                wire = sock.recv(4096)
+                                qid = int.from_bytes(wire[:2], "big")
+                                self.assertEqual(wire[13], 96+qid)
+                                self.assertEqual(wire[-4:], bytes([192, 0, 2, 7]))
+                                seen.add(qid)
+                            self.assertEqual(len(seen), 24)
+                        result = resolve(client, through(hostname), [("test", 1), ("dns.test", 28)],
+                                         env=env, exchange=many)
+                        self.assertEqual(result[0][-1][-1], bytes([192, 0, 2, 7]))
+                        self.assertEqual(result[1][-1][-1], ipaddress.IPv6Address("2001:db8::7").packed)
+                        if client == RUST:
+                            result = resolve(client, through("wrong.test"), [("test", 1)], env=env)
+                            self.assertEqual(result[0][0] & 15, 2)
+                    resolve(server, service, [], env=env, exchange=exercise)
+
+    def test_doq_stream_credit_and_stop(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cert, key = self.quic_certificate(folder)
+            env = dict(ENV, SSL_CERT_FILE=str(cert))
+            exe = str(Path(folder) / "doq")
+            src = Path(__file__).resolve().parent / "testdata" / "quic.go"
+            subprocess.run(["go", "build", "-o", exe, src], cwd=src.parent, env=dict(env, CGO_ENABLED="0"),
+                           check=True, timeout=120)
+            server = subprocess.Popen([exe, cert, key, "doq"], stdout=subprocess.PIPE, env=env)
+            try:
+                def read():
+                    self.assertTrue(select.select([server.stdout], [], [], 4)[0])
+                    return server.stdout.readline().decode().strip()
+                dial = read()
+                plugins = [
+                    dict(type="forward", tag="up", args=dict(timeout_ms=800, upstreams=[
+                         dict(addr="doq://resolver.test", dial_addr=dial)])),
+                    sequence("main", "$up")]
+                def exercise(sock, dest):
+                    def send(i, name):
+                        question = bytes([len(name)]) + name + bytes.fromhex("0000010001")
+                        sock.sendto(struct.pack("!6H", i, 256, 1, 0, 0, 0) + question, dest)
+                    def recv():
+                        data = sock.recv(2048)
+                        return int.from_bytes(data[:2], "big"), data[3] & 15
+                    send(1, b"slow")
+                    self.assertEqual(read(), "slow")
+                    send(2, b"quick")
+                    self.assertEqual(recv(), (2, 0))
+                    self.assertEqual(recv(), (1, 2))
+                    self.assertEqual(read(), "slow. 3")
+                    send(3, b"bad")
+                    self.assertEqual(recv(), (3, 2))
+                    self.assertEqual(read(), "bad. 2")
+                    # Only reset an already reused stream. The peer can
+                    # legitimately receive a fresh connection until the
+                    # MAX_STREAMS update arrives.
+                    for i in range(4, 10):
+                        send(i, b"reset")
+                        self.assertEqual(recv(), (i, 0))
+                        event = read()
+                        if event == "retired":
+                            break
+                        self.assertEqual(event, "new")
+                    else:
+                        self.fail("no reused connection retired")
+                resolve(RUST, plugins, [], env=env, exchange=exercise)
+                # Drop a saturated old session in the middle of the next
+                # handshake. Only the query already sent there should fail.
+                def replace(sock, dest):
+                    for i, label in enumerate([b"hold", b"wake"]):
+                        packet = struct.pack("!6H", i, 256, 1, 0, 0, 0)
+                        sock.sendto(packet + bytes([4]) + label + bytes.fromhex("0000010001"), dest)
+                        if i == 0:
+                            self.assertEqual(read(), "hold")
+                    replies = [sock.recv(2048) for _ in range(2)]
+                    self.assertEqual({v[1]: v[3] & 15 for v in replies}, {0: 2, 1: 0})
+                resolve(RUST, plugins, [], env=env, exchange=replace)
+            finally:
+                server.terminate()
+                server.wait(timeout=5)
+                server.stdout.close()
+
+    def test_h3_upstream(self):
+        with tempfile.TemporaryDirectory() as folder:
+            cert, key = self.quic_certificate(folder)
+            env = dict(ENV, SSL_CERT_FILE=str(cert))
+            exe = str(Path(folder) / "h3")
+            src = Path(__file__).resolve().parent / "testdata" / "quic.go"
+            subprocess.run(["go", "build", "-o", exe, src], cwd=src.parent, env=dict(env, CGO_ENABLED="0"),
+                           check=True, timeout=120)
+            server = subprocess.Popen([exe, cert, key], stdout=subprocess.PIPE, env=env)
+            try:
+                self.assertTrue(select.select([server.stdout], [], [], 5)[0])
+                dial = server.stdout.readline().decode().strip()
+                self.assertTrue(dial.startswith("127.0.0.1:"))
+                for scheme in ["h3", "https"]:
+                    with self.subTest(scheme=scheme):
+                        address = scheme + "://resolver.test/dns-query?extra=yes&dns=old"
+                        plugins = [
+                            dict(type="forward", tag="up", args=dict(timeout_ms=1400, upstreams=[
+                                 dict(addr=address, dial_addr=dial, enable_http3=scheme=="https")])),
+                            sequence("main", "$up")]
+                        result = resolve(RUST, plugins, [("test", 1), ("fail.test", 1), ("retire.test", 1), ("second", 1)], env=env)
+                        self.assertEqual(result[0][-1][-1], bytes([192, 0, 2, 40]))
+                        self.assertEqual(result[1][0] & 15, 2)
+                        self.assertEqual(result[2][-1][-1], bytes([192, 0, 2, 40]))
+                        self.assertEqual(result[3][-1][-1], bytes([192, 0, 2, 40]))
+            finally:
+                server.terminate()
+                server.wait(timeout=5)
+                server.stdout.close()
+
     def test_tls_servers(self):
         for binary in (GO, RUST):
             with self.subTest(server=binary):

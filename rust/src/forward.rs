@@ -41,6 +41,10 @@ pub struct Upstream {
     dial_addr: Option<Addresses>,
     #[serde(default)]
     enable_pipeline: bool,
+    #[serde(default)]
+    enable_http3: bool,
+    #[serde(default, rename = "max_conns")]
+    _max_conns: i64,
 }
 
 #[derive(Default, Deserialize)]
@@ -62,6 +66,7 @@ enum Addresses {
 }
 
 enum Endpoint {
+    Quic(Box<crate::quic::Client>),
     Plain(Plain),
     Pipeline(Pipeline),
     Tls(Box<Dot>),
@@ -125,6 +130,8 @@ impl Target {
             idle_timeout: idle,
             dial_addr: addresses,
             enable_pipeline,
+            enable_http3,
+            _max_conns: _,
         } = up;
         let value = addr.as_str();
         let (scheme, rest) = value.split_once("://").unwrap_or(("udp", value));
@@ -132,16 +139,20 @@ impl Target {
         let scheme = match scheme {
             "tcp+pipeline" => "tcp",
             "tls+pipeline" => "tls",
+            "https" if enable_http3 => "h3",
             _ => scheme,
         };
         let default = match scheme {
             "udp" | "tcp" => 53,
-            "tls" => 853,
-            "https" => 443,
+            "tls" | "doq" | "quic" => 853,
+            "https" | "h3" => 443,
             _ => anyhow::bail!("unsupported upstream protocol"),
         };
         let authority = rest.split(['/', '?', '#']).next().unwrap();
-        ensure!(scheme == "https" || authority == rest, "path requires HTTP");
+        ensure!(
+            matches!(scheme, "https" | "h3") || authority == rest,
+            "path requires HTTP"
+        );
         ensure!(!value.contains('#'), "invalid upstream fragment");
         let (host, port) = host_port(authority, default)?;
         let values = match addresses {
@@ -173,6 +184,12 @@ impl Target {
                 }
             }
             let endpoint = match scheme {
+                "doq" | "quic" | "h3" => Endpoint::Quic(Box::new(crate::quic::Client::new(
+                    host,
+                    Dial(dest.into(), port, connections.clone()),
+                    idle,
+                    (scheme == "h3").then_some(value),
+                )?)),
                 "tls" => {
                     let tls = Box::new(Dot::new(
                         host,
@@ -276,6 +293,7 @@ impl Target {
 impl Endpoint {
     async fn exchange(&self, q: &Query<'_>, deadline: Instant) -> Exchange {
         match self {
+            Self::Quic(client) => Box::pin(client.exchange(q, deadline)).await,
             Self::Pipeline(pipeline) => Box::pin(pipeline.exchange(q, deadline)).await,
             Self::Plain(plain) => plain.exchange(q).await,
             Self::Tls(tls) => Box::pin(tls.exchange(q)).await,
@@ -462,6 +480,8 @@ impl Forward {
                     idle_timeout: 0,
                     dial_addr: None,
                     enable_pipeline: false,
+                    enable_http3: false,
+                    _max_conns: 0,
                     addr: addr.to_owned(),
                 });
             }

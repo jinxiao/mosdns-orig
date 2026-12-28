@@ -13,17 +13,21 @@ use crate::wire::{Meta, word};
 
 fn original(mut wire: &[u8], normalized: &str) -> Option<String> {
     let mut joined = Vec::new();
-    let hello = loop {
+    loop {
         let (rest, record) = parse_tls_raw_record(wire).ok()?;
         wire = rest;
         joined.extend_from_slice(record.data);
         if joined.len() >= 4 {
             let size = u32::from_be_bytes([0, joined[1], joined[2], joined[3]]) as usize;
             if joined.len() >= 4 + size {
-                break parse_tls_message_handshake(&joined).ok()?.1;
+                return original_hello(&joined, normalized);
             }
         }
-    };
+    }
+}
+
+pub(crate) fn original_hello(joined: &[u8], normalized: &str) -> Option<String> {
+    let hello = parse_tls_message_handshake(joined).ok()?.1;
     let TlsMessage::Handshake(TlsMessageHandshake::ClientHello(hello)) = hello else {
         return None;
     };

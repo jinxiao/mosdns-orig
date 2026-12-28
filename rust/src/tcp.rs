@@ -20,6 +20,18 @@ use tokio_rustls::{
     },
 };
 
+pub fn tls_config(cert: &str, key: &str) -> Result<ServerConfig> {
+    let certs = CertificateDer::pem_file_iter(cert)?.collect::<Result<Vec<_>, _>>()?;
+    let key = PrivateKeyDer::from_pem_file(key).context("read TLS key")?;
+    let config = ServerConfig::builder_with_provider(Arc::new(
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_no_client_auth()
+    .with_single_cert(certs, key)?;
+    Ok(config)
+}
+
 pub struct Options {
     idle: Duration,
     tls: Option<TlsAcceptor>,
@@ -35,14 +47,7 @@ impl Options {
                 !cert.is_empty() && !key.is_empty(),
                 "TCP TLS requires both cert and key"
             );
-            let certs = CertificateDer::pem_file_iter(cert)?.collect::<Result<Vec<_>, _>>()?;
-            let key = PrivateKeyDer::from_pem_file(key).context("read TLS key")?;
-            let mut config = ServerConfig::builder_with_provider(Arc::new(
-                tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()?
-            .with_no_client_auth()
-            .with_single_cert(certs, key)?;
+            let mut config = tls_config(cert, key)?;
             if http {
                 config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
             }

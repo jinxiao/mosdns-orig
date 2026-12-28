@@ -97,6 +97,7 @@ pub struct Fallback {
 pub struct Listener {
     pub addr: SocketAddr,
     pub tcp: Option<crate::tcp::Options>,
+    pub quic: Option<crate::quic::Server>,
     pub entry: Arc<Vec<Rule>>,
     pub permits: Semaphore,
     pub logger: Arc<crate::logging::Logger>,
@@ -627,10 +628,23 @@ fn build(mut cfg: Config) -> Result<Plan> {
                     .any(|(_, t)| matches!(t, Test::StringExp(e) if e.needs_sni()));
                 Action::Call(Arc::new(rules))
             }
-            "udp_server" | "tcp_server" | "http_server" => {
+            "udp_server" | "tcp_server" | "http_server" | "quic_server" => {
                 let s: Server = from_value(args)?;
                 let is_http = kind == "http_server";
-                let tcp = if kind != "udp_server" {
+                let quic = if kind == "quic_server" {
+                    ensure!(!s.listen.is_empty(), "quic_server needs listen");
+                    Some(crate::quic::Server::new(
+                        s.idle_timeout.unwrap_or_default(),
+                        s.cert.as_deref().unwrap_or_default(),
+                        s.key.as_deref().unwrap_or_default(),
+                        needs_sni,
+                    )?)
+                } else {
+                    None
+                };
+                let tcp = if quic.is_some() {
+                    None
+                } else if kind != "udp_server" {
                     Some(crate::tcp::Options::new(
                         s.idle_timeout.unwrap_or_default(),
                         s.cert.as_deref().unwrap_or_default(),
@@ -691,6 +705,7 @@ fn build(mut cfg: Config) -> Result<Plan> {
                 let listener = Arc::new(Listener {
                     addr,
                     tcp,
+                    quic,
                     entry,
                     permits: Semaphore::new(max),
                     tag,
