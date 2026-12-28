@@ -105,6 +105,47 @@ class Parity(unittest.TestCase):
         self.assertEqual(resolve(RUST, plugins, queries), expected)
         return expected
 
+    def test_prefer_address_family(self):
+        for family, preferred, other, only in [
+            ("prefer_ipv4", 1, 28, "2001:db8::1"),
+            ("prefer_ipv6", 28, 1, "192.0.2.5"),
+        ]:
+            with self.subTest(family=family):
+                results = self.compare([
+                    dict(type="hosts", tag="h", args=dict(entries=[
+                        "dual.test 192.0.2.1 2001:db8::1", "single.test " + only,
+                        "warm.test 192.0.2.2 2001:db8::2"])),
+                    sequence("select", family, "return"),
+                    sequence("main", "jump select", "$h", dict(matches="!has_resp", exec="reject 3")),
+                ], [("dual.test", other), ("single.test", other), ("dual.test", preferred),
+                    ("warm.test", preferred), ("warm.test", other), ("other.test", 16)])
+                self.assertEqual([r[2:4] for r in results],
+                                 [(0, 1), (1, 0), (1, 0), (1, 0), (0, 1), (0, 0)])
+                self.assertEqual(results[-1][0] & 15, 3)
+
+    def test_prefer_redirect_case(self):
+        results = self.compare([
+            dict(type="redirect", tag="alias", args=dict(rules=[
+                r"src1.test D\101st.local", r"src2.test d\101st.local"])),
+            sequence("main", dict(matches="qname src1.test", exec="mark 1"),
+                     "$alias", "prefer_ipv4",
+                     dict(matches="mark 1", exec="black_hole 192.0.2.1"),
+                     "black_hole 2001:db8::2"),
+        ], [("src1.test", 1), ("src2.test", 28)])
+        self.assertEqual([r[2] for r in results], [2, 2])
+
+    def test_prefer_branch_context(self):
+        results = self.compare([
+            sequence("child", "prefer_ipv6", dict(matches="qtype 1", exec="mark 1"),
+                     dict(matches="qtype 28", exec="mark 2"),
+                     dict(matches="qname dual.test", exec="black_hole 192.0.2.1 2001:db8::1"),
+                     dict(matches="!has_resp", exec="black_hole 192.0.2.2")),
+            sequence("main", "$child", dict(matches="mark 2", exec="reject 1"),
+                     dict(matches="mark 1", exec="reject 3")),
+        ], [("dual.test", 1), ("single.test", 1)])
+        self.assertEqual([r[0] & 15 for r in results], [0, 3])
+        self.assertEqual(results[0][2:4], (0, 1))
+
     def test_fallback_response_selection(self):
         # No answer, an explicit SERVFAIL and an execution error are distinct.
         for primary, secondary, standby, expected in [

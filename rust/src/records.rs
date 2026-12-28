@@ -82,11 +82,19 @@ pub fn truncate(data: &mut Vec<u8>, limit: usize, edns: bool) -> Option<()> {
 }
 
 pub fn has_answer(data: &[u8], kind: u16, class: u16) -> bool {
+    matches_answer(data, |r| r.kind == kind && r.class == class)
+}
+
+pub fn has_type(data: &[u8], kind: u16) -> bool {
+    matches_answer(data, |r| r.kind == kind)
+}
+
+fn matches_answer(data: &[u8], matches: impl Fn(&Record) -> bool) -> bool {
     let Some(mut c) = Cursor::new(data, true) else {
         return false;
     };
     while let Some(r) = c.next(data) {
-        if r.kind == kind && r.class == class {
+        if matches(&r) {
             return true;
         }
     }

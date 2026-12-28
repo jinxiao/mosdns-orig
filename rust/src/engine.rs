@@ -13,6 +13,7 @@ use std::{
 use tokio::time::Instant;
 
 enum After {
+    Remember(Arc<crate::selector::Selector>),
     Restore(Option<Arc<Query<'static>>>),
     Cache(Store),
     Reverse(Arc<crate::reverse::Reverse>),
@@ -36,6 +37,15 @@ struct Frame {
 }
 
 impl Frame {
+    fn remaining(&self) -> Self {
+        Self {
+            rules: self.rules.clone(),
+            next: self.next,
+            jumps: self.jumps.clone(),
+            after: Vec::new(),
+        }
+    }
+
     fn new(rules: &Arc<Vec<Rule>>) -> Self {
         Self {
             rules: rules.clone(),
@@ -47,6 +57,7 @@ impl Frame {
 }
 
 enum Pending {
+    Prefer(Arc<crate::selector::Selector>),
     Fallback(Arc<crate::config::Fallback>),
     Forward(Arc<Forward>),
     Sleep(Duration),
@@ -91,14 +102,12 @@ impl Request {
             aliases: self.aliases.clone(),
             current: None,
             frame: Frame {
-                rules: self.frame.rules.clone(),
-                next: self.frame.next,
-                jumps: self.frame.jumps.clone(),
                 after: vec![After::Cache(Store {
                     cache: cache.clone(),
                     when: 0,
                     ticket: Some(ticket),
                 })],
+                ..self.frame.remaining()
             },
             callers: Vec::new(),
             fuel: self.fuel,
@@ -243,6 +252,19 @@ impl Request {
                         }
                         continue;
                     }
+                    Action::Prefer(selector) => {
+                        if !matches!(q.qtype(), 1 | 28) {
+                            continue;
+                        }
+                        if q.qtype() == selector.preferred {
+                            self.frame.after.push(After::Remember(selector.clone()));
+                            continue;
+                        }
+                        if !selector.known(q) {
+                            return Continue(Pending::Prefer(selector.clone()));
+                        }
+                        self.set_answer(q.blocked());
+                    }
                     Action::Fallback(f) => return Continue(Pending::Fallback(f.clone())),
                     Action::Sleep(0) => continue,
                     Action::Sleep(ms) => {
@@ -258,6 +280,11 @@ impl Request {
             for action in self.frame.after.drain(..).rev() {
                 let q = self.current.as_deref().unwrap_or(original);
                 match action {
+                    After::Remember(selector) => {
+                        if selector.present(self.answer.as_deref()) {
+                            selector.remember(q);
+                        }
+                    }
                     After::Restore(previous) => {
                         if let Some(answer) = &mut self.answer {
                             let before = previous.as_deref().unwrap_or(original);
@@ -369,6 +396,13 @@ impl Request {
                 return Err(());
             };
             match pending {
+                Pending::Prefer(selector) => {
+                    let question = self.current.as_ref().unwrap_or(q).clone();
+                    let race = Box::pin(self.prefer(listener, &question, deadline, &selector));
+                    tokio::time::timeout_at(deadline, race)
+                        .await
+                        .map_err(|_| ())??;
+                }
                 Pending::Fallback(f) => {
                     let question = self.current.as_ref().unwrap_or(q).clone();
                     // Keep branch selection state out of ordinary forwarding futures.

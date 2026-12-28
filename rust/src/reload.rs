@@ -74,6 +74,7 @@ impl Api {
 
 #[derive(Default)]
 pub struct Registry {
+    pub selectors: Vec<Arc<crate::selector::Selector>>,
     pub reverse: crate::cache::api::ReverseRoutes,
     pub limiters: HashMap<String, Arc<crate::limiter::Limiter>>,
     pub caches: crate::cache::api::Caches,
@@ -220,6 +221,9 @@ pub struct Background {
 
 impl Background {
     pub fn start(self, tasks: &mut JoinSet<std::io::Result<()>>) -> std::io::Result<()> {
+        if !self.registry.selectors.is_empty() {
+            tasks.spawn(crate::selector::cleanup(self.registry.selectors));
+        }
         for reverse in self.registry.reverse.values() {
             tasks.spawn(reverse.clone().cleanup());
         }

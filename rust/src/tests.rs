@@ -423,3 +423,39 @@ async fn fallback_does_not_adopt_standby_after_deadline() {
         assert_eq!(future.await[3] & 15, 2);
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn prefer_late_reference_warms_cache_for_one_hour() {
+    use std::{ops::ControlFlow, time::Duration};
+    use tokio::time::{Instant, advance};
+    let yaml = r#"plugins:
+  - tag: main
+    type: sequence
+    args:
+      - exec: prefer_ipv6
+      - matches: qtype 28
+        exec: sleep 800
+      - exec: black_hole 192.0.2.1 2001:db8::1
+  - type: udp_server
+    args: {entry: main}
+"#;
+    let listener = config::compile(yaml).unwrap().servers.remove(0);
+    let pkt = packet();
+    let ask = || engine::resolve(&listener, Query::parse(&pkt).unwrap());
+    let start = Instant::now();
+    let ControlFlow::Continue(future) = ask() else {
+        panic!()
+    };
+    assert_eq!(word(&future.await, 6), 1);
+    assert!((500..550).contains(&start.elapsed().as_millis()));
+    advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    let ControlFlow::Break(response) = ask() else {
+        panic!("expected a cache hit")
+    };
+    let msg = Message::from_vec(&response).unwrap();
+    assert!(msg.answers().is_empty() && msg.name_servers()[0].name().is_root());
+    assert!(msg.extensions().is_some());
+    advance(Duration::from_secs(3601)).await;
+    assert!(ask().is_continue());
+}

@@ -108,3 +108,59 @@ impl Request {
         Ok(())
     }
 }
+
+impl Request {
+    pub(super) async fn prefer(
+        &mut self,
+        listener: &Arc<Listener>,
+        q: &Arc<Query<'static>>,
+        deadline: Instant,
+        selector: &Arc<crate::selector::Selector>,
+    ) -> Result<(), ()> {
+        // Both queries run only the remainder of this chain (including
+        // jump returns). Outer callbacks run once on the selected answer.
+        let mut probe = self.frame.remaining();
+        probe.after.push(super::After::Remember(selector.clone()));
+        let mut original = self
+            .spawn_branch(listener, q, deadline, self.frame.remaining())
+            .ok_or(())?;
+        let check = Arc::new(q.with_type(selector.preferred));
+        let reference = self.spawn_branch(listener, &check, deadline, probe);
+        self.frame.next = self.frame.rules.len();
+        self.frame.jumps.clear();
+        let preferred = async {
+            let Some(task) = reference else {
+                return false;
+            };
+            task.await
+                .ok()
+                .flatten()
+                .is_some_and(|result| selector.present(result.answer.as_deref()))
+        };
+        tokio::pin!(preferred);
+        let result = tokio::select! {
+            block = &mut preferred => {
+                if block { None } else { Some(original.await) }
+            },
+            result = &mut original => {
+                let block = tokio::time::timeout(Duration::from_millis(500), preferred).await.unwrap_or(false);
+                if block { None } else { Some(result) }
+            }
+        };
+        if Instant::now() >= deadline {
+            return Err(());
+        }
+        if let Some(result) = result {
+            let passed = result.map_err(|_| ())?.ok_or(())?;
+            self.answer = passed.answer;
+            self.aliases = passed.aliases;
+            self.marks = passed.marks;
+            self.fuel = passed.fuel;
+            self.cacheable = passed.cacheable;
+            self.generation = passed.generation;
+        } else {
+            self.set_answer(q.blocked());
+        }
+        Ok(())
+    }
+}

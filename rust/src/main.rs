@@ -15,6 +15,7 @@ mod redirect;
 mod reload;
 mod reverse;
 mod secure;
+mod selector;
 mod sets;
 mod sni;
 mod string_exp;

@@ -112,6 +112,7 @@ pub struct Listener {
 
 #[derive(Clone)]
 pub enum Action {
+    Prefer(Arc<crate::selector::Selector>),
     Fallback(Arc<Fallback>),
     Redirect(Arc<crate::redirect::Redirect>),
     Reverse(Arc<crate::reverse::Reverse>),
@@ -311,6 +312,8 @@ fn step(
             }
         }
         ["sleep", ms] => Action::Sleep(ms.parse::<i64>()?.max(0) as u64),
+        ["prefer_ipv4"] => Action::Prefer(Arc::new(crate::selector::Selector::new(1))),
+        ["prefer_ipv6"] => Action::Prefer(Arc::new(crate::selector::Selector::new(28))),
         ["accept"] => Action::Accept,
         ["return"] => Action::Return,
         ["drop_resp"] => Action::DropResponse,
@@ -507,6 +510,11 @@ fn build(mut cfg: Config) -> Result<Plan> {
                     .into_iter()
                     .map(|s| step(s, &plugins, &sets, &registry))
                     .collect::<Result<Vec<_>>>()?;
+                for rule in &rules {
+                    if let Action::Prefer(selector) = &rule.action {
+                        registry.selectors.push(selector.clone());
+                    }
+                }
                 needs_sni |= rules
                     .iter()
                     .flat_map(|r| &r.tests)

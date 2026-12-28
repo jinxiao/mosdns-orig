@@ -256,6 +256,11 @@ impl<'a> Query<'a> {
         }
     }
 
+    pub fn with_type(&self, kind: u16) -> Query<'static> {
+        let mut q = self.clone().into_owned();
+        q.raw.to_mut()[self.end - 4..self.end - 2].copy_from_slice(&kind.to_be_bytes());
+        q
+    }
     pub fn qtype(&self) -> u16 {
         word(&self.raw, self.end - 4)
     }
@@ -345,14 +350,22 @@ impl<'a> Query<'a> {
     }
 
     pub fn no_data(&self) -> Vec<u8> {
+        self.empty_reply(&[192, 12])
+    }
+
+    pub fn blocked(&self) -> Vec<u8> {
+        // GenEmptyReply uses the root as SOA owner for one question.
+        self.empty_reply(&[0])
+    }
+
+    fn empty_reply(&self, owner: &[u8]) -> Vec<u8> {
         // Same synthetic authority record as dnsutils.FakeSOA.
         let mut out = self.header(0);
         out[9] = 1;
         let ns = b"\x07fake-ns\x06mosdns\x04fake\x04root\0";
         let mbox = b"\x09fake-mbox\x06mosdns\x04fake\x04root\0";
+        out.extend_from_slice(owner);
         out.extend([
-            192,
-            12,
             0,
             6,
             0,
