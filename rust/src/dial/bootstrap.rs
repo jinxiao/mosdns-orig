@@ -1,70 +1,22 @@
 //! One bootstrap cache per named destination. Refresh on demand in a
 //! separate task so cancellation of a racing exchange can't strand waiters.
 use crate::logging::{Level, Logger};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use hickory_proto::{
     op::{Edns, Message, MessageType, Query, ResponseCode},
     rr::{Name, RData, RecordType},
 };
-use std::{
-    io,
-    net::{IpAddr, SocketAddr},
-    sync::Arc,
-    time::Duration,
-};
+use std::{io, net::IpAddr, sync::Arc, time::Duration};
 use tokio::{
     net::UdpSocket,
     sync::{Mutex, watch},
     time::{Instant, timeout},
 };
 
-#[derive(Clone)]
-pub(super) struct Server {
-    addr: SocketAddr,
-    zone: Option<String>,
-}
-
-impl Server {
-    pub(super) fn parse(raw: &str) -> Result<Self> {
-        let (host, port) = if let Some(rest) = raw.strip_prefix('[') {
-            rest.split_once("]:").context("invalid bootstrap address")?
-        } else if raw.matches(':').count() == 1 {
-            raw.split_once(':').unwrap()
-        } else {
-            (raw, "53")
-        };
-        let port = port.parse::<u16>().context("invalid bootstrap port")?;
-        let (host, zone) = host
-            .split_once('%')
-            .map_or((host, None), |(host, zone)| (host, Some(zone)));
-        let ip = host
-            .parse::<IpAddr>()
-            .context("invalid bootstrap address")?;
-        ensure!(
-            zone.is_none_or(|z| ip.is_ipv6() && !z.is_empty() && !z.contains('\0')),
-            "invalid bootstrap zone"
-        );
-        Ok(Self {
-            addr: SocketAddr::new(ip, if port == 0 { 53 } else { port }),
-            zone: zone.map(str::to_owned),
-        })
-    }
-
-    fn address(&self) -> Result<SocketAddr> {
-        let mut addr = self.addr;
-        if let (SocketAddr::V6(peer), Some(zone)) = (&mut addr, &self.zone) {
-            let id = match zone.parse::<u32>() {
-                Ok(id) => id,
-                Err(_) => nix::net::if_::if_nametoindex(zone.as_str())?,
-            };
-            peer.set_scope_id(id);
-        }
-        Ok(addr)
-    }
-}
+use super::NumericAddress;
 
 pub(super) struct Bootstrap {
-    server: Server,
+    server: NumericAddress,
     logger: Option<Arc<Logger>>,
     question: Query,
     next: Arc<Mutex<Instant>>,
@@ -74,7 +26,7 @@ pub(super) struct Bootstrap {
 impl Bootstrap {
     pub(super) fn new(
         host: &str,
-        server: Server,
+        server: NumericAddress,
         version: i64,
         logger: Option<Arc<Logger>>,
     ) -> Result<Self> {
@@ -145,7 +97,7 @@ impl Bootstrap {
     }
 }
 
-async fn resolve(server: Server, question: Query) -> Result<(IpAddr, u32)> {
+async fn resolve(server: NumericAddress, question: Query) -> Result<(IpAddr, u32)> {
     let server = server.address()?;
     let mut request = Message::new();
     let mut edns = Edns::new();
@@ -251,12 +203,20 @@ mod tests {
 
     #[test]
     fn scoped_resolver_addresses() {
-        let addr = |s| Server::parse(s).unwrap().address().unwrap();
+        let addr = |s| NumericAddress::bootstrap(s).unwrap().address().unwrap();
+        assert_eq!(
+            NumericAddress::parse("[fe80::1%2]:0", 853)
+                .unwrap()
+                .address()
+                .unwrap()
+                .port(),
+            0
+        );
         assert_eq!(addr("[fe80::1%2]:0"), "[fe80::1%2]:53".parse().unwrap());
         assert_eq!(addr("fe80::1%2"), addr("[fe80::1%2]:53"));
         #[cfg(target_os = "linux")]
         assert_eq!(addr("fe80::1%lo"), addr("[fe80::1%lo]:53"));
-        assert!(Server::parse("127.0.0.1%lo").is_err());
+        assert!(NumericAddress::parse("127.0.0.1%lo", 53).is_err());
     }
 
     #[tokio::test]
@@ -264,7 +224,7 @@ mod tests {
         let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let cache = Bootstrap::new(
             "resolver.test",
-            Server::parse(&peer.local_addr().unwrap().to_string()).unwrap(),
+            NumericAddress::parse(&peer.local_addr().unwrap().to_string(), 53).unwrap(),
             4,
             None,
         )

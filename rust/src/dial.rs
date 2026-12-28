@@ -2,7 +2,7 @@
 //! A proxy only handles stream transports, never UDP or UDP's TCP fallback.
 mod bootstrap;
 use crate::metrics::{Connections, Socket};
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use bootstrap::Bootstrap;
 use serde::Deserialize;
 use socket2::{Domain, SockRef, Type};
@@ -15,6 +15,60 @@ use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpSocket, TcpStream, UdpSocket, lookup_host},
 };
+
+#[derive(Clone)]
+pub struct NumericAddress {
+    addr: SocketAddr,
+    zone: Option<String>,
+}
+
+impl NumericAddress {
+    pub fn parse(raw: &str, default: u16) -> Result<Self> {
+        let explicit = if let Some(rest) = raw.strip_prefix('[') {
+            Some(rest.split_once("]:").context("invalid numeric address")?)
+        } else if raw.matches(':').count() == 1 {
+            raw.split_once(':')
+        } else {
+            None
+        };
+        let (host, port) = match explicit {
+            Some((host, port)) => (host, port.parse::<u16>().context("invalid numeric port")?),
+            None => (raw, default),
+        };
+        let (host, zone) = host
+            .split_once('%')
+            .map_or((host, None), |(host, zone)| (host, Some(zone)));
+        let ip = host.parse::<IpAddr>().context("invalid numeric address")?;
+        ensure!(
+            zone.is_none_or(|z| ip.is_ipv6() && !z.is_empty() && !z.contains('\0')),
+            "invalid numeric zone"
+        );
+        Ok(Self {
+            addr: SocketAddr::new(ip, port),
+            zone: zone.map(str::to_owned),
+        })
+    }
+
+    fn bootstrap(raw: &str) -> Result<Self> {
+        let mut server = Self::parse(raw, 53)?;
+        if server.addr.port() == 0 {
+            server.addr.set_port(53);
+        }
+        Ok(server)
+    }
+
+    pub fn address(&self) -> Result<SocketAddr> {
+        let mut addr = self.addr;
+        if let (SocketAddr::V6(peer), Some(zone)) = (&mut addr, &self.zone) {
+            let id = match zone.parse::<u32>() {
+                Ok(id) => id,
+                Err(_) => nix::net::if_::if_nametoindex(zone.as_str())?,
+            };
+            peer.set_scope_id(id);
+        }
+        Ok(addr)
+    }
+}
 
 #[derive(Default, Deserialize)]
 #[serde(default)]
@@ -86,7 +140,8 @@ impl Dial {
         let bootstrap = if opts.bootstrap.is_empty() {
             None
         } else {
-            let server = bootstrap::Server::parse(&opts.bootstrap)?;
+            let server =
+                NumericAddress::bootstrap(&opts.bootstrap).context("invalid bootstrap address")?;
             if literal.is_some() || proxy.is_some() {
                 None
             } else {

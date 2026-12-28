@@ -961,6 +961,73 @@ $GENERATE 1-2 new$ A (
                        check=True, capture_output=True)
         return cert, key
 
+    def test_probe(self):
+        def exchange(stream):
+            def read(i):
+                data = src.read(int.from_bytes(src.read(2), "big"))
+                self.assertGreaterEqual(len(data), 17)
+                self.assertEqual(data[2:6], b"\1\0\0\1")
+                if i is not None:
+                    self.assertEqual(int.from_bytes(data[:2], "big"), i)
+                return data
+            def reply(data):
+                stream.sendall(struct.pack("!H", len(data)) + data[:2] + b"\x81\x80" + data[4:])
+            with stream.makefile("rb") as src:
+                if mode == "pipeline":
+                    first, second = read(0), read(1)
+                    self.assertRegex(first[12:], b"^ [0-9a-f]{32}\x03com\0\0\2\0\1$")
+                    self.assertEqual(second[12:], b"\0\0\2\0\1")
+                    if order == "reversed":
+                        reply(second)
+                        reply(first)
+                    else:
+                        reply(first)
+                        reply(second if order == "ordered" else first)
+                else:
+                    for i in ([None] if mode == "idle-timeout" else range(3)):
+                        data = read(i)
+                        self.assertEqual(data[12:], b"\3www\x0acloudflare\3com\0\0\1\0\1")
+                        reply(data)
+
+        with tempfile.TemporaryDirectory() as folder:
+            cert, key = Path(folder) / "cert.pem", Path(folder) / "key.pem"
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                            "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
+                            "-addext", "basicConstraints=critical,CA:FALSE",
+                            "-days", "1", "-keyout", key, "-out", cert],
+                           check=True, capture_output=True)
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(cert, key)
+            for mode, order, expected in [("conn-reuse", "", b"supports RFC 1035"),
+                                          ("idle-timeout", "", b"closed by peer"),
+                                          ("pipeline", "reversed", b"supports RFC7766"),
+                                          ("pipeline", "ordered", b"no out-of-order"),
+                                          ("pipeline", "duplicate", b"unexpected response ID")]:
+                for binary in ((RUST,) if order == "duplicate" else (GO, RUST)):
+                    for scheme in ("tcp", "tls"):
+                        with self.subTest(binary=binary, scheme=scheme, mode=mode, order=order), socket.socket() as listener:
+                            listener.bind(("127.0.0.1", 0))
+                            listener.listen()
+                            listener.settimeout(3)
+                            peer = f"{scheme}://127.0.0.1:{listener.getsockname()[1]}"
+                            proc = subprocess.Popen([binary, "probe", mode, peer], stdout=subprocess.PIPE,
+                                                    stderr=subprocess.STDOUT, env=dict(ENV, SSL_CERT_FILE=str(cert)))
+                            try:
+                                with listener.accept()[0] as stream:
+                                    stream.settimeout(2)
+                                    if scheme == "tls":
+                                        with ctx.wrap_socket(stream, server_side=True) as tls:
+                                            exchange(tls)
+                                    else:
+                                        exchange(stream)
+                                output = proc.communicate(timeout=3)[0]
+                                self.assertEqual(proc.returncode != 0, order == "duplicate", output)
+                                self.assertIn(expected, output)
+                            finally:
+                                if proc.poll() is None:
+                                    proc.kill()
+                                    proc.communicate()
+
     def test_bootstrap_tls(self):
         def exercise(client, dest):
             for i in (1, 2):

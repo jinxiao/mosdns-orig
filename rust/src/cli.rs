@@ -9,6 +9,7 @@ const HELP: &str = "mosdns-rust
   config check [-c FILE]
   config gen FILE
   config conv -i INPUT -o OUTPUT
+  probe {conn-reuse|idle-timeout|pipeline} {tcp|tls}://HOST[:PORT]
   version";
 
 fn format(path: &str) -> String {
@@ -103,6 +104,10 @@ pub fn parse(args: &[String]) -> Result<Option<Options>> {
         }
         [cmd, ..] if cmd == "help" || args.iter().any(|s| s == "-h" || s == "--help") => {
             println!("{HELP}");
+            return Ok(None);
+        }
+        [cmd, mode, addr] if cmd == "probe" => {
+            crate::probe::run(mode, addr)?;
             return Ok(None);
         }
         [cmd] if cmd == "version" => {

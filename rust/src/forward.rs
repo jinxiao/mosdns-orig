@@ -90,7 +90,7 @@ struct Target {
     next: AtomicUsize,
 }
 
-fn host_port(input: &str, default: u16) -> Result<(&str, u16)> {
+pub(crate) fn host_port(input: &str, default: u16) -> Result<(&str, u16)> {
     if input.parse::<IpAddr>().is_ok() {
         return Ok((input, default));
     }

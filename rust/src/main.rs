@@ -23,6 +23,7 @@ mod metrics;
 mod netfilter;
 mod pipeline;
 mod pool;
+mod probe;
 mod quic;
 mod records;
 mod redirect;
