@@ -493,6 +493,7 @@ impl<'a> Query<'a> {
     }
     // Same partitions as the Go v3 cache. Keep the literal wire name on
     // the hot path. Conversion to text is only needed when dumping.
+    #[inline]
     pub fn cache_key<'b>(
         &self,
         dst: &'b mut [u8; 278],
@@ -508,7 +509,10 @@ impl<'a> Query<'a> {
             return None;
         }
         let subnet = partition.bytes();
-        if subnet.is_empty() && crate::edns::first_subnet(self.client_options()).is_some() {
+        if self.edns
+            && subnet.is_empty()
+            && crate::edns::first_subnet(self.client_options()).is_some()
+        {
             // Never let an unprocessed client subnet use the plain cache.
             return None;
         }

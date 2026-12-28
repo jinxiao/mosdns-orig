@@ -212,7 +212,16 @@ impl Cache {
         }
     }
     fn index(&self, key: &[u8]) -> usize {
-        self.hash.hash_one(key) as usize % self.shards.len()
+        let count = self.shards.len();
+        if count == 1 {
+            return 0;
+        }
+        let hash = self.hash.hash_one(key) as usize;
+        if count.is_power_of_two() {
+            hash & (count - 1)
+        } else {
+            hash % count
+        }
     }
     fn shard(&self, key: &[u8]) -> &Shard {
         &self.shards[self.index(key)]
@@ -381,7 +390,7 @@ mod tests {
             packet[13] = label;
             Query::parse(&packet).unwrap().into_owned()
         };
-        let [a, b, c] = [b'a', b'b', b'c'].map(query);
+        let [a, b, c] = b"abc".map(query);
         let reply = |q: &Query| q.local(&["192.0.2.1".parse().unwrap()]).unwrap();
         let check = |q: &Query| {
             let data = cache.get(q).unwrap().data;
