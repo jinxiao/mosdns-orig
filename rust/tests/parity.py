@@ -756,7 +756,9 @@ class Parity(unittest.TestCase):
             h = struct.pack("!HHI", kind, 1, 60)
             cases.append((b"\xc0\x0c" + h + struct.pack("!H", len(payload)) + payload,
                           original + h + struct.pack("!H", len(expected_data)) + expected_data))
-        for kind, payload in [(66,b"\xc0\x0c"),(98,b""),(99,b"\x03spf\x02ok"),
+        for kind, payload in [(11,bytes.fromhex("c00002010680")),(22,b"\x47\x00"),
+                              (38,b"\0" + socket.inet_pton(socket.AF_INET6, "2001:db8::1")),
+                              (40,b"\0\x01\xc0\x0c"),(54,b"\xc0\x0c"),(66,b"\xc0\x0c"),(98,b""),(99,b"\x03spf\x02ok"),
                               (108,bytes(range(6))),(109,bytes(range(8))),
                               (256,b"\0\x01\0\x02https://example.com"),(110,b"unknown"),(127,b""),
                               (129,b"test"),(248,b"\xff"),(259,b""),(262,b"\xc0\x0c"),
@@ -796,6 +798,7 @@ class Parity(unittest.TestCase):
         samples = json.loads((Path(__file__).parent / "testdata" / "zone.json").read_text())
         cases = [(int(kind), cls) for kind in samples if kind != "24" for cls in (1, 254, 255)]
         cases.extend((1, cls) for cls in (0, 2, 3, 4, 65001))
+        cases.extend((kind, cls) for kind in (11, 22, 38, 40, 54) for cls in (1, 254, 255))
         def exchange(client, addr):
             for kind, cls in cases:
                 header = struct.pack("!6H", kind, 256, 1, 0, 0, 1)

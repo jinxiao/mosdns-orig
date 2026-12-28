@@ -80,10 +80,10 @@ pub fn push_literal(name: &mut String, label: &[u8]) {
     }
 }
 
-// Keep legacy RDATA out of the transparent path even if unregistered.
-// The remaining gaps in the Go type registry use RFC 3597 encoding.
+// Go uses RFC 3597 encoding for every gap in its registry. The data is
+// opaque even when another registry assigns a mnemonic to the type.
 pub(crate) fn opaque_type(kind: u16) -> bool {
-    matches!(kind, 66..=98 | 110..=127 | 129..=248 | 259 | 262..=32767 | 32770..=65534)
+    matches!(kind, 11 | 22 | 38 | 40 | 54 | 66..=98 | 110..=127 | 129..=248 | 259 | 262..=32767 | 32770..=65534)
 }
 
 // Logging follows the Go registry, which differs from the zone parser's.
@@ -92,7 +92,6 @@ pub(crate) fn type_mnemonic(kind: u16) -> Option<&'static str> {
         0 => Some("None"),
         23 => Some("NSAP-PTR"),
         65535 => Some("Reserved"),
-        11 | 22 | 38 | 40 | 54 => None,
         _ if opaque_type(kind) => None,
         _ => domain::base::iana::Rtype::from_int(kind).to_mnemonic_str(),
     }
@@ -163,7 +162,7 @@ impl Query<'static> {
 // Decode a single ordinary additional RR with the original compression
 // context. Store it without pointers so a later redirect can move it safely.
 // RFC 3597 types carry opaque, compression-free RDATA. Never rewrite a
-// signed transaction or an unfamiliar legacy record format.
+// signed transaction.
 #[cold]
 fn ordinary_additional(packet: &[u8], end: usize) -> Option<Cow<'_, [u8]>> {
     use domain::{
@@ -190,7 +189,7 @@ fn ordinary_additional(packet: &[u8], end: usize) -> Option<Cow<'_, [u8]>> {
         return Some(Cow::Owned(out));
     }
     let record = rr.to_record::<ZoneRecordData<_, _>>().ok()??;
-    // Transparent data must be a validated relocatable record or an unassigned type.
+    // Transparent data must be relocatable or opaque to the reference decoder.
     let opaque = matches!(record.data(), ZoneRecordData::Unknown(_));
     let mut normalized = None;
     if opaque {
@@ -898,7 +897,7 @@ mod tests {
         assert_eq!(samples.keys().copied().collect::<Vec<_>>(), expected);
 
         for kind in 0..=u16::MAX {
-            let expected = (66..65535).contains(&kind) && known.binary_search(&kind).is_err();
+            let expected = known.binary_search(&kind).is_err();
             assert_eq!(opaque_type(kind), expected, "type {kind}");
             assert_eq!(
                 type_mnemonic(kind),
@@ -980,7 +979,10 @@ mod tests {
             let mut packet = b"\0\x01\x01\0\0\x01\0\0\0\0\0\x01\x01A\0\0\x01\0\x01\x01b\0".to_vec();
             packet.extend(kind.to_be_bytes());
             packet.extend([0, 1, 0, 0, 0, 60, 0, 0]);
-            assert_eq!(Query::parse(&packet).is_some(), matches!(kind, 6 | 99));
+            assert_eq!(
+                Query::parse(&packet).is_some(),
+                matches!(kind, 6 | 11 | 22 | 38 | 40 | 54 | 99)
+            );
             packet.push(0);
             assert!(Query::parse(&packet).is_none());
             packet.pop();
@@ -992,7 +994,8 @@ mod tests {
     #[test]
     fn unknown_rr_is_opaque_across_renames() {
         for kind in [
-            66u16, 98, 110, 127, 129, 248, 259, 262, 32767, 32770, 65000, 65280, 65534,
+            11u16, 22, 38, 40, 54, 66, 98, 110, 127, 129, 248, 259, 262, 32767, 32770, 65000,
+            65280, 65534,
         ] {
             for opcode in 0..16 {
                 let mut question = b"\0\x01\x01\0\0\x01\0\0\0\0\0\x01\x01A\0\0\x01\0\x01".to_vec();
