@@ -536,3 +536,15 @@ plugins:
     let data = std::fs::read_to_string(path).unwrap();
     assert_eq!(data.matches("context deadline exceeded").count(), 2);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn abstract_listener_lengths_and_protocol() {
+    let check = |kind: &str, n: usize| {
+        config::compile(&format!("plugins:\n  - type: sequence\n    tag: main\n    args: [{{exec: 'reject 3'}}]\n  - type: {kind}\n    args: {{listen: '@{}', entry: main}}", "a".repeat(n))).is_ok()
+    };
+    assert!(check("tcp_server", 0));
+    assert!(check("tcp_server", 107));
+    assert!(!check("tcp_server", 108));
+    assert!(!check("udp_server", 5));
+}

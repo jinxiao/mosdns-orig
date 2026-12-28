@@ -4,7 +4,13 @@ use crate::{config::Listener, engine, wire::Query};
 use anyhow::{Context, Result, ensure};
 use nix::libc;
 use socket2::{Domain, Socket, Type};
-use std::{io, net::SocketAddr, ops::ControlFlow, sync::Arc, time::Duration};
+use std::{
+    io,
+    net::{IpAddr, SocketAddr},
+    ops::ControlFlow,
+    sync::Arc,
+    time::Duration,
+};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     net::TcpListener,
@@ -76,10 +82,52 @@ pub fn bind(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
 
 pub async fn serve(socket: std::net::TcpListener, listener: Arc<Listener>) -> io::Result<()> {
     let socket = TcpListener::from_std(socket)?;
-    let opts = listener.tcp.as_ref().expect("TCP listener");
+    accept_loop(listener, || async {
+        let (stream, peer) = socket.accept().await?;
+        let _ = stream.set_nodelay(true);
+        Ok((stream, Some(peer.ip().to_canonical())))
+    })
+    .await
+}
+
+#[cfg(target_os = "linux")]
+pub fn bind_unix(name: &str) -> io::Result<std::os::unix::net::UnixListener> {
+    use std::os::{
+        linux::net::SocketAddrExt,
+        unix::net::{SocketAddr, UnixListener},
+    };
+    let addr = SocketAddr::from_abstract_name(name.as_bytes())?;
+    let socket = UnixListener::bind_addr(&addr)?;
+    socket.set_nonblocking(true)?;
+    Ok(socket)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn bind_unix(_: &str) -> io::Result<std::os::unix::net::UnixListener> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
+pub async fn serve_unix(
+    socket: std::os::unix::net::UnixListener,
+    listener: Arc<Listener>,
+) -> io::Result<()> {
+    let socket = tokio::net::UnixListener::from_std(socket)?;
+    accept_loop(listener, || async {
+        let (stream, _) = socket.accept().await?;
+        Ok((stream, None))
+    })
+    .await
+}
+
+async fn accept_loop<S, F>(listener: Arc<Listener>, accept: impl Fn() -> F) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    F: Future<Output = io::Result<(S, Option<IpAddr>)>> + Send,
+{
+    let opts = listener.tcp.as_ref().expect("stream listener");
     loop {
         let slot = opts.connections.clone().acquire_owned().await.unwrap();
-        let (stream, peer) = match socket.accept().await {
+        let (stream, peer) = match accept().await {
             Ok(client) => client,
             Err(e)
                 if matches!(
@@ -119,7 +167,6 @@ pub async fn serve(socket: std::net::TcpListener, listener: Arc<Listener>) -> io
         let listener = listener.clone();
         tokio::spawn(async move {
             let _slot = slot;
-            stream.set_nodelay(true)?;
             let opts = listener.tcp.as_ref().unwrap();
             if let Some(tls) = &opts.tls {
                 let (stream, meta) = if listener.needs_sni {
@@ -130,14 +177,13 @@ pub async fn serve(socket: std::net::TcpListener, listener: Arc<Listener>) -> io
                 if listener.http.is_some() {
                     let h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
                     let idle = opts.idle;
-                    return crate::http::serve(stream, listener, peer.ip(), meta, h2, idle).await;
+                    return crate::http::serve(stream, listener, peer, meta, h2, idle).await;
                 }
                 handle(stream, &listener, first, opts.idle, peer, meta).await
             } else {
                 if listener.http.is_some() {
                     let idle = opts.idle;
-                    return crate::http::serve(stream, listener, peer.ip(), None, false, idle)
-                        .await;
+                    return crate::http::serve(stream, listener, peer, None, false, idle).await;
                 }
                 handle(stream, &listener, first, opts.idle, peer, None).await
             }
@@ -186,7 +232,7 @@ async fn handle(
     listener: &Arc<Listener>,
     deadline: Instant,
     idle: Duration,
-    peer: SocketAddr,
+    peer: Option<IpAddr>,
     meta: Option<Arc<crate::wire::Meta>>,
 ) -> io::Result<()> {
     let mut pending = JoinSet::new();
@@ -202,7 +248,7 @@ async fn serve_frames(
     listener: &Arc<Listener>,
     mut deadline: Instant,
     idle: Duration,
-    peer: SocketAddr,
+    peer: Option<IpAddr>,
     meta: Option<Arc<crate::wire::Meta>>,
     pending: &mut JoinSet<Vec<u8>>,
 ) -> io::Result<()> {
@@ -232,7 +278,7 @@ async fn serve_frames(
             }
         }
         let mut q = Query::parse_stream(&buf).ok_or(io::ErrorKind::InvalidData)?;
-        q.client = Some(peer.ip().to_canonical());
+        q.client = peer;
         q.meta = meta.clone();
         match engine::resolve(listener, q) {
             ControlFlow::Break(reply) => write_frame(&mut writer, &reply, idle).await?,

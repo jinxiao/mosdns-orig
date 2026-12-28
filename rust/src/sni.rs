@@ -5,7 +5,7 @@ use tls_parser::{
     SNIType, TlsExtension, TlsMessage, TlsMessageHandshake, parse_tls_extension_sni,
     parse_tls_message_handshake, parse_tls_raw_record,
 };
-use tokio::net::TcpStream;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::{LazyConfigAcceptor, StartHandshake, TlsAcceptor, server::TlsStream};
 use tokio_util::io::InspectReader;
 
@@ -48,10 +48,10 @@ pub(crate) fn original_hello(joined: &[u8], normalized: &str) -> Option<String> 
     None
 }
 
-pub async fn accept(
+pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
     tls: &TlsAcceptor,
-    stream: TcpStream,
-) -> io::Result<(TlsStream<TcpStream>, Option<Arc<Meta>>)> {
+    stream: S,
+) -> io::Result<(TlsStream<S>, Option<Arc<Meta>>)> {
     let mut wire = Vec::new();
     let reader = InspectReader::new(stream, |data| {
         let n = data.len().min(65536 - wire.len());

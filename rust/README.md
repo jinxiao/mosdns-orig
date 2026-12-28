@@ -89,6 +89,10 @@ Linux 集合写入直接使用 netfilter netlink，无需调用外部命令。�
 
 [http.yaml](examples/http.yaml) 在回环地址上提供明文 HTTP 服务。需要 HTTPS 时设置 cert 和 key。GET 需要 Accept 为 application/dns-message，dns 参数使用不带填充的 Base64URL。POST 需要 Content-Type 为 application/dns-message，正文是原始 DNS 报文。path 支持绝对路径和以 / 结尾的子树，优先匹配最长路径。暂不支持 Go ServeMux 的方法、主机和通配模式。只在受信任的代理之后设置 src_ip_header，并让代理覆盖客户端提交的同名请求头，否则客户端可伪造来源地址。
 
+### Linux 抽象 Unix 套接字
+
+将 tcp_server 或 http_server 的 listen 写为 `"@mosdns-local"` 可以在抽象命名空间监听，支持 TLS，进程退出后名称自动释放。每个抽象套接字只由一个工作线程监听。对端没有可用的客户端 IP，client_ip 不匹配。HTTP 可以使用 src_ip_header 提供地址。抽象套接字不受文件权限限制，同一网络命名空间的其他进程也可能访问它，只有能保证调用者可信时才使用来源地址头。
+
 ### 测试 TCP 和 TLS 服务器
 
 `mosdns-rust probe conn-reuse tcp://127.0.0.1:5353` 在同一连接上依次查询三次。把 conn-reuse 改为 pipeline 可连续发送两条 NS 查询，观察能否乱序应答。按顺序收到应答时无法判断服务器是否支持流水线。idle-timeout 会发送一次查询并等待对端关闭连接，可能长时间运行。三个命令都支持 `tls://` 和系统信任库。

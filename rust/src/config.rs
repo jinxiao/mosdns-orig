@@ -94,8 +94,23 @@ pub struct Fallback {
     pub always_standby: bool,
 }
 
+#[derive(Clone, Hash, PartialEq, Eq)]
+pub enum Address {
+    Inet(SocketAddr),
+    Abstract(String),
+}
+
+impl std::fmt::Display for Address {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Inet(addr) => addr.fmt(f),
+            Self::Abstract(name) => write!(f, "@{name}"),
+        }
+    }
+}
+
 pub struct Listener {
-    pub addr: SocketAddr,
+    pub addr: Address,
     pub tcp: Option<crate::tcp::Options>,
     pub quic: Option<crate::quic::Server>,
     pub entry: Arc<Vec<Rule>>,
@@ -659,16 +674,27 @@ fn build(mut cfg: Config) -> Result<Plan> {
                     );
                     None
                 };
-                let addr: SocketAddr = if s.listen.is_empty() {
-                    "127.0.0.1:53".parse()?
-                } else if s.listen.starts_with(':') {
-                    format!("[::]{}", s.listen).parse()?
+                let addr = if let Some(name) = s.listen.strip_prefix('@') {
+                    ensure!(
+                        tcp.is_some() && cfg!(target_os = "linux"),
+                        "abstract sockets require a Linux TCP or HTTP listener"
+                    );
+                    ensure!(name.len() <= 107, "invalid abstract socket name");
+                    Address::Abstract(name.to_owned())
                 } else {
-                    s.listen.parse()?
+                    let socket: SocketAddr = if s.listen.is_empty() {
+                        "127.0.0.1:53".parse()?
+                    } else if s.listen.starts_with(':') {
+                        format!("[::]{}", s.listen).parse()?
+                    } else {
+                        s.listen.parse()?
+                    };
+                    ensure!(socket.port() != 0, "ephemeral listener");
+                    Address::Inet(socket)
                 };
                 ensure!(
-                    addr.port() != 0 && addresses.insert((tcp.is_some(), addr)),
-                    "duplicate or ephemeral listener"
+                    addresses.insert((tcp.is_some(), addr.clone())),
+                    "duplicate listener"
                 );
                 let mut bindings = Vec::new();
                 if registry.status.is_some() {

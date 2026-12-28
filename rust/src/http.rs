@@ -162,7 +162,7 @@ async fn handle(
     req: Request<Incoming>,
     deadline: Instant,
     listener: Arc<Listener>,
-    peer: IpAddr,
+    peer: Option<IpAddr>,
     meta: Option<Arc<Meta>>,
 ) -> Result<Response<Full<Bytes>>, StatusCode> {
     const BAD: StatusCode = StatusCode::BAD_REQUEST;
@@ -198,7 +198,7 @@ async fn handle(
         && !value.is_empty()
     {
         let raw = value.to_str().map_err(|_| BAD)?;
-        client = raw.split(',').next().unwrap().parse().map_err(|_| BAD)?;
+        client = Some(raw.split(',').next().unwrap().parse().map_err(|_| BAD)?);
     }
     let data = match *req.method() {
         Method::GET if req.headers().get(ACCEPT).is_some_and(|v| v == MEDIA) => {
@@ -225,7 +225,7 @@ async fn handle(
         _ => return Err(BAD),
     };
     let mut q = Query::parse_stream(&data).ok_or(BAD)?;
-    q.client = Some(client.to_canonical());
+    q.client = client.map(|ip| ip.to_canonical());
     q.meta = Some(Arc::new(Meta {
         server_name: meta
             .as_ref()
@@ -266,7 +266,7 @@ impl Drop for Active {
 pub async fn serve(
     stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     listener: Arc<Listener>,
-    peer: IpAddr,
+    peer: Option<IpAddr>,
     meta: Option<Arc<Meta>>,
     h2: bool,
     idle: Duration,

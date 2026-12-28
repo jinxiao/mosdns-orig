@@ -1,5 +1,6 @@
 """Differential tests against the Go CLI. No network access beyond loopback."""
 from http.client import HTTPConnection, HTTPSConnection
+import errno
 import ipaddress
 import json
 import os
@@ -1350,6 +1351,68 @@ $GENERATE 1-2 new$ A (
                 server.terminate()
                 server.wait(timeout=5)
                 server.stdout.close()
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux abstract Unix sockets")
+    def test_abstract_sockets(self):
+        def check(_, __):
+            wire = struct.pack("!6H", 13, 256, 1, 0, 0, 0) + b"\4test\0\0\1\0\1"
+            for transport in ("tcp", "http"):
+                with socket.socket(socket.AF_UNIX) as sock:
+                    sock.settimeout(2)
+                    sock.connect("\0" + name + transport)
+                    with ctx.wrap_socket(sock, server_hostname="resolver.test") as stream:
+                        if transport == "tcp":
+                            stream.sendall(struct.pack("!H", len(wire)) + wire)
+                            with stream.makefile("rb") as src:
+                                reply = src.read(int.from_bytes(src.read(2), "big"))
+                            self.assertEqual(reply[:2], wire[:2])
+                            self.assertEqual(reply[-4:], bytes([192, 0, 2, 2]))
+                        else:
+                            connection = HTTPConnection("resolver.test", timeout=2)
+                            connection.sock = stream
+                            try:
+                                headers = {"Content-Type": "application/dns-message"}
+                                for last in [2, 3]:
+                                    if last == 3:
+                                        headers["X-Real-IP"] = "192.0.2.9"
+                                    connection.request("POST", "/dns-query", wire, headers)
+                                    response = connection.getresponse()
+                                    self.assertEqual(response.status, 200)
+                                    self.assertEqual(response.read()[-4:], bytes([192, 0, 2, last]))
+                            finally:
+                                connection.close()
+
+        with tempfile.TemporaryDirectory() as folder:
+            cert, key = self.quic_certificate(folder)
+            ctx = ssl.create_default_context(cafile=str(cert))
+            tls = dict(cert=str(cert), key=str(key))
+            name = "mosdns-" + os.urandom(8).hex()
+            plugins = [
+                sequence("main", dict(matches="client_ip 192.0.2.9", exec="black_hole 192.0.2.3"),
+                         dict(matches="has_resp", exec="accept"),
+                         dict(matches="client_ip 0.0.0.0/0 ::/0", exec="reject 3"),
+                         dict(matches="string_exp server_name eq resolver.test", exec="black_hole 192.0.2.2")),
+                dict(type="tcp_server", args=dict(listen="@"+name+"tcp", entry="main", **tls)),
+                dict(type="http_server", args=dict(listen="@"+name+"http", src_ip_header="X-Real-IP",
+                     entries=[dict(path="/dns-query", exec="main")], **tls))]
+            # Go requests SO_REUSEPORT even for AF_UNIX. Where the kernel
+            # rejects that option, compare config check and exercise Rust.
+            path = Path(folder) / "config.json"
+            path.write_text(json.dumps(dict(plugins=plugins)))
+            with socket.socket(socket.AF_UNIX) as probe:
+                try:
+                    probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                    reuse = True
+                except OSError as e:
+                    self.assertEqual(e.errno, errno.EOPNOTSUPP)
+                    reuse = False
+            for binary in (GO, RUST):
+                with self.subTest(binary=binary):
+                    proc = subprocess.run([binary, "config", "check", "-c", path],
+                                          capture_output=True, env=ENV, timeout=3)
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    if binary == RUST or reuse:
+                        resolve(binary, plugins, [], env=dict(ENV, MOSDNS_WORKERS="2"), exchange=check)
 
     def test_tls_servers(self):
         for binary in (GO, RUST):

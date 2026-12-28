@@ -44,7 +44,9 @@ use anyhow::{Context, Result, bail, ensure};
 use logging::Level;
 use std::{env, os::unix::process::CommandExt, path::PathBuf, process::Command};
 
+use config::Address;
 enum Bound {
+    Unix(std::os::unix::net::UnixListener),
     Quic(std::net::UdpSocket),
     Udp(std::net::UdpSocket),
     Tcp(std::net::TcpListener),
@@ -55,7 +57,9 @@ fn run(plan: config::Plan, workers: usize) -> Result<()> {
     let servers = plan.servers;
     // A QUIC endpoint owns its connection IDs and handles migration on
     // one socket. Do not distribute its packets across SO_REUSEPORT sockets.
-    let workers = if servers.iter().all(|s| s.quic.is_some()) {
+    let single_socket =
+        |s: &config::Listener| s.quic.is_some() || matches!(s.addr, Address::Abstract(_));
+    let workers = if servers.iter().all(|s| single_socket(s)) {
         1
     } else {
         workers
@@ -79,16 +83,15 @@ fn run(plan: config::Plan, workers: usize) -> Result<()> {
     for worker in 0..workers {
         let mut group = Vec::new();
         for s in &servers {
-            if s.quic.is_some() && worker != 0 {
+            if single_socket(s) && worker != 0 {
                 continue;
             }
             group.push((
-                if s.quic.is_some() {
-                    quic::bind(s.addr).map(Bound::Quic)
-                } else if s.tcp.is_some() {
-                    tcp::bind(s.addr).map(Bound::Tcp)
-                } else {
-                    udp::bind(s.addr).map(Bound::Udp)
+                match &s.addr {
+                    Address::Abstract(name) => tcp::bind_unix(name).map(Bound::Unix),
+                    Address::Inet(addr) if s.quic.is_some() => quic::bind(*addr).map(Bound::Quic),
+                    Address::Inet(addr) if s.tcp.is_some() => tcp::bind(*addr).map(Bound::Tcp),
+                    Address::Inet(addr) => udp::bind(*addr).map(Bound::Udp),
                 }
                 .with_context(|| format!("bind {}", s.addr))?,
                 s.clone(),
@@ -135,6 +138,7 @@ fn run(plan: config::Plan, workers: usize) -> Result<()> {
                             match socket {
                                 Bound::Quic(socket) => listeners.spawn(quic::serve(socket, s)),
                                 Bound::Udp(socket) => listeners.spawn(udp::serve(socket, s)),
+                                Bound::Unix(socket) => listeners.spawn(tcp::serve_unix(socket, s)),
                                 Bound::Tcp(socket) => listeners.spawn(tcp::serve(socket, s)),
                             };
                         }
@@ -190,7 +194,7 @@ fn run(plan: config::Plan, workers: usize) -> Result<()> {
             Level::Info,
             &s.tag,
             msg,
-            || serde_json::json!({"addr": s.addr}),
+            || serde_json::json!({"addr": s.addr.to_string()}),
         );
     }
     // Wait for all workers and in-progress periodic writes before saving.
