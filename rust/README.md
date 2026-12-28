@@ -133,7 +133,9 @@ TCP 和 DoT 配置 enable_pipeline 为 true，或使用 tcp+pipeline:// 和 tls+
 
 如需[状态页](../docs/status.md)，在回环地址监听时省略 `status: false`，然后打开 `/status/`。其他地址默认关闭，显式设置 `status: true` 才启用。页面通过 `/status/graph`、`/status/upstreams` 获取流程图与上游统计，向 `/status/trace` 提交真实查询，会影响缓存、计数和上游流量。最多同时追踪 4 次，每次保留 1024 条事件和 32 条应答记录。`status_details: true` 会显示部分规则、IP 和上游地址，请只在受信任的网络启用。
 
-启用 API 后用 `GET /metrics` 抓取指标。命名缓存按 tag 统计，forward 为插件统计整体失败次数，并为有标签的上游按 tag 和 upstream 统计连接、请求、超时、取消、健康状态与延迟。把 `metrics_collector incoming` 放在序列开头，可按 name 统计后续规则的请求量、处理中的请求数、失败数和有应答请求的毫秒延迟分布。Linux 还提供进程指标。Rust 进程没有 Go 运行时指标。
+启用 API 后访问 `GET /`，可查看当前可用的请求方法和接口路径。回环监听列出已配置的插件标签，其他地址显示 `{tag}` 占位符。
+
+用 `GET /metrics` 抓取指标。命名缓存按 tag 统计，forward 为插件统计整体失败次数，并为有标签的上游按 tag 和 upstream 统计连接、请求、超时、取消、健康状态与延迟。把 `metrics_collector incoming` 放在序列开头，可按 name 统计后续规则的请求量、处理中的请求数、失败数和有应答请求的毫秒延迟分布。Linux 还提供进程指标。Rust 进程没有 Go 运行时指标。
 
 在 Linux GNU 的 x86-64 和 AArch64 上，设置 `MOSDNS_PPROF=1` 并将 `api.http` 绑定到回环地址，可从本机打开 `/debug/pprof/`。它会暴露启动参数、函数名称和地址，请只在可信的本地环境按需开启，避免通过代理公开。CPU 采样独占 SIGPROF 和 ITIMER_PROF，请勿与使用同一信号或计时器的其他分析器同时运行。
 

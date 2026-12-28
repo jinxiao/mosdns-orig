@@ -24,6 +24,7 @@ static AVAILABLE: Semaphore = Semaphore::const_new(1);
 
 pub(super) fn router() -> Router {
     Router::new()
+        .route("/debug/pprof", get(index))
         .route("/debug/pprof/", get(index))
         .route("/debug/pprof/profile", get(cpu))
         .route("/debug/pprof/symbol", get(symbol))
@@ -70,8 +71,8 @@ async fn index() -> Html<&'static str> {
     Html(
         r#"<!doctype html><title>mosdns-rust profiles</title>
 <h1>mosdns-rust profiles</h1>
-<p><a href="profile?seconds=30">CPU profile</a> (gzip pprof, 30 seconds)</p>
-<p><a href="cmdline">Command line</a> · <a href="symbol">Sampled symbols</a></p>"#,
+<p><a href="/debug/pprof/profile?seconds=30">CPU profile</a> (gzip pprof, 30 seconds)</p>
+<p><a href="/debug/pprof/cmdline">Command line</a> · <a href="/debug/pprof/symbol">Sampled symbols</a></p>"#,
     )
 }
 

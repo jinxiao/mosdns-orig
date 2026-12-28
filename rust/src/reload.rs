@@ -189,6 +189,66 @@ impl Registry {
         Ok(snapshot)
     }
 
+    // Build the API directory once. Only include endpoints that were
+    // actually registered, and do not publish plugin names on wildcards.
+    fn directory(&self, local: bool, profiling: bool) -> bytes::Bytes {
+        use std::fmt::Write;
+        let mut paths = vec![("/metrics".to_owned(), "GET")];
+        let tag = |s: &str| {
+            if local {
+                const SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+                    .remove(b'-')
+                    .remove(b'_')
+                    .remove(b'.')
+                    .remove(b'~');
+                percent_encoding::utf8_percent_encode(s, SEGMENT).to_string()
+            } else {
+                "{tag}".to_owned()
+            }
+        };
+        for key in self.caches.keys() {
+            for (op, method) in [("dump", "GET"), ("flush", "GET"), ("load_dump", "POST")] {
+                // The reverse lookup handler owns its complete path, even
+                // without a trailing slash. Never advertise a shadowed action.
+                if !self.reverse.contains_key(&format!("{key}/{op}")) {
+                    paths.push((format!("/plugins/{}/{op}", tag(key)), method));
+                }
+            }
+        }
+        for key in self.reverse.keys() {
+            paths.push((format!("/plugins/{}/", tag(key)), "GET"));
+        }
+        for key in self.manual.keys() {
+            paths.push((format!("/plugins/{}/reload", tag(key)), "POST"));
+        }
+        if self.status.is_some() {
+            for path in [
+                "",
+                "/",
+                "/app.js",
+                "/style.css",
+                "/flow.js",
+                "/graph",
+                "/upstreams",
+            ] {
+                paths.push((format!("/status{path}"), "GET"));
+            }
+            paths.push(("/status/trace".to_owned(), "POST"));
+        }
+        if profiling {
+            for path in ["", "/", "/cmdline", "/profile", "/symbol"] {
+                paths.push((format!("/debug/pprof{path}"), "GET"));
+            }
+        }
+        paths.sort_unstable();
+        paths.dedup();
+        let mut body = String::from("Invalid request GET /\n\nAvailable api urls:\n");
+        for (path, method) in paths {
+            writeln!(body, "{method} {path}").unwrap();
+        }
+        body.into()
+    }
+
     pub fn bind(self, api: Api) -> Result<Background> {
         let socket = if api.http.is_empty() {
             if !self.manual.is_empty() {
@@ -252,6 +312,19 @@ impl Background {
     }
 
     pub fn start(self, tasks: &mut JoinSet<std::io::Result<()>>) -> std::io::Result<()> {
+        let local = self
+            .local_addr()?
+            .is_some_and(|addr| addr.ip().to_canonical().is_loopback());
+        let profiling = cfg!(all(
+            target_os = "linux",
+            target_env = "gnu",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )) && local
+            && std::env::var_os("MOSDNS_PPROF").is_some_and(|v| v == "1");
+        let directory = self
+            .socket
+            .as_ref()
+            .map(|_| self.registry.directory(local, profiling));
         let mut caches = self.registry.inline_caches;
         caches.extend(self.registry.caches.values().cloned());
         if !caches.is_empty() {
@@ -279,13 +352,26 @@ impl Background {
                 }
             });
         }
-        if let Some(socket) = self.socket {
+        if let (Some(socket), Some(directory)) = (self.socket, directory) {
             let listener = tokio::net::TcpListener::from_std(socket)?;
             let scraper = Arc::new(crate::metrics::Scraper::new(
                 self.registry.metrics,
                 self.registry.caches.clone(),
             ));
             let router = Router::new()
+                .route(
+                    "/",
+                    axum::routing::get(move || async move {
+                        (
+                            [
+                                ("content-type", "text/plain; charset=utf-8"),
+                                ("cache-control", "no-store"),
+                                ("x-content-type-options", "nosniff"),
+                            ],
+                            directory,
+                        )
+                    }),
+                )
                 .route("/metrics", axum::routing::get(move || scraper.scrape()))
                 .route("/plugins/{tag}/reload", post(manual))
                 .with_state(Arc::new(self.registry.manual))
@@ -303,9 +389,7 @@ impl Background {
                 target_env = "gnu",
                 any(target_arch = "x86_64", target_arch = "aarch64")
             ))]
-            let router = if listener.local_addr()?.ip().to_canonical().is_loopback()
-                && std::env::var_os("MOSDNS_PPROF").is_some_and(|v| v == "1")
-            {
+            let router = if profiling {
                 router.merge(profile::router())
             } else {
                 router
@@ -398,6 +482,23 @@ mod tests {
         reg.timers[0].2.blocking_lock()(false).unwrap();
         snapshot.with(|s| assert_eq!(s, "complete"));
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn directory_hides_remote_tags_and_escapes_special_characters() {
+        let mut registry = Registry::default();
+        for name in ["private name\\%%?", "a#b\n"] {
+            let job: Job = Arc::new(Mutex::new(Box::new(|_| Ok(()))));
+            registry.manual.insert(name.to_owned(), job);
+        }
+        let public = registry.directory(false, false);
+        let public = std::str::from_utf8(&public).unwrap();
+        assert!(!public.contains("private"));
+        assert_eq!(public.matches("POST /plugins/{tag}/reload").count(), 1);
+        let local = registry.directory(true, false);
+        let local = std::str::from_utf8(&local).unwrap();
+        assert!(local.contains("POST /plugins/private%20name%5C%25%25%3F/reload"));
+        assert!(local.contains("POST /plugins/a%23b%0A/reload"));
     }
 
     #[test]

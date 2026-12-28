@@ -1725,6 +1725,12 @@ $GENERATE 1-2 new$ A (
         def check(client, addr):
             port = ports[0]
             self.assertIn(b"profile?", request(port, "", 200))
+            index = HTTPConnection("127.0.0.1", port, timeout=3)
+            try:
+                index.request("GET", "/debug/pprof")
+                self.assertIn(b"/debug/pprof/profile?", index.getresponse().read())
+            finally:
+                index.close()
             self.assertIn(b"\x00start\x00", request(port, "cmdline", 200))
             request(port, "cmdline", 403, headers={"Host": "other.test"})
             request(port, "cmdline", 403, headers={"Origin": "https://other.test"})
@@ -1782,6 +1788,66 @@ $GENERATE 1-2 new$ A (
         plugins = [sequence("main", *([step]*512), "reject 3")]
         resolve(RUST, plugins, [("local.test", 1)], before=ports.append,
                 exchange=check, env=dict(ENV, MOSDNS_PPROF="1"))
+
+    def test_api_directory(self):
+        def directory(port):
+            conn = HTTPConnection("127.0.0.1", port, timeout=2)
+            try:
+                conn.request("GET", "/")
+                response = conn.getresponse()
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.getheader("Content-Type"), "text/plain; charset=utf-8")
+                lines = response.read().decode().splitlines()
+                self.assertEqual(lines[:3], ["Invalid request GET /", "", "Available api urls:"])
+                entries = [line for line in lines[3:] if "/debug/pprof" not in line]
+                self.assertIn("GET /metrics", entries)
+                self.assertIn("POST /plugins/names/reload", entries)
+                self.assertIn("GET /plugins/store/dump", entries)
+                self.assertIn("GET /plugins/rv/", entries)
+                self.assertEqual("POST /status/trace" in entries, status)
+                if binary == RUST:
+                    self.assertEqual("GET /debug/pprof/profile" in lines, profile)
+                results.append(entries)
+            finally:
+                conn.close()
+        names = tempfile.NamedTemporaryFile()
+        self.addCleanup(names.close)
+        plugins = [dict(tag="store", type="cache"), dict(tag="rv", type="reverse_lookup"),
+                   dict(tag="names", type="domain_set", args=dict(manual_reload=True, files=[names.name])),
+                   sequence("main", "reject 3")]
+        for status in [False, True]:
+            results = []
+            profile = (status and sys.platform == "linux" and platform.libc_ver()[0] == "glibc"
+                       and platform.machine() in ("x86_64", "aarch64"))
+            for binary in (GO, RUST):
+                resolve(binary, plugins, [], before=directory, api_options=dict(status=status),
+                        env=dict(ENV, MOSDNS_PPROF=str(int(profile))))
+            self.assertEqual(*results)
+
+    def test_api_directory_nested_tags(self):
+        plugins = [dict(tag="team", type="cache"), dict(tag="team/flush", type="reverse_lookup"),
+                   dict(tag="sub/cache", type="cache"), sequence("main", "$team/flush",
+                       "$team", dict(matches="has_resp", exec="accept"), "black_hole 192.0.2.1")]
+        def check(port):
+            def get(path):
+                conn = HTTPConnection("127.0.0.1", port, timeout=3)
+                try:
+                    conn.request("GET", path)
+                    r = conn.getresponse()
+                    self.assertEqual(r.status, 200, path)
+                    return r.read()
+                finally:
+                    conn.close()
+            listing = get("/").decode().splitlines()
+            self.assertNotIn("GET /plugins/team/flush", listing)
+            self.assertIn("GET /plugins/team%2Fflush/", listing)
+            self.assertIn("GET /plugins/sub%2Fcache/dump", listing)
+            self.assertTrue(get("/plugins/sub%2Fcache/dump"))
+            snapshot = get("/plugins/team/dump")
+            for path in ["/plugins/team/flush", "/plugins/team%2Fflush/"]:
+                self.assertEqual(get(path+"?ip=192.0.2.1"), b"local.test.")
+            self.assertEqual(get("/plugins/team/dump"), snapshot)
+        resolve(RUST, plugins, [("local.test", 1)], after=check)
 
     def test_api_listeners(self):
         with tempfile.TemporaryDirectory() as folder:
