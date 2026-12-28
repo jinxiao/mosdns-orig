@@ -137,7 +137,7 @@ impl Cache {
             }
             let cache = self.clone();
             if let Err(e) = tokio::task::spawn_blocking(move || cache.save()).await? {
-                eprintln!("periodic cache dump failed: {e:#}");
+                diagnostic!("periodic cache dump failed: {e:#}");
             }
         }
     }

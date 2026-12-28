@@ -21,19 +21,13 @@ use tokio::sync::Semaphore;
 #[serde(deny_unknown_fields)]
 struct Config {
     #[serde(default)]
-    log: Log,
+    log: crate::logging::Config,
     #[serde(default)]
     api: crate::reload::Api,
     #[serde(default, deserialize_with = "includes")]
     include: Vec<String>,
     #[serde(default)]
     plugins: Vec<Plugin>,
-}
-#[derive(Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Log {
-    #[serde(default)]
-    level: String,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -105,7 +99,8 @@ pub struct Listener {
     pub tcp: Option<crate::tcp::Options>,
     pub entry: Arc<Vec<Rule>>,
     pub permits: Semaphore,
-    pub warn: bool,
+    pub logger: Arc<crate::logging::Logger>,
+    pub tag: String,
     pub needs_sni: bool,
     pub http: Option<crate::http::Routes>,
 }
@@ -359,6 +354,7 @@ fn step(
 }
 
 pub struct Plan {
+    pub logger: Arc<crate::logging::Logger>,
     pub snapshots: Vec<Arc<Cache>>,
     pub servers: Vec<Arc<Listener>>,
     pub registry: crate::reload::Registry,
@@ -446,10 +442,7 @@ fn build(mut cfg: Config) -> Result<Plan> {
     let mut snapshots = Vec::new();
     let mut paths = HashSet::new();
     let mut registry = crate::reload::Registry::default();
-    ensure!(
-        matches!(cfg.log.level.as_str(), "" | "info" | "warn" | "error"),
-        "unsupported log level"
-    );
+    let logger = Arc::new(cfg.log.prepare()?);
     let mut plugins = HashMap::from([("_sleep_500ms".to_owned(), Action::Sleep(500))]);
     let mut sets = Sets::default();
     let mut servers = Vec::new();
@@ -591,7 +584,8 @@ fn build(mut cfg: Config) -> Result<Plan> {
                     tcp,
                     entry,
                     permits: Semaphore::new(max),
-                    warn: cfg.log.level != "error",
+                    tag,
+                    logger: logger.clone(),
                     needs_sni,
                     http,
                 }));
@@ -603,6 +597,7 @@ fn build(mut cfg: Config) -> Result<Plan> {
     }
     registry.validate(&cfg.api)?;
     Ok(Plan {
+        logger,
         snapshots,
         servers,
         registry,

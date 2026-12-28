@@ -1,4 +1,12 @@
 #![forbid(unsafe_code)]
+// Diagnostics should never abort service or prevent buffered log shutdown.
+macro_rules! diagnostic {
+    ($($arg:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($arg)*);
+    }};
+}
+
 mod cache;
 mod cli;
 mod config;
@@ -9,6 +17,7 @@ mod geo;
 mod hosts;
 mod http;
 mod limiter;
+mod logging;
 mod pipeline;
 mod pool;
 mod records;
@@ -26,6 +35,7 @@ mod wire;
 mod zone;
 
 use anyhow::{Context, Result, bail, ensure};
+use logging::Level;
 use std::{env, os::unix::process::CommandExt, path::PathBuf, process::Command};
 
 enum Bound {
@@ -34,6 +44,7 @@ enum Bound {
 }
 
 fn run(plan: config::Plan, workers: usize) -> Result<()> {
+    let logger = plan.logger;
     let servers = plan.servers;
     let workers = if servers.is_empty() { 1 } else { workers };
     let mut background = Some(plan.registry.bind(plan.api)?);
@@ -65,7 +76,12 @@ fn run(plan: config::Plan, workers: usize) -> Result<()> {
     let snapshots = plan.snapshots;
     for cache in &snapshots {
         if let Err(e) = cache.restore() {
-            eprintln!("failed to load cache dump: {e:#}");
+            logger.event(
+                Level::Error,
+                "",
+                "failed to load cache dump",
+                || serde_json::json!({"error":format!("{e:#}")}),
+            );
         }
     }
     let mut periodic = Some(snapshots.clone());
@@ -75,6 +91,7 @@ fn run(plan: config::Plan, workers: usize) -> Result<()> {
     for group in groups {
         let ready = ready.clone();
         let background = background.take();
+        let flush = background.is_some() && logger.file;
         let periodic = periodic.take().unwrap_or_default();
         let shutdown = stop.clone();
         let mut stopped = stop.subscribe();
@@ -97,7 +114,7 @@ fn run(plan: config::Plan, workers: usize) -> Result<()> {
                                 Bound::Tcp(socket) => listeners.spawn(tcp::serve(socket, s)),
                             };
                         }
-                        if !periodic.is_empty() {
+                        if flush || !periodic.is_empty() {
                             use tokio::signal::unix::{SignalKind, signal};
                             let mut term = signal(SignalKind::terminate())?;
                             let mut interrupt = signal(SignalKind::interrupt())?;
@@ -134,7 +151,22 @@ fn run(plan: config::Plan, workers: usize) -> Result<()> {
             return rx.recv()?;
         }
     }
-    eprintln!("mosdns-rust native {protocol}, {workers} workers");
+    diagnostic!("mosdns-rust native {protocol}, {workers} workers");
+    for s in &servers {
+        let msg = if s.http.is_some() {
+            "http server started"
+        } else if s.tcp.is_some() {
+            "tcp server started"
+        } else {
+            "udp server started"
+        };
+        logger.event(
+            Level::Info,
+            &s.tag,
+            msg,
+            || serde_json::json!({"addr": s.addr}),
+        );
+    }
     // Wait for all workers and in-progress periodic writes before saving.
     for _ in 0..workers {
         rx.recv()??;
@@ -143,7 +175,7 @@ fn run(plan: config::Plan, workers: usize) -> Result<()> {
     for cache in snapshots {
         if let Err(e) = cache.save() {
             failed += 1;
-            eprintln!("failed to save {}: {e:#}", cache.path().unwrap().display());
+            diagnostic!("failed to save {}: {e:#}", cache.path().unwrap().display());
         }
     }
     ensure!(failed == 0, "failed to save {failed} caches at shutdown");
@@ -176,7 +208,9 @@ fn main() -> Result<()> {
                 path.is_absolute() && path.canonicalize()? != env::current_exe()?.canonicalize()?,
                 "MOSDNS_GO must be an absolute path to the Go binary"
             );
-            eprintln!("native configuration rejected; executing full configuration with MOSDNS_GO");
+            diagnostic!(
+                "native configuration rejected; executing full configuration with MOSDNS_GO"
+            );
             return Err(Command::new(path)
                 .current_dir(original)
                 .args(args)
@@ -201,7 +235,20 @@ fn main() -> Result<()> {
         println!("configuration OK (native Rust)");
         return Ok(());
     }
-    run(servers, workers)
+    let logger = servers.logger.clone();
+    logger.start().context("open log file")?;
+    let result = run(servers, workers);
+    if let Err(e) = &result {
+        logger.event(
+            Level::Error,
+            "",
+            "server stopped",
+            || serde_json::json!({"error": format!("{e:#}")}),
+        );
+    }
+    let closed = logger.close();
+    result?;
+    Ok(closed?)
 }
 
 #[cfg(test)]

@@ -173,7 +173,7 @@ impl Registry {
     pub fn bind(self, api: Api) -> Result<Background> {
         let socket = if api.http.is_empty() {
             if !self.manual.is_empty() {
-                eprintln!("manual_reload requires api.http to expose the reload endpoint");
+                diagnostic!("manual_reload requires api.http to expose the reload endpoint");
             }
             None
         } else {
@@ -205,7 +205,7 @@ async fn manual(Path(tag): Path<String>, State(jobs): State<Routes>) -> (StatusC
     match load(job.clone(), true).await {
         Ok(()) => (StatusCode::NO_CONTENT, ""),
         Err(e) => {
-            eprintln!("failed to reload {tag}: {e:#}");
+            diagnostic!("failed to reload {tag}: {e:#}");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "failed to reload rules\n",
@@ -238,7 +238,7 @@ impl Background {
                 loop {
                     ticks.tick().await;
                     if let Err(e) = load(job.clone(), false).await {
-                        eprintln!("failed to reload {tag}: {e:#}");
+                        diagnostic!("failed to reload {tag}: {e:#}");
                     }
                 }
             });

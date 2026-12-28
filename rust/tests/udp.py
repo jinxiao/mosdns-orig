@@ -1,6 +1,7 @@
 """Run against a built native binary on Linux. Uses only loopback sockets."""
 import base64
 import contextlib
+import errno
 import http.client
 import os
 import json
@@ -40,10 +41,19 @@ def response(data, flags=0x8180, ttl=30):
 
 @contextlib.contextmanager
 def running(rules, upstream="", listen="127.0.0.1", limit=64, tcp=None, api=None, ca=None, workers=None):
-    with local_socket() as probe, socket.socket() as stream:
-        port = probe.getsockname()[1]
-        if tcp is not None:
-            stream.bind(probe.getsockname())
+    # An ephemeral UDP port may already be in use by TCP (including
+    # TIME_WAIT). Retry the probe before starting either listener.
+    for attempt in range(32):
+        with local_socket() as probe, socket.socket() as stream:
+            port = probe.getsockname()[1]
+            if tcp is not None:
+                try:
+                    stream.bind(probe.getsockname())
+                except OSError as e:
+                    if e.errno != errno.EADDRINUSE or attempt == 31:
+                        raise
+                    continue
+            break
     extra = "" if tcp is None else f"""  - type: tcp_server
     args:
       listen: "{listen}:{port}"
@@ -92,6 +102,37 @@ def forward(*endpoints, options="", timeout=500):
 
 
 class UDP(unittest.TestCase):
+    def test_file_logger_startup_and_drain(self):
+        with tempfile.TemporaryDirectory() as folder, local_socket() as probe:
+            config = Path(folder) / "config.json"
+            log = Path(folder) / "activity.log"
+            port = probe.getsockname()[1]
+            probe.close()
+            plugins = [
+                dict(type="sequence", tag="main", args=[dict(exec="reject 3")]),
+                dict(type="udp_server", tag="dns", args=dict(entry="main", listen=f"127.0.0.1:{port}"))]
+            config.write_text(json.dumps(dict(
+                plugins=plugins, log=dict(file=log.as_uri(), production=True,
+                    buffer=dict(enabled=True, size=32, flush_interval="10s")))))
+            subprocess.run([BINARY, "config", "check", "-c", config], capture_output=True,
+                           check=True, timeout=3, env=ENV)
+            self.assertFalse(log.exists())
+            p = subprocess.Popen([BINARY, "start", "-c", config], stderr=subprocess.PIPE, env=ENV)
+            try:
+                self.assertIn(b"native UDP", p.stderr.readline())
+                with local_socket() as client:
+                    client.sendto(query(20), ("127.0.0.1", port))
+                    self.assertEqual(client.recv(2048)[3] & 15, 3)
+            finally:
+                p.terminate()
+                p.wait(timeout=3)
+                p.stderr.close()
+            self.assertEqual(p.returncode, 0)
+            lines = [json.loads(line) for line in log.read_text().splitlines()]
+            self.assertEqual(lines[0]["msg"], "udp server started")
+            self.assertEqual(lines[0]["logger"], "dns")
+            self.assertEqual(log.stat().st_mode & 0o777, 0o600)
+
     def test_ecs_cache_skips_ambiguous_and_changed_subnets(self):
         first = bytes.fromhex("0008000700011800c00002")
         second = first[:-1] + b"\x03"

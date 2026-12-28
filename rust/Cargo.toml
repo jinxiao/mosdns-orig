@@ -10,6 +10,8 @@ anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_yaml_ng = "0.10"
 serde_json = "1"
+jiff = { version="1", default-features=false, features=["std","tz-system","tzdb-zoneinfo"] }
+rustix = { version="1", features=["fs"] }
 toml = "1"
 tokio = {version="1",features=["rt","net","time","sync","macros","io-util","signal","fs"]}
 socket2 = {version="0.6",features=["all"]}

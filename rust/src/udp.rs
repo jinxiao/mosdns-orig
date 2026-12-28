@@ -126,20 +126,25 @@ pub async fn serve(sock: std::net::UdpSocket, listener: Arc<Listener>) -> io::Re
             continue;
         };
         q.client = peer.ip();
-        let warn = listener.warn;
-        let send = move |socket: &UdpSocket, reply: &[u8]| {
+
+        let send = move |socket: &UdpSocket, reply: &[u8], log: &crate::logging::Logger| {
             if !reply.is_empty()
                 && let Err(e) = peer.send(socket, reply)
-                && warn
             {
-                eprintln!("UDP send failed: {e}");
+                log.event(
+                    crate::logging::Level::Warn,
+                    "",
+                    "UDP send failed",
+                    || serde_json::json!({"error":e.to_string()}),
+                );
             }
         };
         match engine::resolve(&listener, q) {
-            ControlFlow::Break(reply) => send(&sock, &reply),
+            ControlFlow::Break(reply) => send(&sock, &reply, &listener.logger),
             ControlFlow::Continue(pending) => {
                 let socket = sock.clone();
-                tokio::spawn(async move { send(&socket, &pending.await) });
+                let log = listener.logger.clone();
+                tokio::spawn(async move { send(&socket, &pending.await, &log) });
             }
         }
     }
