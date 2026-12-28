@@ -43,13 +43,25 @@ pub(super) fn parse(pattern: &str) -> Result<Hir> {
             groups: Vec::new(),
         },
     )?;
-    let hir = Translator::new().translate(pattern, &ast)?;
+    // The caller never reads captures. After checking Go's complete
+    // syntax tree, omit outer wrappers that cannot change the match.
+    // Keep their depth in the independent compiler limit below.
+    let mut body = &ast;
+    let mut captures = 0;
+    while let Ast::Group(group) = body {
+        if group.flags().is_some_and(|flags| !flags.items.is_empty()) {
+            break;
+        }
+        captures += usize::from(group.is_capturing());
+        body = &group.ast;
+    }
+    let hir = Translator::new().translate(pattern, body)?;
     // Also bound the recursion of the Rust compiler independently. HIR
     // need not collapse the same alternatives or classes as Go.
     let mut levels = vec![std::slice::from_ref(&hir).iter()];
     while let Some(nodes) = levels.last_mut() {
         if let Some(node) = nodes.next() {
-            ensure!(levels.len() <= 1024, "regexp nested too deeply");
+            ensure!(captures + levels.len() <= 1024, "regexp nested too deeply");
             levels.push(node.kind().subs().iter());
         } else {
             levels.pop();

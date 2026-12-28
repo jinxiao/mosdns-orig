@@ -107,19 +107,29 @@ fn compile_set(
     let mut deep = Vec::new();
     for s in patterns {
         let input = s.as_ref();
-        let pattern = translate(input, input.len().saturating_add(budget))?;
+        let (pattern, nested) = translate(input, input.len().saturating_add(budget))?;
         budget = budget
             .checked_sub(pattern.len().saturating_sub(input.len()))
             .ok_or_else(|| anyhow::anyhow!("regexp expansion too large"))?;
-        let hir = match regex_syntax::parse(&pattern) {
-            Err(regex_syntax::Error::Parse(e))
-                if matches!(e.kind(), regex_syntax::ast::ErrorKind::NestLimitExceeded(_)) =>
-            {
-                deep.push((expressions.len(), pattern));
-                expressions.push(Hir::empty());
-                continue;
+        // Avoid building and discarding an AST for known deep groups.
+        // Concatenation, repetition and classes also count towards the
+        // parser's limit, so still handle NestLimitExceeded below.
+        let hir = if nested {
+            None
+        } else {
+            match regex_syntax::parse(&pattern) {
+                Err(regex_syntax::Error::Parse(e))
+                    if matches!(e.kind(), regex_syntax::ast::ErrorKind::NestLimitExceeded(_)) =>
+                {
+                    None
+                }
+                result => Some(result?),
             }
-            result => result?,
+        };
+        let Some(hir) = hir else {
+            deep.push((expressions.len(), pattern));
+            expressions.push(Hir::empty());
+            continue;
         };
         // Only boolean domain matchers can merge literals into full names.
         // For value lookups (hosts, redirect) this would change precedence.
@@ -142,7 +152,8 @@ fn compile_set(
     })
 }
 
-fn translate(pattern: &str, limit: usize) -> Result<String> {
+fn translate(pattern: &str, limit: usize) -> Result<(String, bool)> {
+    let mut nested = false;
     let mut out = String::with_capacity(pattern.len());
     let mut chars = pattern.chars();
     let mut posix = true;
@@ -198,6 +209,8 @@ fn translate(pattern: &str, limit: usize) -> Result<String> {
                 out.push_str(&pending);
                 pending.clear();
                 parents.push((siblings.max(atom), previous));
+                // Every open group adds one level in regex-syntax.
+                nested |= parents.len() > 250;
                 siblings = 1;
                 atom = 1;
             }
@@ -256,9 +269,9 @@ fn translate(pattern: &str, limit: usize) -> Result<String> {
     }
     out.push_str(&pending);
     if !markers.is_empty() {
-        return prefix::translate(out, &markers);
+        out = prefix::translate(out, &markers)?;
     }
-    Ok(out)
+    Ok((out, nested))
 }
 
 // An empty class marks a single surrogate. This subtraction cannot be
@@ -663,6 +676,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn group_depth_hint_counts_only_open_groups() {
+        let hint = |s: &str| translate(s, MAX_EXPANSION).unwrap().1;
+        for count in [249, 250, 251, 999] {
+            let pattern = format!("{}x{}", "(".repeat(count), ")".repeat(count));
+            assert_eq!(hint(&pattern), count > 250);
+            assert_eq!(regex_syntax::parse(&pattern).is_err(), hint(&pattern));
+        }
+        for text in [r"\(", r"[(]", r"\Q(\E", "(?i)", "(x)"] {
+            assert!(!hint(&text.repeat(300)));
+        }
+        let mixed = format!("{}(?i:^a[b]$){}", "(".repeat(249), ")".repeat(249));
+        assert!(!hint(&mixed));
+        assert!(regex_syntax::parse(&mixed).is_err());
+        let matcher = compile([mixed]).unwrap();
+        assert!(matcher.is_match("AB"));
+        assert!(!matcher.is_match("abx"));
+
+        // Removing outer captures must leave internal capture numbers
+        // and scoped flag overrides usable in the original expression.
+        let nested = format!("{}(?i:^(a)(?-i:(B))c$){}", "(".repeat(300), ")".repeat(300));
+        let matcher = compile([nested]).unwrap();
+        for (input, want) in [
+            ("ABC", true),
+            ("aBc", true),
+            ("abc", false),
+            ("aBCd", false),
+        ] {
+            assert_eq!(matcher.is_match(input), want, "{input}");
+        }
+    }
+
+    #[test]
     fn deep_regexps_keep_indices_and_go_height_limits() {
         let grouped = |name: &str, depth: usize| {
             format!("{}{}{}", "(".repeat(depth), name, ")".repeat(depth))
@@ -856,7 +901,7 @@ mod tests {
                         }
                         let atom = format!(r"\{sign}{{{name}}}");
                         for pattern in [format!("{prefix}{atom}"), format!("{prefix}[{atom}]")] {
-                            let translated = translate(&pattern, MAX_EXPANSION).unwrap();
+                            let (translated, _) = translate(&pattern, MAX_EXPANSION).unwrap();
                             let actual = reference::parsed(&translated, false).unwrap();
                             assert_eq!(actual, expected, "{pattern}");
                         }
@@ -879,7 +924,7 @@ mod tests {
                 format!("[^{c}]"),
             ] {
                 let pattern = format!("(?i){atom}");
-                let translated = translate(&pattern, MAX_EXPANSION).unwrap();
+                let (translated, _) = translate(&pattern, MAX_EXPANSION).unwrap();
                 let mut actual = reference::parsed(&translated, false).unwrap();
                 if atom.starts_with("[^") {
                     actual.negate();
