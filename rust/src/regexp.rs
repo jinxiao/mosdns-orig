@@ -2,6 +2,7 @@
 //! Search and capture-free set matching still use Rust's regex automata.
 use anyhow::{Result, ensure};
 use regex::RegexSet;
+mod prefix;
 #[cfg(test)]
 mod reference;
 mod unicode;
@@ -28,8 +29,8 @@ fn translate(pattern: &str, limit: usize) -> Result<String> {
     let mut out = String::with_capacity(pattern.len());
     let mut chars = pattern.chars();
     let mut posix = true;
+    let mut markers = Vec::new();
     let mut fold = false;
-    let mut has_group = false;
     // Track the largest product of counted repetitions in each group.
     // Siblings are independent. A zero-count subtree contributes nothing.
     let mut parents = Vec::new();
@@ -75,7 +76,6 @@ fn translate(pattern: &str, limit: usize) -> Result<String> {
             continue;
         }
         if ch == '(' {
-            has_group = true;
             let previous = fold;
             if group(&mut chars, &mut pending, &mut fold)? {
                 out.push_str(&pending);
@@ -102,7 +102,7 @@ fn translate(pattern: &str, limit: usize) -> Result<String> {
         atom = 1;
         match ch {
             '{' => out.push_str(r"\{"),
-            '[' => class(&mut chars, &mut out, &mut posix, fold, limit)?,
+            '[' => class(&mut chars, &mut out, &mut posix, fold, limit, &mut markers)?,
             '\\' if chars.as_str().starts_with(['p', 'P']) => {
                 let (body, exact) = property(&mut chars, fold)?;
                 if exact {
@@ -126,6 +126,9 @@ fn translate(pattern: &str, limit: usize) -> Result<String> {
             }
             '\\' => {
                 if let Some(value) = escape(&mut chars, &mut out, false)? {
+                    if char::from_u32(value).is_none() {
+                        markers.push((out.len(), value));
+                    }
                     literal(&mut out, value, fold);
                 }
             }
@@ -135,11 +138,8 @@ fn translate(pattern: &str, limit: usize) -> Result<String> {
         ensure!(out.len() <= limit, "regexp expansion too large");
     }
     out.push_str(&pending);
-    if (pattern.starts_with('^') || pattern.starts_with(r"\A"))
-        && !has_group
-        && out.contains(SURROGATE)
-    {
-        return anchored_prefix(out);
+    if !markers.is_empty() {
+        return prefix::translate(out, &markers);
     }
     Ok(out)
 }
@@ -147,32 +147,6 @@ fn translate(pattern: &str, limit: usize) -> Result<String> {
 // An empty class marks a single surrogate. This subtraction cannot be
 // supplied as-is by a Go pattern, because we quote class operators.
 const SURROGATE: &str = r"[\x{0}--\x{0}]";
-
-// Go's one-pass engine encodes an anchored literal prefix as UTF-8,
-// replacing surrogate literals with U+FFFD. Other instructions compare
-// code points directly. Restrict the exception to pure literal prefixes.
-fn anchored_prefix(out: String) -> Result<String> {
-    use regex_syntax::hir::{HirKind, Look};
-    // Go stops collecting the prefix at a real replacement character.
-    if let Some(stop) = out.find('\u{fffd}')
-        && out[stop..].contains(SURROGATE)
-    {
-        return Ok(out);
-    }
-    let candidate = out.replace(SURROGATE, r"\x{fffd}");
-    let parsed = regex_syntax::parse(&candidate)?;
-    if let HirKind::Concat(parts) = parsed.kind()
-        && (parts.len() == 2
-            || (parts.len() == 3 && matches!(parts[2].kind(), HirKind::Look(Look::End))))
-        && matches!(parts[0].kind(), HirKind::Look(Look::Start))
-        && let HirKind::Literal(text) = parts[1].kind()
-        // One instruction per rune, anchors, fail and match.
-        && std::str::from_utf8(&text.0)?.chars().count() + parts.len() + 1 < 1000
-    {
-        return Ok(candidate);
-    }
-    Ok(out)
-}
 
 // Go treats an incomplete or zero-padded count as a literal opening brace.
 // Consume only a complete repetition, so long runs of '{' stay linear.
@@ -207,7 +181,7 @@ fn count(chars: &mut std::str::Chars<'_>, out: &mut String) -> Option<u32> {
 // Go allows to be repeated or numeric. Normalize repeated or negated flags.
 fn group(chars: &mut std::str::Chars<'_>, out: &mut String, fold: &mut bool) -> Result<bool> {
     let Some(body) = chars.as_str().strip_prefix('?') else {
-        out.push_str("(?:");
+        out.push('(');
         return Ok(true);
     };
     if let Some(named) = body.strip_prefix("P<").or_else(|| body.strip_prefix('<')) {
@@ -218,7 +192,7 @@ fn group(chars: &mut std::str::Chars<'_>, out: &mut String, fold: &mut bool) -> 
             !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'),
             "invalid capture name"
         );
-        out.push_str("(?:");
+        out.push('(');
         *chars = tail.chars();
         return Ok(true);
     }
@@ -339,6 +313,7 @@ fn class(
     posix: &mut bool,
     fold: bool,
     limit: usize,
+    markers: &mut Vec<(usize, u32)>,
 ) -> Result<()> {
     let start = out.len();
     let mut fixed = String::new();
@@ -420,11 +395,15 @@ fn class(
         let high = char::from_u32(hi).unwrap_or('\u{d7ff}');
         if low > high {
             out.push_str(if single && lo == hi && chars.as_str().starts_with(']') {
+                markers.push((out.len(), lo));
                 SURROGATE
             } else {
                 r"[^\p{Any}]"
             });
         } else {
+            if lo != low as u32 || hi != high as u32 {
+                out.push_str(r"[^\p{Any}]");
+            }
             class_literal(out, low);
             if low != high {
                 out.push('-');
@@ -649,6 +628,27 @@ mod tests {
                 }
                 assert_eq!(actual, want, "{pattern}");
             }
+        }
+    }
+
+    #[test]
+    fn go_anchored_surrogate_prefix() {
+        for (pattern, text, expected) in [
+            (r"^\x{d800}(a|aa)$", "�aa", true),
+            (r"^a(?:)\x{d800}$", "a�", false),
+            (r"^a(?:(?i))\x{d800}$", "a�", false),
+            (r"^(?:[a\x{d800}])\x{d800}$", "a�", false),
+            (r"^(?:\x{d800}[ab]){2}$", "�a�b", false),
+            (r"^(?:\x{d800}{2})+$", "�", false),
+            (r"^(?:\x{d800}{2})+$", "��", true),
+            (r"^\x{d800}+\x{dfff}?$", "�", true),
+            (r"^\x{d800}+\x{d800}?$", "�", false),
+        ] {
+            assert_eq!(
+                compile([pattern]).unwrap().is_match(text),
+                expected,
+                "{pattern}"
+            );
         }
     }
 

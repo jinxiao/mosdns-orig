@@ -2288,6 +2288,102 @@ $GENERATE 1-2 new$ A (
             answer = resolve(binary, [sequence("main", *steps)], [("local.test",1)],env=fields)
             self.assertEqual(answer[0][0] & 15,3,binary)
 
+    def test_surrogate_regexp_prefix(self):
+        # Python strings here contain escaped code points in patterns
+        # and actual U+FFFD characters in the values matched by the rule.
+        heads = [
+            (r"^", ""), (r"\A", ""), (r"(?i)^", ""),
+            (r"(?m)^", ""), (r"^(?:x)", "x"), (r"^(x)", "x"),
+            (r"^x{2}", "xx"), (r"^x(?i)", "x"), (r"(?i)^x", "x"),
+            (r"^x(?-i)", "x"), (r"(?i)^3", "3"), (r"^x{0}", ""),
+            (r"^()", ""), (r"^x(?:)", "x"), (r"^[xy]", "x"),
+            (r"^�", "�"), (r"^\x{d800}", "�"), (r"^(?:x|y)", "x"),
+            (r"^[x]", "x"),
+        ]
+        middle = [
+            (r"\x{d800}", "�"), (r"\x{d800}{2}", "��"), (r"(?:\x{d800})", "�"),
+            (r"(\x{d800})", "�"), (r"(?i:\x{d800})", "�"), (r"[\x{d800}]", "�"),
+            (r"\x{d800}{1}", "�"), (r"\x{d800}+", "�"), (r"\x{d800}?", "�"),
+        ]
+        tails = [
+            (r"$", ""), (r"", ""), (r"x", "x"),
+            (r"x$", "x"), (r"x?$", "x"), (r"x*$", "xx"),
+            (r".$", "x"), (r".*$", "x"), (r"(x)$", "x"),
+            (r"(?:x|y)$", "x"), (r"(?:x|yy)$", "x"), (r"[xy]$", "x"),
+            (r"(?:xx){2}$", "xxxx"), (r"\bx$", "x"), (r"\B", ""),
+            (r"\x{fffd}$", "�"), (r"\x{dfff}$", "�"), (r"\x{dfff}?$", ""),
+            (r"\x{dfff}?$", "�"), (r"\pL$", "x"), (r"(?:x*)$", "xxx"),
+            (r"(x*)$", "xxx"), (r"x{2,4}$", "xxx"), (r"x?", "x"),
+            (r"(?:x?y)$", "y"), (r"x{0}$", ""), (r"x{2}$", "xx"),
+            (r"(?:)$", ""), (r"a?ab$", "ab"),
+        ]
+        cases = [(h+m+t, a+b+c) for h, a in heads for m, b in middle for t, c in tails]
+        cases += [
+            (r"^a(?:)\x{d800}$", "a�"),
+            (r"^a(?:(?i))\x{d800}$", "a�"),
+            (r"^(?:[a\x{d800}])\x{d800}$", "a�"),
+            (r"^(?:\x{d800}[ab]){2}$", "�a�b"),
+            (r"^(?:\x{d800}�){2}$", "����"),
+            (r"^(?:\x{d800}{2})+$", "�"),
+            (r"^(?:\x{d800}{2})+$", "��"),
+            (r"^\x{d800}{2,3}$", "��"),
+            (r"^\x{d800}{2,3}$", "���"),
+            (r"^\x{d800}(?:\x{dfff})?$", "��"),
+            (r"^\x{d800}(?:\x{dfff})?$", "�"),
+            (r"^\x{d800}+\x{dfff}?$", "�"),
+            (r"^\x{d800}+\x{d800}?$", "�"),
+            (r"^(?:\x{d800}x){3}$", "�x�x�x"),
+            (r"^(?:\x{d800}x){3}$", "�x"),
+            (r"^(?:\x{d800}(?i:x)){3}$", "�x�X�x"),
+            (r"^\x{d800}x{0}\x{d800}$", "��"),
+            (r"^\x{d800}x{0}\x{d800}?$", "�"),
+            (r"^(?P<name>z)\x{d800}$", "z�"),
+            (r"^[\x{d7ff}-\x{d800}]\x{d800}$", "퟿�"),
+            (r"^\x{d800}(?:a|aa)$", "�aa"),
+            (r"^\x{d800}[xy]?x$", "�x"),
+            (r"^\x{d800}[xy]?z$", "�z"),
+            (r"^(?:ab|ab)\x{d800}$", "ab�"),
+            (r"^(?:a|a)\x{d800}$", "a�"),
+            (r"^\x{d800}(?:a|ab|a)$", "�a"),
+            (r"^\x{d800}(?:a|a|ab)$", "�a"),
+            (r"^\x{d800}(?:ab|a|a)$", "�a"),
+            (r"^x{991}\x{d800}(?:a|aa)$", "x" * 991 + "�a"),
+            (r"^x{990}\x{d800}(?:a|aa)$", "x" * 990 + "�a"),
+            (r"^x{991}\x{d800}(?:a|a|ab)$", "x" * 991 + "�a"),
+            (r"^x{990}\x{d800}(?:a|a|ab)$", "x" * 990 + "�a"),
+            (r"^\x{d800}(?:a{1}x|ab)$", "�ax"),
+            (r"^(?:[^\x{0}-\x{60}\x{62}-\x{d7ff}\x{e000}-\x{10ffff}])\x{d800}$", "a�"),
+            (r"^(?:[^\x{0}-\x{60}\x{62}-\x{10ffff}])\x{d800}$", "a�"),
+            (r"^\x{d800}(?:ax|ab)$", "�ax"),
+            (r"^\x{d800}(?:a{1}x|a{1}b)$", "�ax"),
+            (r"^\x{d800}(?:a{1}?x|a{1}b)$", "�ax"),
+            (r"^\x{d800}(?i:3x|[3]b)$", "�3x"),
+            (r"^\x{d800}(?i:3{1}x|[3]{1}b)$", "�3x"),
+            (r"^\x{d800}(?i:3x|3b)$", "�3x"),
+            (r"^\x{d800}(?i:[3]x|[3]b)$", "�3x"),
+            (r"^\x{d800}(?:a{1}?x|a{1}?b)$", "�ax"),
+        ]
+        # Limit per-process environment size and keep query names short.
+        observed = set()
+        for start in range(0, len(cases), 150):
+            batch = cases[start:start+150]
+            env = dict(ENV)
+            steps, queries = [], []
+            for i, (pattern, value) in enumerate(batch):
+                key, host = f"MOSDNS_REGEXP_{i}", f"r{i}.test"
+                env[key] = value
+                filters = [f"qname full:{host}", f"string_exp ${key} regexp {pattern}"]
+                steps.append(dict(matches=filters, exec="reject 3"))
+                queries.append((host, 1))
+            plugins = [sequence("main", *steps, "reject 5")]
+            go, rust = (resolve(b, plugins, queries, env=env) for b in (GO, RUST))
+            self.assertEqual(len(go), len(batch))
+            self.assertEqual(len(rust), len(batch))
+            for case, expected, actual in zip(batch, go, rust):
+                observed.add(expected[0] & 15)
+                self.assertEqual(actual[0] & 15, expected[0] & 15, case)
+        self.assertEqual(observed, {3, 5})
+
     def test_unicode_regexp_literals(self):
         fields = dict(ENV, LOWER="\U00016ebb", UPPER="\U00016ea0", LAST="\uE000",
                       REPLACEMENT="\uFFFD", DOUBLE="��", PAREN="(�", PAIR="\U00016ebb\U00016ea0")
