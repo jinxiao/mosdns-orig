@@ -8,13 +8,11 @@ use crate::{
 use std::{
     collections::HashMap,
     io,
-    net::SocketAddr,
     sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
-    net::TcpStream,
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot},
     time::{Instant, sleep_until, timeout, timeout_at},
 };
@@ -23,7 +21,7 @@ const WIDTH: usize = 64;
 static IDLE: Semaphore = Semaphore::const_new(256);
 
 pub enum Dialer {
-    Tcp(SocketAddr, crate::metrics::Connections),
+    Tcp(crate::dial::Dial),
     Tls(Box<Dot>),
 }
 
@@ -189,11 +187,8 @@ impl Dialer {
         state: (Arc<Semaphore>, Arc<Notify>),
     ) -> io::Result<()> {
         let error = match self {
-            Self::Tcp(addr, connections) => match connect(TcpStream::connect(addr), &state).await {
-                Ok(socket) => {
-                    socket.set_nodelay(true)?;
-                    return serve(connections.track(socket), rx, idle, state).await;
-                }
+            Self::Tcp(dial) => match connect(dial.connect(), &state).await {
+                Ok(socket) => return serve(socket, rx, idle, state).await,
                 Err(e) => e,
             },
             Self::Tls(tls) => match connect(tls.connect(), &state).await {
@@ -376,7 +371,16 @@ mod tests {
     #[tokio::test]
     async fn retire_after_last_id_and_release_canceled_slots() {
         let pipeline = Pipeline::new(
-            Dialer::Tcp("127.0.0.1:1".parse().unwrap(), Default::default()),
+            Dialer::Tcp(
+                crate::dial::Dial::new(
+                    "127.0.0.1",
+                    1,
+                    "tcp",
+                    &Default::default(),
+                    Default::default(),
+                )
+                .unwrap(),
+            ),
             10,
         );
         let end = Instant::now() + Duration::from_secs(1);

@@ -93,6 +93,8 @@ Linux 集合写入直接使用 netfilter netlink，无需调用外部命令。�
 
 DoT 和 DoQ 默认端口为 853，DoH 和 HTTP/3 默认端口为 443。DoH 用 GET，支持 HTTP/1.1、HTTP/2 和 HTTP/3，保留 URL 上已有的非 dns 参数。加密上游根据 addr 校验证书，默认使用系统信任库，私有 CA 可以通过 SSL_CERT_FILE 指定。设置 SSL_CERT_FILE 或 SSL_CERT_DIR 会替换默认信任来源，若同时需要公共 CA，请提供合并的证书包。未配置 dial_addr 时，域名上游使用系统解析器，请避免指向本服务造成递归。
 
+forward 的 args 和单个 upstream 都支持 socks5（例如 `127.0.0.1:1080`）、so_mark 和 bind_to_device。非空的上游选项优先，正数标记覆盖全局标记。SOCKS5 使用无认证 CONNECT，请求代理解析目标域名，只用于 TCP、DoT 和基于 TCP 的 DoH。UDP 转 TCP 时仍然直连。Linux 在连接前设置套接字标记和网卡，权限不足或网卡不存在会导致该次拨号失败。
+
 dial_addr 支持单个地址、逗号分隔的地址和 YAML 列表。多地址必须是 IP 或 IP:端口，每个请求轮换起始地址。错误或超时后用剩余预算尝试下一个地址。NXDOMAIN 等有效 DNS 应答不会触发换址。多地址省略端口时继承 addr 的端口，单地址省略端口时使用协议默认端口。使用非标准端口时建议显式指定。示例见 [encrypted.yaml](examples/encrypted.yaml)。
 
 TCP 和 DoT 配置 enable_pipeline 为 true，或使用 tcp+pipeline:// 和 tls+pipeline://，可以在同一条连接上并发转发。每条连接最多同时处理 64 个请求。第一笔事务 ID 随机，之后依次分配，用完全部 65536 个 ID 后换新连接。迟到或重复的应答不会交给后续请求。流水线在全进程最多保留 256 条空闲连接，默认空闲 10 秒。
@@ -125,7 +127,7 @@ TCP 和 DoT 配置 enable_pipeline 为 true，或使用 tcp+pipeline:// 和 tls+
 
 ### 现有完整配置
 
-原生检查会拒绝未实现的字段或插件，例如状态页、DoQ 入站和 DoQ/HTTP3 上游。不会跳过不认识的策略继续解析。需要这些能力时可保留现有 Go 启动方式，或显式提供原版程序的绝对路径。
+原生检查会拒绝未实现的字段或插件，以及要求关闭证书验证的配置。不会跳过不认识的策略继续解析。需要这些能力时可保留现有 Go 启动方式，或显式提供原版程序的绝对路径。
 
 ```sh
 go version

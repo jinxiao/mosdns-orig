@@ -3,8 +3,9 @@
 //! consume a later response on that connection.
 use super::{read_frame, transport, write_frame};
 use crate::{
+    dial::Dial,
     forward::{Exchange, Fault},
-    secure::{self, Dial},
+    secure,
     wire::Query,
 };
 use anyhow::Result;
@@ -75,15 +76,15 @@ impl Client {
         })
     }
     async fn connect(&self) -> Result<Session, Fault> {
-        let addresses = tokio::net::lookup_host((&*self.dial.0, self.dial.1)).await?;
+        let addresses = self.dial.addresses().await?;
         let mut fault = Fault::Other;
         for peer in addresses {
-            let bind = if peer.is_ipv4() {
-                "0.0.0.0:0"
-            } else {
-                "[::]:0"
-            };
-            let endpoint = Endpoint::client(bind.parse().unwrap())?;
+            let endpoint = Endpoint::new(
+                Default::default(),
+                None,
+                self.dial.datagram(peer)?,
+                Arc::new(quinn::TokioRuntime),
+            )?;
             let connecting = endpoint
                 .connect_with(self.config.clone(), peer, &self.host)
                 .map_err(|_| Fault::Other)?;
@@ -109,7 +110,7 @@ impl Client {
             } else {
                 None
             };
-            let guard = self.dial.2.open();
+            let guard = self.dial.connections().open();
             let live = conn.clone();
             tokio::spawn(async move {
                 live.closed().await;

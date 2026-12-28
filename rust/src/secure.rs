@@ -1,7 +1,7 @@
 //! Encrypted DNS transports. The physical dial target is independent of the
 //! certificate identity, HTTP authority and DoH endpoint path.
 use crate::forward::{Exchange, Fault};
-use crate::metrics::{Connections, Socket};
+use crate::{dial::Dial, metrics::Socket};
 use crate::{
     pool::{Lease, Pool},
     wire::{Query, word},
@@ -45,17 +45,6 @@ pub fn config() -> Result<ClientConfig> {
     .with_safe_default_protocol_versions()?
     .with_root_certificates(roots.clone())
     .with_no_client_auth())
-}
-
-#[derive(Clone)]
-pub struct Dial(pub Arc<str>, pub u16, pub Connections);
-
-impl Dial {
-    async fn connect(&self) -> io::Result<Socket<TcpStream>> {
-        let socket = TcpStream::connect((&*self.0, self.1)).await?;
-        socket.set_nodelay(true)?;
-        Ok(self.2.track(socket))
-    }
 }
 
 impl Service<Uri> for Dial {

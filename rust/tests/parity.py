@@ -961,6 +961,70 @@ $GENERATE 1-2 new$ A (
                        check=True, capture_output=True)
         return cert, key
 
+    def test_socks5_connect(self):
+        def receive(s, n):
+            data = b""
+            while len(data) < n:
+                chunk = s.recv(n - len(data))
+                self.assertTrue(chunk)
+                data += chunk
+            return data
+
+        def exercise(sock, dest):
+            wire = struct.pack("!6H", 123, 256, 1, 0, 0, 0) + b"\x04test\0\0\1\0\1"
+            sock.sendto(wire, dest)
+            with listener.accept()[0] as conn:
+                conn.settimeout(1)
+                self.assertEqual(receive(conn, 3), b"\5\1\0")
+                conn.sendall(b"\5\0")
+                expected = b"\5\1\0" + target + struct.pack("!H", 5300)
+                self.assertEqual(receive(conn, len(expected)), expected)
+                if reject:
+                    conn.sendall(b"\5\5\0\1" + bytes(6))
+                else:
+                    conn.sendall(b"\5\0\0\3\3foo\0\0")
+                    data = receive(conn, int.from_bytes(receive(conn, 2), "big"))
+                    self.assertEqual(data[12:22], wire[12:])
+                    conn.sendall(struct.pack("!H", len(data)) + data[:2] + b"\x81\x80" + data[4:])
+                reply = sock.recv(2048)
+                self.assertEqual(reply[:2], wire[:2])
+                self.assertEqual(reply[3] & 15, 2 if reject else 0)
+
+        cases = [
+            ("resolver.test", b"\3\rresolver.test", False, False),
+            ("[::ffff:192.0.2.1]", b"\1\xc0\0\2\1", False, False),
+            ("[::1]", b"\4" + bytes(15) + b"\1", True, False),
+            ("127.0.0.1", b"\1\x7f\0\0\1", False, True),
+        ]
+        for binary in (GO, RUST):
+            for host, target, pipeline, reject in cases:
+                with self.subTest(binary=binary, host=host), socket.socket() as listener:
+                    listener.bind(("127.0.0.1", 0))
+                    listener.listen()
+                    listener.settimeout(2)
+                    proxy = "127.0.0.1:%d" % listener.getsockname()[1]
+                    upstream = dict(addr=f"tcp://{host}:5300", enable_pipeline=pipeline)
+                    opts = dict(socks5=proxy, so_mark=0)
+                    if pipeline:
+                        upstream.update(socks5=proxy)
+                        opts["socks5"] = "127.0.0.1:1"
+                    plugins = [dict(type="forward", tag="up",
+                                    args=dict(upstreams=[upstream], timeout_ms=1000, **opts)),
+                               sequence("main", "$up")]
+                    resolve(binary, plugins, [], exchange=exercise)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux socket controls")
+    def test_bind_to_device(self):
+        # An invalid interface must fail before a datagram is sent.
+        with socket.socket(type=socket.SOCK_DGRAM) as peer:
+            peer.bind(("127.0.0.1", 0))
+            plugins = [dict(type="forward", tag="up", args=dict(
+                timeout_ms=300, bind_to_device="nonexistent0",
+                upstreams=[dict(addr="127.0.0.1:%d" % peer.getsockname()[1])])),
+                sequence("main", "$up")]
+            self.assertEqual(self.compare(plugins)[0][0] & 15, 2)
+            self.assertFalse(select.select([peer], [], [], 0)[0])
+
     def test_doq_interop(self):
         with tempfile.TemporaryDirectory() as folder:
             cert, key = self.quic_certificate(folder)

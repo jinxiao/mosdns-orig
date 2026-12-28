@@ -10,6 +10,7 @@ macro_rules! diagnostic {
 mod cache;
 mod cli;
 mod config;
+mod dial;
 mod edns;
 mod engine;
 mod forward;

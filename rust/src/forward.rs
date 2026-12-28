@@ -1,13 +1,14 @@
 mod fault;
 mod health;
-use crate::metrics::{self, Connections, Socket};
+use crate::metrics::{self, Socket};
 pub(crate) use fault::Fault;
 pub(crate) type Exchange = Result<crate::wire::Reply, Fault>;
 type Trace<'a> = Option<(&'a crate::logging::query::Trace, &'a str)>;
 use crate::{
+    dial::{self, Dial},
     pipeline::{Dialer, Pipeline},
     pool::{Lease, Pool},
-    secure::{Dial, Doh, Dot},
+    secure::{Doh, Dot},
     wire::{Query, word},
 };
 use anyhow::{Context, Result, ensure};
@@ -45,6 +46,10 @@ pub struct Upstream {
     enable_http3: bool,
     #[serde(default, rename = "max_conns")]
     _max_conns: i64,
+    #[serde(default)]
+    insecure_skip_verify: bool,
+    #[serde(flatten)]
+    network: dial::Options,
 }
 
 #[derive(Default, Deserialize)]
@@ -56,6 +61,8 @@ pub struct Options {
     timeout_ms: u64,
     retries: u32,
     health_check: health::Options,
+    #[serde(flatten)]
+    network: dial::Options,
 }
 
 #[derive(Deserialize)]
@@ -132,6 +139,8 @@ impl Target {
             enable_pipeline,
             enable_http3,
             _max_conns: _,
+            insecure_skip_verify,
+            network,
         } = up;
         let value = addr.as_str();
         let (scheme, rest) = value.split_once("://").unwrap_or(("udp", value));
@@ -142,6 +151,10 @@ impl Target {
             "https" if enable_http3 => "h3",
             _ => scheme,
         };
+        ensure!(
+            !insecure_skip_verify || matches!(scheme, "udp" | "tcp"),
+            "certificate verification is required"
+        );
         let default = match scheme {
             "udp" | "tcp" => 53,
             "tls" | "doq" | "quic" => 853,
@@ -183,41 +196,25 @@ impl Target {
                     continue;
                 }
             }
+            let dial = Dial::new(dest, port, scheme, &network, connections.clone())?;
             let endpoint = match scheme {
                 "doq" | "quic" | "h3" => Endpoint::Quic(Box::new(crate::quic::Client::new(
                     host,
-                    Dial(dest.into(), port, connections.clone()),
+                    dial,
                     idle,
                     (scheme == "h3").then_some(value),
                 )?)),
                 "tls" => {
-                    let tls = Box::new(Dot::new(
-                        host,
-                        Dial(dest.into(), port, connections.clone()),
-                        idle,
-                    )?);
+                    let tls = Box::new(Dot::new(host, dial, idle)?);
                     if pipeline {
                         Endpoint::Pipeline(Pipeline::new(Dialer::Tls(tls), idle))
                     } else {
                         Endpoint::Tls(tls)
                     }
                 }
-                "tcp" if pipeline => {
-                    let addr =
-                        SocketAddr::new(ip.context("expected numeric TCP destination")?, port);
-                    Endpoint::Pipeline(Pipeline::new(Dialer::Tcp(addr, connections.clone()), idle))
-                }
-                "https" => Endpoint::Https(Box::new(Doh::new(
-                    value,
-                    Dial(dest.into(), port, connections.clone()),
-                    idle,
-                )?)),
-                _ => Endpoint::Plain(Plain::new(
-                    SocketAddr::new(ip.context("expected numeric UDP/TCP destination")?, port),
-                    scheme == "tcp",
-                    connections.clone(),
-                    idle,
-                )),
+                "tcp" if pipeline => Endpoint::Pipeline(Pipeline::new(Dialer::Tcp(dial), idle)),
+                "https" => Endpoint::Https(Box::new(Doh::new(value, dial, idle)?)),
+                _ => Endpoint::Plain(Plain::new(dial, scheme == "tcp", idle)),
             };
             endpoints.push(endpoint);
         }
@@ -303,19 +300,17 @@ impl Endpoint {
 }
 
 struct Plain {
-    addr: SocketAddr,
+    dial: Dial,
     tcp: bool,
-    connections: Connections,
     datagrams: Pool<Socket<UdpSocket>>,
     streams: Pool<Socket<TcpStream>>,
 }
 
 impl Plain {
-    fn new(addr: SocketAddr, tcp: bool, connections: Connections, idle: u32) -> Self {
+    fn new(dial: Dial, tcp: bool, idle: u32) -> Self {
         Self {
-            addr,
+            dial,
             tcp,
-            connections,
             datagrams: Pool::new(Duration::from_secs(if idle == 0 {
                 300
             } else {
@@ -335,16 +330,7 @@ impl Plain {
         if !self.tcp {
             let lease = match self.datagrams.take(&mut id) {
                 Some(lease) => lease,
-                None => {
-                    let bind = if self.addr.is_ipv4() {
-                        "0.0.0.0:0"
-                    } else {
-                        "[::]:0"
-                    };
-                    let socket = UdpSocket::bind(bind).await?;
-                    socket.connect(self.addr).await?;
-                    Lease::new(self.connections.track(socket), id)
-                }
+                None => Lease::new(Box::pin(self.dial.udp()).await?, id),
             };
             sent[..2].copy_from_slice(&id.to_be_bytes());
             let socket = &lease.socket.inner;
@@ -383,9 +369,7 @@ impl Plain {
                 return Ok(reply);
             }
         }
-        let socket = TcpStream::connect(self.addr).await?;
-        socket.set_nodelay(true)?;
-        let mut stream = self.connections.track(socket);
+        let mut stream = Box::pin(self.dial.connect()).await?;
         let buf = tcp_exchange(&mut stream, &sent).await?;
         let reply = q.validate(&buf, &sent).ok_or(Fault::Invalid)?;
         self.streams.put(Lease::new(stream, id));
@@ -482,6 +466,8 @@ impl Forward {
                     enable_pipeline: false,
                     enable_http3: false,
                     _max_conns: 0,
+                    network: Default::default(),
+                    insecure_skip_verify: false,
                     addr: addr.to_owned(),
                 });
             }
@@ -505,7 +491,8 @@ impl Forward {
         let monitor = o.health_check.build()?;
         let mut tags = std::collections::HashSet::new();
         let mut targets = Vec::new();
-        for up in o.upstreams {
+        for mut up in o.upstreams {
+            up.network.inherit(&o.network);
             ensure!(
                 up.tag.is_empty() || tags.insert(up.tag.clone()),
                 "duplicate upstream tag"
