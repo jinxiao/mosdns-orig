@@ -4451,6 +4451,63 @@ $GENERATE 1-2 new$ A (
                 with self.subTest(binary=binary):
                     resolve(binary, plugins, [], log=log, exchange=check, env=dict(ENV, MOSDNS_WORKERS="3"))
 
+    def test_doh_get_parameters(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        plugins = [
+            sequence("main", "black_hole 192.0.2.1"),
+            dict(type="http_server", args=dict(listen=f"127.0.0.1:{port}",
+                                               entries=[dict(path="/dns", exec="main")])),
+        ]
+        packet = struct.pack("!6H", 13, 256, 1, 0, 0, 0) + b"\x03abc\0\0\1\0\1"
+        wire = base64.urlsafe_b64encode(packet).rstrip(b"=").decode()
+        encoded = "dns=" + wire
+        cases = [
+            "", "dns", encoded, "%64%6E%73=" + wire, "dns=" + wire + "=", "dns=" + wire + "==",
+            "dns=&" + encoded, "dns&" + encoded, encoded + "&dns=invalid",
+            "dns=%%&" + encoded, "dns=%a&" + encoded, "dns=%zz&" + encoded,
+            "dns=%ff&" + encoded, "dns=+&" + encoded, "dns=%20&" + encoded,
+            "dns=;&" + encoded, "dns=%3B&" + encoded, "dns=bad;foo=1&" + encoded,
+            "dns=!&" + encoded, "extra=1&&" + encoded, "dns=%0D%0A" + wire,
+            "dns=" + wire[:10] + "%0a" + wire[10:], encoded + "%0D", encoded + "%09",
+            "dns=" + "".join(f"%{ord(c):02x}" for c in wire), encoded + "&bad=%",
+        ]
+        # One or two omitted padding bytes leave two or four unused bits.
+        alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+        for name, bits in [(b"ab", 2), (b"a", 4)]:
+            raw = packet[:12] + bytes([len(name)]) + name + packet[-5:]
+            text = base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+            last = alphabet.index(text[-1])
+            self.assertEqual(last % (1 << bits), 0)
+            cases.extend("dns=" + text[:-1] + alphabet[last + v] for v in range(1 << bits))
+        def run(binary):
+            results = []
+            def send(_, __):
+                client = HTTPConnection("127.0.0.1", port, timeout=2)
+                try:
+                    for query in cases:
+                        client.request("GET", "/dns?" + query, headers={"Accept": "application/dns-message"})
+                        response = client.getresponse()
+                        body = response.read()
+                        if response.status == 200:
+                            self.assertEqual(body[-4:], bytes([192, 0, 2, 1]))
+                            self.assertEqual(response.getheader("Content-Type"), "application/dns-message")
+                        else:
+                            self.assertEqual(response.status, 400)
+                        # Compare the header, question and fixed-length A
+                        # record fields without depending on owner compression.
+                        end = 18 + body[12] if response.status == 200 else len(body)
+                        results.append((response.status, body[:end], body[-14:]))
+                finally:
+                    client.close()
+            resolve(binary, plugins, [], exchange=send)
+            return results
+        expected, actual = run(GO), run(RUST)
+        for query, go, rust in zip(cases, expected, actual, strict=True):
+            with self.subTest(query=query):
+                self.assertEqual(go, rust)
+
     def test_serve_mux(self):
         wire = struct.pack("!6H", 13, 256, 1, 0, 0, 0) + b"\4test\0\0\1\0\1"
         def check(_, __):

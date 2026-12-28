@@ -8,7 +8,7 @@ use crate::{
     wire::{Meta, Query},
 };
 use anyhow::{Result, ensure};
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::Engine;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     Method, Request, Response, StatusCode,
@@ -147,18 +147,66 @@ fn route_key(path: &str) -> Result<std::borrow::Cow<'_, str>, StatusCode> {
     Ok(key.into())
 }
 
+// Match net/url.Query().Get("dns") and encoding/base64.RawURLEncoding.
+// URL syntax errors discard just that pair. Once selected, even an empty
+// or malformed base64 value takes precedence over subsequent duplicates.
 fn get_wire(query: &str) -> Option<Vec<u8>> {
+    use base64::{
+        alphabet,
+        engine::general_purpose::{GeneralPurpose, NO_PAD},
+    };
+    const RAW: GeneralPurpose = GeneralPurpose::new(
+        &alphabet::URL_SAFE,
+        NO_PAD.with_decode_allow_trailing_bits(true),
+    );
+    // floor(3 * n / 4) <= MAX before removing encoded newlines.
+    const MAX_ENCODED: usize = ((MAX + 1) * 4 - 1) / 3;
+    // Go's default URL query limit includes empty fields.
+    if query.len() >= 10_000 && query.matches('&').count() >= 10_000 {
+        return None;
+    }
     for pair in query.split('&') {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
-        if percent_decode_str(key).eq(b"dns".iter().copied()) {
-            let s = percent_decode_str(value).decode_utf8().ok()?;
-            if s.len() > MAX.div_ceil(3) * 4 {
+        if (key != "dns" && !percent_decode_str(key).eq(b"dns".iter().copied()))
+            || pair.contains(';')
+        {
+            continue;
+        }
+        // No copying or UTF-8 conversion on ordinary base64url requests.
+        // Neither '+' nor its form-decoded space is a base64url character.
+        if !value.contains('%') {
+            if value.len() > MAX_ENCODED {
                 return None;
             }
-            return URL_SAFE_NO_PAD.decode(s.as_bytes()).ok();
+            return RAW.decode(value).ok();
         }
+        if !valid_encoding(value) {
+            continue;
+        }
+        let mut decoded = percent_decode_str(value).decode_utf8().ok()?.into_owned();
+        // Go bounds DecodedLen before ignoring escaped CR and LF.
+        if decoded.len() > MAX_ENCODED {
+            return None;
+        }
+        decoded.retain(|c| !matches!(c, '\r' | '\n'));
+        return RAW.decode(decoded).ok();
     }
     None
+}
+
+#[test]
+fn get_wire_limits_before_decode() {
+    let field = "dns=YQ";
+    assert_eq!(
+        get_wire(&format!("{field}{}", "&".repeat(9999))),
+        Some(vec![b'a'])
+    );
+    assert!(get_wire(&format!("{field}{}", "&".repeat(10000))).is_none());
+    let max = format!("dns={}", "AAAA".repeat(MAX / 3));
+    assert_eq!(get_wire(&max).unwrap().len(), MAX);
+    assert_eq!(get_wire(&format!("{max}%0A")).unwrap().len(), MAX);
+    assert!(get_wire(&format!("{max}%0D%0A")).is_none());
+    assert!(get_wire(&format!("{max}AA")).is_none());
 }
 
 fn route_host(req: &Request<Incoming>) -> Result<&str, StatusCode> {
