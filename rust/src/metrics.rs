@@ -274,7 +274,7 @@ impl Drop for Connection {
 
 // Each DNS worker owns a current-thread runtime. Read the built-in
 // counters only when diagnostics are requested, never per packet.
-pub type Workers = Arc<[std::sync::OnceLock<tokio::runtime::RuntimeMetrics>]>;
+pub type Workers = Arc<[std::sync::OnceLock<tokio::runtime::Handle>]>;
 
 fn worker_metrics(workers: &Workers, body: &mut String) {
     use std::fmt::Write;
@@ -282,8 +282,13 @@ fn worker_metrics(workers: &Workers, body: &mut String) {
         |name: &str, kind: &str, help: &str, get: fn(&tokio::runtime::RuntimeMetrics) -> f64| {
             writeln!(body, "# HELP {name} {help}\n# TYPE {name} {kind}").unwrap();
             for (index, worker) in workers.iter().enumerate() {
-                if let Some(metrics) = worker.get() {
-                    writeln!(body, "{name}{{worker=\"{index}\"}} {}", get(metrics)).unwrap();
+                if let Some(handle) = worker.get() {
+                    writeln!(
+                        body,
+                        "{name}{{worker=\"{index}\"}} {}",
+                        get(&handle.metrics())
+                    )
+                    .unwrap();
                 }
             }
         };

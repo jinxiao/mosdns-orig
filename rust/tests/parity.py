@@ -2095,6 +2095,73 @@ $GENERATE 1-2 new$ A (
         resolve(RUST, plugins, [("local.test", 1)], before=ports.append,
                 exchange=check, env=dict(ENV, MOSDNS_PPROF="1"))
 
+    @unittest.skipUnless(sys.platform == "linux" and platform.libc_ver()[0] == "glibc"
+                         and platform.machine() in ("x86_64", "aarch64"), "GNU/Linux profiler")
+    def test_native_task_profile(self):
+        path = "/debug/pprof/goroutine"
+        enabled = os.getenv("MOSDNS_TEST_TASKS") == "1"
+        def get(port, url, code, headers=None):
+            conn = HTTPConnection("127.0.0.1", port, timeout=30)
+            try:
+                conn.request("GET", url, headers=headers or {})
+                r = conn.getresponse()
+                self.assertEqual(r.status, code, url)
+                if url.startswith(path) and code == 200:
+                    self.assertEqual(r.getheader("Cache-Control"), "no-store")
+                    self.assertEqual(r.getheader("Content-Type").split(";")[0],
+                                     "text/plain" if "?debug=" in url else "application/octet-stream")
+                return r.read()
+            finally:
+                conn.close()
+
+        ports = []
+        def check(client, addr):
+            port = ports[0]
+            for page in ("/", "/debug/pprof/"):
+                self.assertEqual(path.encode() in get(port, page, 200), enabled)
+            if not enabled:
+                get(port, path, 404)
+                return
+            get(port, path, 403, {"Host": "other.test"})
+            get(port, path, 403, {"Origin": "https://other.test"})
+            get(port, path + "?debug=3", 400)
+            # An idle socket readiness wait need not produce a Tokio leaf.
+            # Park a real query in a timer and check a second request can
+            # complete on the same UDP flow while the first is suspended.
+            slow = bytes.fromhex("12340100000100000000000001610000010001")
+            fast = bytes.fromhex("43210100000100000000000001620000010001")
+            client.settimeout(5)
+            def capture(url):
+                # Use a fresh timer per snapshot. Symbol resolution may
+                # take longer than the timer on a cold or busy host.
+                client.sendto(slow, addr)
+                client.sendto(fast, addr)
+                self.assertEqual(client.recv(512)[:2], fast[:2])
+                data = get(port, url, 200)
+                self.assertEqual(client.recv(512)[:2], slow[:2])
+                return data
+            for mode in ("1", "2"):
+                stacks = capture(path + "?debug=" + mode)
+                for worker in (0, 1):
+                    self.assertIn(f"worker {worker} task ".encode(), stacks)
+                self.assertTrue(b"mosdns_rust::engine::" in stacks)
+            with tempfile.NamedTemporaryFile(suffix=".pb.gz") as profile:
+                profile.write(capture(path))
+                profile.flush()
+                raw = subprocess.check_output(["go", "tool", "pprof", "-raw", profile.name],
+                                              env=ENV, timeout=30)
+                self.assertIn(b"tokio_tasks/count", raw)
+                self.assertTrue(re.search(rb"mosdns_rust(?:\[[0-9a-f]+\])?::engine::", raw))
+                for worker in (0, 1):
+                    self.assertIn(f"worker:[{worker}]".encode(), raw)
+
+        rules = [sequence("main", dict(matches="qname full:a", exec="sleep 1500"), "reject 3")]
+        resolve(RUST, rules, [], env=dict(ENV, MOSDNS_PPROF="0"),
+                before=lambda port: get(port, path, 404))
+        answer = resolve(RUST, rules, [("local.test", 1)], before=ports.append, exchange=check,
+                         env=dict(ENV, MOSDNS_WORKERS="2", MOSDNS_PPROF="1"))
+        self.assertEqual(answer[0][0] & 15, 3)
+
     @unittest.skipUnless(os.getenv("MOSDNS_TEST_HEAP") == "1", "requires --features heap-profile")
     def test_native_heap_profile(self):
         def get(port, path, code, headers=None):

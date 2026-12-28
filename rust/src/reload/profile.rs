@@ -2,6 +2,8 @@
 //! resources. Hold the permit until the guard is dropped, even on disconnect.
 #[cfg(feature = "heap-profile")]
 mod allocs;
+#[cfg(tokio_unstable)]
+mod tasks;
 
 use crate::metrics::Workers;
 use axum::{
@@ -28,6 +30,11 @@ static AVAILABLE: Semaphore = Semaphore::const_new(1);
 
 pub(super) fn router(workers: Workers, heap: bool) -> Router {
     let router = Router::new();
+    #[cfg(tokio_unstable)]
+    let router = router.route(
+        "/debug/pprof/goroutine",
+        get(tasks::snapshot).layer(axum::Extension(workers.clone())),
+    );
     // Never interrupt jemalloc's stack sampling with a second profiler.
     let router = if heap {
         #[cfg(feature = "heap-profile")]
@@ -92,10 +99,15 @@ async fn index(heap: bool) -> Html<String> {
     } else {
         r#"<a href="/debug/pprof/profile?seconds=30">CPU profile</a> (gzip pprof, 30 seconds) · <a href="/debug/pprof/symbol">Sampled symbols</a>"#
     };
+    let tasks = if cfg!(tokio_unstable) {
+        r#"<p><a href="/debug/pprof/goroutine">Tokio task profile</a> · <a href="/debug/pprof/goroutine?debug=2">Task stacks</a></p>"#
+    } else {
+        ""
+    };
     Html(format!(
         r#"<!doctype html><title>mosdns-rust profiles</title>
 <h1>mosdns-rust profiles</h1>
-<p>{profile}</p>
+<p>{profile}</p>{tasks}
 <p><a href="/debug/pprof/trace?seconds=1">Tokio worker trace</a> (Chrome trace JSON, 1 second)</p>
 <p><a href="/debug/pprof/cmdline">Command line</a></p>"#
     ))
@@ -228,7 +240,8 @@ fn worker_trace(
         let elapsed = start.elapsed();
         let ts = elapsed.as_micros();
         for (tid, slot) in workers.iter().enumerate() {
-            let Some(m) = slot.get() else { continue };
+            let Some(handle) = slot.get() else { continue };
+            let m = handle.metrics();
             for (name, value) in [
                 ("alive_tasks", m.num_alive_tasks() as u128),
                 ("global_queue_depth", m.global_queue_depth() as u128),

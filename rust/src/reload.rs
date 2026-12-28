@@ -265,6 +265,8 @@ impl Registry {
                 Profile::Heap => &["/heap", "/allocs"],
                 Profile::Cpu => &["/profile", "/symbol"],
             };
+            #[cfg(tokio_unstable)]
+            paths.push(("/debug/pprof/goroutine".to_owned(), "GET"));
             for path in ["", "/", "/cmdline", "/trace"].iter().chain(analysis) {
                 paths.push((format!("/debug/pprof{path}"), "GET"));
             }

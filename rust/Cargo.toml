@@ -72,3 +72,10 @@ tikv-jemallocator = { version = "0.8", features = ["profiling"], optional = true
 
 [features]
 heap-profile = ["dep:jemalloc_pprof", "dep:tikv-jemallocator", "dep:pprof_util", "dep:mappings"]
+
+# Tokio exposes dumps only with this explicit, build-wide opt-in.
+[target.'cfg(all(tokio_unstable, target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+tokio = { version = "1", features = ["taskdump"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tokio_unstable)'] }

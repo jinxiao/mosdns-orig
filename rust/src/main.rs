@@ -172,7 +172,7 @@ fn run(plan: config::Plan, workers: usize, as_service: bool) -> Result<()> {
                     let rt = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()?;
-                    metrics[index].get_or_init(|| rt.metrics());
+                    metrics[index].get_or_init(|| rt.handle().clone());
                     rt.block_on(async move {
                         let mut listeners = tokio::task::JoinSet::new();
                         if let Some(background) = background {

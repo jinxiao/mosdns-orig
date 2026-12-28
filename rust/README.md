@@ -147,6 +147,18 @@ go tool pprof -top 'http://127.0.0.1:9091/debug/pprof/profile?seconds=10'
 
 通过 `GET /debug/pprof/trace?seconds=1` 下载 Chrome Trace JSON，可用 Perfetto 查看各工作线程的活动任务数、全局队列长度、累计忙碌时间（微秒）和累计休眠次数。常规采样间隔至少 50 毫秒，结束时补采一次。长时间、多线程采集会降低频率。时长默认为 1 秒，允许正小数，最长 60 秒。该接口与 CPU 采样共用一个名额。它记录计数器变化，不包含单个任务的调用栈，不能用 `go tool trace` 打开。
 
+使用以下单独构建可在相同的本地访问限制下查看 Tokio 异步任务栈。此选项使用 Tokio 不稳定接口，默认构建未启用。保留调试信息有助于定位内联函数。
+
+```sh
+RUSTFLAGS="--cfg tokio_unstable" CARGO_PROFILE_RELEASE_DEBUG=1 cargo build --locked --release --target-dir target/tasks
+MOSDNS_TEST_TASKS=1 python3 tests/parity.py ../mosdns-go target/tasks/release/mosdns-rust -k native_task_profile
+```
+
+用 `MOSDNS_PPROF=1` 启动该构建后，可运行 `go tool pprof -top http://127.0.0.1:9091/debug/pprof/goroutine`。每个 Tokio 任务计一次，标注所属工作线程。任务同时等待多个分支时只选取第一个调用栈。追加 `?debug=1` 或 `?debug=2` 均返回含任务 ID 的文本树，展示全部已捕获的分支。没有 Tokio 等待点的任务可能缺少调用栈。工作线程分别采集，时间点会有差异。
+
+快照会暂停各工作线程并重新轮询任务，繁忙时可能增加 DNS 延迟。仅在排查问题时手动使用。快照前后检查任务总数，超过 1024 个任务或未压缩结果超过 8 MiB 时返回 503。等待各线程响应的超时时间为 3 秒，无法中断已开始的同步采集和符号解析。这些检查不限制采集过程中的峰值内存。
+
+
 #### 可选堆采样
 
 Linux GNU 的 x86-64 和 AArch64 构建可启用 jemalloc 采样。以下命令在 `rust/` 下执行，构建需要 C 编译器和 make。配置的 `api.http` 必须监听回环地址，示例使用 127.0.0.1 的 9091 端口。
