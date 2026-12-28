@@ -1,5 +1,6 @@
 use crate::{
     pool::{Lease, Pool},
+    secure::{Dial, Doh, Dot},
     wire::{Query, word},
 };
 use anyhow::{Context, Result, ensure};
@@ -29,6 +30,8 @@ pub struct Upstream {
     addr: String,
     #[serde(default)]
     idle_timeout: u32,
+    #[serde(default)]
+    dial_addr: Option<Addresses>,
 }
 
 #[derive(Default, Deserialize)]
@@ -41,28 +44,155 @@ pub struct Options {
     retries: u32,
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Addresses {
+    One(String),
+    Many(Vec<String>),
+}
+
+enum Endpoint {
+    Plain(Plain),
+    Tls(Box<Dot>),
+    Https(Box<Doh>),
+}
+
 struct Target {
+    endpoints: Vec<Endpoint>,
+    next: AtomicUsize,
+}
+
+fn host_port(input: &str, default: u16) -> Result<(&str, u16)> {
+    if input.parse::<IpAddr>().is_ok() {
+        return Ok((input, default));
+    }
+    let (host, port) = if input.ends_with(']') {
+        (input, default)
+    } else if let Some((host, port)) = input.rsplit_once(':') {
+        (host, port.parse::<u16>().context("invalid upstream port")?)
+    } else {
+        (input, default)
+    };
+    let host = if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        inner
+            .parse::<std::net::Ipv6Addr>()
+            .context("invalid bracketed address")?;
+        inner
+    } else {
+        ensure!(
+            !host.is_empty()
+                && host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b)),
+            "invalid upstream hostname"
+        );
+        host
+    };
+    ensure!(port != 0, "invalid upstream port");
+    Ok((host, port))
+}
+
+impl Target {
+    fn parse(value: &str, idle: u32, addresses: Option<Addresses>) -> Result<Self> {
+        let (scheme, rest) = value.split_once("://").unwrap_or(("udp", value));
+        let default = match scheme {
+            "udp" | "tcp" => 53,
+            "tls" => 853,
+            "https" => 443,
+            _ => anyhow::bail!("unsupported upstream protocol"),
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap();
+        ensure!(scheme == "https" || authority == rest, "path requires HTTP");
+        ensure!(!value.contains('#'), "invalid upstream fragment");
+        let (host, port) = host_port(authority, default)?;
+        let values = match addresses {
+            Some(Addresses::Many(v)) => v,
+            Some(Addresses::One(v)) => vec![v],
+            None => vec![String::new()],
+        };
+        let raw = match values.as_slice() {
+            [] => anyhow::bail!("empty dial_addr list"),
+            [one] => one.split(',').collect::<Vec<_>>(),
+            many => many.iter().map(String::as_str).collect(),
+        };
+        let mut endpoints = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for item in &raw {
+            let (dest, port) = if item.is_empty() && raw.len() == 1 {
+                (host, port)
+            } else {
+                host_port(item.trim(), if raw.len() > 1 { port } else { default })?
+            };
+            let ip = dest.parse::<IpAddr>().ok();
+            if raw.len() > 1 {
+                let addr = SocketAddr::new(
+                    ip.context("multiple dial_addr targets require IP addresses")?,
+                    port,
+                );
+                if !seen.insert(addr) {
+                    continue;
+                }
+            }
+            let endpoint = match scheme {
+                "tls" => Endpoint::Tls(Box::new(Dot::new(host, Dial(dest.into(), port), idle)?)),
+                "https" => {
+                    Endpoint::Https(Box::new(Doh::new(value, Dial(dest.into(), port), idle)?))
+                }
+                _ => Endpoint::Plain(Plain::new(
+                    SocketAddr::new(ip.context("expected numeric UDP/TCP destination")?, port),
+                    scheme == "tcp",
+                    idle,
+                )),
+            };
+            endpoints.push(endpoint);
+        }
+        Ok(Self {
+            endpoints,
+            next: AtomicUsize::new(0),
+        })
+    }
+
+    async fn exchange(&self, q: &Query<'_>, deadline: Instant) -> Option<Vec<u8>> {
+        let n = self.endpoints.len();
+        if n == 1 {
+            return self.endpoints[0].exchange(q).await;
+        }
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % n;
+        for i in 0..n {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let until = now + (deadline - now) / (n - i) as u32;
+            let endpoint = &self.endpoints[(start + i) % n];
+            if let Ok(Some(reply)) = timeout_at(until, endpoint.exchange(q)).await {
+                return Some(reply);
+            }
+        }
+        None
+    }
+}
+
+impl Endpoint {
+    async fn exchange(&self, q: &Query<'_>) -> Option<Vec<u8>> {
+        match self {
+            Self::Plain(plain) => plain.exchange(q).await,
+            Self::Tls(tls) => Box::pin(tls.exchange(q)).await,
+            Self::Https(https) => Box::pin(https.exchange(q)).await,
+        }
+    }
+}
+
+struct Plain {
     addr: SocketAddr,
     tcp: bool,
     datagrams: Pool<UdpSocket>,
     streams: Pool<TcpStream>,
 }
 
-impl Target {
-    fn parse(value: &str, idle: u32) -> Result<Self> {
-        let tcp = value.starts_with("tcp://");
-        let value = value
-            .strip_prefix("udp://")
-            .or_else(|| value.strip_prefix("tcp://"))
-            .unwrap_or(value);
-        let addr = match value.parse::<IpAddr>() {
-            Ok(ip) => SocketAddr::new(ip, 53),
-            Err(_) => value
-                .parse::<SocketAddr>()
-                .context("expected a numeric UDP or TCP upstream")?,
-        };
-        ensure!(addr.port() != 0, "missing upstream port");
-        Ok(Self {
+impl Plain {
+    fn new(addr: SocketAddr, tcp: bool, idle: u32) -> Self {
+        Self {
             addr,
             tcp,
             datagrams: Pool::new(Duration::from_secs(if idle == 0 {
@@ -75,7 +205,7 @@ impl Target {
             } else {
                 idle.into()
             })),
-        })
+        }
     }
 
     async fn exchange(&self, q: &Query<'_>) -> Option<Vec<u8>> {
@@ -141,11 +271,15 @@ impl Target {
     }
 }
 
-async fn tcp_exchange(stream: &mut TcpStream, sent: &[u8]) -> std::io::Result<Vec<u8>> {
+pub async fn tcp_exchange(
+    stream: &mut (impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin),
+    sent: &[u8],
+) -> std::io::Result<Vec<u8>> {
     let mut frame = Vec::with_capacity(sent.len() + 2);
     frame.extend_from_slice(&(sent.len() as u16).to_be_bytes());
     frame.extend_from_slice(sent);
     stream.write_all(&frame).await?;
+    stream.flush().await?;
     let mut buf = vec![0; stream.read_u16().await? as usize];
     stream.read_exact(&mut buf).await?;
     Ok(buf)
@@ -197,6 +331,7 @@ impl Forward {
                 options.upstreams.push(Upstream {
                     tag: String::new(),
                     idle_timeout: 0,
+                    dial_addr: None,
                     addr: addr.to_owned(),
                 });
             }
@@ -224,7 +359,11 @@ impl Forward {
                 up.tag.is_empty() || tags.insert(up.tag),
                 "duplicate upstream tag"
             );
-            targets.push(Arc::new(Target::parse(&up.addr, up.idle_timeout)?));
+            targets.push(Arc::new(Target::parse(
+                &up.addr,
+                up.idle_timeout,
+                up.dial_addr,
+            )?));
         }
         let width = (o.concurrent.clamp(1, 3) as usize).min(targets.len());
         let budget = Duration::from_millis(if o.timeout_ms == 0 {
@@ -292,7 +431,7 @@ impl Forward {
             if self.width == 1 {
                 let target = &self.targets[pos];
                 pos = (pos + 1) % n;
-                if let Ok(Some(reply)) = timeout_at(deadline, target.exchange(&q)).await {
+                if let Ok(Some(reply)) = timeout_at(deadline, target.exchange(&q, deadline)).await {
                     return Some(reply);
                 }
                 continue;
@@ -302,7 +441,7 @@ impl Forward {
                 let target = self.targets[pos].clone();
                 pos = (pos + 1) % n;
                 let q = q.clone();
-                tasks.spawn(async move { target.exchange(&q).await });
+                tasks.spawn(async move { target.exchange(&q, deadline).await });
             }
             let mut fallback = None;
             while let Ok(Some(result)) = timeout_at(deadline, tasks.join_next()).await {

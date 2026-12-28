@@ -1,0 +1,214 @@
+//! Encrypted DNS transports. The physical dial target is independent of the
+//! certificate identity, HTTP authority and DoH endpoint path.
+use crate::{
+    pool::{Lease, Pool},
+    wire::{Query, word},
+};
+use anyhow::{Result, ensure};
+use axum::http::{Request, Uri};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use http_body_util::{BodyExt, Empty, Limited};
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper_util::{
+    client::legacy::Client,
+    rt::{TokioExecutor, TokioIo, TokioTimer},
+};
+use percent_encoding::percent_decode_str;
+use std::{
+    io,
+    pin::Pin,
+    sync::{Arc, OnceLock},
+    task::{Context, Poll},
+    time::Duration,
+};
+use tokio::net::TcpStream;
+use tokio_rustls::{
+    TlsConnector,
+    client::TlsStream,
+    rustls::{ClientConfig, RootCertStore, pki_types::ServerName},
+};
+use tower_service::Service;
+
+fn config() -> Result<ClientConfig> {
+    static ROOTS: OnceLock<Arc<RootCertStore>> = OnceLock::new();
+    let roots = ROOTS.get_or_init(|| {
+        let mut roots = RootCertStore::empty();
+        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+        Arc::new(roots)
+    });
+    ensure!(!roots.is_empty(), "no trusted CA certificates found");
+    Ok(ClientConfig::builder_with_provider(Arc::new(
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()?
+    .with_root_certificates(roots.clone())
+    .with_no_client_auth())
+}
+
+#[derive(Clone)]
+pub struct Dial(pub Arc<str>, pub u16);
+
+impl Dial {
+    async fn connect(&self) -> io::Result<TcpStream> {
+        let socket = TcpStream::connect((&*self.0, self.1)).await?;
+        socket.set_nodelay(true)?;
+        Ok(socket)
+    }
+}
+
+impl Service<Uri> for Dial {
+    type Response = TokioIo<TcpStream>;
+    type Error = io::Error;
+    type Future = Pin<Box<dyn Future<Output = io::Result<Self::Response>> + Send>>;
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+    fn call(&mut self, _: Uri) -> Self::Future {
+        let dial = self.clone();
+        Box::pin(async move { Ok(TokioIo::new(dial.connect().await?)) })
+    }
+}
+
+pub struct Dot {
+    tls: TlsConnector,
+    name: ServerName<'static>,
+    dial: Dial,
+    streams: Pool<TlsStream<TcpStream>>,
+}
+
+impl Dot {
+    pub fn new(host: &str, dial: Dial, idle: u32) -> Result<Self> {
+        let name = ServerName::try_from(host.to_owned())?;
+        Ok(Self {
+            tls: TlsConnector::from(Arc::new(config()?)),
+            name,
+            dial,
+            streams: Pool::new(Duration::from_secs(if idle == 0 {
+                10
+            } else {
+                idle.into()
+            })),
+        })
+    }
+
+    pub async fn exchange(&self, q: &Query<'_>) -> Option<Vec<u8>> {
+        let mut sent = q.upstream();
+        let mut id = word(&sent, 0);
+        if let Some(mut lease) = self.streams.take(&mut id) {
+            sent[..2].copy_from_slice(&id.to_be_bytes());
+            if let Ok(buf) = crate::forward::tcp_exchange(&mut lease.socket, &sent).await {
+                let reply = q.validate(&buf, &sent)?;
+                self.streams.put(lease);
+                return Some(reply);
+            }
+        }
+        let stream = self.dial.connect().await.ok()?;
+        let mut stream = self.tls.connect(self.name.clone(), stream).await.ok()?;
+        let buf = crate::forward::tcp_exchange(&mut stream, &sent)
+            .await
+            .ok()?;
+        let reply = q.validate(&buf, &sent)?;
+        self.streams.put(Lease::new(stream, id));
+        Some(reply)
+    }
+}
+
+#[derive(Clone)]
+struct ConnectHttps(HttpsConnector<Dial>);
+
+impl Service<Uri> for ConnectHttps {
+    type Response = <HttpsConnector<Dial> as Service<Uri>>::Response;
+    type Error = <HttpsConnector<Dial> as Service<Uri>>::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.0.poll_ready(cx)
+    }
+    fn call(&mut self, uri: Uri) -> Self::Future {
+        let connect = self.0.call(uri);
+        Box::pin(async move { tokio::time::timeout(Duration::from_secs(3), connect).await? })
+    }
+}
+
+pub struct Doh {
+    prefix: String,
+    client: Client<ConnectHttps, Empty<axum::body::Bytes>>,
+}
+
+impl Doh {
+    pub fn new(addr: &str, dial: Dial, idle: u32) -> Result<Self> {
+        let uri: Uri = addr
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid HTTPS URL"))?;
+        let host = uri
+            .host()
+            .ok_or_else(|| anyhow::anyhow!("missing DoH host"))?;
+        ServerName::try_from(host.trim_start_matches('[').trim_end_matches(']'))?;
+        let mut prefix = format!(
+            "https://{}{}?",
+            uri.authority()
+                .ok_or_else(|| anyhow::anyhow!("missing DoH authority"))?,
+            uri.path()
+        );
+        for arg in uri
+            .query()
+            .unwrap_or_default()
+            .split('&')
+            .filter(|s| !s.is_empty())
+        {
+            let key = arg.split_once('=').map_or(arg, |(k, _)| k);
+            if !percent_decode_str(key).eq(b"dns".iter().copied()) {
+                prefix.push_str(arg);
+                prefix.push('&');
+            }
+        }
+        prefix.push_str("dns=");
+        let connector = HttpsConnectorBuilder::new()
+            .with_tls_config(config()?)
+            .https_only()
+            .enable_http1()
+            .enable_http2()
+            .wrap_connector(dial);
+        let client = Client::builder(TokioExecutor::new())
+            .timer(TokioTimer::new())
+            .http2_max_header_list_size(4096)
+            .http2_keep_alive_interval(Duration::from_secs(30))
+            .http2_keep_alive_timeout(Duration::from_secs(5))
+            .http2_keep_alive_while_idle(true)
+            .pool_timer(TokioTimer::new())
+            .pool_idle_timeout(Duration::from_secs(if idle == 0 {
+                30
+            } else {
+                idle.into()
+            }))
+            .pool_max_idle_per_host(8)
+            // Hyper may finish a speculative connection after pool checkout.
+            // Bound its complete TCP and TLS handshake independently.
+            .build(ConnectHttps(connector));
+        Ok(Self { prefix, client })
+    }
+
+    pub async fn exchange(&self, q: &Query<'_>) -> Option<Vec<u8>> {
+        let mut sent = q.upstream();
+        sent[..2].fill(0);
+        let mut url = String::with_capacity(self.prefix.len() + sent.len().div_ceil(3) * 4);
+        url.push_str(&self.prefix);
+        URL_SAFE_NO_PAD.encode_string(&sent, &mut url);
+        let request = Request::get(url)
+            .header("accept", "application/dns-message")
+            .body(Empty::new())
+            .ok()?;
+        let response = self.client.request(request).await.ok()?;
+        if response.status() != 200 {
+            // Let HTTP/1.1 reuse the connection for small error responses.
+            // The outer exchange deadline also bounds this drain.
+            let _ = Limited::new(response.into_body(), 1024).collect().await;
+            return None;
+        }
+        let body = Limited::new(response.into_body(), 65535)
+            .collect()
+            .await
+            .ok()?
+            .to_bytes();
+        q.validate(&body, &sent)
+    }
+}

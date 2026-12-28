@@ -284,3 +284,26 @@ fn reject_invalid_reload_options() {
         );
     }
 }
+
+#[test]
+fn check_upstream_dial_addresses() {
+    let example = include_str!("../examples/encrypted.yaml");
+    assert!(config::compile(example).is_ok());
+    assert!(
+        config::compile(&example.replace("https://resolver.example", "https://bad..example"))
+            .is_err()
+    );
+    for bad in [
+        "[]",
+        "[127.0.0.1, example.test]",
+        "['127.0.0.1:0']",
+        "['[::1]:123456']",
+        "'127.0.0.1,'",
+    ] {
+        assert!(
+            config::compile(&example.replace(r#"["192.0.2.1:443", "[2001:db8::1]:443"]"#, bad))
+                .is_err(),
+            "{bad}"
+        );
+    }
+}

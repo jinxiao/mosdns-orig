@@ -1,4 +1,5 @@
 """Run against a built native binary on Linux. Uses only loopback sockets."""
+import base64
 import contextlib
 import http.client
 import os
@@ -38,7 +39,7 @@ def response(data, flags=0x8180, ttl=30):
 
 
 @contextlib.contextmanager
-def running(rules, upstream="", listen="127.0.0.1", limit=64, tcp=None, api=None):
+def running(rules, upstream="", listen="127.0.0.1", limit=64, tcp=None, api=None, ca=None):
     with local_socket() as probe, socket.socket() as stream:
         port = probe.getsockname()[1]
         if tcp is not None:
@@ -64,7 +65,8 @@ def running(rules, upstream="", listen="127.0.0.1", limit=64, tcp=None, api=None
       entry: main
       max_concurrent: {limit}
 {extra}""")
-        p = subprocess.Popen([BINARY, "start", "-c", config], env=ENV, stderr=subprocess.PIPE)
+        env = ENV if ca is None else dict(ENV, SSL_CERT_FILE=str(ca))
+        p = subprocess.Popen([BINARY, "start", "-c", config], env=env, stderr=subprocess.PIPE)
         try:
             import select
             assert select.select([p.stderr], [], [], 5)[0], "startup timeout"
@@ -88,6 +90,121 @@ def forward(*endpoints, options="", timeout=500):
 
 
 class UDP(unittest.TestCase):
+    def test_upstream_addresses(self):
+        with local_socket() as first, local_socket() as second, local_socket() as s:
+            a, b = [f"127.0.0.1:{sock.getsockname()[1]}" for sock in (first, second)]
+            for targets in (f'["{a}", "{a}", "{b}"]', f'"{a}, {b}"'):
+                provider = f"""  - tag: up
+    type: forward
+    args:
+      timeout_ms: 600
+      upstreams:
+        - addr: udp://example.test
+          dial_addr: {targets}"""
+                with running("      - exec: $up", provider) as port:
+                    for i, sock in enumerate((first, second, first)):
+                        s.sendto(query(50+i), ("127.0.0.1", port))
+                        packet, client = sock.recvfrom(2048)
+                        if i == 2:  # leave the first connection unanswered
+                            packet, client = second.recvfrom(2048)
+                            sock = second
+                        sock.sendto(response(packet, flags=0x8183 if i == 1 else 0x8180), client)
+                        data = s.recv(2048)
+                        self.assertEqual((data[1], data[3] & 15), (50+i, 3 if i == 1 else 0))
+
+    def test_stalled_doh_handshake(self):
+        with socket.socket() as server, local_socket() as s:
+            server.bind(("127.0.0.1", 0))
+            server.settimeout(5)
+            server.listen()
+            provider = f"""  - tag: up
+    type: forward
+    args:
+      upstreams:
+        - addr: "https://127.0.0.1:{server.getsockname()[1]}/dns-query" """
+            with running("      - exec: $up", provider) as port:
+                s.settimeout(5)
+                start = time.monotonic()
+                s.sendto(query(7), ("127.0.0.1", port))
+                with server.accept()[0]:
+                    self.assertEqual(s.recv(2048)[3] & 15, 2)
+                    self.assertLess(time.monotonic() - start, 4.7)
+                    self.assertGreater(time.monotonic() - start, 2.5)
+
+    def test_encrypted_upstreams(self):
+        with tempfile.TemporaryDirectory() as folder, socket.socket() as server, local_socket() as s:
+            cert, key = Path(folder) / "cert.pem", Path(folder) / "key.pem"
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                            "-subj", "/CN=resolver.test", "-addext", "subjectAltName=DNS:resolver.test",
+                            "-addext", "basicConstraints=critical,CA:FALSE",
+                            "-days", "1", "-keyout", key, "-out", cert],
+                           check=True, capture_output=True)
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(cert, key)
+            names = []
+            ctx.set_servername_callback(lambda sock, name, context: names.append(name))
+            server.bind(("127.0.0.1", 0))
+            server.settimeout(3)
+            server.listen()
+            dial = f"127.0.0.1:{server.getsockname()[1]}"
+            for scheme in ("tls", "https"):
+                suffix = "/dns-query?key=a%26b&%64ns=old&key=2" if scheme == "https" else ""
+                provider = f"""  - tag: up
+    type: forward
+    args:
+      timeout_ms: 1800
+      upstreams:
+        - addr: "{scheme}://resolver.test{suffix}"
+          dial_addr: "{dial}" """
+                def ask(i):
+                    s.sendto(query(i), ("127.0.0.1", port))
+                with running("      - exec: $up", provider, ca=cert) as port:
+                    ask(1)
+                    with server.accept()[0] as raw:
+                        raw.settimeout(3)
+                        with ctx.wrap_socket(raw, server_side=True) as conn, conn.makefile("rb") as reader:
+                            self.assertEqual(names[-1], "resolver.test")
+                            for i in ((1, 9, 2, 3) if scheme == "https" else (1, 2, 3)):
+                                if i != 1:
+                                    ask(i)
+                                if scheme == "https":
+                                    method, url, version = reader.readline().strip().split()
+                                    headers = http.client.parse_headers(reader)
+                                    self.assertEqual((method, headers["host"], headers["accept"]),
+                                                     (b"GET", "resolver.test", "application/dns-message"))
+                                    prefix, encoded = url.split(b"dns=")
+                                    self.assertEqual(prefix, b"/dns-query?key=a%26b&key=2&")
+                                    packet = base64.urlsafe_b64decode(encoded+b"==")
+                                    self.assertEqual(packet[:2], b"\0\0")
+                                else:
+                                    packet = read_reply(reader)
+                                self.assertEqual(packet[12:-11], query(i)[12:-11])
+                                if i == 9:
+                                    conn.sendall(b"HTTP/1.1 503 Busy\r\nContent-Length: 4\r\n\r\n")
+                                    time.sleep(.05)
+                                    conn.sendall(b"busy")
+                                    self.assertEqual(s.recv(2048)[3] & 15, 2)
+                                    continue  # next request reuses this TLS connection
+                                reply = response(packet)
+                                if i == 3:
+                                    reply = bytes([reply[0] ^ 1]) + reply[1:]
+                                if scheme == "https":
+                                    conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n"
+                                                 b"Content-Length: %d\r\n\r\n" % len(reply) + reply)
+                                else:
+                                    conn.sendall(frame(reply))
+                                data = s.recv(2048)
+                                self.assertEqual((data[1], data[3] & 15), (i, 2 if i == 3 else 0))
+                # The physical IP is reachable, but the certificate must still
+                # be valid for the logical upstream hostname.
+                with running("      - exec: $up", provider.replace("resolver.test", "wrong.test"), ca=cert) as port:
+                    ask(4)
+                    with server.accept()[0] as raw:
+                        raw.settimeout(3)
+                        with self.assertRaises(ssl.SSLError):
+                            ctx.wrap_socket(raw, server_side=True)
+                    self.assertEqual(s.recv(2048)[3] & 15, 2)
+
     def test_dns_label_boundaries(self):
         provider = """  - type: domain_set
     tag: sites

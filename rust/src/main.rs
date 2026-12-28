@@ -8,6 +8,7 @@ mod hosts;
 mod pool;
 mod records;
 mod reload;
+mod secure;
 mod sets;
 mod sni;
 mod string_exp;

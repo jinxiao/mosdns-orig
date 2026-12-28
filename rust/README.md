@@ -26,7 +26,7 @@ MOSDNS_WORKERS=2 "$bin" start -c rust/examples/core.yaml
 | domain_set | exps、files、sets、geosite。匹配普通 ASCII 域名、domain:、full:、keyword: 和 regexp:。正则使用 Rust regex 语法。后缀匹配按 DNS 标签划分，单个标签内的字面点不作为分隔符，这一点与 Go 文本匹配器有差异。 |
 | ip_set | ips、files、sets、geoip，支持 IPv4 和 IPv6 单地址与 CIDR。 |
 | cache | size、nxdomain_ttl、servfail_ttl。命中后用 has_resp 和 accept 提前结束。 |
-| forward | 数字 IP、可选端口、udp:// 和 tcp://，upstreams 下的 addr、tag 和 idle_timeout（秒），strategy、concurrent、timeout_ms、retries。默认 race 每轮一个，显式并发上限 3，round_robin 每轮一个。UDP 收到有效 TC 应答时向同一上游改用 TCP。 |
+| forward | udp://、tcp://、tls:// 和 https://，upstreams 下的 addr、tag、dial_addr 和 idle_timeout（秒），strategy、concurrent、timeout_ms、retries。默认 race 每轮一个，显式并发上限 3，round_robin 每轮一个。UDP 收到有效 TC 应答时向同一上游改用 TCP。 |
 
 原生入口只处理标准单问题 QUERY，问题名使用未压缩标签，可带一个 EDNS0 OPT。按原版基础路径重建 OPT，保留 DO，向上游声明 1200 字节，过滤客户端选项。UDP 超出客户端限制时返回带问题的 TC 应答，TCP 回复按 16 位帧长限制，不受 EDNS 声明的 UDP 长度影响。支持的语法不代表所有报文编码和日志行为逐字节一致。
 
@@ -44,6 +44,12 @@ MOSDNS_WORKERS=2 "$bin" start -c rust/examples/core.yaml
 
 可以在 `qname`、`cname`、`client_ip`、`resp_ip` 和 `ptr_ip` 后混合使用内联规则、`$集合标签` 和 `&文本文件`。本地 GeoSite 和 GeoIP 数据源的 `file`、`tags` 及 GeoSite 属性选择见[分组文档](../docs/geodata.md)。请在启动目录下检查相对路径。示例见 [sets.yaml](examples/sets.yaml)。
 
+### 加密上游和多地址拨号
+
+DoT 默认端口为 853，DoH 默认端口为 443。DoH 用 GET，支持 HTTP/1.1 和 HTTP/2，保留 URL 上已有的非 dns 参数。加密上游根据 addr 校验证书，默认使用系统信任库，私有 CA 可以通过 SSL_CERT_FILE 指定。设置 SSL_CERT_FILE 或 SSL_CERT_DIR 会替换默认信任来源，若同时需要公共 CA，请提供合并的证书包。未配置 dial_addr 时，域名上游使用系统解析器，请避免指向本服务造成递归。
+
+dial_addr 支持单个地址、逗号分隔的地址和 YAML 列表。多地址必须是 IP 或 IP:端口，每个请求轮换起始地址。错误或超时后用剩余预算尝试下一个地址。NXDOMAIN 等有效 DNS 应答不会触发换址。多地址省略端口时继承 addr 的端口，单地址省略端口时使用协议默认端口。使用非标准端口时建议显式指定。示例见 [encrypted.yaml](examples/encrypted.yaml)。
+
 ### 规则热重载
 
 命名集合支持 [auto_reload、manual_reload 和 reload_interval](../docs/rule-reload.md)。定时检查默认每 60 秒执行一次。更新时会在后台构建整个集合，解析失败或文件在加载期间变化时保留原有规则。嵌套的集合引用会自动看到更新。直接写在匹配器里的 &文件名只在启动时读取。
@@ -52,7 +58,7 @@ MOSDNS_WORKERS=2 "$bin" start -c rust/examples/core.yaml
 
 ### 现有完整配置
 
-原生检查会拒绝未实现的字段或插件，例如 include、状态页、DoH/DoQ 入站、加密上游、健康检查、lazy_cache_ttl、持久化缓存和 ECS 策略。不会跳过不认识的策略继续解析。需要这些能力时可保留现有 Go 启动方式，或显式提供原版程序的绝对路径。
+原生检查会拒绝未实现的字段或插件，例如 include、状态页、DoH/DoQ 入站、DoQ/HTTP3 上游、健康检查、lazy_cache_ttl、持久化缓存和 ECS 策略。不会跳过不认识的策略继续解析。需要这些能力时可保留现有 Go 启动方式，或显式提供原版程序的绝对路径。
 
 ```sh
 go version
@@ -69,9 +75,9 @@ MOSDNS_GO="$PWD/mosdns-go" "$bin" start -c config.yaml
 
 - 每个工作线程有一个 Tokio 事件循环，使用 SO_REUSEPORT 按流分配请求。默认按可用 CPU 数选择，最多 32。MOSDNS_WORKERS 可设为 1 至 256。单个客户端源端口可能始终落在同一线程。通配监听通过 IP_PKTINFO 或 IPV6_PKTINFO 选择回复源地址。
 - 各线程共享分片 LRU，容量为各分片之和。缓存键保留除 ID 以外的原始问题、标志和 EDNS 数据，大小写或选项不同时会分开缓存。缓存中保存验证过的编码结果及各记录 TTL 偏移。命中时更新 ID、按单调时钟扣减 TTL，保留 OPT 标志。跳过 TC、超长消息和本地产生的超时错误。默认 NXDOMAIN 保存 30 秒，收到的 SERVFAIL 保存 5 秒，设为 0 可分别禁用。
-- 每个 forward 实例只合并除 ID 外逐字节一致的在途请求。独立联网查询使用随机 ID，独占连接到指定对端的套接字，验证应答方向、ID、问题和报文结构。竞速取先到的 NOERROR 或 NXDOMAIN，其他有效应答留作本轮后备。整条处理链预算 5 秒，转发预算按剩余轮数分配。成功校验后才将连接放回池中，取消和超时都会关闭连接。
+- 每个 forward 实例只合并除 ID 外逐字节一致的在途请求。UDP、TCP 和 DoT 使用随机 ID，独占连接到指定对端的套接字，验证应答方向、ID、问题和报文结构。竞速取先到的 NOERROR 或 NXDOMAIN，其他有效应答留作本轮后备。整条处理链预算 5 秒，转发预算按剩余轮数分配。UDP、TCP 和 DoT 在成功校验后才将连接放回池中，取消和超时会关闭相应连接。DoH 使用 DNS ID 0 和独立的 HTTP 连接池，每个拨号地址最多保留 8 条空闲连接，默认空闲超时 30 秒。HTTP/2 支持多路复用。
 - Rust 的 udp_server.args.max_concurrent 只限制每个监听器等待转发或 sleep 的请求，包括合并后的等待者。默认 4096。满额时新的等待请求快速返回 SERVFAIL，本地应答和缓存命中继续工作。zero 同名选项限制所有处理中的请求，触顶丢包。要三版共用配置，请省略该字段。
-- 每个上游每种传输最多保留 64 条空闲连接，全进程最多保留 256 条。UDP 默认空闲 300 秒，TCP 默认 10 秒。配置 idle_timeout 可覆盖两者。同一套接字最多处理 64 次查询，事务 ID 不重复。UDP 源端口可能连续复用。
+- UDP、TCP 和 DoT 每个拨号地址每种传输最多保留 64 条空闲连接，全进程最多保留 256 条。UDP 默认空闲 300 秒，TCP 和 DoT 默认 10 秒。配置 idle_timeout 可覆盖默认值。同一套接字最多处理 64 次查询，事务 ID 不重复。UDP 源端口可能连续复用。
 - 每个等待中的独立上游尝试会占用文件描述符，部署时按监听器数、并发、竞速宽度设置文件描述符限制及临时端口余量。共享接收缓冲按工作线程分配。非阻塞 UDP 发送遇到内核拥塞可能丢包。不要将未设置访问控制的递归服务暴露到公网。
 
 ## 验证
