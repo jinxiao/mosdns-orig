@@ -30,7 +30,10 @@ fn run(sockets: &[UdpSocket], start: u32, batches: u32, forward: bool) -> io::Re
         for j in 0..BATCH {
             let flow = usize::from(j) % sockets.len();
             let n = sockets[flow].recv(&mut reply)?;
-            assert_eq!(n, query.len() + 16);
+            assert!(
+                n == query.len() + 16 || n == query.len() * 2 - 2,
+                "unexpected response length {n}"
+            );
             let i = u16::from_be_bytes([reply[0], reply[1]]).wrapping_sub(base);
             assert!(i < BATCH && seen & (1 << i) == 0, "unexpected response ID");
             assert_eq!(
@@ -39,20 +42,27 @@ fn run(sockets: &[UdpSocket], start: u32, batches: u32, forward: bool) -> io::Re
                 "unexpected response flow"
             );
             seen |= 1 << i;
-            assert_eq!(&reply[2..8], &[0x81, 0x80, 0, 1, 0, 1]);
+            assert_eq!(&reply[2..12], &[0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0]);
             if forward {
-                assert_eq!(&reply[8..12], &[0; 4]);
-                assert_eq!(
-                    &reply[query.len()..n - 4],
-                    &[192, 12, 0, 1, 0, 1, 0, 0, 1, 44, 0, 4]
-                );
                 set_label(
                     &mut query,
                     (start + batch) * u32::from(BATCH) + u32::from(i),
                 );
             }
             assert_eq!(&reply[12..query.len()], &query[12..]);
-            assert_eq!(&reply[n - 4..n], &[192, 0, 2, 1]);
+            // Go may repeat the owner instead of using a compression pointer.
+            let owner = &reply[query.len()..n - 14];
+            assert!(
+                owner == [192, 12] || owner == &query[12..query.len() - 4],
+                "unexpected owner name"
+            );
+            assert_eq!(&reply[n - 14..n - 10], &[0, 1, 0, 1]);
+            let ttl = u32::from_be_bytes(reply[n - 10..n - 6].try_into().unwrap());
+            assert!(
+                ttl == 300 || !forward && (1..=300).contains(&ttl),
+                "unexpected TTL {ttl}"
+            );
+            assert_eq!(&reply[n - 6..n], &[0, 4, 192, 0, 2, 1]);
         }
     }
     Ok(())

@@ -5,6 +5,7 @@ import errno
 import ipaddress
 import json
 import os
+import re
 import select
 import shutil
 from pathlib import Path
@@ -994,6 +995,97 @@ $GENERATE 1-2 new$ A (
                         "-days", "1", "-keyout", key, "-out", cert],
                        check=True, capture_output=True)
         return cert, key
+
+    def test_enabled_plugin_inventory(self):
+        # Compare each registration kind separately. Some packages (mark,
+        # sequence, dual_selector) register several independent entry points.
+        root = Path(__file__).resolve().parents[2] / "plugin"
+        enabled = re.findall(r'_\s+"[^"]+/plugin/([^"]+)"', (root / "enabled_plugins.go").read_text())
+        registrations = {"RegNewPersetPluginFunc":set(), "RegNewPluginFunc":set(), "MustRegExecQuickSetup":set(), "MustRegMatchQuickSetup":set()}
+        for package in enabled:
+            files = (root / package).glob("*.go")
+            source = "\n".join(p.read_text() for p in files if not p.name.endswith("_test.go"))
+            names = re.findall(r'\bPluginType\s*=\s*"([^"]+)"', source)
+            found = False
+            for kind, keys in registrations.items():
+                for token in re.findall(r"\b"+kind+r"\(\s*([^,]+),", source):
+                    if token.startswith("typ "):  # function declaration in sequence
+                        continue
+                    name = names[0] if token == "PluginType" else json.loads(token)
+                    self.assertNotIn(name, keys, (package, kind))
+                    keys.add(name)
+                    found = True
+            self.assertTrue(found, package)
+        self.assertTrue(enabled)
+        with tempfile.TemporaryDirectory() as folder:
+            cert, key = self.quic_certificate(folder)
+            named = dict(
+                domain_set=dict(exps=["full:test"]),
+                ip_set=dict(ips=["192.0.2.0/24"]),
+                arbitrary=dict(rules=["test. 60 IN A 192.0.2.1"]),
+                cache=dict(size=1024),
+                ecs_handler=dict(forward=True),
+                forward=dict(upstreams=[dict(addr="127.0.0.1:5300")]),
+                hosts=dict(entries=["test 192.0.2.1"]),
+                rate_limiter=dict(qps=10),
+                redirect=dict(rules=["test dest.test"]),
+                reverse_lookup=dict(size=1024),
+                sequence=[dict(exec="reject 3")],
+                fallback=dict(primary="child",secondary="child"),
+                sleep=dict(duration=1),
+                http_server=dict(listen="127.0.0.1:5353",entries=[dict(path="/dns",exec="child")]),
+                quic_server=dict(listen="127.0.0.1:5354",entry="child",cert=str(cert),key=str(key)),
+                tcp_server=dict(listen="127.0.0.1:5355",entry="child"),
+                udp_server=dict(listen="127.0.0.1:5356",entry="child"))
+            actions = [
+                "accept", "black_hole 192.0.2.1", "cache 1024", "debug_print", "drop_resp",
+                "ecs 192.0.2.1", "forward 127.0.0.1:5300", "forward_edns0opt 3 15", "goto child",
+                "ipset test,inet,24", "jump child", "mark 4", "metrics_collector incoming",
+                "nftset inet,filter,test,ipv4_addr,24", "prefer_ipv4", "prefer_ipv6", "query_summary",
+                "query_trace", "reject 3", "return", "sleep 1", "ttl 60"]
+            matchers = [
+                "_true", "_false", "client_ip 127.0.0.1", "cname full:test", "env MOSDNS_TEST_MODE compare",
+                "has_resp", "has_wanted_ans", "mark 4", "ptr_ip 192.0.2.1", "qclass 1",
+                "qname full:test", "qtype 1", "random 1", "rcode 0", "resp_ip 192.0.2.1",
+                "string_exp server_name eq resolver.test"]
+            self.assertEqual({"_sleep_500ms"}, registrations["RegNewPersetPluginFunc"])
+            self.assertEqual(set(named), registrations["RegNewPluginFunc"])
+            self.assertEqual({s.split()[0] for s in actions}, registrations["MustRegExecQuickSetup"])
+            self.assertEqual({s.split()[0] for s in matchers}, registrations["MustRegMatchQuickSetup"])
+            if not sys.platform.startswith("linux"):
+                # Go provides no-op netfilter stubs, Rust reports unsupported.
+                for item in actions.copy():
+                    if item.split()[0] not in ("ipset", "nftset"):
+                        continue
+                    actions.remove(item)
+                    path = Path(folder) / "netfilter.json"
+                    path.write_text(json.dumps(dict(plugins=[sequence("main", item)])))
+                    for binary in (GO, RUST):
+                        res = subprocess.run([binary, "config", "check", "-c", path],
+                                             capture_output=True, env=ENV, timeout=5)
+                        self.assertEqual(res.returncode == 0, binary == GO)
+            plugins = [sequence("child", "reject 3")]
+            plugins += [dict(tag=f"p{i}", type=key, args=args) for i,(key,args) in enumerate(named.items())]
+            plugins.append(sequence("inline", "$_sleep_500ms", *(dict(matches="_false",exec=action) for action in actions),
+                                    *(dict(matches=match,exec="return") for match in matchers)))
+            path = Path(folder) / "all.json"
+            path.write_text(json.dumps(dict(plugins=plugins)))
+            for binary in (GO, RUST):
+                proc = subprocess.run([binary,"config","check","-c",path],capture_output=True,env=ENV,timeout=5)
+                self.assertEqual(proc.returncode, 0, (binary, proc.stdout[-500:], proc.stderr[-500:]))
+                if binary == RUST:
+                    self.assertIn(b"native Rust",proc.stdout)
+
+            # Also construct the full registry at runtime. Keep all forward
+            # and firewall actions unreachable and all listeners on loopback.
+            for args in named.values():
+                if isinstance(args, dict) and "listen" in args:
+                    args["listen"] = "127.0.0.1:0"
+            plugins.append(sequence("main", "black_hole 192.0.2.1"))
+            for binary in (GO, RUST):
+                # Wait until the API is up, not just the first UDP listener.
+                result = resolve(binary, plugins, [("registry.test", 1)], before=lambda port:None)
+                self.assertEqual(result[0][-1][-1], bytes([192,0,2,1]))
 
     def test_probe(self):
         def exchange(stream):

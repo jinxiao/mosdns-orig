@@ -13,6 +13,8 @@ MOSDNS_WORKERS=2 "$bin" start -c rust/examples/core.yaml
 
 ## 原生兼容范围
 
+[兼容性验证记录](PARITY.md)列出 Go 插件入口清单、差分测试范围、性能数据和未验证项。
+
 | 配置 | 支持范围 |
 |---|---|
 | CLI | `start`、`config check` 支持 `-c` 和 `--config`，自动查找 config.json、config.toml、config.yaml、config.yml。支持 `version`、`config gen`、`config conv`。 |
