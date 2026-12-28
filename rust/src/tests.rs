@@ -286,6 +286,18 @@ fn jump_cache_retains_existing_answer_at_return_boundary() {
 }
 
 #[test]
+fn reject_conflicting_plugin_mounts() {
+    let example = "plugins:\n  - {tag: x, type: cache}\n  - {tag: x/, type: reverse_lookup}\n";
+    assert!(
+        config::compile(example)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("duplicate plugin API mount")
+    );
+}
+
+#[test]
 fn reject_invalid_reload_options() {
     let yaml = include_str!("../examples/sets.yaml");
     for option in [

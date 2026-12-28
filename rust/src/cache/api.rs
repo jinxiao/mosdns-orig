@@ -27,15 +27,24 @@ const MAX_TRANSFER: u64 = 512 << 20;
 const MAX_DECODED: u64 = 4 << 30;
 
 struct Api {
+    manual: HashMap<String, crate::reload::Job>,
     reverse: ReverseRoutes,
     caches: Caches,
     transfers: Arc<Semaphore>,
 }
 
+// Mount("x") also serves "x/". Mount("x/") only serves "x/".
+fn mounted<'a, T>(routes: &'a HashMap<String, T>, path: &str) -> Option<&'a T> {
+    routes.get(path).or_else(|| {
+        let tag = path.strip_suffix('/')?;
+        if tag.ends_with('/') {
+            return None;
+        }
+        routes.get(tag)
+    })
+}
+
 impl Api {
-    fn cache(&self, tag: &str) -> Result<Arc<Cache>, StatusCode> {
-        self.caches.get(tag).cloned().ok_or(StatusCode::NOT_FOUND)
-    }
     fn permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, StatusCode> {
         self.transfers
             .clone()
@@ -44,12 +53,17 @@ impl Api {
     }
 }
 
-pub fn router(caches: Caches, reverse: ReverseRoutes) -> Router {
+pub fn router(
+    caches: Caches,
+    reverse: ReverseRoutes,
+    manual: HashMap<String, crate::reload::Job>,
+) -> Router {
     Router::new()
         .route("/plugins/{*path}", any(handle))
         .with_state(Arc::new(Api {
             caches,
             reverse,
+            manual,
             transfers: Arc::new(Semaphore::new(2)),
         }))
 }
@@ -61,14 +75,40 @@ async fn handle(
     uri: axum::http::Uri,
     body: Body,
 ) -> Result<Response, StatusCode> {
-    if let Some(reverse) = api.reverse.get(path.strip_suffix('/').unwrap_or(&path)) {
+    if let Some(reverse) = mounted(&api.reverse, &path) {
         if method != Method::GET {
             return Err(StatusCode::METHOD_NOT_ALLOWED);
         }
         return reverse.http(&uri).map(IntoResponse::into_response);
     }
-    let (tag, action) = path.rsplit_once('/').ok_or(StatusCode::NOT_FOUND)?;
-    let cache = api.cache(tag)?;
+    // An exact plugin mount takes priority over actions of its parent.
+    // A cache or a reloadable set has no handler at its own root.
+    if api.caches.contains_key(&path) || api.manual.contains_key(&path) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    let slash = path.rfind('/').ok_or(StatusCode::NOT_FOUND)?;
+    let (root, action) = path.split_at(slash + 1);
+    // Keep read-only aliases, but never dispatch updates through escaped
+    // slashes or percent-encoded action names.
+    if matches!(action, "reload" | "flush" | "load_dump") {
+        let raw = uri
+            .path()
+            .strip_prefix("/plugins/")
+            .ok_or(StatusCode::NOT_FOUND)?;
+        if raw != path && raw != crate::reload::tag_path(&path) {
+            return Err(StatusCode::NOT_FOUND);
+        }
+    }
+    if action == "reload" {
+        let job = mounted(&api.manual, root).ok_or(StatusCode::NOT_FOUND)?;
+        if method != Method::POST {
+            return Err(StatusCode::METHOD_NOT_ALLOWED);
+        }
+        return Ok(crate::reload::manual(job.clone()).await);
+    }
+    let cache = mounted(&api.caches, root)
+        .cloned()
+        .ok_or(StatusCode::NOT_FOUND)?;
     // Do not dispatch HEAD to GET, which would flush a live cache.
     match (action, method) {
         ("flush", Method::GET) => flush(cache, api).await.map(IntoResponse::into_response),

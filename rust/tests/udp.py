@@ -903,7 +903,11 @@ class UDP(unittest.TestCase):
                 with contextlib.closing(http.client.HTTPConnection("127.0.0.1", api, timeout=3)) as c:
                     c.request(method, f"/plugins/{tag}/reload")
                     r = c.getresponse()
-                    self.assertEqual(r.status, expected, r.read())
+                    body = r.read()
+                    self.assertEqual(r.status, expected, body)
+                    if expected == 200:
+                        self.assertTrue(body.startswith(
+                            f"Invalid request {method} /plugins/{tag}/reload\n".encode()))
 
             with running(rules, providers, api=api) as port, local_socket() as s:
                 def check(expected, wait=False):
@@ -918,8 +922,8 @@ class UDP(unittest.TestCase):
 
                 check(5)
                 names.write_text("test\n")
-                reload("parent", 404)
-                reload("names", 405, "GET")
+                reload("parent", 200)
+                reload("names", 200, "GET")
                 check(5)
                 reload("names", 204)
                 check(3)

@@ -4,9 +4,9 @@ use anyhow::{Context, Result, ensure};
 use arc_swap::ArcSwap;
 use axum::{
     Router,
-    extract::{Path, State},
-    http::StatusCode,
-    routing::post,
+    extract::Request,
+    http::{Method, StatusCode, Uri},
+    response::{IntoResponse, Response},
 };
 use serde::Deserialize;
 use std::{
@@ -101,8 +101,7 @@ fn stat(files: &[String]) -> Result<Vec<Stamp>> {
         .collect()
 }
 
-type Job = Arc<Mutex<Box<dyn FnMut(bool) -> Result<()> + Send>>>;
-type Routes = Arc<HashMap<String, Job>>;
+pub(crate) type Job = Arc<Mutex<Box<dyn FnMut(bool) -> Result<()> + Send>>>;
 
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -175,7 +174,6 @@ const STATUS_GET: &[&str] = &[
 ];
 
 fn directory_reply(header: bytes::Bytes, entries: bytes::Bytes) -> axum::response::Response {
-    use axum::response::IntoResponse;
     use bytes::Buf;
     (
         [
@@ -212,14 +210,17 @@ fn help_routes(directory: bytes::Bytes, disabled_local: bool) -> Router {
     router
 }
 
+fn invalid_request(method: &Method, uri: &Uri, directory: bytes::Bytes) -> Response {
+    let header = format!("Invalid request {method} {}\n\n", uri.path());
+    directory_reply(header.into(), directory)
+}
+
 // Install this only on the loopback router, before adding plugin and
 // profiling routes. Neither the query string nor the body belongs in help.
 fn local_method_help(mut router: Router, directory: bytes::Bytes) -> Router {
-    use axum::{extract::Request, routing::head};
-    let help = move |req: Request| async move {
-        let header = format!("Invalid request {} {}\n\n", req.method(), req.uri().path());
-        directory_reply(header.into(), directory)
-    };
+    use axum::routing::head;
+    let help =
+        move |req: Request| async move { invalid_request(req.method(), req.uri(), directory) };
     // Axum otherwise treats HEAD as GET. Go returns directory metadata
     // instead of running the asset or metrics handler.
     for path in STATUS_GET.iter().copied().chain(["/", "/metrics"]) {
@@ -287,10 +288,7 @@ impl Registry {
             Ok(())
         })));
         if opts.manual {
-            ensure!(
-                !tag.is_empty() && !tag.contains('/'),
-                "manual reload needs a URL segment tag"
-            );
+            ensure!(!tag.is_empty(), "manual reload needs a tag");
             self.manual.insert(tag.to_owned(), job.clone());
         }
         if opts.auto {
@@ -301,6 +299,25 @@ impl Registry {
         Ok(snapshot)
     }
 
+    pub(crate) fn validate_mounts(&self) -> Result<()> {
+        let mut roots = std::collections::HashSet::new();
+        for tag in self
+            .caches
+            .keys()
+            .chain(self.manual.keys())
+            .chain(self.reverse.keys())
+        {
+            ensure!(roots.insert(mount_root(tag)), "duplicate plugin API mount");
+        }
+        Ok(())
+    }
+
+    fn mounted(&self, key: &str) -> bool {
+        self.manual.contains_key(key)
+            || self.caches.contains_key(key)
+            || self.reverse.contains_key(key)
+    }
+
     // Build the API directory once. Only include endpoints that were
     // actually registered, and do not publish plugin names on wildcards.
     fn directory(&self, local: bool, profile: Option<Profile>) -> bytes::Bytes {
@@ -308,30 +325,26 @@ impl Registry {
         let mut paths = vec![("/metrics".to_owned(), "GET")];
         let tag = |s: &str| {
             if local {
-                const SEGMENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
-                    .remove(b'-')
-                    .remove(b'_')
-                    .remove(b'.')
-                    .remove(b'~');
-                percent_encoding::utf8_percent_encode(s, SEGMENT).to_string()
+                tag_path(&mount_root(s))
             } else {
-                "{tag}".to_owned()
+                "{tag}/".to_owned()
             }
         };
         for key in self.caches.keys() {
             for (op, method) in [("dump", "GET"), ("flush", "GET"), ("load_dump", "POST")] {
-                // The reverse lookup handler owns its complete path, even
-                // without a trailing slash. Never advertise a shadowed action.
-                if !self.reverse.contains_key(&format!("{key}/{op}")) {
-                    paths.push((format!("/plugins/{}/{op}", tag(key)), method));
+                // An exact mount owns the path ahead of any parent action.
+                if !self.mounted(&format!("{}{op}", mount_root(key))) {
+                    paths.push((format!("/plugins/{}{op}", tag(key)), method));
                 }
             }
         }
         for key in self.reverse.keys() {
-            paths.push((format!("/plugins/{}/", tag(key)), "GET"));
+            paths.push((format!("/plugins/{}", tag(key)), "GET"));
         }
         for key in self.manual.keys() {
-            paths.push((format!("/plugins/{}/reload", tag(key)), "POST"));
+            if !self.mounted(&format!("{}reload", mount_root(key))) {
+                paths.push((format!("/plugins/{}reload", tag(key)), "POST"));
+            }
         }
         if self.status.is_some() {
             for &path in STATUS_GET {
@@ -402,20 +415,76 @@ async fn load(job: Job, force: bool) -> Result<()> {
     tokio::task::spawn_blocking(move || writer(force)).await?
 }
 
-async fn manual(Path(tag): Path<String>, State(jobs): State<Routes>) -> (StatusCode, &'static str) {
-    let Some(job) = jobs.get(&tag) else {
-        return (StatusCode::NOT_FOUND, "");
-    };
-    match load(job.clone(), true).await {
-        Ok(()) => (StatusCode::NO_CONTENT, ""),
+fn mount_root(tag: &str) -> String {
+    if tag.ends_with('/') {
+        tag.to_owned()
+    } else {
+        format!("{tag}/")
+    }
+}
+
+// Match net/url's path escaping. Literal slashes delimit nested tags.
+pub(crate) fn tag_path(s: &str) -> String {
+    const PATH: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+        .remove(b'-')
+        .remove(b'_')
+        .remove(b'.')
+        .remove(b'~')
+        .remove(b'$')
+        .remove(b'&')
+        .remove(b'+')
+        .remove(b',')
+        .remove(b'/')
+        .remove(b':')
+        .remove(b';')
+        .remove(b'=')
+        .remove(b'@');
+    percent_encoding::utf8_percent_encode(s, PATH).to_string()
+}
+
+pub(crate) async fn manual(job: Job) -> Response {
+    match load(job, true).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => {
-            diagnostic!("failed to reload {tag}: {e:#}");
+            diagnostic!("failed to reload rules: {e:#}");
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
+                [("x-content-type-options", "nosniff")],
                 "failed to reload rules\n",
             )
+                .into_response()
         }
     }
+}
+
+fn plugin_routes(
+    caches: crate::cache::api::Caches,
+    reverse: crate::cache::api::ReverseRoutes,
+    manual_jobs: HashMap<String, Job>,
+    directory: Option<bytes::Bytes>,
+) -> Router {
+    use axum::middleware::{Next, from_fn};
+    let plugins = crate::cache::api::router(caches, reverse, manual_jobs);
+    let Some(directory) = directory else {
+        return plugins;
+    };
+    plugins.layer(from_fn(move |req: Request, next: Next| {
+        let entries = directory.clone();
+        async move {
+            if req.uri().path().starts_with("/debug/") {
+                return next.run(req).await;
+            }
+            let method = req.method().clone();
+            let uri = req.uri().clone();
+            let response = next.run(req).await;
+            match response.status() {
+                StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED => {
+                    invalid_request(&method, &uri, entries)
+                }
+                _ => response,
+            }
+        }
+    }))
 }
 
 pub struct Background {
@@ -485,18 +554,14 @@ impl Background {
                 router = router.merge(status.build().router());
             }
             if local {
-                router = local_method_help(router, directory);
+                router = local_method_help(router, directory.clone());
             }
-            let router = router
-                .merge(
-                    Router::new()
-                        .route("/plugins/{tag}/reload", post(manual))
-                        .with_state(Arc::new(self.registry.manual)),
-                )
-                .fallback_service(crate::cache::api::router(
-                    self.registry.caches,
-                    self.registry.reverse,
-                ));
+            let router = router.fallback_service(plugin_routes(
+                self.registry.caches,
+                self.registry.reverse,
+                self.registry.manual,
+                local.then_some(directory),
+            ));
             #[cfg(all(target_os = "linux", target_has_atomic = "64"))]
             let router = if let Some(profile) = profile {
                 router.merge(profile::router(workers, profile))
@@ -634,6 +699,36 @@ mod tests {
             } else {
                 StatusCode::NOT_FOUND
             };
+            assert_eq!(response.status(), expected, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_plugin_errors_stay_errors() {
+        use axum::body::Body;
+        use tower_service::Service;
+        let mut registry = Registry::default();
+        registry.manual.insert(
+            "team/set".into(),
+            Arc::new(Mutex::new(Box::new(|_| panic!("unexpected reload")))),
+        );
+        let mut router = plugin_routes(registry.caches, registry.reverse, registry.manual, None);
+        for (method, path, expected) in [
+            (
+                "GET",
+                "/plugins/team/set/reload",
+                StatusCode::METHOD_NOT_ALLOWED,
+            ),
+            ("POST", "/plugins/team%2Fset/reload", StatusCode::NOT_FOUND),
+            ("POST", "/plugins/unknown/reload", StatusCode::NOT_FOUND),
+            ("GET", "/missing", StatusCode::NOT_FOUND),
+        ] {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .body(Body::empty())
+                .unwrap();
+            let response = router.call(request).await.unwrap();
             assert_eq!(response.status(), expected, "{path}");
         }
     }

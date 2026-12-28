@@ -886,6 +886,7 @@ fn build(mut cfg: Config, sensitive: &mut bool, check: bool) -> Result<Plan> {
     if *sensitive {
         startup.clear();
     }
+    registry.validate_mounts()?;
     Ok(Plan {
         startup,
         logger,

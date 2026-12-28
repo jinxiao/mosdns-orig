@@ -1,6 +1,7 @@
 """Differential tests against the Go CLI. No network access beyond loopback."""
 from http.client import HTTPConnection, HTTPSConnection
 import base64
+import gzip
 import errno
 import ipaddress
 import platform
@@ -2884,8 +2885,7 @@ $GENERATE 1-2 new$ A (
             with self.subTest(writer=writer):
                 snapshots = []
                 def export(port):
-                    if writer == RUST:
-                        call(port, "flush", "HEAD", status=405)
+                    self.assertEqual(call(port, "flush", "HEAD"), b"")
                     data = call(port, "dump")
                     self.assertEqual(data[:2], b"\x1f\x8b")
                     snapshots.append(data)
@@ -5056,6 +5056,163 @@ $GENERATE 1-2 new$ A (
                         env=dict(ENV, MOSDNS_PPROF=str(int(status))))
             self.assertEqual(*results)
 
+    def test_nested_manual_reload(self):
+        for binary in (GO, RUST):
+            with self.subTest(binary=binary), tempfile.TemporaryDirectory() as tmp:
+                names = Path(tmp) / "rules"
+                names.write_text("full:old.test\n")
+                plugins = [dict(type="domain_set", tag="team/set",
+                                args=dict(files=[str(names)], manual_reload=True)),
+                           sequence("main", dict(matches="qname $team/set", exec="reject 3"), "reject 5")]
+                ports = []
+                def exchange(client, addr):
+                    def request(method, path):
+                        c = HTTPConnection("127.0.0.1", ports[0], timeout=3)
+                        try:
+                            c.request(method, path)
+                            r = c.getresponse()
+                            return r.status, r.getheader("Content-Type"), r.getheader("X-Content-Type-Options"), r.read()
+                        finally:
+                            c.close()
+
+                    def answers():
+                        result = []
+                        for label in (b"old", b"new"):
+                            packet = bytes.fromhex("00010100000100000000000003")+label+b"\x04test\0\0\x01\0\x01"
+                            client.sendto(packet, addr)
+                            reply, peer = client.recvfrom(512)
+                            self.assertEqual(peer, addr)
+                            self.assertEqual(reply[12:], packet[12:])
+                            result.append(reply[3] & 15)
+                        return result
+
+                    route = "/plugins/team/set/reload"
+                    self.assertIn(("POST "+route).encode(), request("GET", "/")[3].splitlines())
+                    self.assertEqual(answers(), [3, 5])
+                    names.write_text("full:new.test\n")
+                    for method, path in [("GET", route), ("POST", route+"/"),
+                                         ("POST", "/plugins/team%2Fset/reload"),
+                                         ("POST", "/plugins/team/set/rel%6Fad")]:
+                        status, mime, _, data = request(method, path)
+                        self.assertEqual((status, mime), (200, "text/plain; charset=utf-8"))
+                        self.assertEqual(data.splitlines()[0], f"Invalid request {method} {path}".encode())
+                        self.assertEqual(answers(), [3, 5])
+                    self.assertEqual(request("POST", route), (204, None, None, b""))
+                    self.assertEqual(answers(), [5, 3])
+                    names.write_text("regexp:(\n")
+                    self.assertEqual(request("POST", route),
+                                     (500, "text/plain; charset=utf-8", "nosniff", b"failed to reload rules\n"))
+                    self.assertEqual(answers(), [5, 3])
+                resolve(binary, plugins, [], before=ports.append, exchange=exchange)
+
+    def test_plugin_mount_precedence(self):
+        for binary in (GO, RUST):
+            with self.subTest(binary=binary), tempfile.TemporaryDirectory() as tmp:
+                names = Path(tmp) / "rules"
+                names.write_text("full:old.test\n")
+                def rules(tag):
+                    return dict(tag=tag, type="domain_set", args=dict(files=[str(names)], manual_reload=True))
+                plugins = [rules("a"), dict(type="cache", tag="a/reload"),
+                           dict(type="cache", tag="b"), rules("b/flush"), rules("c+d"),
+                           rules("e:f"), rules("space x"), dict(type="cache", tag="sub/cache"),
+                           rules("team/set/"), dict(type="cache", tag="c/"),
+                           dict(type="reverse_lookup", tag="rv/"), rules("parent"),
+                           dict(type="cache", tag="parent/reload/"),
+                           sequence("main", dict(matches="qname $a", exec="reject 3"),
+                                    "$b", "$sub/cache", "black_hole 192.0.2.1")]
+                ports = []
+                def exchange(client, addr):
+                    def call(method, path, expected=200):
+                        c = HTTPConnection("127.0.0.1", ports[0], timeout=3)
+                        try:
+                            c.request(method, path)
+                            r = c.getresponse()
+                            data = r.read()
+                            self.assertEqual(r.status, expected, (path, data))
+                            return data
+                        finally:
+                            c.close()
+
+                    def query(label):
+                        packet = bytes.fromhex("00010100000100000000000003")+label+b"\x04test\0\0\x01\0\x01"
+                        client.sendto(packet, addr)
+                        reply, peer = client.recvfrom(512)
+                        self.assertEqual(peer, addr)
+                        self.assertEqual(reply[12:len(packet)], packet[12:])
+                        return reply[3] & 15
+
+                    self.assertEqual(query(b"new"), 0)
+                    dumps = ["/plugins/b/dump", "/plugins/sub/cache/dump"]
+                    before = [call("GET", p) for p in dumps]
+                    for dump in before:
+                        self.assertIn(b"new.test.", gzip.decompress(dump))
+                    names.write_text("full:new.test\n")
+                    for method, path in [("POST", "/plugins/a/reload"), ("GET", "/plugins/b/flush"),
+                                         ("GET", "/plugins/sub%2Fcache/flush"),
+                                         ("GET", "/plugins/sub/cache/%66lush"),
+                                         ("POST", "/plugins/c%2Bd/reload"), ("POST", "/plugins/e%3Af/reload")]:
+                        self.assertTrue(call(method, path).startswith(f"Invalid request {method} {path}\n".encode()))
+                    self.assertEqual(query(b"old"), 3)
+                    self.assertEqual([call("GET", p) for p in dumps], before)
+                    listing = call("GET", "/").splitlines()
+                    for line in (b"POST /plugins/team/set/reload", b"GET /plugins/c/dump", b"GET /plugins/rv/"):
+                        self.assertIn(line, listing)
+                    for path in ("c/dump", "parent/reload/dump"):
+                        gzip.decompress(call("GET", "/plugins/" + path))
+                    self.assertEqual(call("GET", "/plugins/rv/?ip=192.0.2.1"), b"")
+                    for path in ("rv", "rv//", "c//dump", "team/set//reload"):
+                        method = "POST" if path.endswith("reload") else "GET"
+                        self.assertTrue(call(method, "/plugins/"+path).startswith(b"Invalid request "))
+                    for tag in ["c+d", "e:f", "space%20x", "b/flush", "team/set", "parent"]:
+                        self.assertEqual(call("POST", f"/plugins/{tag}/reload", 204), b"")
+                    if binary == RUST:
+                        self.assertNotIn(b"GET /plugins/b/flush", listing)
+                        self.assertNotIn(b"POST /plugins/a/reload", listing)
+                        self.assertIn(b"POST /plugins/b/flush/reload", listing)
+                resolve(binary, plugins, [], before=ports.append, exchange=exchange)
+
+    def test_loopback_plugin_directory(self):
+        with tempfile.NamedTemporaryFile() as rules:
+            plugins = [dict(tag="store", type="cache"), dict(tag="rv", type="reverse_lookup"),
+                       dict(tag="names", type="domain_set", args=dict(files=[rules.name], manual_reload=True)),
+                       sequence("main", "reject 3")]
+            def run(binary):
+                rows = []
+                def check(port):
+                    for path, correct in [
+                        ("/plugins/store/flush", "GET"), ("/plugins/store/dump", "GET"),
+                        ("/plugins/store/load_dump", "POST"), ("/plugins/names/reload", "POST"),
+                        ("/plugins/rv", "GET"), ("/plugins/rv/", "GET"),
+                        ("/plugins/other/reload", None), ("/plugins/store", None),
+                        ("/plugins/names/", None), ("/plugins/store/other", None),
+                        ("/missing", None), ("/status/other", None),
+                    ]:
+                        for method in ("GET", "HEAD", "POST", "OPTIONS", "PATCH"):
+                            if method == correct:
+                                continue
+                            c = HTTPConnection("127.0.0.1", port, timeout=3)
+                            try:
+                                target = path + "?token=private" if binary == RUST else path
+                                c.request(method, target, b"ignored")
+                                r = c.getresponse()
+                                data = r.read()
+                                self.assertEqual(r.status, 200, (path, method, data))
+                                self.assertEqual(r.getheader("Content-Type"), "text/plain; charset=utf-8")
+                                if method == "HEAD":
+                                    self.assertEqual(data, b"")
+                                    continue
+                                lines = data.decode().splitlines()
+                                self.assertEqual(lines[:3], [f"Invalid request {method} {path}", "",
+                                                             "Available api urls:"])
+                                self.assertNotIn(b"private", data)
+                                self.assertNotIn(b"ignored", data)
+                                rows.append([line for line in lines if "/debug/pprof" not in line])
+                            finally:
+                                c.close()
+                resolve(binary, plugins, [], before=check)
+                return rows
+            self.assertEqual(run(GO), run(RUST))
+
     def test_loopback_api_methods(self):
         paths = ["/", "/metrics", "/status", "/status/", "/status/app.js", "/status/style.css",
                  "/status/flow.js", "/status/graph", "/status/upstreams", "/status/trace"]
@@ -5145,8 +5302,8 @@ $GENERATE 1-2 new$ A (
                     conn.close()
             listing = get("/").decode().splitlines()
             self.assertNotIn("GET /plugins/team/flush", listing)
-            self.assertIn("GET /plugins/team%2Fflush/", listing)
-            self.assertIn("GET /plugins/sub%2Fcache/dump", listing)
+            self.assertIn("GET /plugins/team/flush/", listing)
+            self.assertIn("GET /plugins/sub/cache/dump", listing)
             self.assertTrue(get("/plugins/sub%2Fcache/dump"))
             snapshot = get("/plugins/team/dump")
             for path in ["/plugins/team/flush", "/plugins/team%2Fflush/"]:
