@@ -209,7 +209,6 @@ impl Target {
             insecure_skip_verify,
             network,
         } = up;
-        let idle = u32::try_from(idle.max(0)).context("idle_timeout out of range")?;
         ensure!(
             !addr.bytes().any(|b| b.is_ascii_control()),
             "invalid upstream URL"
@@ -233,6 +232,13 @@ impl Target {
             "tls" | "doq" | "quic" => 853,
             "https" | "h3" => 443,
             _ => anyhow::bail!("unsupported upstream protocol"),
+        };
+        let idle = match scheme {
+            // Go fixes both idle periods for a UDP upstream, including
+            // its TCP fallback. Only explicit TCP honors idle_timeout.
+            "udp" => Duration::from_secs(10),
+            "tcp" | "tls" => crate::config::idle_timeout(idle, 10),
+            _ => crate::config::idle_timeout(idle, 30),
         };
         let (rest, fragment) = rest.split_once('#').unwrap_or((rest, ""));
         let authority = rest.split(['/', '?']).next().unwrap();
@@ -402,18 +408,12 @@ struct Plain {
 }
 
 impl Plain {
-    fn new(dial: Dial, tcp: bool, idle: u32) -> Self {
+    fn new(dial: Dial, tcp: bool, idle: Duration) -> Self {
         Self {
             dial,
             tcp,
-            // Go fixes both idle periods for a UDP upstream, including
-            // its TCP fallback. Only explicit TCP honors idle_timeout.
             datagrams: Pool::new(Duration::from_secs(300)),
-            streams: Pool::new(Duration::from_secs(if !tcp || idle == 0 {
-                10
-            } else {
-                idle.into()
-            })),
+            streams: Pool::new(idle),
         }
     }
 

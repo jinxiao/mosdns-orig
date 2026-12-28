@@ -68,17 +68,13 @@ pub struct Dot {
 }
 
 impl Dot {
-    pub fn new(host: &str, dial: Dial, idle: u32) -> Result<Self> {
+    pub fn new(host: &str, dial: Dial, idle: Duration) -> Result<Self> {
         let name = ServerName::try_from(host.to_owned())?;
         Ok(Self {
             tls: TlsConnector::from(Arc::new(config()?)),
             name,
             dial,
-            streams: Pool::new(Duration::from_secs(if idle == 0 {
-                10
-            } else {
-                idle.into()
-            })),
+            streams: Pool::new(idle),
         })
     }
 
@@ -166,7 +162,7 @@ pub struct Doh {
 }
 
 impl Doh {
-    pub fn new(addr: &str, dial: Dial, idle: u32) -> Result<Self> {
+    pub fn new(addr: &str, dial: Dial, idle: Duration) -> Result<Self> {
         let prefix = doh_prefix(addr)?;
         let connector = HttpsConnectorBuilder::new()
             .with_tls_config(config()?)
@@ -181,11 +177,7 @@ impl Doh {
             .http2_keep_alive_timeout(Duration::from_secs(5))
             .http2_keep_alive_while_idle(true)
             .pool_timer(TokioTimer::new())
-            .pool_idle_timeout(Duration::from_secs(if idle == 0 {
-                30
-            } else {
-                idle.into()
-            }))
+            .pool_idle_timeout(idle)
             .pool_max_idle_per_host(8)
             // Hyper may finish a speculative connection after pool checkout.
             // Bound its complete TCP and TLS handshake independently.

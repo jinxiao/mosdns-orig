@@ -71,10 +71,10 @@ pub struct Pipeline {
 }
 
 impl Pipeline {
-    pub fn new(dialer: Dialer, idle: u32) -> Self {
+    pub fn new(dialer: Dialer, idle: Duration) -> Self {
         Self {
             dialer: Arc::new(dialer),
-            idle: Duration::from_secs(if idle == 0 { 10 } else { idle.into() }),
+            idle,
             sessions: Mutex::default(),
         }
     }
@@ -381,7 +381,7 @@ mod tests {
                 )
                 .unwrap(),
             ),
-            10,
+            Duration::from_secs(10),
         );
         let end = Instant::now() + Duration::from_secs(1);
         let first = pipeline.reserve(vec![0, 3], end);

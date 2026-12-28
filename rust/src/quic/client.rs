@@ -50,7 +50,7 @@ fn classify(e: ConnectionError) -> Fault {
 }
 
 impl Client {
-    pub fn new(host: &str, dial: Dial, idle: u32, url: Option<&str>) -> Result<Self> {
+    pub fn new(host: &str, dial: Dial, idle: Duration, url: Option<&str>) -> Result<Self> {
         let prefix = url.map(secure::doh_prefix).transpose()?;
         tokio_rustls::rustls::pki_types::ServerName::try_from(host.to_owned())?;
         let mut tls = secure::config()?;

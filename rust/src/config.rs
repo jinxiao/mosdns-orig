@@ -78,6 +78,15 @@ fn plugin_delay(ms: i64) -> Option<Duration> {
     (ns > 0).then(|| Duration::from_nanos(ns as u64))
 }
 
+// Both listener and upstream options are signed seconds in Go. Convert
+// before selecting the default, so a wrapped positive delay is retained.
+pub(crate) fn idle_timeout(seconds: i64, default_seconds: u64) -> Duration {
+    match seconds.wrapping_mul(1_000_000_000) {
+        ns if ns > 0 => Duration::from_nanos(ns as u64),
+        _ => Duration::from_secs(default_seconds),
+    }
+}
+
 #[test]
 fn plugin_delay_wraps_before_applying_defaults() {
     for (ms, ns) in [
@@ -717,7 +726,7 @@ fn build(mut cfg: Config, sensitive: &mut bool, check: bool) -> Result<Plan> {
                 let is_http = kind == "http_server";
                 let quic = if kind == "quic_server" {
                     Some(crate::quic::Server::new(
-                        s.idle_timeout.unwrap_or_default().max(0).try_into()?,
+                        idle_timeout(s.idle_timeout.unwrap_or_default(), 30),
                         s.cert.as_deref().unwrap_or_default(),
                         s.key.as_deref().unwrap_or_default(),
                         needs_sni,

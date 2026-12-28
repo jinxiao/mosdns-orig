@@ -17,13 +17,28 @@ mod sni;
 pub use client::Client;
 
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
-fn transport(idle: u32) -> Result<TransportConfig> {
-    let idle = Duration::from_secs(if idle == 0 { 30 } else { idle.into() });
+
+// Quinn encodes the transport timeout as whole milliseconds. A zero
+// parameter disables the local limit, even for a positive sub-ms delay.
+fn transport_idle(idle: Duration) -> Result<quinn::IdleTimeout> {
+    Ok(idle.max(Duration::from_millis(1)).try_into()?)
+}
+
+#[test]
+fn positive_transport_timeout_never_becomes_disabled() {
+    let short = crate::config::idle_timeout(9_463_179_709_813, 30);
+    assert_eq!(short, Duration::from_nanos(20_992));
+    for (duration, ms) in [(short, 1), (Duration::from_secs(30), 30_000)] {
+        assert!(transport_idle(duration).unwrap() == quinn::VarInt::from_u32(ms).into());
+    }
+}
+
+fn transport(idle: Duration) -> Result<TransportConfig> {
     let mut config = TransportConfig::default();
     config
         .datagram_receive_buffer_size(None)
         .datagram_send_buffer_size(0)
-        .max_idle_timeout(Some(idle.try_into()?))
+        .max_idle_timeout(Some(transport_idle(idle)?))
         .stream_receive_window(4096u32.into())
         .receive_window(65536u32.into())
         .send_window(1 << 20);
@@ -36,7 +51,7 @@ pub struct Server {
     streams: Arc<Semaphore>,
 }
 impl Server {
-    pub fn new(idle: u32, cert: &str, key: &str, needs_sni: bool) -> Result<Self> {
+    pub fn new(idle: Duration, cert: &str, key: &str, needs_sni: bool) -> Result<Self> {
         ensure!(
             !cert.is_empty() && !key.is_empty(),
             "quic_server requires cert and key"
@@ -59,7 +74,7 @@ impl Server {
         cfg.transport_config(Arc::new(t));
         Ok(Self {
             config: cfg,
-            idle: Duration::from_secs(if idle == 0 { 30 } else { idle.into() }),
+            idle,
             streams: Arc::new(Semaphore::new(4096)),
         })
     }

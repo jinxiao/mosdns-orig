@@ -2432,9 +2432,54 @@ $GENERATE 1-2 new$ A (
                             resolve(binary, plugins, [], exchange=check)
                             break
 
+    @unittest.skipUnless(sys.maxsize > 2**32, "64-bit Go int")
+    def test_tcp_wrapped_idle_timeout(self):
+        packet = struct.pack("!6H", 42, 256, 1, 0, 0, 0) + b"\x04test\0\0\1\0\1"
+        answer = b"\x81\x83" + packet[4:]
+        length = struct.pack("!H", len(packet))
+
+        def exercise(_client, _dest):
+            with socket.create_connection(("127.0.0.1", port), 3) as client:
+                client.sendall(length + packet)
+                with listener.accept()[0] as upstream, upstream.makefile("rb") as request:
+                    upstream.settimeout(3)
+                    size = int.from_bytes(request.read(2), "big")
+                    self.assertEqual(size, len(packet) + 11)
+                    data = request.read(size)
+                    self.assertEqual(data[12:-11], packet[12:])
+                    start = time.monotonic()
+                    upstream.sendall(length + data[:2] + answer)
+                    with client.makefile("rb") as response:
+                        self.assertEqual(response.read(len(packet)+2), length + packet[:2] + answer)
+                        # The two idle durations are about 290 and 710 ms.
+                        for stream, minimum in ((response, .20), (request, .60)):
+                            self.assertEqual(stream.read(1), b"")
+                            self.assertGreater(time.monotonic()-start, minimum)
+
+        for binary in (GO, RUST):
+            with self.subTest(binary=binary), socket.socket() as listener:
+                listener.bind(("127.0.0.1", 0))
+                listener.listen()
+                listener.settimeout(3)
+                with socket.socket() as probe:
+                    probe.bind(("127.0.0.1", 0))
+                    port = probe.getsockname()[1]
+                address = f"tcp://127.0.0.1:{listener.getsockname()[1]}"
+                up = dict(addr=address, idle_timeout=-18_446_744_073)
+                plugins = [dict(type="forward", tag="up", args=dict(upstreams=[up])),
+                           sequence("main", "$up"),
+                           dict(type="tcp_server", args=dict(entry="main", idle_timeout=18_446_744_074,
+                                                              listen=f"127.0.0.1:{port}"))]
+                resolve(binary, plugins, [], exchange=exercise)
+
     def test_http_server_idle_deadlines(self):
         from contextlib import ExitStack
         packet = struct.pack("!6H", 12, 256, 1, 0, 0, 0) + b"\x04test\0\0\1\0\1"
+
+        timeouts = [(-1, False), (1, True), (0, True), (None, True), (10, False)]
+        if sys.maxsize > 2**32:
+            timeouts.extend([(1 << 32, False), (9_223_372_037, False), (1 << 55, True),
+                             (18_446_744_074, True), (-18_446_744_073, True)])
 
         def request(conn):
             conn.request("POST", "/dns-query", packet, {"Content-Type": "application/dns-message"})
@@ -2466,7 +2511,7 @@ $GENERATE 1-2 new$ A (
                     self.assertTrue(select.select([sock], [], [], 0)[0])
                     self.assertEqual(sock.recv(1), b"")
                 for i, (conn, original) in enumerate(clients):
-                    if i in (1, 2, 3):
+                    if timeouts[i][1]:
                         self.assertTrue(select.select([original], [], [], 0)[0])
                         self.assertEqual(original.recv(1), b"")
                     else:
@@ -2477,7 +2522,7 @@ $GENERATE 1-2 new$ A (
             with self.subTest(binary=binary), ExitStack() as probes:
                 ports = []
                 plugins = [sequence("main", "reject 3")]
-                for idle in (-1, 1, 0, None, 10):
+                for idle, _ in timeouts:
                     sock = probes.enter_context(socket.socket())
                     sock.bind(("127.0.0.1", 0))
                     ports.append(sock.getsockname()[1])

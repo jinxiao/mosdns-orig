@@ -62,13 +62,15 @@ impl Options {
         Ok(Self {
             // A negative HTTP idle timeout disables keep-alive expiry.
             // DNS over TCP always uses a finite idle timeout.
-            idle: match (http, idle) {
-                (true, ..0) => Duration::ZERO,
-                // Go's HTTP server leaves IdleTimeout unset by default,
-                // which falls back to the one-second ReadTimeout.
-                (true, 0) => Duration::from_secs(1),
-                (false, ..=0) => Duration::from_secs(10),
-                _ => Duration::from_secs(u32::try_from(idle)?.into()),
+            idle: if http {
+                match idle.wrapping_mul(1_000_000_000) {
+                    ..0 => Duration::ZERO,
+                    // Zero falls back to the one-second ReadTimeout.
+                    0 => Duration::from_secs(1),
+                    ns => Duration::from_nanos(ns as u64),
+                }
+            } else {
+                crate::config::idle_timeout(idle, 10)
             },
             tls,
             connections: Arc::new(Semaphore::new(4096)),
@@ -319,9 +321,17 @@ mod tests {
             (true, -1, 0),
             (true, 0, 1),
             (true, 7, 7),
+            (true, 1 << 32, 1 << 32),
+            (true, 1 << 55, 1),
+            (true, 9_223_372_037, 0),
+            (false, 9_223_372_037, 10),
         ] {
             let options = Options::new(seconds, "", "", http).unwrap();
             assert_eq!(options.idle, Duration::from_secs(expected));
+        }
+        for http in [true, false] {
+            let options = Options::new(-18_446_744_073, "", "", http).unwrap();
+            assert_eq!(options.idle, Duration::from_nanos(709_551_616));
         }
     }
 }
