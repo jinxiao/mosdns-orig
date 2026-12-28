@@ -132,6 +132,28 @@ fn valid_escapes(text: &str) -> bool {
     })
 }
 
+// Match net/url.URL.EscapedPath: preserve a valid raw path (including
+// escaped slashes), otherwise re-encode the decoded path as a whole.
+// The caller validates percent escapes first. Never rewrite the query.
+fn http_path(input: &str) -> std::borrow::Cow<'_, str> {
+    use std::{borrow::Cow, fmt::Write};
+    let path = input.split('?').next().unwrap();
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"-_.~$&+,/:;=@".contains(&b);
+    if path.bytes().all(|b| plain(b) || b"!'()*[]%".contains(&b)) {
+        return Cow::Borrowed(input);
+    }
+    let mut out = String::with_capacity(input.len());
+    for b in percent_encoding::percent_decode_str(path) {
+        if plain(b) {
+            out.push(char::from(b));
+        } else {
+            write!(out, "%{b:02X}").unwrap();
+        }
+    }
+    out.push_str(&input[path.len()..]);
+    Cow::Owned(out)
+}
+
 fn decode_authority(authority: &str) -> Result<std::borrow::Cow<'_, str>> {
     use std::borrow::Cow;
     // RFC 6874: addr is a URL, dial_addr is a bare socket address. Keep
@@ -226,10 +248,11 @@ impl Target {
         // certificate names or the HTTP Host header.
         let identity = host.split('%').next().unwrap();
         let url = if matches!(scheme, "https" | "h3") {
+            let path = http_path(path);
             if identity != host {
                 format!("https://[{identity}]:{port}{path}")
             } else {
-                format!("https://{rest}")
+                format!("https://{authority}{path}")
             }
         } else {
             String::new()

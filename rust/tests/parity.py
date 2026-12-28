@@ -2324,6 +2324,49 @@ $GENERATE 1-2 new$ A (
                             resolve(binary, plugins, [], exchange=check)
                             break
 
+    def test_doh_upstream_paths(self):
+        paths = [
+            ("", "/"), ("/dns-query", "/dns-query"), ("/a%2Fb%3Fc", "/a%2Fb%3Fc"),
+            ("/d q", "/d%20q"), ("/服务", "/%E6%9C%8D%E5%8A%A1"), ("/x<y>", "/x%3Cy%3E"),
+            ("/a%2f:b>", "/a/:b%3E"), ("/a!*$'()[]", "/a!*$'()[]"),
+            ("/a%3F?x=a%26b&%64ns=old&x=2#part", "/a%3F?x=a%26b&x=2&"),
+            ("/a%25b|{}^", "/a%25b%7C%7B%7D%5E"), (r'/a"b\c', "/a%22b%5Cc"),
+        ]
+
+        def exercise(client, dest):
+            q = struct.pack("!6H", 19, 256, 1, 0, 0, 0) + b"\x04test\0\0\1\0\1"
+            client.sendto(q, dest)
+            with listener.accept()[0] as raw:
+                raw.settimeout(2)
+                with ctx.wrap_socket(raw, server_side=True) as server, server.makefile("rb") as reader:
+                    method, target, version = reader.readline().rstrip().split(b" ")
+                    self.assertEqual((method, version), (b"GET", b"HTTP/1.1"))
+                    while reader.readline() not in (b"", b"\r\n"):
+                        pass
+                    prefix, encoded = target.split(b"dns=")
+                    self.assertEqual(prefix, (expected if "?" in expected else expected + "?").encode())
+                    packet = base64.urlsafe_b64decode(encoded + b"==")
+                    self.assertEqual(packet[:2], b"\0\0")
+                    self.assertEqual(packet[12:-11], q[12:])
+                    resp = b"\0\0\x81\x83" + q[4:]
+                    server.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n"
+                                   + b"Content-Length: %d\r\n\r\n" % len(resp) + resp)
+                    self.assertEqual(client.recv(2048), q[:2] + resp[2:])
+
+        with tempfile.TemporaryDirectory() as folder:
+            cert, key = self.quic_certificate(folder)
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(cert, key)
+            for binary in (GO, RUST):
+                for path, expected in paths:
+                    with self.subTest(binary=binary, path=path), socket.socket() as listener:
+                        listener.bind(("127.0.0.1", 0))
+                        listener.listen()
+                        listener.settimeout(2)
+                        up = dict(addr=f"https://resolver.test{path}", dial_addr=f"127.0.0.1:{listener.getsockname()[1]}")
+                        plugins = [dict(type="forward", tag="up", args=dict(upstreams=[up])), sequence("main", "$up")]
+                        resolve(binary, plugins, [], env=dict(ENV, SSL_CERT_FILE=str(cert)), exchange=exercise)
+
     def test_upstream_serial_reuse(self):
         def exercise(client, dest):
             query = struct.pack("!6H", 42, 256, 1, 0, 0, 0) + b"\x04test\0\0\1\0\1"
@@ -2746,6 +2789,12 @@ $GENERATE 1-2 new$ A (
                         self.assertEqual(result[1][0] & 15, 2)
                         self.assertEqual(result[2][-1][-1], bytes([192, 0, 2, 40]))
                         self.assertEqual(result[3][-1][-1], bytes([192, 0, 2, 40]))
+                for binary in (GO, RUST):
+                    with self.subTest(binary=binary, path="escaped"):
+                        up = dict(addr="h3://resolver.test/服务 dns?extra=yes", dial_addr=dial)
+                        plugins = [dict(type="forward", tag="up", args=dict(upstreams=[up])), sequence("main", "$up")]
+                        result = resolve(binary, plugins, [("path.test", 1)], env=env)
+                        self.assertEqual(result[0][-1][-1], bytes([192, 0, 2, 40]))
                 # A slow initial lookup must not consume the QUIC handshake budget.
                 with socket.socket(type=socket.SOCK_DGRAM) as bootstrap:
                     bootstrap.bind(("127.0.0.1", 0))

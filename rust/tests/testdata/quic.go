@@ -52,9 +52,17 @@ func main() {
 			wire, err := base64.RawURLEncoding.DecodeString(values.Get("dns"))
 			var m dns.Msg
 			if r.ProtoMajor != 3 || r.Method != "GET" || r.Header.Get("Accept") != "application/dns-message" ||
-				r.TLS.ServerName != "resolver.test" || r.URL.Path != "/dns-query" || values.Get("extra") != "yes" ||
+				r.TLS.ServerName != "resolver.test" || values.Get("extra") != "yes" ||
 				len(values["dns"]) != 1 || err != nil || m.Unpack(wire) != nil || m.Id != 0 || len(m.Question) != 1 {
 				http.Error(w, "bad request", 400)
+				return
+			}
+			path := "/dns-query"
+			if m.Question[0].Name == "path.test." {
+				path = "/%E6%9C%8D%E5%8A%A1%20dns"
+			}
+			if r.URL.EscapedPath() != path {
+				http.Error(w, "bad path", 400)
 				return
 			}
 			if m.Question[0].Name == "fail.test." {

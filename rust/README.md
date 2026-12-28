@@ -125,7 +125,7 @@ procd 和 OpenRC 不会自动替换现有启动链接。OpenRC 安装前也检�
 
 ### 加密上游和多地址拨号
 
-DoT 和 DoQ 默认端口为 853，DoH 和 HTTP/3 默认端口为 443。DoH 用 GET，支持 HTTP/1.1、HTTP/2 和 HTTP/3，保留 URL 上已有的非 dns 参数。加密上游根据 addr 校验证书，默认使用系统信任库，私有 CA 可以通过 SSL_CERT_FILE 指定。设置 SSL_CERT_FILE 或 SSL_CERT_DIR 会替换默认信任来源，若同时需要公共 CA，请提供合并的证书包。未配置 bootstrap 时，拨号目标为域名的上游使用系统解析器，请避免指向本服务造成递归。
+DoT 和 DoQ 默认端口为 853，DoH 和 HTTP/3 默认端口为 443。DoH 用 GET，支持 HTTP/1.1、HTTP/2 和 HTTP/3，保留 URL 上已有的非 dns 参数。路径含空格或中文时会按 Go 的规则进行百分号编码。建议将路径完整编码后再写入配置，避免原有的 %2F 在重新编码时变为斜杠。加密上游根据 addr 校验证书，默认使用系统信任库，私有 CA 可以通过 SSL_CERT_FILE 指定。设置 SSL_CERT_FILE 或 SSL_CERT_DIR 会替换默认信任来源，若同时需要公共 CA，请提供合并的证书包。未配置 bootstrap 时，拨号目标为域名的上游使用系统解析器，请避免指向本服务造成递归。
 
 forward 的 args 和单个 upstream 都支持 socks5（例如 `127.0.0.1:1080`）、so_mark 和 bind_to_device。非空的上游选项优先，正数标记覆盖全局标记。SOCKS5 使用无认证 CONNECT，请求代理解析目标域名，只用于 TCP、DoT 和基于 TCP 的 DoH。UDP 转 TCP 时仍然直连。Linux 在连接前设置套接字标记和网卡，权限不足或网卡不存在会导致该次拨号失败。
 
