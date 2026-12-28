@@ -1,6 +1,7 @@
 //! Convert presentation formats without a native zonefile scanner to
 //! uncompressed RFC 3597 data at load time. Leave the header, owner, class
 //! and TTL in the original parser so omitted fields keep their normal scope.
+mod binding;
 mod legacy;
 use super::source::next_field;
 use anyhow::{Context, Result, bail, ensure};
@@ -210,6 +211,8 @@ pub(super) fn encode(parser: &Zonefile, kind: &str, mut input: &str) -> Result<O
         "NINFO" => 56,
         "TALINK" => 58,
         "CSYNC" => 62,
+        "SVCB" => 64,
+        "HTTPS" => 65,
         "SPF" => 99,
         "UINFO" => 100,
         "UID" => 101,
@@ -318,6 +321,12 @@ pub(super) fn encode(parser: &Zonefile, kind: &str, mut input: &str) -> Result<O
                 // Skip the root next-domain name.
                 data.extend_from_slice(&bitmap[1..]);
             }
+        }
+        64 | 65 => {
+            let Some(bytes) = binding::encode(parser, kind, input)? else {
+                return Ok(None);
+            };
+            data = bytes;
         }
         101 | 102 => {
             let id = field(&mut input)?;

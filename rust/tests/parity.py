@@ -2235,6 +2235,32 @@ class Parity(unittest.TestCase):
                     else:
                         self.assertEqual(ans[0]&15,3)
 
+    def test_binding_alpn_escapes(self):
+        # The master file and the ALPN list each have an escaping layer.
+        # Check the actual packed protocols as well as debug_print text.
+        for value in [r'"foo\\,bar,h2"', r'"foo\\\044bar,h2"', r'"foo\092\044bar,h2"',
+                      r'"foo\\\\bar,h2"', r'"foo\092\092bar,h2"', r'h2\\,x,h3',
+                      r'"h2\,h3"', r'"h2\044h3"', r'"a\255b"', r'"a\000b"',
+                      r'"a\"b,c\;d"', r'"a\032b"', '""', 'h2,h3', 'x'*255, '"测试"', r'"a\999b"', r'"foo\.bar"']:
+            with self.subTest(value=value):
+                param = 'mandatory=alpn,port alpn=' + value + ' port=8443 key65400="end"'
+                self.compare_zone_samples({64: "SVCB 1 @ " + param, 65: "HTTPS 2 MiXeD.site. " + param})
+
+    def test_binding_invalid_alpn_lists(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "test.yaml"
+            for value in [r'"h2\,"', r'"h2\\q"', r'"h2\092"', r'"h2,,h3"', ',h3', 'h2,',
+                          '"h2"port=443', 'h"2"', '"h2""h3"']:
+                for kind in ("SVCB", "HTTPS"):
+                    with self.subTest(kind=kind, value=value):
+                        rule = f'test. IN {kind} 1 . alpn={value}'
+                        config = dict(plugins=[dict(type="arbitrary", tag="zone", args=dict(rules=[rule]))])
+                        path.write_text(json.dumps(config))
+                        for binary in (GO, RUST):
+                            result = subprocess.run([binary, "config", "check", "-c", path],
+                                                    env=ENV, capture_output=True, timeout=5)
+                            self.assertNotEqual(result.returncode, 0, (binary, result.stdout))
+
     def test_arbitrary_record_inventory(self):
         # Choose owners with no common suffix with RDATA names. This makes the
         # payload independent of any owner-name compression in the DNS header.
