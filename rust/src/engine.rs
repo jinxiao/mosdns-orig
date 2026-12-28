@@ -7,6 +7,7 @@ use crate::{
     cache::{Cache, Ticket},
     config::{Action, Listener, Rule},
     forward::Forward,
+    marks::Marks,
     wire::Query,
 };
 use serde_json::json;
@@ -98,7 +99,7 @@ struct Request {
     spellings: Option<Arc<crate::zone::Spellings>>,
     cacheable: bool,
     generation: usize,
-    marks: Vec<u32>,
+    marks: Marks,
 }
 
 impl Request {
@@ -265,11 +266,7 @@ impl Request {
                         continue;
                     }
                     Action::Mark(values) => {
-                        for m in values {
-                            if !self.marks.contains(m) {
-                                self.marks.push(*m);
-                            }
-                        }
+                        self.marks.add(values);
                         continue;
                     }
                     Action::DropResponse => {
@@ -563,7 +560,7 @@ fn request(listener: &Listener, rules: &Arc<Vec<Rule>>) -> Request {
         spellings: None,
         generation: 0,
         cacheable: true,
-        marks: Vec::new(),
+        marks: Marks::default(),
     }
 }
 

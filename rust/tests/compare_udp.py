@@ -10,7 +10,8 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
-CASES = {"cached": [], "local": [], "codes": [], "forward": ["--forward"], "multi": ["--forward-multi"]}
+CASES = {"cached": [], "local": [], "codes": [], "marks": [], "marks-small": [],
+         "forward": ["--forward"], "multi": ["--forward-multi"]}
 
 
 def pin(cores):
@@ -29,11 +30,18 @@ def wait_ready(proc, marker, log):
 def trial(case, engine, binary, client, cores, wildcard=False):
     source = "forward.yaml" if CASES[case] else "core.yaml"
     cfg = (ROOT / "examples" / source).read_text().replace("level: warn", "level: info")
-    if case in ("local", "codes"):
+    if case in ("local", "codes", "marks", "marks-small"):
         cached = "      - exec: $local_cache\n      - matches: has_resp\n        exec: accept\n"
         if cfg.count(cached) != 1:
             raise ValueError("unexpected cache rules in core.yaml")
         cfg = cfg.replace(cached, "")
+        if case in ("marks", "marks-small"):
+            count = 256 if case == "marks" else 2
+            values = " ".join(map(str, range(count)))
+            needle = "matches: qname domain:local.test"
+            if cfg.count(needle) != 1:
+                raise ValueError("unexpected local rule in core.yaml")
+            cfg = cfg.replace(needle, f"exec: mark {values}\n      - matches: mark {count-1}")
         if case == "codes":
             # Put the A record last to measure a full scan on the old build.
             codes = " ".join(map(str, range(4096, 0, -1)))

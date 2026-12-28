@@ -1268,6 +1268,38 @@ class Parity(unittest.TestCase):
                                          api_options=dict(status=True, status_details=True))
                         self.assertEqual(result[0][0] & 15, expected)
 
+    def test_mark_sets_and_branch_isolation(self):
+        evens = "mark " + " ".join(map(str, range(0, 8192, 2)))
+        odds = "mark " + " ".join(map(str, range(1, 8192, 2)))
+        # Primary finishes without an answer. Neither its new marks nor
+        # the secondary's additions should be visible to the caller.
+        result = self.compare([
+            sequence("p", "mark 3 5 7 9 11"),
+            sequence("s", dict(matches=odds, exec="reject 1"),
+                     "mark 8193 8193", dict(matches=["mark 0", "mark 8193",
+                     "mark 4294967295", "mark 8190"], exec="reject 3")),
+            dict(type="fallback", tag="choose", args=dict(primary="p", secondary="s")),
+            sequence("extend", "mark 0 4294967295 0", "return"),
+            sequence("main", "mark", evens, "jump extend", "$choose",
+                     dict(matches="mark", exec="reject 1"),
+                     dict(matches="mark 8193", exec="reject 1"),
+                     dict(matches=odds, exec="reject 1"),
+                     dict(matches=["mark 4294967295", "rcode 3"], exec="reject 5")),
+        ])
+        self.assertEqual(result[0][0] & 15, 5)
+
+        # Prefer passes the original branch's set only for a nonblocked query.
+        result = self.compare([
+            sequence("child", "prefer_ipv6", dict(matches="qtype 1", exec="mark 1"),
+                     dict(matches="qtype 28", exec="mark 3"),
+                     dict(matches="qname dual.test", exec="black_hole 192.0.2.1 2001:db8::1"),
+                     dict(matches="!has_resp", exec="black_hole 192.0.2.2")),
+            sequence("main", evens, "$child", dict(matches="mark 3", exec="reject 1"),
+                     dict(matches="!mark 8190", exec="reject 1"),
+                     dict(matches=odds, exec="reject 3")),
+        ], [("dual.test", 1), ("single.test", 1), ("dual.test", 1)])
+        self.assertEqual([r[0] & 15 for r in result], [0, 3, 0])
+
     def test_nested_fallback_keeps_marks_local(self):
         result = self.compare([
             sequence("empty", "mark 10"),

@@ -45,6 +45,7 @@ mod hosts;
 mod http;
 mod limiter;
 mod logging;
+mod marks;
 mod metrics;
 mod netfilter;
 mod pipeline;

@@ -3,6 +3,7 @@
 use crate::{
     cache::{self, Cache},
     forward::Forward,
+    marks::Marks,
     records::{self, Ttl},
     sets::{Names, Networks, Sets},
     wire::Query,
@@ -174,7 +175,7 @@ pub enum Action {
     Jump(Arc<Vec<Rule>>),
     Goto(Arc<Vec<Rule>>),
     DropResponse,
-    Mark(Vec<u32>),
+    Mark(Marks),
     Ttl(Ttl),
     Call(Arc<Vec<Rule>>),
 }
@@ -188,7 +189,7 @@ enum Test {
     Random(f64),
     Class(Codes),
     Rcode(Codes),
-    Mark(Vec<u32>),
+    Mark(Marks),
     Type(Codes),
     Names(Vec<(bool, Vec<u8>)>),
     Domains(Names),
@@ -244,7 +245,7 @@ impl Rule {
         &self,
         q: &Query,
         answer: Option<&[u8]>,
-        marks: &[u32],
+        marks: &Marks,
         aliases: &crate::redirect::Aliases,
     ) -> Option<usize> {
         self.tests.iter().position(|(invert, t)| {
@@ -259,7 +260,7 @@ impl Rule {
                 Test::Constant(v) => *v,
                 Test::StringExp(expr) => expr.matches(q),
                 Test::Random(p) => rand::random::<f64>() < *p,
-                Test::Mark(values) => values.iter().any(|m| marks.contains(m)),
+                Test::Mark(values) => marks.intersects(values),
                 Test::Type(values) => values.contains(q.qtype()),
                 Test::Domains(names) => names.query(q),
                 Test::Cname(names) => answer.is_some_and(|a| names.cname(a, aliases)),
@@ -391,7 +392,7 @@ fn condition(s: &str, sets: &Sets, registry: &crate::reload::Registry) -> Result
         ["qtype", v @ ..] => Test::Type(Codes::parse(v)?),
         ["qclass", v @ ..] => Test::Class(Codes::parse(v)?),
         ["rcode", v @ ..] => Test::Rcode(Codes::parse(v)?),
-        ["mark", v @ ..] => Test::Mark(unsigned_numbers(v)?),
+        ["mark", v @ ..] => Test::Mark(unsigned_numbers(v)?.into()),
         ["qname", v @ ..] => {
             // Keep the direct wire comparison for a few simple literals.
             if v.len() <= 4
@@ -487,7 +488,7 @@ fn step(
         ["accept", ..] => Action::Accept,
         ["return", ..] => Action::Return,
         ["drop_resp", ..] => Action::DropResponse,
-        ["mark", v @ ..] => Action::Mark(unsigned_numbers(v)?),
+        ["mark", v @ ..] => Action::Mark(unsigned_numbers(v)?.into()),
         ["ttl", v] => Action::Ttl(Ttl::parse(v)?),
         [op @ ("jump" | "goto"), tag] => {
             let Some(Action::Call(chain)) = plugins.get(*tag) else {
