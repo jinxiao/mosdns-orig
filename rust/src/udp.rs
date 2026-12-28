@@ -118,7 +118,9 @@ pub async fn serve(sock: std::net::UdpSocket, listener: Arc<Listener>) -> io::Re
             Err(e) if recoverable(&e) => continue,
             Err(e) => return Err(e),
         };
-        process(&sock, &listener, &buf[..n], peer);
+        process(&sock, &listener, &buf[..n], peer, |peer, reply| {
+            respond(peer, &sock, &reply, &listener.logger);
+        });
     }
 }
 
@@ -133,30 +135,40 @@ fn recoverable(error: &io::Error) -> bool {
     )
 }
 
-fn process(sock: &Arc<UdpSocket>, listener: &Arc<Listener>, packet: &[u8], peer: Peer) {
+fn respond(peer: Peer, socket: &UdpSocket, reply: &[u8], log: &crate::logging::Logger) {
+    if !reply.is_empty()
+        && let Err(e) = peer.send(socket, reply)
+    {
+        log.event(
+            crate::logging::Level::Warn,
+            "",
+            "UDP send failed",
+            || serde_json::json!({"error":e.to_string()}),
+        );
+    }
+}
+
+fn process(
+    sock: &Arc<UdpSocket>,
+    listener: &Arc<Listener>,
+    packet: &[u8],
+    peer: Peer,
+    immediate: impl FnOnce(Peer, Vec<u8>),
+) {
     let Some(mut q) = Query::parse(packet) else {
         return;
     };
     q.client = peer.ip();
-
-    let send = move |socket: &UdpSocket, reply: &[u8], log: &crate::logging::Logger| {
-        if !reply.is_empty()
-            && let Err(e) = peer.send(socket, reply)
-        {
-            log.event(
-                crate::logging::Level::Warn,
-                "",
-                "UDP send failed",
-                || serde_json::json!({"error":e.to_string()}),
-            );
-        }
-    };
     match engine::resolve(listener, q) {
-        ControlFlow::Break(reply) => send(sock, &reply, &listener.logger),
+        ControlFlow::Break(reply) => {
+            if !reply.is_empty() {
+                immediate(peer, reply);
+            }
+        }
         ControlFlow::Continue(pending) => {
             let socket = sock.clone();
             let log = listener.logger.clone();
-            tokio::spawn(async move { send(&socket, &pending.await, &log) });
+            tokio::spawn(async move { respond(peer, &socket, &pending.await, &log) });
         }
     }
 }
@@ -165,6 +177,9 @@ fn process(sock: &Arc<UdpSocket>, listener: &Arc<Listener>, packet: &[u8], peer:
 mod batch {
     use super::*;
     use nix::sys::socket::{MultiHeaders, SockaddrIn, SockaddrIn6, SockaddrLike};
+    use rustix::io::Errno;
+    use rustix::net::{MMsgHdr, SendAncillaryBuffer, SendFlags, SocketAddrAny, sendmmsg};
+    use smallvec::SmallVec;
     use std::cell::RefCell;
 
     const COUNT: usize = 8;
@@ -184,11 +199,88 @@ mod batch {
         });
     }
 
+    // Use separate transmit descriptors. Keep every address, datagram and
+    // iovec alive until the kernel has consumed the message list.
+    fn transmit(
+        socket: &UdpSocket,
+        replies: &[(SocketAddr, Vec<u8>)],
+        enabled: &mut bool,
+    ) -> usize {
+        if !*enabled || replies.len() < 2 {
+            return 0;
+        }
+        let mut frames =
+            SmallVec::<[(SocketAddrAny, [IoSlice; 1], SendAncillaryBuffer); COUNT]>::new();
+        for (addr, wire) in replies {
+            frames.push((
+                (*addr).into(),
+                [IoSlice::new(wire)],
+                SendAncillaryBuffer::default(),
+            ));
+        }
+        let mut headers = SmallVec::<[MMsgHdr; COUNT]>::new();
+        for (addr, data, control) in &mut frames {
+            headers.push(MMsgHdr::new_with_addr(addr, data, control));
+        }
+        match sendmmsg(socket, &mut headers, SendFlags::DONTWAIT) {
+            Ok(sent) => sent,
+            Err(Errno::NOSYS | Errno::PERM | Errno::OPNOTSUPP) => {
+                *enabled = false;
+                0
+            }
+            Err(_) => 0,
+        }
+    }
+
+    fn flush(
+        socket: &UdpSocket,
+        replies: &[(SocketAddr, Vec<u8>)],
+        log: &crate::logging::Logger,
+        enabled: &mut bool,
+    ) -> usize {
+        // Partial success is a prefix. Send only the remaining datagrams
+        // individually, including on kernels that don't support sendmmsg.
+        let sent = transmit(socket, replies, enabled);
+        for (addr, wire) in &replies[sent..] {
+            respond(Peer::Simple(*addr), socket, wire, log);
+        }
+        sent
+    }
+
+    #[tokio::test]
+    async fn short_send_resumes_after_the_sent_prefix() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        receiver.set_nonblocking(true).unwrap();
+        let to = receiver.local_addr().unwrap();
+        // An IPv4 socket can't send to an IPv6 destination. Linux sends
+        // the first packet, then stops and reports one completed message.
+        let replies = [
+            (to, vec![1]),
+            ("[::1]:53".parse().unwrap(), vec![2]),
+            (to, vec![3]),
+        ];
+        let log = crate::logging::Config::default().prepare().unwrap();
+        let mut enabled = true;
+        let sent = flush(&socket, &replies, &log, &mut enabled);
+        assert_eq!(sent, usize::from(enabled));
+        let mut buf = [0; 1];
+        for expected in [1, 3] {
+            assert_eq!(receiver.recv(&mut buf).unwrap(), 1);
+            assert_eq!(buf[0], expected);
+        }
+        assert_eq!(
+            receiver.recv(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+
     fn read<A: SockaddrLike + Copy + Into<SocketAddr>>(
         socket: &Arc<UdpSocket>,
         listener: &Arc<Listener>,
         buffers: &mut [Vec<u8>; COUNT],
         headers: &mut MultiHeaders<A>,
+        enabled: &mut bool,
     ) -> io::Result<usize> {
         let mut peers = [None; COUNT];
         let mut slices = buffers.each_mut().map(|buf| [IoSliceMut::new(buf)]);
@@ -206,10 +298,22 @@ mod batch {
                 *slot = packet.address.map(|addr| (packet.bytes, addr.into()));
             }
         }
+        let mut replies = SmallVec::<[(SocketAddr, Vec<u8>); COUNT]>::new();
         for (buf, peer) in buffers.iter().zip(peers).take(count) {
             if let Some((n, addr)) = peer {
-                process(socket, listener, &buf[..n], Peer::Simple(addr));
+                process(
+                    socket,
+                    listener,
+                    &buf[..n],
+                    Peer::Simple(addr),
+                    |_, wire| {
+                        replies.push((addr, wire));
+                    },
+                );
             }
+        }
+        if !replies.is_empty() {
+            flush(socket, &replies, &listener.logger, enabled);
         }
         Ok(count)
     }
@@ -219,6 +323,7 @@ mod batch {
         listener: &Arc<Listener>,
         v6: bool,
     ) -> io::Result<()> {
+        let mut send_batch = true;
         loop {
             // Never wait for a batch to fill. Hold the thread-local borrow
             // only during this synchronous call, including immediate replies.
@@ -226,9 +331,21 @@ mod batch {
                 .async_io(Interest::READABLE, || {
                     SCRATCH.with_borrow_mut(|scratch| {
                         if v6 {
-                            read(socket, listener, &mut scratch.buffers, &mut scratch.v6)
+                            read(
+                                socket,
+                                listener,
+                                &mut scratch.buffers,
+                                &mut scratch.v6,
+                                &mut send_batch,
+                            )
                         } else {
-                            read(socket, listener, &mut scratch.buffers, &mut scratch.v4)
+                            read(
+                                socket,
+                                listener,
+                                &mut scratch.buffers,
+                                &mut scratch.v4,
+                                &mut send_batch,
+                            )
                         }
                     })
                 })
