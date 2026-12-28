@@ -274,6 +274,21 @@ python3 tests/openrc.py /path/to/debian-tree target/x86_64-unknown-linux-musl/re
 
 测试在临时根目录准备 default 运行级别并启动真实的 rc-service 与 supervise-daemon，仅启用隔离网络中的回环网卡。它会检查服务启用链接、带空格的路径、启动及重启后的 DNS 应答、进程更换、停服后端口释放和卸载清理。命名空间的 PID 1 负责回收子进程。此测试不覆盖系统引导过程。
 
+### 在虚拟机验证 procd 与 systemd
+
+在 Debian 13 x86-64 上准备 Python 3.11 以上版本、GNU tar、find、cpio、ldd、qemu-system-x86_64、systemd 257（含 systemd-executor 和 systemctl）及 busybox-static。将 [OpenWrt 24.10.5 官方目录](https://downloads.openwrt.org/releases/24.10.5/targets/x86/64/)中的内核和根文件包放到同一目录。脚本核对这两个文件的 SHA-256。请仅使用可信的本机构建和软件包，systemd 测试会通过 ldd 解析依赖。
+
+在 `rust/` 下用普通用户执行。将 vm 和静态 BusyBox 路径替换为本机位置。
+
+```sh
+vm=/path/to/images
+kernel="$vm/openwrt-24.10.5-x86-64-generic-kernel.bin"
+python3 -I tests/service_vm.py procd "$kernel" "$vm/openwrt-24.10.5-x86-64-rootfs.tar.gz" target/x86_64-unknown-linux-musl/release/mosdns-rust
+python3 -I tests/service_vm.py systemd "$kernel" /path/to/busybox-static target/release/mosdns-rust
+```
+
+测试用 QEMU 软件模拟启动临时内存根文件系统，不挂载主机磁盘，不创建网卡。虚拟机内由 procd 或 systemd 担任 PID 1。脚本验证安装、带空格路径、启停、重启换进程、DNS 应答、端口释放和卸载，还会调用 OpenWrt 的 S50 和 K02 链接或启动 systemd 的 multi-user.target。这里测试精简的启动环境，未覆盖完整发行版开机和路由器硬件。
+
 ## 本机 UDP 吞吐量复测
 
 本地应答和缓存命中直接在接收循环中执行，查询借用接收缓冲。只有规则实际走到 forward 或非零 sleep 时才复制查询、创建异步任务。转发完成后从下一条规则继续，子序列返回时写入该层缓存。
