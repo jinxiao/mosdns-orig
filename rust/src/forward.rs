@@ -69,6 +69,7 @@ enum Endpoint {
 }
 
 struct Target {
+    address: String,
     stats: Option<Arc<metrics::Upstream>>,
     index: usize,
     tag: String,
@@ -206,6 +207,7 @@ impl Target {
         Ok(Self {
             index,
             stats: stats.map(Arc::new),
+            address: crate::status::address(value),
             tag,
             health: monitor.map(health::Health::new),
             endpoints,
@@ -428,6 +430,26 @@ pub struct Forward {
 }
 
 impl Forward {
+    pub fn endpoints(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.targets
+            .iter()
+            .map(|t| (t.tag.as_str(), t.address.as_str()))
+    }
+    pub fn row(&self, plugin: &str, index: usize, details: bool) -> serde_json::Value {
+        let t = &self.targets[index];
+        let (queries, failures, timeouts, avg) =
+            t.stats.as_ref().map(|s| s.snapshot()).unwrap_or_default();
+        let health = t.health.as_ref().map_or("disabled", health::Health::state);
+        let mut row = serde_json::json!({"plugin":plugin,"index":index,"health":health,"queries":queries,"failures":failures,"timeouts":timeouts,"avgLatencyMs":avg,"timeoutRate":timeouts as f64/queries.max(1) as f64});
+        if !t.tag.is_empty() {
+            row["tag"] = serde_json::json!(t.tag);
+        }
+        if details && !t.address.is_empty() {
+            row["address"] = serde_json::json!(t.address);
+        }
+        row
+    }
+
     pub fn inline(args: &[&str]) -> Result<Self> {
         let mut options = Options {
             concurrent: 3,
@@ -446,7 +468,7 @@ impl Forward {
         }
         Self::new(options, None)
     }
-    pub fn new(o: Options, export: Option<(&prometheus::Registry, &str)>) -> Result<Self> {
+    pub fn new(o: Options, export: Option<(&prometheus::Registry, &str, bool)>) -> Result<Self> {
         ensure!(
             !o.upstreams.is_empty() && o.timeout_ms <= 60000 && o.retries <= 3,
             "invalid upstream list, timeout or retries"
@@ -469,8 +491,16 @@ impl Forward {
                 "duplicate upstream tag"
             );
             let stats = export
-                .filter(|_| !up.tag.is_empty())
-                .map(|(reg, tag)| metrics::Upstream::new(reg, tag, &up.tag))
+                .filter(|(_, _, status)| *status || !up.tag.is_empty())
+                .map(|(reg, tag, _)| {
+                    // Untagged attempts appear by index on the status page
+                    // but do not register a public Prometheus series.
+                    if up.tag.is_empty() {
+                        metrics::Upstream::new(&prometheus::Registry::new(), tag, "")
+                    } else {
+                        metrics::Upstream::new(reg, tag, &up.tag)
+                    }
+                })
                 .transpose()?;
             targets.push(Arc::new(Target::parse(
                 targets.len(),
@@ -487,7 +517,7 @@ impl Forward {
         });
         Ok(Self {
             failed: export
-                .map(|(reg, tag)| metrics::all_failed(reg, tag))
+                .map(|(reg, tag, _)| metrics::all_failed(reg, tag))
                 .transpose()?,
             targets,
             width,
@@ -611,7 +641,22 @@ impl Forward {
         let end = end.min(Instant::now() + self.budget);
         if let Some(trace) = trace.as_deref() {
             // A diagnostic query must record its own attempted and selected upstreams.
-            return self.race(q, end, Some((trace, plugin)), &mut warn).await;
+            let (i, answer) = self.race(q, end, Some((trace, plugin)), &mut warn).await?;
+            if trace.recording()
+                && let Some(context) = log
+            {
+                let t = &self.targets[i];
+                let mut source =
+                    serde_json::json!({"kind":"upstream","plugin":plugin,"index":t.index});
+                if !t.tag.is_empty() {
+                    source["tag"] = serde_json::json!(t.tag);
+                }
+                if !t.address.is_empty() {
+                    source["address"] = serde_json::json!(t.address);
+                }
+                context.source = Some(Box::new(source));
+            }
+            return Ok(answer);
         }
         let key = q.key();
         let waiter = {
@@ -643,7 +688,10 @@ impl Forward {
             key: &key,
             active: true,
         };
-        let out = self.race(q, end, None, &mut warn).await;
+        let out = self
+            .race(q, end, None, &mut warn)
+            .await
+            .map(|(_, reply)| reply);
         // Exclude late subscribers before publishing: a new receiver
         // considers the current watch value already observed.
         if let Some(tx) = guard.finish() {
@@ -658,13 +706,13 @@ impl Forward {
         end: Instant,
         trace: Trace<'_>,
         warn: &mut impl FnMut(&Target, Fault),
-    ) -> Outcome {
+    ) -> Result<(usize, crate::wire::Reply), &'static str> {
         let selected = |i: usize, reply: crate::wire::Reply| {
             if let Some((trace, tag)) = trace {
                 let up = &self.targets[i];
                 trace.event("trace selected", serde_json::json!({"forward":tag,"index":up.index,"tag":up.tag,"rcode":reply.rcode}));
             }
-            reply
+            (i, reply)
         };
         let n = self.targets.len();
         let mut pos = self.start();
@@ -758,7 +806,7 @@ mod tests {
     async fn dispatch_cancellation_and_local_deadline_do_not_eject() {
         let opts=serde_yaml_ng::from_str("upstreams: [{tag: test, addr: '127.0.0.1:1'}]\nhealth_check: {enabled: true, failure_threshold: 1}").unwrap();
         let metrics = prometheus::Registry::new();
-        let f = Forward::new(opts, Some((&metrics, "up"))).unwrap();
+        let f = Forward::new(opts, Some((&metrics, "up", false))).unwrap();
         let target = &f.targets[0];
         let q = Query::probe(&[0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1]).unwrap();
         drop(target.ask(&q, Instant::now(), target.begin()));

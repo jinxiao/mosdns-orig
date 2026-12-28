@@ -504,6 +504,20 @@ impl<'a> Query<'a> {
         out
     }
 
+    pub fn finish_diagnostic(&self, mut out: Vec<u8>) -> Vec<u8> {
+        if crate::records::rcode(&out) <= 15 {
+            return self.finish(out);
+        }
+        // The diagnostic entry has no client OPT. Its synthetic 11-byte
+        // OPT carries the in-memory extended rcode, outside the UDP budget.
+        if out.len() > self.limit + 11
+            && crate::records::truncate(&mut out, self.limit + 11, true).is_none()
+        {
+            return self.error(2);
+        }
+        out
+    }
+
     pub fn finish(&self, mut out: Vec<u8>) -> Vec<u8> {
         // Match the Go entry handler: this server provides recursion even
         // when the selected upstream omits RA.

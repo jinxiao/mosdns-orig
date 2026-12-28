@@ -43,6 +43,8 @@ percent-encoding = "2"
 flate2 = "1"
 tempfile = "3"
 prometheus = { version = "0.14", default-features = false, features = ["process"] }
+idna = "1"
+mime = "0.3"
 
 [profile.release]
 lto = "thin"

@@ -86,7 +86,9 @@ TCP 和 DoT 配置 enable_pipeline 为 true，或使用 tcp+pipeline:// 和 tls+
 
 命名集合支持 [auto_reload、manual_reload 和 reload_interval](../docs/rule-reload.md)。定时检查默认每 60 秒执行一次。更新时会在后台构建整个集合，解析失败或文件在加载期间变化时保留原有规则。嵌套的集合引用会自动看到更新。直接写在匹配器里的 &文件名只在启动时读取。
 
-使用手动重载时，请设置顶层 `api: {http: "127.0.0.1:9091", status: false}`。启用 manual_reload 后，`POST /plugins/集合标签/reload` 成功返回 204，失败返回 500。该接口没有身份验证，建议仅监听回环地址。当前原生 API 提供重载、反向查询、缓存管理和 Prometheus 指标，尚无状态页和诊断接口。
+使用手动重载时，请设置顶层 `api: {http: "127.0.0.1:9091", status: false}`。启用 manual_reload 后，`POST /plugins/集合标签/reload` 成功返回 204，失败返回 500。该接口没有身份验证，建议仅监听回环地址。当前原生 API 提供重载、反向查询、缓存管理、Prometheus 指标和状态页。
+
+如需[状态页](../docs/status.md)，在回环地址监听时省略 `status: false`，然后打开 `/status/`。其他地址默认关闭，显式设置 `status: true` 才启用。页面通过 `/status/graph`、`/status/upstreams` 获取流程图与上游统计，向 `/status/trace` 提交真实查询，会影响缓存、计数和上游流量。最多同时追踪 4 次，每次保留 1024 条事件和 32 条应答记录。`status_details: true` 会显示部分规则、IP 和上游地址，请只在受信任的网络启用。
 
 启用 API 后用 `GET /metrics` 抓取指标。命名缓存按 tag 统计，forward 为插件统计整体失败次数，并为有标签的上游按 tag 和 upstream 统计连接、请求、超时、取消、健康状态与延迟。把 `metrics_collector incoming` 放在序列开头，可按 name 统计后续规则的请求量、处理中的请求数、失败数和有应答请求的毫秒延迟分布。Linux 还提供进程指标。Rust 进程没有 Go 运行时指标。
 

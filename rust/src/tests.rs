@@ -70,7 +70,7 @@ fn config_errors_are_explicit() {
             "{after}"
         );
     }
-    assert!(config::compile(&format!("{yaml}\napi: {{http: '127.0.0.1:9091'}}")).is_err());
+    assert!(config::compile(&format!("{yaml}\napi: {{http: '127.0.0.1:9091'}}")).is_ok());
 }
 
 #[test]

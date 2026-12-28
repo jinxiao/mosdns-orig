@@ -311,7 +311,7 @@ fn step(
     index: usize,
     plugins: &HashMap<String, Action>,
     sets: &Sets,
-    registry: &crate::reload::Registry,
+    registry: &mut crate::reload::Registry,
 ) -> Result<Rule> {
     let terms = match s.matches {
         None => vec![],
@@ -394,6 +394,9 @@ fn step(
         ["forward", ups @ ..] => Action::Forward(Arc::new(Forward::inline(ups)?)),
         _ => bail!("unsupported sequence action"),
     };
+    if let Some(status) = &mut registry.status {
+        status.rule(sequence, &words, &terms);
+    }
     let label = Arc::new(crate::logging::query::Label {
         sequence: sequence.clone(),
         index,
@@ -496,7 +499,7 @@ fn build(mut cfg: Config) -> Result<Plan> {
     )?;
     let mut snapshots = Vec::new();
     let mut paths = HashSet::new();
-    let mut registry = crate::reload::Registry::default();
+    let mut registry = crate::reload::Registry::new(&cfg.api)?;
     let logger = Arc::new(cfg.log.prepare()?);
     let mut plugins = HashMap::from([("_sleep_500ms".to_owned(), Action::Sleep(500))]);
     let mut sets = Sets::default();
@@ -505,6 +508,9 @@ fn build(mut cfg: Config) -> Result<Plan> {
     let mut addresses = HashSet::new();
     for plugin in ordered {
         let Plugin { tag, kind, args } = plugin;
+        if let Some(status) = &mut registry.status {
+            status.plugin(&tag, &kind);
+        }
         let resolve = |tag: &str| -> Result<_> {
             Ok(match plugins.get(tag).context("unknown entry tag")? {
                 Action::Call(rules) => rules.clone(),
@@ -528,7 +534,11 @@ fn build(mut cfg: Config) -> Result<Plan> {
                 continue;
             }
             "domain_set" => {
-                sets.add_domains(tag, from_value(args)?, &mut registry)?;
+                let opts: crate::sets::DomainOptions = from_value(args)?;
+                if let Some(status) = &mut registry.status {
+                    status.domains(&tag, &opts.exps, &opts.geosite);
+                }
+                sets.add_domains(tag, opts, &mut registry)?;
                 continue;
             }
             "ip_set" => {
@@ -561,16 +571,18 @@ fn build(mut cfg: Config) -> Result<Plan> {
             }
             "forward" => Action::Forward(Arc::new(Forward::new(
                 from_value(args)?,
-                cfg.api
-                    .enabled()
-                    .then_some((&registry.metrics, tag.as_str())),
+                cfg.api.enabled().then_some((
+                    &registry.metrics,
+                    tag.as_str(),
+                    registry.status.is_some(),
+                )),
             )?)),
             "ecs_handler" => Action::Edns(Arc::new(crate::edns::Rule::Subnet(
                 crate::edns::Handler::new(from_value(args)?)?,
             ))),
             "fallback" => {
                 let f: FallbackOptions = from_value(args)?;
-                Action::Fallback(Arc::new(Fallback {
+                let fallback = Fallback {
                     primary: resolve(&f.primary)?,
                     secondary: resolve(&f.secondary)?,
                     threshold_ms: if f.threshold > 0 {
@@ -579,7 +591,11 @@ fn build(mut cfg: Config) -> Result<Plan> {
                         500
                     },
                     always_standby: f.always_standby,
-                }))
+                };
+                if let Some(status) = &mut registry.status {
+                    status.fallback(&tag, &f.primary, &f.secondary, &fallback);
+                }
+                Action::Fallback(Arc::new(fallback))
             }
             "sequence" => {
                 let steps: Vec<Step> = from_value(args)?;
@@ -587,7 +603,7 @@ fn build(mut cfg: Config) -> Result<Plan> {
                 let mut rules = steps
                     .into_iter()
                     .enumerate()
-                    .map(|(i, s)| step(s, &sequence, i, &plugins, &sets, &registry))
+                    .map(|(i, s)| step(s, &sequence, i, &plugins, &sets, &mut registry))
                     .collect::<Result<Vec<_>>>()?;
                 let chain_logs = rules.iter().any(|rule| rule.action.logs_queries());
                 for rule in &mut rules {
@@ -635,6 +651,15 @@ fn build(mut cfg: Config) -> Result<Plan> {
                     addr.port() != 0 && addresses.insert((tcp.is_some(), addr)),
                     "duplicate or ephemeral listener"
                 );
+                let mut bindings = Vec::new();
+                if registry.status.is_some() {
+                    if let Some(target) = &s.entry {
+                        bindings.push((target.clone(), String::new()));
+                    }
+                    for e in s.entries.iter().flatten() {
+                        bindings.push((e.exec.clone(), e.path.clone()));
+                    }
+                }
                 let (entry, http) = if is_http {
                     ensure!(
                         s.entry.is_none() && !s.listen.is_empty(),
@@ -659,7 +684,7 @@ fn build(mut cfg: Config) -> Result<Plan> {
                     s.max_concurrent
                 };
                 ensure!(max <= Semaphore::MAX_PERMITS, "max_concurrent too large");
-                servers.push(Arc::new(Listener {
+                let listener = Arc::new(Listener {
                     addr,
                     tcp,
                     entry,
@@ -668,14 +693,25 @@ fn build(mut cfg: Config) -> Result<Plan> {
                     logger: logger.clone(),
                     needs_sni,
                     http,
-                }));
+                });
+                if let Some(status) = &mut registry.status {
+                    for (target, path) in bindings {
+                        status.entry(&listener, &target, &path, resolve(&target)?);
+                    }
+                }
+                servers.push(listener);
                 continue;
             }
             _ => bail!("unsupported plugin {kind}"),
         };
+        if let Some(status) = &mut registry.status
+            && let Action::Forward(f) = &action
+        {
+            status.forward(&tag, f.clone());
+        }
         plugins.insert(tag, action);
     }
-    registry.validate(&cfg.api)?;
+
     Ok(Plan {
         logger,
         snapshots,

@@ -22,13 +22,13 @@ use std::{
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DomainOptions {
-    exps: Vec<String>,
+    pub(crate) exps: Vec<String>,
     sets: Vec<String>,
     files: Vec<String>,
     auto_reload: bool,
     manual_reload: bool,
     reload_interval: u64,
-    geosite: Vec<Source>,
+    pub(crate) geosite: Vec<Source>,
 }
 
 #[derive(Default, Deserialize)]

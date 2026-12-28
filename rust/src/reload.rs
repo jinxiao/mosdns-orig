@@ -64,9 +64,30 @@ type Routes = Arc<HashMap<String, Job>>;
 pub struct Api {
     http: String,
     status: Option<bool>,
+    status_details: bool,
 }
 
 impl Api {
+    pub fn status_builder(&self) -> Result<Option<crate::status::Builder>> {
+        if !self.http.is_empty() {
+            let local = if let Ok(addr) = self.http.parse::<SocketAddr>() {
+                addr.ip().to_canonical().is_loopback()
+            } else {
+                let (host, port) = self.http.rsplit_once(':').context("missing API port")?;
+                ensure!(
+                    !host.contains([':', '[', ']', '/']) && !host.contains(char::is_whitespace),
+                    "invalid API host"
+                );
+                port.parse::<u16>().context("invalid API port")?;
+                host == "localhost"
+            };
+            if self.status.unwrap_or(local) {
+                return Ok(Some(crate::status::Builder::new(self.status_details)));
+            }
+        }
+        Ok(None)
+    }
+
     pub fn enabled(&self) -> bool {
         !self.http.is_empty()
     }
@@ -74,6 +95,7 @@ impl Api {
 
 #[derive(Default)]
 pub struct Registry {
+    pub status: Option<crate::status::Builder>,
     pub metrics: prometheus::Registry,
     pub selectors: Vec<Arc<crate::selector::Selector>>,
     pub reverse: crate::cache::api::ReverseRoutes,
@@ -91,6 +113,13 @@ pub struct Options {
 }
 
 impl Registry {
+    pub fn new(api: &Api) -> Result<Self> {
+        Ok(Self {
+            status: api.status_builder()?,
+            ..Self::default()
+        })
+    }
+
     pub fn register<T: Send + Sync + 'static>(
         &mut self,
         tag: &str,
@@ -144,28 +173,6 @@ impl Registry {
                 .push((tag.to_owned(), Duration::from_secs(seconds), job));
         }
         Ok(snapshot)
-    }
-
-    pub fn validate(&self, api: &Api) -> Result<()> {
-        ensure!(api.status != Some(true), "status API not implemented");
-        if !api.http.is_empty() {
-            let local = if let Ok(addr) = api.http.parse::<SocketAddr>() {
-                addr.ip().to_canonical().is_loopback()
-            } else {
-                let (host, port) = api.http.rsplit_once(':').context("missing API port")?;
-                ensure!(
-                    !host.contains([':', '[', ']', '/']) && !host.contains(char::is_whitespace),
-                    "invalid API host"
-                );
-                port.parse::<u16>().context("invalid API port")?;
-                host == "localhost"
-            };
-            ensure!(
-                !local || api.status == Some(false),
-                "loopback API defaults to status enabled; native API needs status: false"
-            );
-        }
-        Ok(())
     }
 
     pub fn bind(self, api: Api) -> Result<Background> {
@@ -260,7 +267,18 @@ impl Background {
                     self.registry.caches,
                     self.registry.reverse,
                 ));
-            tasks.spawn(async move { axum::serve(listener, router).await });
+            let router = if let Some(status) = self.registry.status {
+                router.merge(status.build().router())
+            } else {
+                router
+            };
+            tasks.spawn(async move {
+                axum::serve(
+                    listener,
+                    router.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .await
+            });
         }
         Ok(())
     }
@@ -346,9 +364,6 @@ mod tests {
 
     #[test]
     fn respect_implicit_loopback_status() {
-        let mut reg = Registry::default();
-        reg.manual
-            .insert("a".into(), Arc::new(Mutex::new(Box::new(|_| Ok(())))));
         for addr in [
             "localhost:8080",
             "127.0.0.2:8080",
@@ -357,18 +372,26 @@ mod tests {
         ] {
             let mut api = Api {
                 http: addr.into(),
-                status: None,
+                ..Default::default()
             };
-            assert!(reg.validate(&api).is_err());
+            assert!(api.status_builder().unwrap().is_some());
             api.status = Some(false);
-            assert!(reg.validate(&api).is_ok());
+            assert!(api.status_builder().unwrap().is_none());
         }
+        let mut public = Api {
+            http: "0.0.0.0:8080".into(),
+            ..Default::default()
+        };
+        assert!(public.status_builder().unwrap().is_none());
+        public.status = Some(true);
+        assert!(public.status_builder().unwrap().is_some());
         for addr in ["localhost", "127.0.0.1:99999", "[::1]:bad"] {
             assert!(
-                reg.validate(&Api {
+                Api {
                     http: addr.into(),
-                    status: Some(false)
-                })
+                    ..Default::default()
+                }
+                .status_builder()
                 .is_err()
             );
         }

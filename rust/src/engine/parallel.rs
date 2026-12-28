@@ -147,6 +147,9 @@ impl Request {
             return Err(());
         }
         record(branch, "selected");
+        if let (Some(log), Some(winner_log)) = (&mut self.log, winner.log) {
+            log.source = winner_log.source;
+        }
         self.answer = winner.answer;
         self.aliases = winner.aliases;
         self.cacheable = self.edns.adopt(winner.edns) && winner.cacheable;

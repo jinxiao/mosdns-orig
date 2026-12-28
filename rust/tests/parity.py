@@ -19,7 +19,7 @@ ENV = dict(os.environ, MOSDNS_WORKERS="1", MOSDNS_TEST_MODE="compare")
 ENV.pop("MOSDNS_GO", None)
 
 
-def resolve(binary, plugins, queries, env=ENV, before=None, after=None, exchange=None, log=None):
+def resolve(binary, plugins, queries, env=ENV, before=None, after=None, exchange=None, log=None, api_options=None):
     with socket.socket(type=socket.SOCK_DGRAM) as probe:
         probe.bind(("127.0.0.1", 0))
         addr = probe.getsockname()
@@ -33,7 +33,7 @@ def resolve(binary, plugins, queries, env=ENV, before=None, after=None, exchange
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1", 0))
                 port = probe.getsockname()[1]
-            config["api"] = dict(http=f"127.0.0.1:{port}", status=False)
+            config["api"] = dict(http=f"127.0.0.1:{port}", **({"status": False} if api_options is None else api_options))
         path.write_text(json.dumps(config))
         proc = subprocess.Popen([binary, "start", "-c", path], cwd=folder, env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -116,6 +116,177 @@ class Parity(unittest.TestCase):
         expected = resolve(GO, plugins, queries)
         self.assertEqual(resolve(RUST, plugins, queries), expected)
         return expected
+
+    @staticmethod
+    def status_request(port, path, payload=None, headers=None):
+        c = HTTPConnection("127.0.0.1", port, timeout=3)
+        try:
+            body = payload if isinstance(payload, bytes) else json.dumps(payload)
+            c.request("POST" if payload is not None else "GET", "/status"+path,
+                      body if payload is not None else None,
+                      {"Content-Type": "application/json", **(headers or {})})
+            r = c.getresponse()
+            return r.status, dict((k.lower(), v) for k, v in r.getheaders()), r.read()
+        finally:
+            c.close()
+
+    def test_status_graph_and_trace(self):
+        def run(binary, details):
+            results = []
+            def check(port):
+                for path in ["", "/", "/app.js", "/flow.js", "/style.css", "/graph", "/upstreams"]:
+                    code, headers, body = self.status_request(port, path)
+                    self.assertEqual(code, 200)
+                    self.assertEqual(headers["cache-control"], "no-store")
+                    self.assertEqual(headers["referrer-policy"], "no-referrer")
+                    self.assertEqual(headers["x-content-type-options"], "nosniff")
+                    self.assertIn("frame-ancestors 'none'", headers["content-security-policy"])
+                    if path in ("/graph", "/upstreams"):
+                        self.assertNotIn(b"private", body)
+                        self.assertNotIn(b"unreachable", body)
+                        self.assertNotIn(b"hidden.example", body)
+                        self.assertEqual(b"resolver.example" in body, details)
+                        results.append(json.loads(body))
+                    else:
+                        results.append(body)
+                for name, qtype in [("TEST.Example.", "A"), ("test.example", "A"),
+                                    ("tést.example", "AAAA"), ("other.test", "NS"),
+                                    ("another.test", "CNAME")]:
+                    code, _, body = self.status_request(port, "/trace", dict(entry=0, name=name, type=qtype))
+                    self.assertEqual(code, 200, body)
+                    value = json.loads(body)
+                    self.assertGreaterEqual(value.pop("elapsedMs"), 0)
+                    results.append(value)
+                self.assertEqual(results[7]["source"], {"kind": "local"})
+                self.assertEqual(results[8]["source"], {"kind": "cache", "plugin": "store"})
+            plugins = [
+                dict(tag="unreachable", type="sequence", args=[dict(exec="reject")]),
+                dict(tag="domains", type="domain_set", args=dict(exps=["full:test.example","keyword:/private/file"])),
+                dict(tag="store", type="cache", args=dict(size=1024)),
+                dict(tag="remote", type="forward", args=dict(upstreams=[
+                    dict(addr="https://resolver.example/private?key=private", tag="dns"),
+                    dict(addr="https://hidden.example", tag="other")])),
+                sequence("local", "black_hole 192.0.2.9 2001:db8::1"),
+                sequence("backup", "reject 3"),
+                dict(tag="pick", type="fallback", args=dict(primary="local", secondary="backup")),
+                sequence("main", "query_trace", "$store", dict(matches="has_resp", exec="accept"),
+                         dict(matches=["qname $domains", "!client_ip 127.0.0.0/8"], exec="$remote dns"),
+                         dict(matches=["qtype 2 5"], exec="reject 3"), "$pick"),
+            ]
+            resolve(binary, plugins, [], after=check, api_options={"status_details": details})
+            return results
+        self.maxDiff = 3500
+        for details in (False, True):
+            with self.subTest(details=details):
+                expected, actual = run(GO, details), run(RUST, details)
+                for i, item in enumerate(expected):
+                    self.assertEqual(item, actual[i], f"status response {i}")
+
+    def test_status_validation_and_limits(self):
+        payload = dict(entry=0, name="local.test")
+        def check(port):
+            for bad in [dict(payload, name="127.0.0.1"), dict(payload, name="bad..test"),
+                        dict(payload, extra=True), dict(payload, entry=-1), dict(payload, type="ANY"),
+                        dict(payload, name="a"*2049), b'{}{}', dict(name="local.test")]:
+                self.assertEqual(self.status_request(port, "/trace", bad)[0], 400)
+            for headers, code in [({"Origin": "https://outside.example"}, 403),
+                                  ({"Sec-Fetch-Site": "same-site"}, 403),
+                                  ({"Content-Type": "text/plain"}, 415),
+                                  ({"Origin": f"http://127.0.0.1:{port}"}, 200)]:
+                status, _, body = self.status_request(port, "/trace", payload, headers)
+                self.assertEqual(status, code)
+                if code == 200:
+                    data = json.loads(body)
+                    self.assertTrue(data["truncated"])
+                    self.assertEqual(len(data["events"]), 1024)
+                    self.assertEqual(data["source"]["kind"], "entry")
+        for binary in (GO, RUST):
+            with self.subTest(binary=binary):
+                plugins = [sequence("main", *(["mark 1"] * 1025))]
+                resolve(binary, plugins, [], after=check, api_options=dict(status=True))
+                def disabled(port):
+                    self.assertNotIn(b'"plugins"', self.status_request(port, "/graph")[2])
+                resolve(binary, plugins, [], after=disabled)
+
+    def test_status_transport_truncation(self):
+        def run(binary):
+            results = []
+            def check(port):
+                for index in [0, 1]:
+                    for name in ["test.example", "err.example"]:
+                        code, _, body = self.status_request(port, "/trace", dict(entry=index, name=name))
+                        self.assertEqual(code, 200)
+                        data = json.loads(body)
+                        data.pop("elapsedMs")
+                        results.append(data)
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = probe.getsockname()[1]
+            plugins = [
+                sequence("main", dict(matches="qname err.example", exec="reject 23"),
+                         dict(matches="!has_resp", exec="black_hole " + " ".join(f"192.0.2.{i}" for i in range(1, 32)))),
+                dict(type="tcp_server", args=dict(entry="main", listen=f"127.0.0.1:{port}")),
+            ]
+            resolve(binary, plugins, [], after=check, api_options={})
+            self.assertEqual([len(v["records"]) for v in results], [31, 0, 30, 0])
+            self.assertEqual([v["truncated"] for v in results], [False, False, True, False])
+            self.assertEqual(results[-1]["rcode"], "BADCOOKIE")
+            return results
+        self.assertEqual(run(GO), run(RUST))
+
+    def test_status_forward_stats(self):
+        from concurrent.futures import ThreadPoolExecutor
+        with socket.socket(type=socket.SOCK_DGRAM) as upstream:
+            upstream.bind(("127.0.0.1", 0))
+            upstream.settimeout(2)
+            address = f"127.0.0.1:{upstream.getsockname()[1]}"
+            plugins = [dict(type="forward", tag="up", args=dict(upstreams=[dict(addr=address)])),
+                       sequence("main", "$up")]
+            def run(binary):
+                out = []
+                def check(port):
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        future = pool.submit(self.status_request, port, "/trace",
+                                             dict(entry=0, name="test.example"))
+                        data, addr = upstream.recvfrom(4096)
+                        # Decimal DNS escapes and IPv4-mapped AAAA values follow Go's display.
+                        name = b"\x03a \x80\x07example\0"
+                        alias = b"\xc0\x0c" + struct.pack("!HHIH", 5, 1, 30, len(name)) + name
+                        mapped = ipaddress.IPv6Address("::ffff:192.0.2.1").packed
+                        answer = name + struct.pack("!HHIH", 28, 1, 20, 16) + mapped
+                        question = data[12:12+len(b"\x04test\x07example\0")+4]
+                        upstream.sendto(data[:2] + struct.pack("!5H", 0x8180, 1, 2, 0, 0) +
+                                        question + alias + answer, addr)
+                        code, _, body = future.result()
+                    self.assertEqual(code, 200)
+                    result = json.loads(body)
+                    result.pop("elapsedMs")
+                    self.assertEqual(result["answers"], [r"a\ \128.example.", "192.0.2.1"])
+                    self.assertEqual(result["source"], dict(kind="upstream", plugin="up", index=0, address="udp://"+address))
+                    row, = json.loads(self.status_request(port, "/upstreams")[2])
+                    self.assertEqual(row["queries"], 1)
+                    self.assertGreater(row.pop("avgLatencyMs"), 0)
+                    out.extend([result, row])
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        future = pool.submit(self.status_request, port, "/trace",
+                                             dict(entry=0, name="test.example"))
+                        data, addr = upstream.recvfrom(4096)
+                        records = b"".join(bytes.fromhex("c00c000100010000001e0004c00002") + bytes([i])
+                                           for i in range(1, 32))
+                        opt = bytes.fromhex("00002904b0010000000000")
+                        upstream.sendto(data[:2] + struct.pack("!5H", 0x8187, 1, 31, 0, 1) +
+                                        question + records + opt, addr)
+                        code, _, body = future.result()
+                    self.assertEqual(code, 200)
+                    result = json.loads(body)
+                    result.pop("elapsedMs")
+                    self.assertTrue(result["truncated"])
+                    self.assertEqual(result["rcode"], "BADCOOKIE")
+                    self.assertEqual(len(result["records"]), 30)
+                    out.append(result)
+                resolve(binary, plugins, [], after=check, api_options=dict(status_details=True))
+                return out
+            self.assertEqual(run(GO), run(RUST))
 
     def test_metrics_collector(self):
         def run(binary):

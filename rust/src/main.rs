@@ -29,6 +29,7 @@ mod secure;
 mod selector;
 mod sets;
 mod sni;
+mod status;
 mod string_exp;
 mod tcp;
 mod udp;

@@ -34,8 +34,8 @@ const MAX: usize = 65535;
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
-    path: String,
-    exec: String,
+    pub(crate) path: String,
+    pub(crate) exec: String,
 }
 
 pub struct Routes {
@@ -204,16 +204,23 @@ async fn handle(
         Method::GET if req.headers().get(ACCEPT).is_some_and(|v| v == MEDIA) => {
             Bytes::from(get_wire(req.uri().query().unwrap_or_default()).ok_or(BAD)?)
         }
-        Method::POST if req.headers().get(CONTENT_TYPE).is_some_and(|v| v == MEDIA) => {
+        Method::POST => {
+            // Read even a rejected small POST before replying. Otherwise a
+            // client reusing HTTP/1.1 may write into an already closed socket.
+            let valid = req.headers().get(CONTENT_TYPE).is_some_and(|v| v == MEDIA);
             let _slot = routes
                 .uploads
                 .try_acquire()
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            timeout_at(deadline, Limited::new(req.into_body(), MAX).collect())
+            let body = timeout_at(deadline, Limited::new(req.into_body(), MAX).collect())
                 .await
                 .map_err(|_| BAD)?
                 .map_err(|_| BAD)?
-                .to_bytes()
+                .to_bytes();
+            if !valid {
+                return Err(BAD);
+            }
+            body
         }
         _ => return Err(BAD),
     };

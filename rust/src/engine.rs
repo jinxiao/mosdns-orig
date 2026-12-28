@@ -93,6 +93,13 @@ struct Request {
 
 impl Request {
     fn set_answer(&mut self, answer: Vec<u8>) {
+        if let Some(log) = &mut self.log {
+            log.source = None;
+        }
+        self.install(answer);
+    }
+
+    fn install(&mut self, answer: Vec<u8>) {
         self.edns.set_upstream(None);
         self.answer = Some(answer);
         self.aliases = Default::default();
@@ -323,7 +330,15 @@ impl Request {
                             if let Some(ticket) = hit.refresh {
                                 self.refresh(listener, q, cache, ticket, partition);
                             }
-                            self.set_answer(hit.data);
+                            if let Some(log) = &mut self.log
+                                && log.trace.as_ref().is_some_and(|t| t.recording())
+                            {
+                                let kind = if hit.stale { "lazy_cache" } else { "cache" };
+                                log.source = Some(Box::new(
+                                    json!({"kind":kind,"plugin":rule.label.plugin()}),
+                                ));
+                            }
+                            self.install(hit.data);
                             self.edns.set_upstream(hit.scope);
                         }
                         continue;
@@ -451,7 +466,11 @@ pub fn resolve_at(
     query: Query<'_>,
     rules: &Arc<Vec<Rule>>,
 ) -> ControlFlow<Vec<u8>, impl Future<Output = Vec<u8>> + use<>> {
-    let req = Request {
+    drive(listener, query, request(listener, rules), false)
+}
+
+fn request(listener: &Listener, rules: &Arc<Vec<Rule>>) -> Request {
+    Request {
         log: (crate::config::logs_queries(rules) && listener.logger.enabled(Level::Info))
             .then(|| Box::new(Context::new(&listener.logger, Instant::now()))),
         failure: "query execution failed",
@@ -466,8 +485,39 @@ pub fn resolve_at(
         generation: 0,
         cacheable: true,
         marks: Vec::new(),
+    }
+}
+
+pub async fn diagnose(
+    listener: &Arc<Listener>,
+    q: Query<'_>,
+    rules: &Arc<Vec<Rule>>,
+    recorder: Arc<crate::status::Recorder>,
+) -> (Vec<u8>, serde_json::Value) {
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(5);
+    let mut req = request(listener, rules);
+    req.log
+        .get_or_insert_with(|| Box::new(Context::new(&listener.logger, start)))
+        .record(recorder);
+    let q = Arc::new(q.into_owned());
+    let result = match req.advance(listener, &q) {
+        Break(result) => result,
+        Continue(pending) => req.resume(listener, &q, pending, deadline, false).await,
     };
-    drive(listener, query, req, false)
+    if result.is_err() {
+        req.failed(&q, deadline);
+        return (q.error(2), json!({"kind":"entry"}));
+    }
+    match req.answer {
+        None => (q.error(5), json!({"kind":"entry"})),
+        Some(answer) => (
+            q.finish_diagnostic(answer),
+            req.log
+                .and_then(|l| l.source)
+                .map_or_else(|| json!({"kind":"local"}), |s| *s),
+        ),
+    }
 }
 
 fn drive(
@@ -647,7 +697,7 @@ impl Request {
                         )
                         .await
                         .map_err(|e| self.failure = e)?;
-                    self.set_answer(reply.data);
+                    self.install(reply.data);
                     self.edns.set_upstream(reply.options);
                     self.cacheable = reply.cacheable;
                 }

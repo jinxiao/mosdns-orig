@@ -28,16 +28,26 @@ pub struct Context {
     pub since: Instant,
     pub logger: Arc<Logger>,
     pub trace: Option<Arc<Trace>>,
+    pub source: Option<Box<Value>>,
 }
 
 pub struct Trace {
+    recorder: Option<Arc<crate::status::Recorder>>,
     fields: Value,
     logger: Arc<Logger>,
     tag: String,
 }
 
 impl Trace {
+    pub fn recording(&self) -> bool {
+        self.recorder.is_some()
+    }
+
     pub fn event(&self, msg: &'static str, mut fields: Value) {
+        if let Some(recorder) = &self.recorder {
+            recorder.event(msg, fields);
+            return;
+        }
         fields
             .as_object_mut()
             .unwrap()
@@ -66,9 +76,18 @@ impl Context {
             since,
             logger: logger.clone(),
             trace: None,
+            source: None,
         }
     }
 
+    pub fn record(&mut self, recorder: Arc<crate::status::Recorder>) {
+        self.trace = Some(Arc::new(Trace {
+            recorder: Some(recorder),
+            logger: self.logger.clone(),
+            tag: String::new(),
+            fields: Value::Null,
+        }));
+    }
     pub fn fields(&self, q: &Query) -> Value {
         let mut name = String::new();
         if let Some(spelling) = &q.spelling {
@@ -93,6 +112,7 @@ impl Context {
     pub fn enable(&mut self, label: &Label, q: &Query) {
         if self.trace.is_none() && self.logger.enabled(Level::Info) {
             self.trace = Some(Arc::new(Trace {
+                recorder: None,
                 logger: self.logger.clone(),
                 tag: label.logger.clone(),
                 fields: self.fields(q),

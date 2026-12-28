@@ -156,6 +156,18 @@ pub struct Upstream {
     pub connections: Connections,
 }
 impl Upstream {
+    pub fn snapshot(&self) -> (u64, u64, u64, f64) {
+        let timeouts = self.timeouts.get();
+        let failures = self.errors.get();
+        let replies = self.latency.get_sample_count();
+        let avg = if replies > 0 {
+            self.latency.get_sample_sum() / replies as f64
+        } else {
+            0.
+        };
+        (failures + replies, failures, timeouts, avg)
+    }
+
     pub fn new(registry: &Registry, tag: &str, upstream: &str) -> Result<Self> {
         let m = Scope {
             registry,

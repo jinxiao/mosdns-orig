@@ -97,6 +97,14 @@ impl Health {
         }
     }
 
+    pub fn state(&self) -> &'static str {
+        match self.failures.load(Relaxed) {
+            -2 => "probing",
+            -1 => "unhealthy",
+            _ => "healthy",
+        }
+    }
+
     pub fn healthy(&self) -> bool {
         self.failures.load(Relaxed) >= 0
     }
