@@ -137,9 +137,9 @@ Go 的帮助还列出 properties、props、prop、hcl、tfvars 和 ini。在本�
 - Bash 和 Zsh 脚本已做语法检查。在 Fish 4.0.2 和 PowerShell 7.7.1 中实际加载了两端生成的脚本，带说明和无说明两种模式均验证了 service、config check 及 start 参数的补全。
 - 本机内核拒绝为 Unix 套接字设置 SO_REUSEPORT。抽象套接字的配置检查覆盖两端，TLS 和 HTTP 实际收发只验证了 Rust。
 
-## 本地记录的十六进制日志
+## 本地记录的十六进制与 Base32 日志
 
-在 arbitrary 的 TLSA、SMIMEA 和 ZONEMD 记录中，debug_print 按原始文本显示十六进制字母的大小写。仅在含大写字母时保留位图，每个十六进制字符占一位，值从应答报文读取。对照多行记录、同一记录集的不同拼写、重定向和内存缓存命中。RFC 3597 格式的输入按报文字节输出小写，另用单测检查 SMIMEA 每 512 字节分段和恰好整段时的尾随空格。
+在 arbitrary 的 TLSA、SMIMEA 和 ZONEMD 记录及 HIP 的主机标识中，debug_print 按原始文本显示十六进制字母的大小写。NSEC3 的下一所有者哈希也保留 Base32hex 大小写，盐值按大写显示。仅在大小写与默认显示不同时保留位图，每个字符占一位，值从应答报文读取。对照多行记录、同一记录集的不同拼写、重定向和内存缓存命中。RFC 3597 格式的证书、摘要和 HIP 主机标识按报文字节输出小写十六进制，NSEC3 的下一所有者哈希输出大写 Base32hex。另用单测检查 SMIMEA 每 512 字节分段和恰好整段时的尾随空格。
 
 ## 大型正则列表
 

@@ -22,7 +22,7 @@ pub(super) fn hex(out: &mut String, bytes: &[u8], upper: bool) {
 
 fn zone_hex(out: &mut String, bytes: &[u8], spelling: Option<&Spelling>, split: bool) {
     let mask = match spelling {
-        Some(Spelling::HexCase(bits)) => bits.as_ref(),
+        Some(Spelling::CaseMask(bits)) => bits.as_ref(),
         _ => &[],
     };
     for (i, chunk) in bytes.chunks(512).enumerate() {
@@ -261,7 +261,7 @@ pub(super) fn special(
         29 if data.len() == 16 => location(out, data)?,
         31 | 32 => hex(out, data, true),
         45 | 260 => gateway(out, kind, data)?,
-        55 => hip(out, data)?,
+        55 => hip(out, data, spelling)?,
         63 if data.len() >= 6 => {
             write!(out, "{} {} {} ", ttl(data, 0), data[4], data[5]).ok()?;
             zone_hex(out, &data[6..], spelling, false);
@@ -466,13 +466,18 @@ fn signature(out: &mut String, data: &[u8]) -> Option<()> {
     Some(())
 }
 
-fn hip(out: &mut String, data: &[u8]) -> Option<()> {
+fn hip(out: &mut String, data: &[u8], spelling: Option<&Spelling>) -> Option<()> {
     let mut src = Parser::from_ref(data);
     let hit = src.parse_u8().ok()?;
     let alg = src.parse_u8().ok()?;
     let key = src.parse_u16_be().ok()?;
     write!(out, "{alg} ").ok()?;
-    hex(out, src.parse_octets(usize::from(hit)).ok()?, false);
+    zone_hex(
+        out,
+        src.parse_octets(usize::from(hit)).ok()?,
+        spelling,
+        false,
+    );
     out.push(' ');
     STANDARD.encode_string(src.parse_octets(usize::from(key)).ok()?, out);
     while src.remaining() != 0 {
@@ -582,7 +587,7 @@ mod tests {
                     expected[digit..=digit].make_ascii_uppercase();
                 }
             }
-            let spelling = Spelling::HexCase(mask.into_boxed_slice());
+            let spelling = Spelling::CaseMask(mask.into_boxed_slice());
             let mut plain = String::new();
             zone_hex(&mut plain, &bytes, Some(&spelling), false);
             assert_eq!(plain, expected);

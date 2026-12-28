@@ -2328,6 +2328,23 @@ class Parity(unittest.TestCase):
                                        53: names[1] + r" \# 35 030101" + "ABCD" * 16,
                                        63: names[2] + r" \# 54 0000000A0101" + "ABCD" * 24})
 
+    def test_zone_hip_nsec3_case(self):
+        for digit in range(8):
+            hit = "a" * digit + "B" + "c" * (7 - digit)
+            owner = "U" * digit + "v" + "T" * (7 - digit)
+            with self.subTest(digit=digit):
+                self.compare_zone_samples({55: f"HiP 2 {hit * 4} YWJj host.test.",
+                                           50: f"nSec3 1 0 2 aBcD {owner * 4} A AAAA"})
+        self.compare_zone_samples({55: r"HIP \# 9 02020003ABCD616263",
+                                   50: r"NSEC3 \# 26 010000020014" + "FF" * 20})
+        texts = ("ABCD", "BcDe", "cdef", "DEfa")
+        rules = [f"target.test. 300 IN HIP 2 {text * 8} YWJj host.test." for text in texts]
+        rules += [f"target.test. 300 IN NSEC3 1 0 2 aBcD {text * 8} A AAAA" for text in texts]
+        logs = self.compare_zone_redirect(rules, (55, 50))
+        for log in logs:
+            for text in texts:
+                self.assertIn(text * 8, log)
+
     def test_zone_hex_after_redirect(self):
         records = {52: "TLSA 3 1 1", 53: "SMIMEA 3 1 1", 63: "ZONEMD 10 1 1"}
         rules = [f"target.test. 300 IN {header} " + text * (24 if kind == 63 else 16)
@@ -2340,7 +2357,9 @@ class Parity(unittest.TestCase):
     def compare_zone_redirect(self, rules, kinds):
         zone = dict(type="arbitrary", tag="zone", args=dict(rules=rules))
         plugins = [
-            zone, dict(type="cache", tag="store", args=dict(size=64)),
+            zone,
+            # Keep Go on one shard. At size 64 each shard holds only one key.
+            dict(type="cache", tag="store", args=dict(size=32)),
             dict(type="redirect", tag="alias", args=dict(rules=["start.test target.test"])),
             sequence("chain", "$alias", "$zone"),
             sequence("main", "$store", dict(matches="has_resp", exec="debug_print hit"),
@@ -2546,7 +2565,8 @@ class Parity(unittest.TestCase):
             'dest.zone.test. 10m IN URI 10 20 "https://h.test/a.b"']))
         plugins = [
             zone, lower,
-            dict(type="cache", tag="store", args=dict(size=64)),
+            # Keep Go on one shard. At size 64 each shard holds only one key.
+            dict(type="cache", tag="store", args=dict(size=32)),
             dict(type="redirect", tag="a", args=dict(rules=["start.test middle.test"])),
             dict(type="redirect", tag="b", args=dict(rules=["middle.test dest.zone.test"])),
             sequence("chain", "$a", "$b", "$zone"),

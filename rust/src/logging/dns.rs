@@ -1,7 +1,7 @@
 //! The debug_print action reports the message at the current rule. An OPT
 //! on an internal response holds the extended RCODE, not the client OPT.
 mod rdata;
-use crate::{records, wire::word};
+use crate::{records, wire::word, zone::Spelling};
 use domain::{
     base::{ParsedRecord, Question},
     rdata::ZoneRecordData,
@@ -145,13 +145,14 @@ pub(super) fn message(
                 .ok()?;
                 // A redirect may prepend CNAMEs and drop records
                 // from the tail. Count only the original RRset.
-                let spelling = if label == answer && matches!(kind, 52 | 53 | 63..=65 | 256) {
-                    let hint = saved.next_if(|(i, _)| *i == ordinal);
-                    ordinal += 1;
-                    hint.map(|(_, text)| text)
-                } else {
-                    None
-                };
+                let spelling =
+                    if label == answer && matches!(kind, 50 | 52 | 53 | 55 | 63..=65 | 256) {
+                        let hint = saved.next_if(|(i, _)| *i == ordinal);
+                        ordinal += 1;
+                        hint.map(|(_, text)| text)
+                    } else {
+                        None
+                    };
                 match record.data() {
                     // Use Go's escaping for embedded names too, including
                     // names decoded from compression pointers.
@@ -212,14 +213,27 @@ pub(super) fn message(
                     ZoneRecordData::Nsec3(v) => {
                         write!(
                             out,
-                            "{} {} {} {} {}",
+                            "{} {} {} {} ",
                             v.hash_algorithm(),
                             v.flags(),
                             v.iterations(),
-                            v.salt(),
-                            v.next_owner()
+                            v.salt()
                         )
                         .ok()?;
+                        let start = out.len();
+                        write!(out, "{}", v.next_owner()).ok()?;
+                        if let Some(Spelling::CaseMask(mask)) = spelling {
+                            for (i, flags) in mask.iter().enumerate() {
+                                for bit in 0..8 {
+                                    if flags & (1 << bit) != 0 {
+                                        let pos = start + i * 8 + bit;
+                                        if let Some(digit) = out.get_mut(pos..=pos) {
+                                            digit.make_ascii_lowercase();
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         rdata::bitmap(&mut out, v.types().as_slice())?;
                     }
                     ZoneRecordData::Svcb(v) => rdata::binding(
@@ -460,7 +474,7 @@ const EXTENDED_ERRORS: [&str; 31] = [
 
 #[test]
 fn truncated_redirect_keeps_original_rrset_indices() {
-    use crate::{redirect, wire::Query, zone::Spelling};
+    use crate::{redirect, wire::Query};
     let raw = b"\0\x01\x01\0\0\x01\0\0\0\0\0\x01\x04from\x04test\0\0\x35\0\x01\0\0\x29\x04\xd0\0\0\0\0\0\0";
     let q = Query::parse(raw).unwrap();
     let target = q.renamed(b"\x01x\0").unwrap();
@@ -472,9 +486,9 @@ fn truncated_redirect_keeps_original_rrset_indices() {
     let restored = redirect::restore(&packet, &q, &target, None).unwrap();
     assert!((3..4094).contains(&word(&restored, 6)));
     let spellings = vec![
-        (0, Spelling::HexCase(Box::new([1]))),
-        (1, Spelling::HexCase(Box::new([2]))),
-        (4092, Spelling::HexCase(Box::new([1]))),
+        (0, Spelling::CaseMask(Box::new([1]))),
+        (1, Spelling::CaseMask(Box::new([2]))),
+        (4092, Spelling::CaseMask(Box::new([1]))),
     ];
     let text = message(&restored, 1, Some(&spellings)).unwrap();
     let mut certs = text

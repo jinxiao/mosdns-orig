@@ -185,29 +185,33 @@ fn expand_origin<'a>(line: &'a str, parser: &Zonefile) -> Result<std::borrow::Co
     Ok(Cow::Owned(out))
 }
 
-// TLSA, SMIMEA and ZONEMD have three header fields followed by a
-// hex string. Retain only uppercase positions for local debug output.
-fn hex_case(mut fields: &str) -> Option<super::Spelling> {
-    if next_field(&mut fields)? == r"\#" {
-        return None;
-    }
-    next_field(&mut fields)?;
-    next_field(&mut fields)?;
+// Save only the letter positions that differ from wire presentation.
+// Hex defaults to lowercase, while the NSEC3 owner hash uses uppercase.
+fn case_mask(digits: &str, base32: bool) -> Option<super::Spelling> {
     let mut mask = Vec::new();
-    for (i, digit) in fields
+    for (i, digit) in digits
         .bytes()
         .filter(|b| !b.is_ascii_whitespace())
         .enumerate()
     {
-        if !digit.is_ascii_hexdigit() || i >= 2 * usize::from(u16::MAX) {
-            return None;
-        }
-        if digit.is_ascii_uppercase() {
+        let changed = if base32 {
+            // The wire length of an NSEC3 owner hash is one octet.
+            if i >= 408 || !matches!(digit, b'0'..=b'9' | b'A'..=b'V' | b'a'..=b'v') {
+                return None;
+            }
+            digit.is_ascii_lowercase()
+        } else {
+            if !digit.is_ascii_hexdigit() || i >= 2 * usize::from(u16::MAX) {
+                return None;
+            }
+            digit.is_ascii_uppercase()
+        };
+        if changed {
             mask.resize(i / 8 + 1, 0);
             mask[i / 8] |= 1 << (i % 8);
         }
     }
-    (!mask.is_empty()).then(|| super::Spelling::HexCase(mask.into_boxed_slice()))
+    (!mask.is_empty()).then(|| super::Spelling::CaseMask(mask.into_boxed_slice()))
 }
 
 // Go keeps zone tokens in their original spelling. Compute the difference
@@ -218,7 +222,25 @@ fn string_spelling(kind: &str, mut fields: &str) -> Option<super::Spelling> {
         .iter()
         .any(|s| kind.eq_ignore_ascii_case(s))
     {
-        return hex_case(fields);
+        if next_field(&mut fields)? == r"\#" {
+            return None;
+        }
+        next_field(&mut fields)?;
+        next_field(&mut fields)?;
+        return case_mask(fields, false);
+    }
+    if kind.eq_ignore_ascii_case("HIP") || kind.eq_ignore_ascii_case("NSEC3") {
+        if next_field(&mut fields)? == r"\#" {
+            return None;
+        }
+        let base32 = kind.eq_ignore_ascii_case("NSEC3");
+        if base32 {
+            // Flags, iterations and salt follow the hash algorithm.
+            for _ in 0..3 {
+                next_field(&mut fields)?;
+            }
+        }
+        return case_mask(next_field(&mut fields)?, base32);
     }
     if kind.eq_ignore_ascii_case("SVCB") || kind.eq_ignore_ascii_case("HTTPS") {
         return super::extra::binding_order(fields);
