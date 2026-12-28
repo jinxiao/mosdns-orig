@@ -267,35 +267,13 @@ mod tests {
             directory: root.into(),
             ctl: root.join("systemctl"),
         };
-        fs::write(
+        // Keep the executable read-only across concurrent test processes.
+        // Resolve state relative to each test's private invocation path.
+        std::os::unix::fs::symlink(
+            concat!(env!("CARGO_MANIFEST_DIR"), "/tests/testdata/systemctl.sh"),
             &manager.ctl,
-            r#"#!/bin/sh
-set -eu
-cd "$(dirname "$0")"
-echo "$*" >> systemctl.log
-if [ -f "fail-$1" ]; then
-    mv "fail-$1" "failed-$1"
-    exit 1
-fi
-if [ "$1" = show ]; then
-    if [ "$2" = --property=UnitPath ]; then
-        echo "$PWD $PWD/vendor-units"
-        exit 0
-    fi
-    if [ -f mosdns.service ] || [ -f vendor ]; then
-        echo LoadState=loaded
-        if [ -f failed ]; then echo ActiveState=failed; else echo ActiveState=active; fi
-        echo FragmentPath=/usr/lib/systemd/system/mosdns.service
-    else
-        echo LoadState=not-found
-        echo FragmentPath=
-    fi
-    if [ -f dropin ]; then echo DropInPaths=/tmp/override.conf; else echo DropInPaths=; fi
-fi
-"#,
         )
         .unwrap();
-        fs::set_permissions(&manager.ctl, fs::Permissions::from_mode(0o700)).unwrap();
         manager
     }
 
@@ -435,10 +413,19 @@ fi
             fs::write(dir.path().join(failure), b"").unwrap();
             let install =
                 || manager.install(Path::new("/usr/bin/mosdns-rust"), &Options::default());
-            assert!(install().is_err());
+            let error = install().unwrap_err();
             assert!(!dir.path().join(UNIT).exists());
-            if !matches!(failure, "vendor" | "dropin") {
+            if let Some(action) = failure.strip_prefix("fail-") {
+                assert!(
+                    dir.path().join(format!("failed-{action}")).is_file(),
+                    "did not reach {failure}: {error:#}"
+                );
+                if action != "show" {
+                    assert_eq!(error.to_string(), "service installation rolled back");
+                }
                 install().unwrap();
+            } else {
+                assert!(error.to_string().contains("already exists"), "{error:#}");
             }
         }
     }
