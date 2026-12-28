@@ -49,6 +49,14 @@ pub(crate) fn empty_len(kind: u16) -> Option<usize> {
     })
 }
 
+pub(super) fn rrset_sig(data: &[u8]) -> bool {
+    let Some(rest) = data.get(18..) else {
+        return false;
+    };
+    let mut src = Parser::from_ref(rest);
+    word(data, 0) != 0 && domain::base::Name::parse(&mut src).is_ok() && src.remaining() != 0
+}
+
 pub(super) fn normalize(kind: u16, data: &[u8]) -> Option<Cow<'_, [u8]>> {
     let valid = match kind {
         10 => true,

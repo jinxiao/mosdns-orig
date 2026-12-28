@@ -174,7 +174,14 @@ fn ordinary_additional(packet: &[u8], end: usize) -> Option<Cow<'_, [u8]>> {
     decoder.advance(end).ok()?;
     let rr = ParsedRecord::parse(&mut decoder).ok()?;
     let kind = rr.rtype().to_int();
-    if decoder.remaining() != 0 || matches!(kind, 0 | 24 | 41 | 249 | 250 | 65535) {
+    if decoder.remaining() != 0 || matches!(kind, 0 | 41 | 249 | 250 | 65535) {
+        return None;
+    }
+    // SIG(0) authenticates the transaction and cannot survive a rewrite.
+    // A SIG for a nonzero RR type covers a record set, independent of the
+    // question. Validate the signer name before moving that record.
+    let data = &packet[packet.len() - usize::from(rr.rdlen())..];
+    if kind == 24 && !extra::rrset_sig(data) {
         return None;
     }
     if rr.rdlen() == 0 && !opaque_type(kind) {
@@ -192,13 +199,12 @@ fn ordinary_additional(packet: &[u8], end: usize) -> Option<Cow<'_, [u8]>> {
     // Transparent data must be relocatable or opaque to the reference decoder.
     let opaque = matches!(record.data(), ZoneRecordData::Unknown(_));
     let mut normalized = None;
-    if opaque {
-        let data = &packet[packet.len() - usize::from(rr.rdlen())..];
-        if !opaque_type(kind)
-            && let Cow::Owned(bytes) = extra::normalize(kind, data)?
-        {
-            normalized = Some(bytes);
-        }
+    if opaque
+        && kind != 24
+        && !opaque_type(kind)
+        && let Cow::Owned(bytes) = extra::normalize(kind, data)?
+    {
+        normalized = Some(bytes);
     }
     // These RDATA formats have no DNS name compression. Without an
     // owner pointer the validated record is already safe to move, so
@@ -925,6 +931,25 @@ mod tests {
             assert_eq!(&rr[..3], original);
             assert_eq!(usize::from(word(rr, 11)), expected.len());
             assert_eq!(&rr[13..], expected);
+        }
+    }
+
+    #[test]
+    fn additional_sig_must_cover_a_record_set() {
+        let packet = |covered: u16, suffix: &[u8]| {
+            let mut packet = b"\0\x01\x01\0\0\x01\0\0\0\0\0\x01\x01A\0\0\x01\0\x01\xc0\x0c\0\x18\0\x01\0\0\0\x3c".to_vec();
+            packet.extend((18 + suffix.len() as u16).to_be_bytes());
+            packet.extend(covered.to_be_bytes());
+            packet.extend([8, 1, 0, 0, 0, 60, 0, 0, 0, 4, 0, 0, 0, 2, 0, 1]);
+            packet.extend(suffix);
+            packet
+        };
+        for tail in [b"".as_slice(), b"\x03a", b"\x01a\0", b"\xc0\x0cabc"] {
+            assert!(Query::parse(&packet(1, tail)).is_none());
+        }
+        for tail in [b"\0abc".as_slice(), b"\x01a\0abc"] {
+            assert!(Query::parse(&packet(0, tail)).is_none());
+            assert!(Query::parse(&packet(1, tail)).is_some());
         }
     }
 

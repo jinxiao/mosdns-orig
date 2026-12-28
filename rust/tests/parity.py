@@ -894,9 +894,10 @@ class Parity(unittest.TestCase):
 
     def test_additional_inventory(self):
         # Generate RDATA through the reference service. Keep the same owner
-        # and offsets until redirect. SIG may be a transaction signature.
+        # and offsets until redirect. The SIG fixture covers the A record
+        # set. Omit SIG from empty cases as they lack a covered type.
         samples = json.loads((Path(__file__).parent / "testdata" / "zone.json").read_text())
-        del samples["24"]
+        self.assertTrue(samples["24"].startswith("SIG A "))
         rules = [f"$ORIGIN zone.test.\ninventory.example. 60 IN {body}" for body in samples.values()]
         original = b"\x09inventory\x07example\0"
         records = {}
@@ -933,7 +934,7 @@ class Parity(unittest.TestCase):
                     reply_flags = 0x8183 if opcode == 0 else (opcode << 11) | 0x8083
                     cases = [(kind, rr, None) for kind, rr in records.items()]
                     cases.extend((kind, struct.pack("!HHIH", kind, cls, 60, 0), cls)
-                                 for cls in (1, 254, 255) for kind in records)
+                                 for cls in (1, 254, 255) for kind in records if kind != 24)
                     for kind, rr, empty_class in cases:
                         header = struct.pack("!6H", kind, flags, 1, 0, 0, 1)
                         client.sendto(header + original + fields + b"\xc0\x0c" + rr, addr)
