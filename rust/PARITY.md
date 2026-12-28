@@ -49,7 +49,7 @@
 | 缓存与数据 | 缓存命中和过期刷新、ECS 隔离、Go v3 文件互读、管理 API、规则重载、GeoIP 和 GeoSite |
 | 可观测性 | 日志、轮转、追踪、状态页、插件指标、健康检查和查询结果来源 |
 | Linux 内核 | 在两个独立网络命名空间内对照 ipset hash:net、普通与 interval nftables 集合的 IPv4 和 IPv6 写入及重复写入，读取接收端数据包的 SO_MARK，验证双网卡 UDP 和 TCP 路由选择 |
-| 运维 | 配置生成与转换、命令帮助、四种 Shell 补全、TCP 和 TLS 探测、服务单元生成与模拟安装回滚 |
+| 运维 | 配置生成与转换、命令帮助、四种 Shell 补全、TCP 和 TLS 探测、服务单元生成、OpenRC 启停与模拟安装回滚 |
 
 运行命令见 [README](README.md#验证)。[差分测试](tests/parity.py)包含双端对照和部分 Rust 专项回归。[集成测试](tests/udp.py)检查真实监听器、报文与并发行为。
 
@@ -76,7 +76,7 @@ Go 的帮助还列出 properties、props、prop、hcl、tfvars 和 ini。在本�
 - 转义点的文本后缀、精确匹配、正则转义、分组和重复次数已有双端测试。Unicode 类另有字符范围对照，见下文。孤立代理码位、特殊编码与复杂表达式的组合仍可能有差异。
 - 日志按查询摘要、规则追踪、上游超时和入口报错逐行对照。pretty 与 console 比较查询字段顺序、分隔和文本，忽略时间戳与耗时数值。console 额外检查 UTC 和上海时区的偏移格式。JSON 按字段顺序和解码后的值比较。debug_print 对照 A、AAAA、MX、TXT、CNAME 和 NOTIFY 的完整查询与应答文本，含 DO、ECS 和自定义选项。另用 25 个上游应答样例逐条核对查询及应答文本，含 SRV、DS、SSHFP、TLSA、SVCB、HTTPS、SPF、EUI、URI 和未知记录。另验证本地与转发应答及缓存命中时的 ID 和 RA。EDNS 双向转发逐字节对照了 Go 识别的 15 种选项与未识别编码，包括零密钥租期和零保活超时的省略。调试日志另对照三种算法列表各 256 个编号、扩展错误码 0 到 31 及 65535。启动与关闭事件、部分字符转义和特殊记录的显示仍有差异。
 - 内核对照在 Linux 6.18.64 运行。Rust 会等待 ipset 内核确认。在两个隔离的网络命名空间之间通过两对 veth 实测 UDP 和 TCP。默认路由、全局 bind_to_device、单个上游向两个方向覆盖全局绑定的源地址依次为 192.0.2.1、192.0.2.5、192.0.2.1、192.0.2.5。
-- 服务管理在临时目录模拟 systemctl、procd 调用和 supervise-daemon 进程。用 /bin/sh、BusyBox 1.37.0 的 ash 执行生成的脚本，加载 OpenRC 0.56 的 supervise-daemon.sh，核对含空格、引号和特殊字符的参数。验证启动链接冲突、拒绝第三方覆盖配置和安装失败回滚。在临时根目录中调用 systemctl 257 的离线模式，验证生成单元的启用、状态查询、启动链接目标与禁用。尚未在真实系统服务管理器下启动，其他服务管理器未验证。Bash 和 Zsh 脚本已做语法检查。在 Fish 4.0.2 和 PowerShell 7.7.1 中实际加载了两端生成的脚本，带说明和无说明两种模式均验证了 service、config check 及 start 参数的补全。
+- 服务管理在临时目录模拟 systemctl、procd 调用和 supervise-daemon 进程。用 /bin/sh、BusyBox 1.37.0 的 ash 执行生成的脚本，加载 OpenRC 0.56 的 supervise-daemon.sh，核对含空格、引号和特殊字符的参数。验证启动链接冲突、拒绝第三方覆盖配置和安装失败回滚。在临时根目录中调用 systemctl 257 的离线模式，验证生成单元的启用、状态查询、启动链接目标与禁用。另在独立用户、进程、挂载和网络命名空间中通过 [OpenRC 实测](tests/openrc.py)，用真实 rc-service、openrc-run 和 supervise-daemon 分别运行 GNU 和 musl 构建，验证安装、状态、启停、重启换进程、DNS 应答、端口释放和卸载。测试手动准备运行级别，未验证开机引导。systemd 和 procd 尚未实际启动服务。Bash 和 Zsh 脚本已做语法检查。在 Fish 4.0.2 和 PowerShell 7.7.1 中实际加载了两端生成的脚本，带说明和无说明两种模式均验证了 service、config check 及 start 参数的补全。
 - 本机内核拒绝为 Unix 套接字设置 SO_REUSEPORT。抽象套接字的配置检查覆盖两端，TLS 和 HTTP 实际收发只验证了 Rust。
 
 ## Unicode 正则对照

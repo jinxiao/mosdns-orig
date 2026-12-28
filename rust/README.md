@@ -257,6 +257,19 @@ CGO_ENABLED=0 go run -mod=readonly ./tests/testdata/netfilter ../mosdns-go targe
 CGO_ENABLED=0 go run -mod=readonly ./tests/testdata/netfilter ../mosdns-go target/release/mosdns-rust --routes
 ```
 
+### 在隔离环境验证 OpenRC
+
+在 Debian 13 amd64 上，先准备来自可信发行源的 `openrc`、`librc1t64`、`libeinfo1` 和 `busybox` 软件包。用 `dpkg-deb -x` 将四个包解到同一个空目录。测试会运行其中的程序，并通过主机的 `ldd` 解析依赖。请使用可信的构建和软件包。主机需提供 Python 3.10 或更高版本、iproute2、util-linux、chroot 及上述包的系统动态库。
+
+在 `rust/` 下用普通用户执行以下命令，将第一个参数替换为解包目录。测试需要用户、PID、挂载和网络命名空间支持。
+
+```sh
+python3 tests/openrc.py /path/to/debian-tree target/release/mosdns-rust
+python3 tests/openrc.py /path/to/debian-tree target/x86_64-unknown-linux-musl/release/mosdns-rust
+```
+
+测试在临时根目录准备 default 运行级别并启动真实的 rc-service 与 supervise-daemon，仅启用隔离网络中的回环网卡。它会检查服务启用链接、带空格的路径、启动及重启后的 DNS 应答、进程更换、停服后端口释放和卸载清理。命名空间的 PID 1 负责回收子进程。此测试不覆盖系统引导过程。
+
 ## 本机 UDP 吞吐量复测
 
 本地应答和缓存命中直接在接收循环中执行，查询借用接收缓冲。只有规则实际走到 forward 或非零 sleep 时才复制查询、创建异步任务。转发完成后从下一条规则继续，子序列返回时写入该层缓存。
