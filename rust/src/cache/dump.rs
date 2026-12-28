@@ -1,0 +1,381 @@
+//! Go mosdns_cache_v3. The gzip stream contains length-prefixed protobuf
+//! blocks. Never publish a partially written file or a partially read dump.
+use super::{Cache, Entry, MAX_WIRE};
+use crate::{
+    records::offsets,
+    wire::{push_literal, word},
+};
+use anyhow::{Context, Result, ensure};
+use flate2::{Compression, GzBuilder, read::MultiGzDecoder};
+use hickory_proto::op::{Message, MessageType, OpCode};
+use lru::LruCache;
+use prost::Message as Proto;
+use std::{
+    fs::File,
+    io::{self, BufReader, Read, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+use tempfile::NamedTempFile;
+
+const NAME: &str = "mosdns_cache_v3";
+const MAX_BLOCK: usize = 1 << 20;
+
+#[derive(Clone, Proto)]
+struct Cached {
+    #[prost(bytes = "vec", tag = "1")]
+    key: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    msg: Vec<u8>,
+    #[prost(int64, tag = "3")]
+    expires: i64,
+    #[prost(int64, tag = "4")]
+    fresh: i64,
+    #[prost(int64, tag = "5")]
+    saved: i64,
+}
+
+#[derive(Proto)]
+struct Block {
+    #[prost(message, repeated, tag = "1")]
+    entries: Vec<Cached>,
+}
+
+pub(super) struct FileOptions {
+    path: PathBuf,
+    interval: Duration,
+    changes: AtomicU64,
+    writer: Mutex<()>,
+}
+
+impl FileOptions {
+    pub fn new(path: String, interval: u32) -> Option<Self> {
+        (!path.is_empty()).then(|| Self {
+            path: path.into(),
+            interval: Duration::from_secs(if interval == 0 { 600 } else { interval.into() }),
+            changes: AtomicU64::new(0),
+            writer: Mutex::new(()),
+        })
+    }
+    pub fn changed(&self) {
+        self.changes.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn dump_key(key: &[u8]) -> Vec<u8> {
+    let mut name = String::new();
+    let mut labels = &key[5..];
+    while labels[0] != 0 {
+        let n = labels[0] as usize;
+        push_literal(&mut name, &labels[1..=n]);
+        labels = &labels[1 + n..];
+    }
+    name.push('.');
+    let mut out = Vec::with_capacity(5 + name.len());
+    out.extend_from_slice(&key[..5]);
+    out.extend_from_slice(name.as_bytes());
+    out
+}
+
+fn write_block(writer: &mut impl Write, block: &mut Block) -> Result<()> {
+    let bytes = block.encode_to_vec();
+    ensure!(bytes.len() <= MAX_BLOCK, "oversized cache block");
+    writer.write_all(&(bytes.len() as u64).to_be_bytes())?;
+    writer.write_all(&bytes)?;
+    block.entries.clear();
+    Ok(())
+}
+
+impl Cache {
+    pub fn path(&self) -> Option<&Path> {
+        self.file.as_ref().map(|opts| opts.path.as_path())
+    }
+
+    pub fn restore(&self) -> Result<()> {
+        let Some(path) = self.path() else {
+            return Ok(());
+        };
+        match File::open(path) {
+            Ok(file) => self.read_dump(BufReader::new(file)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    pub async fn periodic(self: Arc<Self>) -> io::Result<()> {
+        let opts = self.file.as_ref().unwrap();
+        let mut ticks = tokio::time::interval(opts.interval);
+        ticks.tick().await;
+        loop {
+            ticks.tick().await;
+            if opts.changes.load(Ordering::Relaxed) < 1024 {
+                continue;
+            }
+            let cache = self.clone();
+            if let Err(e) = tokio::task::spawn_blocking(move || cache.save()).await? {
+                eprintln!("periodic cache dump failed: {e:#}");
+            }
+        }
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let Some(opts) = &self.file else {
+            return Ok(());
+        };
+        let _writer = opts.writer.lock().unwrap();
+        let before = opts.changes.load(Ordering::Relaxed);
+        let mut temp = NamedTempFile::new_in(opts.path.parent().unwrap_or(Path::new(".")))?;
+        self.write_dump(&mut temp)?;
+        temp.as_file().sync_all()?;
+        temp.persist(&opts.path)?;
+        opts.changes.fetch_sub(before, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn write_dump(&self, dest: impl Write) -> Result<()> {
+        let mut encoder = GzBuilder::new()
+            .filename(NAME)
+            .write(dest, Compression::fast());
+        let mut block = Block::default();
+        let mut size = 0;
+        for shard in &self.shards {
+            // Copy lightweight references under the lock, never compress or
+            // touch the filesystem while blocking a lookup.
+            let snapshot: Vec<_> = shard
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .map(|(k, e)| (k.clone(), e.wire.clone(), e.saved, e.lifetime, e.retain))
+                .collect();
+            // Sample in reverse order to read_dump so rounding down to Unix
+            // seconds does not shave a second off each restore/save cycle.
+            let mono = Instant::now();
+            let wall = SystemTime::now().duration_since(UNIX_EPOCH)?;
+            for (key, msg, saved, lifetime, retain) in snapshot {
+                let age = mono.saturating_duration_since(saved);
+                if age.as_secs() >= u64::from(retain) {
+                    continue;
+                }
+                let saved = wall.saturating_sub(age).as_secs() as i64;
+                let key = dump_key(&key);
+                let n = key.len() + msg.len() + 66;
+                if block.entries.len() == 128 || size + n > MAX_BLOCK {
+                    write_block(&mut encoder, &mut block)?;
+                    size = 0;
+                }
+                size += n;
+                block.entries.push(Cached {
+                    key,
+                    msg: msg.as_ref().clone(),
+                    saved,
+                    fresh: saved + i64::from(lifetime),
+                    expires: saved + i64::from(retain),
+                });
+            }
+        }
+        if !block.entries.is_empty() {
+            write_block(&mut encoder, &mut block)?;
+        }
+        encoder.finish()?.flush()?;
+        Ok(())
+    }
+
+    fn parse_entry(&self, e: Cached, wall: i64, mono: Instant) -> Result<Option<(Vec<u8>, Entry)>> {
+        if e.expires <= wall || e.msg.len() > MAX_WIRE || e.key.len() < 6 || e.key[0] & !15 != 0 {
+            return Ok(None);
+        }
+        let msg = Message::from_vec(&e.msg)?;
+        if msg.message_type() != MessageType::Response
+            || msg.op_code() != OpCode::Query
+            || msg.truncated()
+            || msg.queries().len() != 1
+            || !msg.signature().is_empty()
+            || msg.extensions().is_some()
+            || (e.key[0] & 8 != 0) != msg.recursion_desired()
+        {
+            return Ok(None);
+        }
+        let q = &msg.queries()[0];
+        if word(&e.key, 1) != u16::from(q.query_type())
+            || word(&e.key, 3) != u16::from(q.query_class())
+        {
+            return Ok(None);
+        }
+        let mut key = e.key[..5].to_vec();
+        for label in q.name().iter() {
+            key.push(label.len() as u8);
+            key.extend_from_slice(label);
+        }
+        key.push(0);
+        if key.len() > 260 || dump_key(&key) != e.key {
+            return Ok(None);
+        }
+        let mut fresh = e.fresh;
+        let mut expires = e.expires;
+        let policy = match u16::from(msg.response_code()) {
+            0 => None,
+            2 => Some((self.fail, self.explicit_fail)),
+            3 => Some((self.nx, self.explicit_nx)),
+            _ => return Ok(None),
+        };
+        if let Some((ttl, explicit)) = policy {
+            if ttl == 0 || (explicit && e.saved == 0) {
+                return Ok(None);
+            }
+            if e.saved != 0 {
+                fresh = fresh.min(e.saved.saturating_add(ttl.into()));
+            }
+            expires = expires.min(fresh);
+        }
+        if self.lazy == 0 || msg.answers().is_empty() {
+            expires = expires.min(fresh);
+        }
+        if expires <= wall || e.saved < 0 || e.saved > wall || fresh <= e.saved {
+            return Ok(None);
+        }
+        let lifetime = u32::try_from(fresh - e.saved)?;
+        let retain = u32::try_from(expires - e.saved)?;
+        let saved = mono
+            .checked_sub(Duration::from_secs((wall - e.saved) as u64))
+            .context("invalid cache time")?;
+        let mut wire = msg.to_vec()?;
+        if wire.len() > MAX_WIRE || wire[2] & 2 != 0 {
+            return Ok(None);
+        }
+        wire.shrink_to_fit();
+        let (ttls, _) = offsets(&wire).context("invalid cache record")?;
+        Ok(Some((
+            key,
+            Entry {
+                wire: Arc::new(wire),
+                ttls,
+                saved,
+                retain,
+                lifetime,
+                refresh: Weak::new(),
+            },
+        )))
+    }
+
+    fn read_dump(&self, reader: impl Read) -> Result<()> {
+        let mut gz = MultiGzDecoder::new(reader);
+        ensure!(
+            gz.header().and_then(|h| h.filename()) == Some(NAME.as_bytes()),
+            "invalid cache dump version"
+        );
+        let precise = SystemTime::now().duration_since(UNIX_EPOCH)?;
+        let wall = precise.as_secs().try_into()?;
+        let mono = Instant::now() - Duration::from_nanos(precise.subsec_nanos().into());
+        let mut staged: Vec<_> = self
+            .shards
+            .iter()
+            .map(|s| {
+                let mut entries = LruCache::unbounded();
+                entries.resize(s.lock().unwrap().cap());
+                entries
+            })
+            .collect();
+        let mut bytes = Vec::new();
+        loop {
+            let mut len = [0; 8];
+            if gz.read(&mut len[..1])? == 0 {
+                break;
+            }
+            gz.read_exact(&mut len[1..])?;
+            let size = u64::from_be_bytes(len);
+            ensure!(size <= MAX_BLOCK as u64, "invalid cache block length");
+            bytes.resize(size as usize, 0);
+            gz.read_exact(&mut bytes)?;
+            for entry in Block::decode(bytes.as_slice())?.entries {
+                if let Some((key, entry)) = self.parse_entry(entry, wall, mono)? {
+                    staged[self.index(&key)].put(key, entry);
+                }
+            }
+        }
+        for (shard, mut loaded) in self.shards.iter().zip(staged) {
+            let mut shard = shard.lock().unwrap();
+            while let Some((key, entry)) = loaded.pop_lru() {
+                shard.put(key, entry);
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{cache::Options, wire::Query};
+
+    #[test]
+    fn invalid_dump_does_not_publish_prefix() {
+        let cache = Cache::new(Options::default()).unwrap();
+        let packet = [0, 42, 1, 16, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'a', 0, 0, 1, 0, 1];
+        let q = Query::parse(&packet).unwrap();
+        let original = q.local(&["192.0.2.1".parse().unwrap()]).unwrap();
+        cache.put(&q, &original, None);
+        let mut bytes = Vec::new();
+        cache.write_dump(&mut bytes).unwrap();
+        let other = Cache::new(Options::default()).unwrap();
+        assert!(other.read_dump(&bytes[..bytes.len() - 2]).is_err());
+        assert!(other.get(&q).is_none());
+        let mut corrupt = bytes.clone();
+        corrupt.extend_from_slice(b"trailing junk");
+        assert!(other.read_dump(&corrupt[..]).is_err());
+        assert!(other.get(&q).is_none());
+        let mut large = GzBuilder::new()
+            .filename(NAME)
+            .write(Vec::new(), Compression::fast());
+        large
+            .write_all(&((MAX_BLOCK + 1) as u64).to_be_bytes())
+            .unwrap();
+        assert!(other.read_dump(large.finish().unwrap().as_slice()).is_err());
+        other.read_dump(&bytes[..]).unwrap();
+        let mut restored = other.get(&q).unwrap().data;
+        let pos = offsets(&original).unwrap().0[0];
+        let ttl = crate::records::ttl;
+        assert!((299..=300).contains(&ttl(&restored, pos)));
+        restored[pos..pos + 4].copy_from_slice(&original[pos..pos + 4]);
+        assert_eq!(restored, original);
+    }
+
+    #[test]
+    fn disabled_lazy_cache_does_not_serve_expired_dump() {
+        let packet = [0, 42, 1, 16, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'a', 0, 0, 1, 0, 1];
+        let q = Query::parse(&packet).unwrap();
+        let cache = Cache::new(Options {
+            lazy_cache_ttl: -1,
+            ..Options::default()
+        })
+        .unwrap();
+        let mut entry = Cached {
+            key: dump_key(q.cache_key(&mut [0; 260]).unwrap()),
+            msg: q.addresses(&["192.0.2.1".parse().unwrap()], 1).unwrap(),
+            expires: 1300,
+            saved: 1000,
+            fresh: 1001,
+        };
+        let wall = 1002;
+        let time = Instant::now();
+        assert!(
+            cache
+                .parse_entry(entry.clone(), wall, time)
+                .unwrap()
+                .is_none()
+        );
+        entry.fresh = 1100;
+        assert!(
+            cache
+                .parse_entry(entry.clone(), wall, time)
+                .unwrap()
+                .is_some()
+        );
+        entry.key[5] = b'b';
+        assert!(cache.parse_entry(entry, wall, time).unwrap().is_none());
+    }
+}

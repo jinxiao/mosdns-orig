@@ -1,6 +1,7 @@
+mod dump;
 use crate::{
     records::{offsets, ttl},
-    wire::word,
+    wire::{Query, word},
 };
 use anyhow::{Result, ensure};
 use lru::LruCache;
@@ -22,6 +23,8 @@ pub struct Options {
     nxdomain_ttl: Option<u32>,
     servfail_ttl: Option<u32>,
     lazy_cache_ttl: i64,
+    dump_file: String,
+    dump_interval: u32,
 }
 
 type RefreshKeys = Arc<Mutex<HashSet<Arc<[u8]>>>>;
@@ -47,7 +50,7 @@ struct Entry {
     lifetime: u32,
     retain: u32,
     refresh: Weak<Ticket>,
-    wire: Vec<u8>,
+    wire: Arc<Vec<u8>>,
     ttls: Vec<usize>,
 }
 
@@ -59,6 +62,9 @@ pub struct Cache {
     nx: u32,
     fail: u32,
     lazy: u32,
+    explicit_nx: bool,
+    explicit_fail: bool,
+    file: Option<dump::FileOptions>,
     updating: RefreshKeys,
 }
 
@@ -85,13 +91,21 @@ impl Cache {
             nx,
             fail,
             lazy: o.lazy_cache_ttl.max(0).try_into()?,
+            explicit_nx: o.nxdomain_ttl.is_some(),
+            explicit_fail: o.servfail_ttl.is_some(),
+            file: dump::FileOptions::new(o.dump_file, o.dump_interval),
             updating: RefreshKeys::default(),
         })
     }
-    fn shard(&self, key: &[u8]) -> &Shard {
-        &self.shards[self.hash.hash_one(key) as usize % self.shards.len()]
+    fn index(&self, key: &[u8]) -> usize {
+        self.hash.hash_one(key) as usize % self.shards.len()
     }
-    pub fn get(&self, key: &[u8]) -> Option<Hit> {
+    fn shard(&self, key: &[u8]) -> &Shard {
+        &self.shards[self.index(key)]
+    }
+    pub fn get(&self, q: &Query) -> Option<Hit> {
+        let mut buf = [0; 260];
+        let key = q.cache_key(&mut buf)?;
         let mut shard = self.shard(key).lock().unwrap();
         let entry = shard.get_mut(key)?;
         let age = entry.saved.elapsed().as_secs();
@@ -119,7 +133,9 @@ impl Cache {
         } else {
             None
         };
-        let mut out = entry.wire.clone();
+        let mut out = Vec::with_capacity(entry.wire.len() + 11);
+        out.extend_from_slice(&entry.wire);
+        q.cache_opt(&mut out);
         for &pos in &entry.ttls {
             let v = if stale {
                 5
@@ -130,11 +146,17 @@ impl Cache {
         }
         Some(Hit { data: out, refresh })
     }
-    pub fn put(&self, key: &[u8], wire: &[u8], ticket: Option<&Arc<Ticket>>) {
+    pub fn put(&self, q: &Query, wire: &[u8], ticket: Option<&Arc<Ticket>>) {
+        let mut buf = [0; 260];
+        let Some(key) = q.cache_key(&mut buf) else {
+            return;
+        };
         if wire[2] & 2 != 0 || key.len() > 4096 || wire.len() > MAX_WIRE {
             return;
         }
-        let Some(ttls) = offsets(wire) else { return };
+        let Some((ttls, opt)) = offsets(wire) else {
+            return;
+        };
         let lifetime = match wire[3] & 15 {
             2 => self.fail,
             3 => self.nx,
@@ -156,10 +178,14 @@ impl Cache {
         } else {
             lifetime
         };
+        let mut data = wire[..wire.len() - if opt { 11 } else { 0 }].to_vec();
+        if opt {
+            data[10..12].copy_from_slice(&(word(wire, 10) - 1).to_be_bytes());
+        }
         let entry = Entry {
             retain,
             refresh: Weak::new(),
-            wire: wire.to_vec(),
+            wire: Arc::new(data),
             ttls,
             lifetime,
             saved: Instant::now(),
@@ -174,6 +200,9 @@ impl Cache {
             return;
         }
         shard.put(key.to_vec(), entry);
+        if let Some(file) = &self.file {
+            file.changed();
+        }
     }
 }
 impl Options {
@@ -197,40 +226,40 @@ mod tests {
             0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 41, 4, 208, 0, 0, 128, 0, 0, 0,
         ];
         let q = Query::parse(&wire).unwrap().into_owned();
+        let mut scratch = [0; 260];
+        let key = q.cache_key(&mut scratch).unwrap();
         let cache = Cache::new(Options::default()).unwrap();
         let reply = q.local(&["192.0.2.1".parse().unwrap()]).unwrap();
-        cache.put(q.key(), &reply, None);
+        cache.put(&q, &reply, None);
         let age = |seconds| {
-            cache
-                .shard(q.key())
-                .lock()
-                .unwrap()
-                .get_mut(q.key())
-                .unwrap()
-                .saved = Instant::now() - Duration::from_secs(seconds)
+            cache.shard(key).lock().unwrap().get_mut(key).unwrap().saved =
+                Instant::now() - Duration::from_secs(seconds)
         };
         age(5);
-        let hit = cache.get(q.key()).unwrap().data;
+        let hit = cache.get(&q).unwrap().data;
         assert_eq!(ttl(&hit, 23), 295);
         assert_eq!(&hit[hit.len() - 11..], &reply[reply.len() - 11..]);
-        for at in [2, 3, 14, 16, 24] {
+        for at in [2, 13, 16, 18] {
             wire[at] ^= 1;
-            assert!(cache.get(&wire[2..]).is_none());
+            if let Some(other) = Query::parse(&wire) {
+                assert!(cache.get(&other).is_none());
+            }
             wire[at] ^= 1;
         }
         age(300);
-        assert!(cache.get(q.key()).is_none());
-        cache.put(q.key(), &q.error(3), None);
-        assert!(cache.get(q.key()).is_some());
+        assert!(cache.get(&q).is_none());
+        cache.put(&q, &q.error(3), None);
+        assert!(cache.get(&q).is_some());
         age(30);
-        assert!(cache.get(q.key()).is_none());
+        assert!(cache.get(&q).is_none());
     }
 
     #[test]
     fn lazy_entries_have_independent_retention_and_refresh_ownership() {
         let packet = [0, 42, 1, 16, 0, 1, 0, 0, 0, 0, 0, 0, 1, b'a', 0, 0, 1, 0, 1];
         let q = Query::parse(&packet).unwrap();
-        let key = q.key();
+        let mut scratch = [0; 260];
+        let key = q.cache_key(&mut scratch).unwrap();
         let cache = Cache::new(Options {
             lazy_cache_ttl: 30,
             nxdomain_ttl: Some(2),
@@ -243,30 +272,30 @@ mod tests {
         };
         let old = q.addresses(&["192.0.2.1".parse().unwrap()], 1).unwrap();
         let new = q.local(&["192.0.2.2".parse().unwrap()]).unwrap();
-        cache.put(key, &old, None);
+        cache.put(&q, &old, None);
         age(2);
-        let ticket = cache.get(key).unwrap().refresh.unwrap();
-        assert!(cache.get(key).unwrap().refresh.is_none());
-        cache.put(key, &old, None);
+        let ticket = cache.get(&q).unwrap().refresh.unwrap();
+        assert!(cache.get(&q).unwrap().refresh.is_none());
+        cache.put(&q, &old, None);
         age(2);
-        assert!(cache.get(key).unwrap().refresh.is_none());
+        assert!(cache.get(&q).unwrap().refresh.is_none());
         drop(ticket);
-        let ticket = cache.get(key).unwrap().refresh.unwrap();
-        cache.put(key, &new, None);
-        cache.put(key, &old, Some(&ticket));
-        assert_eq!(cache.get(key).unwrap().data, new);
+        let ticket = cache.get(&q).unwrap().refresh.unwrap();
+        cache.put(&q, &new, None);
+        cache.put(&q, &old, Some(&ticket));
+        assert_eq!(cache.get(&q).unwrap().data, new);
         age(30);
-        assert!(cache.get(key).is_none());
-        cache.put(key, &q.error(3), None);
+        assert!(cache.get(&q).is_none());
+        cache.put(&q, &q.error(3), None);
         age(2);
-        assert!(cache.get(key).is_none());
-        cache.put(key, &q.error(2), None);
+        assert!(cache.get(&q).is_none());
+        cache.put(&q, &q.error(2), None);
         age(5);
-        assert!(cache.get(key).is_none());
-        cache.put(key, &q.no_data(), None);
+        assert!(cache.get(&q).is_none());
+        cache.put(&q, &q.no_data(), None);
         age(31);
-        assert!(cache.get(key).unwrap().refresh.is_none());
+        assert!(cache.get(&q).unwrap().refresh.is_none());
         age(300);
-        assert!(cache.get(key).is_none());
+        assert!(cache.get(&q).is_none());
     }
 }

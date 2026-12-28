@@ -39,7 +39,7 @@ def response(data, flags=0x8180, ttl=30):
 
 
 @contextlib.contextmanager
-def running(rules, upstream="", listen="127.0.0.1", limit=64, tcp=None, api=None, ca=None):
+def running(rules, upstream="", listen="127.0.0.1", limit=64, tcp=None, api=None, ca=None, workers=None):
     with local_socket() as probe, socket.socket() as stream:
         port = probe.getsockname()[1]
         if tcp is not None:
@@ -66,6 +66,8 @@ def running(rules, upstream="", listen="127.0.0.1", limit=64, tcp=None, api=None
       max_concurrent: {limit}
 {extra}""")
         env = ENV if ca is None else dict(ENV, SSL_CERT_FILE=str(ca))
+        if workers is not None:
+            env = dict(env, MOSDNS_WORKERS=str(workers))
         p = subprocess.Popen([BINARY, "start", "-c", config], env=env, stderr=subprocess.PIPE)
         try:
             import select
@@ -90,6 +92,80 @@ def forward(*endpoints, options="", timeout=500):
 
 
 class UDP(unittest.TestCase):
+    def test_shutdown_saves_remaining_caches(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "last.gz"
+            stores = f"""  - type: cache
+    tag: first
+    args: {{dump_file: "{folder}/missing/first.gz"}}
+  - type: cache
+    tag: last
+    args: {{dump_file: "{path}"}}"""
+            with running("      - exec: $first\n      - exec: $last", stores, workers=16):
+                pass
+            self.assertEqual(path.read_bytes()[:2], b"\x1f\x8b")
+
+    def test_cache_periodic_dump(self):
+        with tempfile.TemporaryDirectory() as folder, local_socket() as s:
+            path = Path(folder) / "snap.gz"
+            cache = f"""  - type: cache
+    tag: store
+    args:
+      size: 4096
+      dump_file: "{path}"
+      dump_interval: 1"""
+            rules = """      - exec: $store
+      - matches: has_resp
+        exec: accept
+      - exec: black_hole 192.0.2.1"""
+            with running(rules, cache) as port:
+                for i in range(1024):
+                    s.sendto(query(i, f"cache{i}".encode()), ("127.0.0.1", port))
+                    self.assertEqual(s.recv(2048)[7], 1)
+                end = time.monotonic() + 4
+                while not path.exists() and time.monotonic() < end:
+                    time.sleep(.05)
+                self.assertEqual(path.read_bytes()[:2], b"\x1f\x8b")
+                self.assertEqual(path.stat().st_mode & 0o077, 0)
+            with running(rules.replace("192.0.2.1", "192.0.2.2"), cache) as port:
+                for i in (0, 511, 1023, 1100):
+                    s.sendto(query(i, f"cache{i}".encode()), ("127.0.0.1", port))
+                    self.assertEqual(s.recv(2048)[-12], 1 if i < 1024 else 2)
+
+    def test_cache_partitions_opt_and_subnet(self):
+        rules = """      - exec: cache 1024
+      - matches: has_resp
+        exec: accept
+      - exec: $up"""
+        with local_socket() as up, running(rules, forward(up)) as port, local_socket() as s:
+            s.connect(("127.0.0.1", port))
+            bare = query(71, edns=False)
+            plain = bare[:11] + b"\x01" + bare[12:] + bytes.fromhex("0000290200000000000000")
+            options = bytes.fromhex("0008000700011800c00002")
+            ecs = plain[:-2] + struct.pack("!H", len(options)) + options
+            for packet, miss in [(bare, True), (plain, False), (query(73), True),
+                                 (ecs, True), (ecs, True), (bare, False)]:
+                s.send(packet)
+                if miss:
+                    request, addr = up.recvfrom(2048)
+                    up.sendto(response(request), addr)
+                result = s.recv(2048)
+                self.assertEqual((result[:2], result[7], result[11]), (packet[:2], 1, packet[11]))
+                if packet[11]:
+                    self.assertEqual(result[-4], 128 if packet == query(73) else 0)
+            # Unsolicited upstream ECS must not enter a plain cache.
+            for i in range(2):
+                s.send(query(81+i, name=b"unsolicited", edns=False))
+                request, addr = up.recvfrom(2048)
+                reply = response(request)
+                up.sendto(reply[:11] + b"\x01" + reply[12:] +
+                          bytes.fromhex("00002904b000000000000b") + options, addr)
+                result = s.recv(2048)
+                self.assertEqual((result[7], result[11]), (1, 0))
+            up.settimeout(.1)
+            with self.assertRaises(socket.timeout):
+                up.recv(2048)
+
     def test_http_service(self):
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))

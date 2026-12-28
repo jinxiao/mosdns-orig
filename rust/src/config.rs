@@ -286,12 +286,15 @@ fn step(s: Step, plugins: &HashMap<String, Action>, sets: &Sets) -> Result<Rule>
 }
 
 pub struct Plan {
+    pub snapshots: Vec<Arc<Cache>>,
     pub servers: Vec<Arc<Listener>>,
     pub registry: crate::reload::Registry,
     pub api: crate::reload::Api,
 }
 
 pub fn compile(yaml: &str) -> Result<Plan> {
+    let mut snapshots = Vec::new();
+    let mut paths = HashSet::new();
     let mut registry = crate::reload::Registry::default();
     let cfg: Config = serde_yaml_ng::from_str(yaml)?;
     ensure!(
@@ -321,7 +324,14 @@ pub fn compile(yaml: &str) -> Result<Plan> {
             }
             "hosts" => Action::Hosts(Arc::new(crate::hosts::Hosts::new(from_value(args)?)?)),
             "sleep" => Action::Sleep(from_value::<Sleep>(args)?.duration),
-            "cache" => Action::Cache(Arc::new(Cache::new(from_value(args)?)?)),
+            "cache" => {
+                let cache = Arc::new(Cache::new(from_value(args)?)?);
+                if let Some(path) = cache.path() {
+                    ensure!(paths.insert(path.to_owned()), "duplicate cache dump path");
+                    snapshots.push(cache.clone());
+                }
+                Action::Cache(cache)
+            }
             "forward" => Action::Forward(Arc::new(Forward::new(from_value(args)?)?)),
             "sequence" => {
                 let steps: Vec<Step> = from_value(args)?;
@@ -416,6 +426,7 @@ pub fn compile(yaml: &str) -> Result<Plan> {
     ensure!(!servers.is_empty(), "no DNS listener");
     registry.validate(&cfg.api)?;
     Ok(Plan {
+        snapshots,
         servers,
         registry,
         api: cfg.api,

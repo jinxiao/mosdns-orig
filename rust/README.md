@@ -26,7 +26,7 @@ MOSDNS_WORKERS=2 "$bin" start -c rust/examples/core.yaml
 | string_exp | 支持 $环境变量、server_name 和 url_path。可用 zl、eq、prefix、suffix、contains、regexp。DoT 提供 TLS SNI，UDP 和普通 TCP 的 server_name 为空。 |
 | domain_set | exps、files、sets、geosite。匹配普通 ASCII 域名、domain:、full:、keyword: 和 regexp:。正则使用 Rust regex 语法。后缀匹配按 DNS 标签划分，单个标签内的字面点不作为分隔符，这一点与 Go 文本匹配器有差异。 |
 | ip_set | ips、files、sets、geoip，支持 IPv4 和 IPv6 单地址与 CIDR。 |
-| cache | size、lazy_cache_ttl、nxdomain_ttl、servfail_ttl。命中后用 has_resp 和 accept 提前结束。 |
+| cache | size、lazy_cache_ttl、nxdomain_ttl、servfail_ttl、dump_file、dump_interval。命中后用 has_resp 和 accept 提前结束。 |
 | forward | udp://、tcp://、tls:// 和 https://，upstreams 下的 addr、tag、dial_addr、enable_pipeline 和 idle_timeout（秒），strategy、concurrent、timeout_ms、retries。默认 race 每轮一个，显式并发上限 3，round_robin 每轮一个。UDP 收到有效 TC 应答时向同一上游改用 TCP。 |
 
 原生入口只处理标准单问题 QUERY，问题名使用未压缩标签，可带一个 EDNS0 OPT。按原版基础路径重建 OPT，保留 DO，向上游声明 1200 字节，过滤客户端选项。UDP 超出客户端限制时返回带问题的 TC 应答，TCP 回复按 16 位帧长限制，不受 EDNS 声明的 UDP 长度影响。支持的语法不代表所有报文编码和日志行为逐字节一致。
@@ -67,9 +67,15 @@ TCP 和 DoT 配置 enable_pipeline 为 true，或使用 tcp+pipeline:// 和 tls+
 
 在命名 cache 的 args 里设置 lazy_cache_ttl（秒），控制非空成功应答自写入起的总保留时间。省略、零或负值时关闭。原 TTL 用尽但仍在保留期内时，立即返回 TTL 为 5 秒的记录，后台从缓存后的规则继续刷新。相同键一次只运行一个刷新任务，全进程同时最多运行 256 个，独立于监听器的前台并发上限。刷新失败后下次命中可重试。空应答、NXDOMAIN 和 SERVFAIL 不延长保留时间。
 
+### 缓存文件
+
+命名 cache 可设置 dump_file，例如 `args: {size: 8192, dump_file: cache.dump, dump_interval: 600}`。启动时读取 Go 的 mosdns_cache_v3 文件。损坏的文件会记录错误并以空缓存启动。每隔 dump_interval 秒（默认 600）检查一次，累计至少 1024 次写入后保存快照。在正常收到 SIGTERM 或 SIGINT 时也会保存。先写临时文件，再在同目录替换旧文件。配置检查不会读取或改写缓存文件。
+
+与 Go 互通时会跳过 ECS 分区、超过 16 KiB 的记录和问题与键不匹配的记录。恢复时会遵守新配置中更短的负缓存期限。切换版本前建议保留原文件备份。
+
 ### 现有完整配置
 
-原生检查会拒绝未实现的字段或插件，例如 include、状态页、DoQ 入站、DoQ/HTTP3 上游、健康检查、持久化缓存和 ECS 策略。不会跳过不认识的策略继续解析。需要这些能力时可保留现有 Go 启动方式，或显式提供原版程序的绝对路径。
+原生检查会拒绝未实现的字段或插件，例如 include、状态页、DoQ 入站、DoQ/HTTP3 上游、健康检查和 ECS 策略。不会跳过不认识的策略继续解析。需要这些能力时可保留现有 Go 启动方式，或显式提供原版程序的绝对路径。
 
 ```sh
 go version
@@ -85,7 +91,7 @@ MOSDNS_GO="$PWD/mosdns-go" "$bin" start -c config.yaml
 ## 并发、缓存和故障
 
 - 每个工作线程有一个 Tokio 事件循环，使用 SO_REUSEPORT 按流分配请求。默认按可用 CPU 数选择，最多 32。MOSDNS_WORKERS 可设为 1 至 256。单个客户端源端口可能始终落在同一线程。通配监听通过 IP_PKTINFO 或 IPV6_PKTINFO 选择回复源地址。
-- 各线程共享分片 LRU，容量为各分片之和。缓存键保留除 ID 以外的原始问题、标志和 EDNS 数据，大小写或选项不同时会分开缓存。缓存中保存验证过的编码结果及各记录 TTL 偏移。命中时更新 ID、按单调时钟扣减 TTL，保留 OPT 标志。跳过 TC、超长消息和本地产生的超时错误。默认 NXDOMAIN 保存 30 秒，收到的 SERVFAIL 保存 5 秒，设为 0 可分别禁用。
+- 各线程共享分片 LRU，容量为各分片之和。缓存键包含原始域名、查询类型、类别，以及 RD、AD、CD、DO 标志。不同的 EDNS UDP 大小可以复用应答。含客户端子网选项的请求跳过缓存。缓存中保存验证过的编码结果及各记录 TTL 偏移。命中时更新 ID、按单调时钟扣减 TTL，保留 OPT 标志。跳过 TC、超长消息和本地产生的超时错误。默认 NXDOMAIN 保存 30 秒，收到的 SERVFAIL 保存 5 秒，设为 0 可分别禁用。
 - 每个 forward 实例只合并除 ID 外逐字节一致的在途请求。UDP 以及未开启流水线的 TCP 和 DoT 使用随机 ID，独占连接到指定对端的套接字，验证应答方向、ID、问题和报文结构。竞速取先到的 NOERROR 或 NXDOMAIN，其他有效应答留作本轮后备。整条处理链预算 5 秒，转发预算按剩余轮数分配。非流水线 UDP、TCP 和 DoT 在成功校验后才将连接放回池中，取消和超时会关闭相应连接。DoH 使用 DNS ID 0 和独立的 HTTP 连接池，每个拨号地址最多保留 8 条空闲连接，默认空闲超时 30 秒。HTTP/2 支持多路复用。
 - Rust 的 udp_server.args.max_concurrent 只限制每个监听器等待转发或 sleep 的请求，包括合并后的等待者。默认 4096。满额时新的等待请求快速返回 SERVFAIL，本地应答和缓存命中继续工作。zero 同名选项限制所有处理中的请求，触顶丢包。要三版共用配置，请省略该字段。
 - 非流水线 UDP、TCP 和 DoT 每个拨号地址每种传输最多保留 64 条空闲连接，全进程最多保留 256 条。UDP 默认空闲 300 秒，TCP 和 DoT 默认 10 秒。配置 idle_timeout 可覆盖默认值。同一套接字最多处理 64 次查询，事务 ID 不重复。UDP 源端口可能连续复用。

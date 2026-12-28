@@ -125,18 +125,28 @@ pub fn rcode(data: &[u8]) -> u16 {
     low
 }
 
-pub fn offsets(b: &[u8]) -> Option<Vec<usize>> {
+pub fn offsets(b: &[u8]) -> Option<(Vec<usize>, bool)> {
+    let mut opt = false;
     let mut cursor = Cursor::new(b, false)?;
     let mut result = Vec::new();
     while cursor.remaining > 0 {
         let record = cursor.next(b)?;
         if record.kind != 41 {
             result.push(record.ttl);
-        } else if b[record.ttl] != 0 {
-            return None;
+        } else {
+            if b[record.ttl] != 0
+                || cursor.remaining != 0
+                || word(b, 10) == 0
+                || cursor.pos != record.ttl + 6
+                || record.ttl < 5
+                || b[record.ttl - 5] != 0
+            {
+                return None;
+            }
+            opt = true;
         }
     }
-    (cursor.pos == b.len()).then_some(result)
+    (cursor.pos == b.len()).then_some((result, opt))
 }
 
 pub fn ttl(wire: &[u8], i: usize) -> u32 {

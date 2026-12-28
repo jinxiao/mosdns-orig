@@ -79,6 +79,29 @@ class Parity(unittest.TestCase):
         self.assertEqual(resolve(RUST, plugins, queries), expected)
         return expected
 
+    def test_cache_file_interoperability(self):
+        for writer, reader in [(RUST, GO), (GO, RUST), (RUST, RUST)]:
+            with self.subTest(writer=writer, reader=reader), tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "cache.dump"
+                def plugins(address, nx):
+                    return [
+                        dict(type="cache", tag="store",
+                             args=dict(size=1024, dump_file=str(path), nxdomain_ttl=nx)),
+                        sequence("main", "$store", dict(matches="has_resp", exec="accept"),
+                                 dict(matches="qname negative.test", exec="reject 3" if nx else "reject 5"),
+                                 "black_hole " + address + " 2001:db8::1"),
+                    ]
+                queries = [("MiXeD.test", 1), ("negative.test", 1), ("mixed.test", 28)]
+                first = resolve(writer, plugins("192.0.2.10", 30), queries)
+                self.assertTrue(path.exists())
+                self.assertEqual(path.read_bytes()[:2], b"\x1f\x8b")
+                after = resolve(reader, plugins("192.0.2.20", 0), queries + [("new.test", 1)])
+                self.assertEqual(after[0][-1][1], first[0][-1][1])
+                self.assertGreater(after[0][-1][0][2], 0)
+                self.assertEqual(after[1][0] & 15, 5)
+                self.assertEqual(after[2][-1][1], first[2][-1][1])
+                self.assertEqual(after[3][-1][1], bytes([192, 0, 2, 20]))
+
     def test_domain_and_ip_sets(self):
         with tempfile.TemporaryDirectory() as folder:
             text = Path(folder) / "names"

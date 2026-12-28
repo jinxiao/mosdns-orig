@@ -9,7 +9,7 @@ license = "GPL-3.0-or-later"
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_yaml_ng = "0.10"
-tokio = {version="1",features=["rt","net","time","sync","macros","io-util"]}
+tokio = {version="1",features=["rt","net","time","sync","macros","io-util","signal"]}
 socket2 = {version="0.6",features=["all"]}
 hickory-proto = {version="0.25.2",default-features=false,features=["std"]}
 lru = "0.16"
@@ -33,6 +33,9 @@ http-body-util = "0.1"
 tower-service = "0.3"
 rustls-native-certs = "0.8"
 percent-encoding = "2"
+
+flate2 = "1"
+tempfile = "3"
 
 [profile.release]
 lto = "thin"

@@ -53,9 +53,22 @@ fn run(plan: config::Plan, workers: usize) -> Result<()> {
         }
         groups.push(group);
     }
+    let snapshots = plan.snapshots;
+    for cache in &snapshots {
+        if let Err(e) = cache.restore() {
+            eprintln!("failed to load cache dump: {e:#}");
+        }
+    }
+    let mut periodic = Some(snapshots.clone());
+    let (stop, _) = tokio::sync::watch::channel(false);
     let (tx, rx) = std::sync::mpsc::channel();
+    let (ready, started) = std::sync::mpsc::channel();
     for group in groups {
+        let ready = ready.clone();
         let background = background.take();
+        let periodic = periodic.take().unwrap_or_default();
+        let shutdown = stop.clone();
+        let mut stopped = stop.subscribe();
         let tx = tx.clone();
         std::thread::spawn(move || {
             // A panic terminates the server. No worker state is resumed.
@@ -75,16 +88,57 @@ fn run(plan: config::Plan, workers: usize) -> Result<()> {
                                 Bound::Tcp(socket) => listeners.spawn(tcp::serve(socket, s)),
                             };
                         }
-                        listeners.join_next().await.unwrap()??;
-                        bail!("DNS listener stopped")
+                        if !periodic.is_empty() {
+                            use tokio::signal::unix::{SignalKind, signal};
+                            let mut term = signal(SignalKind::terminate())?;
+                            let mut interrupt = signal(SignalKind::interrupt())?;
+                            for cache in periodic {
+                                listeners.spawn(cache.periodic());
+                            }
+                            listeners.spawn(async move {
+                                tokio::select! {
+                                    _ = term.recv() => (),
+                                    _ = interrupt.recv() => (),
+                                }
+                                shutdown.send_replace(true);
+                                std::future::pending().await
+                            });
+                        }
+                        ready.send(())?;
+                        drop(ready);
+                        tokio::select! {
+                            _ = stopped.wait_for(|stopping| *stopping) => Ok(()),
+                            result = listeners.join_next() => {
+                                result.unwrap()??;
+                                bail!("DNS listener stopped")
+                            }
+                        }
                     })
                 }));
             let _ = tx.send(result.unwrap_or_else(|_| Err(anyhow::anyhow!("worker panicked"))));
         });
     }
     drop(tx);
+    drop(ready);
+    for _ in 0..workers {
+        if started.recv().is_err() {
+            return rx.recv()?;
+        }
+    }
     eprintln!("mosdns-rust native {protocol}, {workers} workers");
-    rx.recv()?
+    // Wait for all workers and in-progress periodic writes before saving.
+    for _ in 0..workers {
+        rx.recv()??;
+    }
+    let mut failed = 0;
+    for cache in snapshots {
+        if let Err(e) = cache.save() {
+            failed += 1;
+            eprintln!("failed to save {}: {e:#}", cache.path().unwrap().display());
+        }
+    }
+    ensure!(failed == 0, "failed to save {failed} caches at shutdown");
+    Ok(())
 }
 
 fn main() -> Result<()> {

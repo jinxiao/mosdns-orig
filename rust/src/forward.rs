@@ -179,7 +179,7 @@ impl Target {
         })
     }
 
-    async fn exchange(&self, q: &Query<'_>, deadline: Instant) -> Option<Vec<u8>> {
+    async fn exchange(&self, q: &Query<'_>, deadline: Instant) -> Option<crate::wire::Reply> {
         let n = self.endpoints.len();
         if n == 1 {
             return self.endpoints[0].exchange(q, deadline).await;
@@ -201,7 +201,7 @@ impl Target {
 }
 
 impl Endpoint {
-    async fn exchange(&self, q: &Query<'_>, deadline: Instant) -> Option<Vec<u8>> {
+    async fn exchange(&self, q: &Query<'_>, deadline: Instant) -> Option<crate::wire::Reply> {
         match self {
             Self::Pipeline(pipeline) => Box::pin(pipeline.exchange(q, deadline)).await,
             Self::Plain(plain) => plain.exchange(q).await,
@@ -236,7 +236,7 @@ impl Plain {
         }
     }
 
-    async fn exchange(&self, q: &Query<'_>) -> Option<Vec<u8>> {
+    async fn exchange(&self, q: &Query<'_>) -> Option<crate::wire::Reply> {
         let mut sent = q.upstream();
         let mut id = word(&sent, 0);
         if !self.tcp {
@@ -272,7 +272,7 @@ impl Plain {
                     Ok(reply) => reply,
                 };
                 if let Some(out) = reply {
-                    if out[2] & 2 == 0 {
+                    if out.data[2] & 2 == 0 {
                         self.datagrams.put(lease);
                         return Some(out);
                     }
@@ -314,7 +314,7 @@ pub async fn tcp_exchange(
 }
 
 // Keep the common single-client lookup free of channels and reply copies.
-type Subscribers = watch::Sender<Option<Vec<u8>>>;
+type Subscribers = watch::Sender<Option<crate::wire::Reply>>;
 type Flights = Mutex<HashMap<Vec<u8>, Option<Subscribers>>>;
 
 // Also remove the entry when the outer sequence deadline cancels a leader.
@@ -412,7 +412,11 @@ impl Forward {
         })
     }
 
-    pub async fn resolve(&self, q: Arc<Query<'static>>, end: Instant) -> Option<Vec<u8>> {
+    pub async fn resolve(
+        &self,
+        q: Arc<Query<'static>>,
+        end: Instant,
+    ) -> Option<crate::wire::Reply> {
         let end = end.min(Instant::now() + self.budget);
         let waiter = {
             let mut map = self.flights.lock().unwrap();
@@ -445,7 +449,7 @@ impl Forward {
         out
     }
 
-    async fn race(&self, q: Arc<Query<'static>>, end: Instant) -> Option<Vec<u8>> {
+    async fn race(&self, q: Arc<Query<'static>>, end: Instant) -> Option<crate::wire::Reply> {
         let n = self.targets.len();
         let mut pos = if self.round_robin {
             self.next.fetch_add(1, Ordering::Relaxed) % n
@@ -476,7 +480,7 @@ impl Forward {
             let mut fallback = None;
             while let Ok(Some(result)) = timeout_at(deadline, tasks.join_next()).await {
                 if let Ok(Some(reply)) = result {
-                    if matches!(reply[3] & 15, 0 | 3) {
+                    if matches!(reply.data[3] & 15, 0 | 3) {
                         return Some(reply);
                     }
                     fallback = Some(reply);

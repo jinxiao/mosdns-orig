@@ -136,7 +136,7 @@ impl Pipeline {
         }
     }
 
-    pub async fn exchange(&self, q: &Query<'_>, deadline: Instant) -> Option<Vec<u8>> {
+    pub async fn exchange(&self, q: &Query<'_>, deadline: Instant) -> Option<crate::wire::Reply> {
         for _ in 0..3 {
             if Instant::now() >= deadline {
                 return None;

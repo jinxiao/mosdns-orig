@@ -49,6 +49,7 @@ struct Request {
     callers: Vec<Frame>,
     fuel: usize,
     answer: Option<Vec<u8>>,
+    cacheable: bool,
     generation: usize,
     marks: Vec<u32>,
 }
@@ -56,6 +57,7 @@ struct Request {
 impl Request {
     fn set_answer(&mut self, answer: Vec<u8>) {
         self.answer = Some(answer);
+        self.cacheable = true;
         self.generation += 1;
     }
 
@@ -88,6 +90,7 @@ impl Request {
             marks: self.marks.clone(),
             answer: self.answer.clone(),
             generation: self.generation,
+            cacheable: self.cacheable,
         };
         let listener = listener.clone();
         let q = q.clone().into_owned();
@@ -159,7 +162,7 @@ impl Request {
                         continue;
                     }
                     Action::Cache(cache) => {
-                        let hit = cache.get(q.key());
+                        let hit = cache.get(q);
                         // A hit alone must not refresh its own expiration.
                         // A miss may already have an answer at entry. Go stores
                         // it even when subsequent rules only adjust its TTL.
@@ -208,8 +211,8 @@ impl Request {
             }
             if let Some(answer) = &self.answer {
                 for store in self.frame.stores.drain(..).rev() {
-                    if self.generation > store.when {
-                        store.cache.put(q.key(), answer, store.ticket.as_ref());
+                    if self.cacheable && self.generation > store.when {
+                        store.cache.put(q, answer, store.ticket.as_ref());
                     }
                 }
             }
@@ -239,6 +242,7 @@ pub fn resolve_at(
         fuel: 65536,
         answer: None,
         generation: 0,
+        cacheable: true,
         marks: Vec::new(),
     };
     drive(listener, query, req, false)
@@ -269,7 +273,8 @@ fn drive(
                     let Some(reply) = up.resolve(q.clone(), deadline).await else {
                         return q.error(2);
                     };
-                    req.set_answer(reply);
+                    req.set_answer(reply.data);
+                    req.cacheable = reply.cacheable;
                 }
                 Pending::Sleep(delay) => {
                     if delay >= deadline.saturating_duration_since(Instant::now()) {

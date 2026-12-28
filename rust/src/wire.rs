@@ -7,6 +7,12 @@ pub fn word(b: &[u8], at: usize) -> u16 {
     u16::from_be_bytes([b[at], b[at + 1]])
 }
 
+#[derive(Clone)]
+pub struct Reply {
+    pub data: Vec<u8>,
+    pub cacheable: bool,
+}
+
 pub struct Meta {
     pub server_name: String,
     pub url_path: String,
@@ -45,6 +51,12 @@ fn special(b: u8) -> bool {
 }
 
 pub fn push_label(name: &mut String, label: &[u8]) {
+    let start = name.len();
+    push_literal(name, label);
+    name[start..].make_ascii_lowercase();
+}
+
+pub fn push_literal(name: &mut String, label: &[u8]) {
     use std::fmt::Write;
     if !name.is_empty() {
         name.push('.');
@@ -56,7 +68,7 @@ pub fn push_label(name: &mut String, label: &[u8]) {
         } else if !b.is_ascii_graphic() {
             write!(name, "\\{b:03}").unwrap();
         } else {
-            name.push(char::from(b.to_ascii_lowercase()));
+            name.push(char::from(b));
         }
     }
 }
@@ -137,6 +149,37 @@ impl<'a> Query<'a> {
     pub fn key(&self) -> &[u8] {
         &self.raw[2..]
     }
+    // Same partitions as the Go v3 cache. Keep the literal wire name on
+    // the hot path. Conversion to text is only needed when dumping.
+    pub fn cache_key<'b>(&self, dst: &'b mut [u8; 260]) -> Option<&'b [u8]> {
+        if self.edns {
+            let mut options = &self.raw[self.end + 11..];
+            while !options.is_empty() {
+                // Never let an unprocessed client subnet use the plain cache.
+                if word(options, 0) == 8 {
+                    return None;
+                }
+                options = &options[4 + word(options, 2) as usize..];
+            }
+        }
+        dst[0] = ((self.raw[3] & 32) >> 5)
+            | ((self.raw[3] & 16) >> 3)
+            | (u8::from(self.dnssec) << 2)
+            | ((self.raw[2] & 1) << 3);
+        dst[1..5].copy_from_slice(&self.raw[self.end - 4..self.end]);
+        let end = 5 + self.name().len();
+        dst[5..end].copy_from_slice(self.name());
+        Some(&dst[..end])
+    }
+
+    pub fn cache_opt(&self, out: &mut Vec<u8>) {
+        if self.edns {
+            let count = word(out, 10) + 1;
+            opt(out, self.dnssec);
+            out[10..12].copy_from_slice(&count.to_be_bytes());
+        }
+    }
+
     pub fn qtype(&self) -> u16 {
         word(&self.raw, self.end - 4)
     }
@@ -290,7 +333,7 @@ impl<'a> Query<'a> {
         out[..2].copy_from_slice(&self.raw[..2]);
         out
     }
-    pub fn validate(&self, data: &[u8], sent: &[u8]) -> Option<Vec<u8>> {
+    pub fn validate(&self, data: &[u8], sent: &[u8]) -> Option<Reply> {
         if data.len() < 12 || sent[..2] != data[..2] || word(data, 4) != 1 || data[2] & 128 == 0 {
             return None;
         }
@@ -312,11 +355,21 @@ impl<'a> Query<'a> {
         if u16::from(m.response_code()) > 15 && !self.edns {
             return None;
         }
+        // An upstream may supply ECS even for a plain query. Remember it
+        // before replacing upstream OPT with the client's OPT.
+        use hickory_proto::rr::rdata::opt::EdnsCode;
+        let cacheable = !m
+            .extensions()
+            .as_ref()
+            .is_some_and(|e| e.options().get(EdnsCode::Subnet).is_some());
         *m.extensions_mut() = self.edns.then(|| {
             let mut opt = Edns::new();
             opt.set_dnssec_ok(self.dnssec).set_max_payload(1200);
             opt
         });
-        m.to_vec().ok()
+        Some(Reply {
+            data: m.to_vec().ok()?,
+            cacheable,
+        })
     }
 }

@@ -96,7 +96,7 @@ impl Dot {
         self.tls.connect(self.name.clone(), stream).await
     }
 
-    pub async fn exchange(&self, q: &Query<'_>) -> Option<Vec<u8>> {
+    pub async fn exchange(&self, q: &Query<'_>) -> Option<crate::wire::Reply> {
         let mut sent = q.upstream();
         let mut id = word(&sent, 0);
         if let Some(mut lease) = self.streams.take(&mut id) {
@@ -191,7 +191,7 @@ impl Doh {
         Ok(Self { prefix, client })
     }
 
-    pub async fn exchange(&self, q: &Query<'_>) -> Option<Vec<u8>> {
+    pub async fn exchange(&self, q: &Query<'_>) -> Option<crate::wire::Reply> {
         let mut sent = q.upstream();
         sent[..2].fill(0);
         let mut url = String::with_capacity(self.prefix.len() + sent.len().div_ceil(3) * 4);
