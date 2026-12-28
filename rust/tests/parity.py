@@ -597,7 +597,10 @@ class Parity(unittest.TestCase):
         cname = b"\x01b\0" + struct.pack("!HHI", 5, 1, 60)
         cases = [(b"\xc0\x0c" + additional, original + additional),
                  (cname + b"\0\x02\xc0\x0c", cname + struct.pack("!H", len(original)) + original)]
-        for kind, payload in [(65280,b"\xc0\x0c"),(65432,b"abc"),(65534,b"")]:
+        for kind, payload in [(66,b"\xc0\x0c"),(98,b""),(110,b"unknown"),(127,b""),
+                              (129,b"test"),(248,b"\xff"),(259,b""),(262,b"\xc0\x0c"),
+                              (32767,b"opaque"),(32770,b""),(65000,b"\xc0\x0c"),
+                              (65280,b"\xc0\x0c"),(65432,b"abc"),(65534,b"")]:
             opaque = struct.pack("!HHIH",kind,1,60,len(payload)) + payload
             cases.append((b"\xc0\x0c"+opaque, original+opaque))
         with socket.socket(type=socket.SOCK_DGRAM) as upstream:

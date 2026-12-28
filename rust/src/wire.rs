@@ -79,10 +79,16 @@ pub fn push_literal(name: &mut String, label: &[u8]) {
     }
 }
 
+// Keep legacy RDATA out of the transparent path even if unregistered.
+// The remaining gaps in the Go type registry use RFC 3597 encoding.
+fn opaque_type(kind: u16) -> bool {
+    matches!(kind, 66..=98 | 110..=127 | 129..=248 | 259 | 262..=32767 | 32770..=65534)
+}
+
 // Decode a single ordinary additional RR with the original compression
 // context. Store it without pointers so a later redirect can move it safely.
-// RFC 3597 private types carry opaque, compression-free RDATA. Never
-// rewrite a signed transaction or an unfamiliar legacy record format.
+// RFC 3597 types carry opaque, compression-free RDATA. Never rewrite a
+// signed transaction or an unfamiliar legacy record format.
 #[cold]
 fn ordinary_additional(packet: &[u8], end: usize) -> Option<Cow<'_, [u8]>> {
     use domain::{
@@ -93,23 +99,28 @@ fn ordinary_additional(packet: &[u8], end: usize) -> Option<Cow<'_, [u8]>> {
     let mut decoder = Parser::from_ref(packet);
     decoder.advance(end).ok()?;
     let rr = ParsedRecord::parse(&mut decoder).ok()?;
-    let private = (65280..=65534).contains(&rr.rtype().to_int());
-    if decoder.remaining() != 0
-        || (rr.rdlen() == 0 && !private)
-        || matches!(rr.rtype().to_int(), 24 | 41 | 249 | 250)
-    {
+    let kind = rr.rtype().to_int();
+    if decoder.remaining() != 0 || matches!(kind, 0 | 24 | 41 | 249 | 250 | 65535) {
         return None;
     }
     let record = rr.to_record::<ZoneRecordData<_, _>>().ok()??;
-    if !private && matches!(record.data(), ZoneRecordData::Unknown(_)) {
+    // Only treat data as opaque if neither the Rust parser nor the Go
+    // reference registers a structured type. Exclude legacy types and
+    // the entire meta/QTYPE block, even if no parser is available.
+    let opaque = matches!(record.data(), ZoneRecordData::Unknown(_));
+    if opaque {
+        if !opaque_type(kind) {
+            return None;
+        }
+    } else if rr.rdlen() == 0 {
         return None;
     }
     // These RDATA formats have no DNS name compression. Without an
     // owner pointer the validated record is already safe to move, so
-    // local answers can keep borrowing even large private payloads.
+    // local answers can keep borrowing even large opaque payloads.
     // A pointer-only owner can resolve to a flat name elsewhere in
     // the packet. Require its literal bytes at the actual RR boundary.
-    if (private || matches!(rr.rtype().to_int(), 1 | 16 | 28))
+    if (opaque || matches!(kind, 1 | 16 | 28))
         && rr
             .owner()
             .as_flat_slice()
@@ -771,33 +782,57 @@ mod tests {
     }
 
     #[test]
-    fn private_rr_is_opaque_across_renames() {
-        for opcode in 0..16 {
-            let mut question = b"\0\x01\x01\0\0\x01\0\0\0\0\0\x01\x01A\0\0\x01\0\x01".to_vec();
-            question[2] |= opcode << 3;
-            for data in [b"".as_slice(), b"\xc0\x0c", b"\xff\x01abc"] {
-                let mut record = b"\xff\x00\0\x01\0\0\0\x3c\0\0".to_vec();
-                record[9] = data.len() as u8;
-                record.extend_from_slice(data);
-                let flat = [question.as_slice(), b"\x01A\0", &record].concat();
-                let borrowed = Query::parse(&flat).unwrap();
-                assert!(matches!(borrowed.raw, Cow::Borrowed(_)));
-                let wire = [question.as_slice(), b"\xc0\x0c", &record].concat();
-                let q = Query::parse(&wire).unwrap();
-                assert_eq!(q.raw, borrowed.raw);
-                assert!(matches!(q.raw, Cow::Owned(_)));
-                let suffix = [question.as_slice(), b"\x01b\xc0\x0c", &record].concat();
-                let nested = Query::parse(&suffix).unwrap();
-                assert_eq!(&nested.raw[question.len()..][..5], b"\x01b\x01A\0");
-                assert!(!q.uses_address_state());
-                assert!(q.cache_key(&mut [0; 278], Default::default()).is_none());
-                let renamed = q.renamed(b"\x03new\0").unwrap();
-                let packet = renamed.upstream();
-                assert_eq!(&packet[21..24], b"\x01A\0");
-                assert_eq!(&packet[24..packet.len() - 11], record);
-                assert_eq!(word(&packet, 10), 2);
-                assert_eq!(packet[2], question[2]);
-                assert!(Query::parse(&wire[..wire.len() - 1]).is_none());
+    #[ignore = "requires the stable Go toolchain"]
+    fn opaque_type_registry_against_go() {
+        let result = std::process::Command::new("go")
+            .args(["run", "-mod=readonly", "./tests/testdata/rrtypes"])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let known: Vec<u16> = serde_json::from_slice(&result.stdout).unwrap();
+        for kind in 0..=u16::MAX {
+            let expected = (66..65535).contains(&kind) && known.binary_search(&kind).is_err();
+            assert_eq!(opaque_type(kind), expected, "type {kind}");
+        }
+    }
+
+    #[test]
+    fn unknown_rr_is_opaque_across_renames() {
+        for kind in [
+            66u16, 98, 110, 127, 129, 248, 259, 262, 32767, 32770, 65000, 65280, 65534,
+        ] {
+            for opcode in 0..16 {
+                let mut question = b"\0\x01\x01\0\0\x01\0\0\0\0\0\x01\x01A\0\0\x01\0\x01".to_vec();
+                question[2] |= opcode << 3;
+                for data in [b"".as_slice(), b"\xc0\x0c", b"\xff\x01abc"] {
+                    let mut record = b"\xff\x00\0\x01\0\0\0\x3c\0\0".to_vec();
+                    record[..2].copy_from_slice(&kind.to_be_bytes());
+                    record[9] = data.len() as u8;
+                    record.extend_from_slice(data);
+                    let flat = [question.as_slice(), b"\x01A\0", &record].concat();
+                    let borrowed = Query::parse(&flat).unwrap();
+                    assert!(matches!(borrowed.raw, Cow::Borrowed(_)));
+                    let wire = [question.as_slice(), b"\xc0\x0c", &record].concat();
+                    let q = Query::parse(&wire).unwrap();
+                    assert_eq!(q.raw, borrowed.raw);
+                    assert!(matches!(q.raw, Cow::Owned(_)));
+                    let suffix = [question.as_slice(), b"\x01b\xc0\x0c", &record].concat();
+                    let nested = Query::parse(&suffix).unwrap();
+                    assert_eq!(&nested.raw[question.len()..][..5], b"\x01b\x01A\0");
+                    assert!(!q.uses_address_state());
+                    assert!(q.cache_key(&mut [0; 278], Default::default()).is_none());
+                    let renamed = q.renamed(b"\x03new\0").unwrap();
+                    let packet = renamed.upstream();
+                    assert_eq!(&packet[21..24], b"\x01A\0");
+                    assert_eq!(&packet[24..packet.len() - 11], record);
+                    assert_eq!(word(&packet, 10), 2);
+                    assert_eq!(packet[2], question[2]);
+                    assert!(Query::parse(&wire[..wire.len() - 1]).is_none());
+                }
             }
         }
     }

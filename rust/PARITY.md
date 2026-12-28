@@ -54,7 +54,7 @@
 - 弱类型配置测试覆盖带引号的数值与布尔值、单项列表、部分空值和错误输入。qps 的十六进制浮点字符串已覆盖中点舍入、次正规数、下溢及溢出。
 - 加密上游要求验证证书。私有信任根通过 `SSL_CERT_FILE` 配置。
 - Linux GNU 的 x86-64 和 AArch64 构建可在回环接口显式开启 pprof CPU 采样、启动参数和已采样符号查询。Rust 提供 Tokio 工作线程指标和 Chrome Trace 计数器时间线。可选 `heap-profile` 构建提供 jemalloc 在用堆快照和累计分配量，可用 Go pprof 读取。启用 `tokio_unstable` 的构建提供 Tokio 异步任务栈，采样单位为任务。Go 执行追踪的二进制格式和协程调度信息仍有差异。
-- DNS 已对照全部 16 个操作码的单问题报文，仅接受空应答区、空权威区和至多一条附加记录。QUERY、NOTIFY、UPDATE 的单问题请求分别对照普通 A、CNAME 和私有类型附加记录，重定向后保留原属主和目标。私有类型 65280 至 65534 允许空数据及任意字节，单测验证 16 个操作码。其他未识别类型、空数据或事务签名类附加记录不予转发。不支持携带更新记录的动态更新。Rust 对非 QUERY 或带普通附加记录的请求跳过缓存、双栈选择、地址反查和内核集合写入，避免影响普通查询。
+- DNS 已对照全部 16 个操作码的单问题报文，仅接受空应答区、空权威区和至多一条附加记录。QUERY、NOTIFY、UPDATE 的单问题请求分别对照普通 A、CNAME 和未知类型附加记录，重定向后保留原属主和目标。对类型码 66 到 65534，若 Go 未注册且 Rust 同样不识别，按 RFC 3597 原样保留数据，包括空值与类似压缩指针的字节。[Go 类型清单](tests/testdata/rrtypes/main.go)用来核对全部类型码的分类，报文收发只测试了代表性样本。仍排除无法解释的旧类型、已知类型的空数据与事务签名类附加记录。不支持携带更新记录的动态更新。Rust 对非 QUERY 或带普通附加记录的请求跳过缓存、双栈选择、地址反查和内核集合写入，避免影响普通查询。
 - 转义点的文本后缀、精确匹配、正则转义、分组和重复次数已有双端测试。Unicode 类另有字符范围对照，见下文。孤立代理码位、特殊编码与复杂表达式的组合仍可能有差异。
 - 日志按查询摘要、规则追踪、上游超时和入口报错逐行对照。pretty 与 console 比较查询字段顺序、分隔和文本，忽略时间戳与耗时数值。console 额外检查 UTC 和上海时区的偏移格式。JSON 按字段顺序和解码后的值比较。debug_print 对照 A、AAAA、MX、TXT、CNAME 和 NOTIFY 的完整查询与应答文本，含 DO、ECS 和自定义选项。另验证本地与转发应答及缓存命中时的 ID 和 RA。启动与关闭事件、部分字符转义、特殊记录和少用 EDNS 选项的显示仍有差异。
 - 内核对照在 Linux 6.18.64 运行。Rust 会等待 ipset 内核确认。在两个隔离的网络命名空间之间通过两对 veth 实测 UDP 和 TCP。默认路由、全局 bind_to_device、单个上游向两个方向覆盖全局绑定的源地址依次为 192.0.2.1、192.0.2.5、192.0.2.1、192.0.2.5。
@@ -78,7 +78,7 @@ export CGO_ENABLED=0
 go version
 go env CGO_ENABLED
 cargo run --locked --quiet --example go_unicode | cmp - src/regexp/unicode.rs
-cargo test --locked unicode_ -- --ignored
+cargo test --locked against_go -- --ignored
 ```
 
 ## 性能复测方法
