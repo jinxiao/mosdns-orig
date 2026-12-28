@@ -728,7 +728,7 @@ impl Forward {
         logger: &Arc<crate::logging::Logger>,
         plugin: &str,
     ) -> Outcome {
-        let packed = q.forwarded_uri()?.map(Arc::new);
+        let packed = q.forwarded_octets()?.map(Arc::new);
         let q = packed.as_ref().unwrap_or(q);
         let since = end - Duration::from_secs(5);
         let trace = log.as_ref().and_then(|ctx| ctx.trace.clone());

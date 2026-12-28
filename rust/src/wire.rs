@@ -130,8 +130,8 @@ pub(crate) fn type_mnemonic(kind: u16) -> Option<&'static str> {
     }
 }
 
-// Decode DNS escapes in zone text and Go URI octet fields. Only the
-// presentation form of a URI needs to retain an escaped dot.
+// Decode DNS escapes in zone text and Go URI and CAA octet fields. Only
+// presentation text needs to retain the distinction of an escaped dot.
 pub fn escaped_octets(mut data: &[u8]) -> impl Iterator<Item = (u8, bool)> {
     std::iter::from_fn(move || {
         let (&first, tail) = data.split_first()?;
@@ -153,39 +153,46 @@ pub fn escaped_octets(mut data: &[u8]) -> impl Iterator<Item = (u8, bool)> {
 }
 
 impl Query<'static> {
-    pub fn forwarded_uri(&self) -> Result<Option<Self>, &'static str> {
+    pub fn forwarded_octets(&self) -> Result<Option<Self>, &'static str> {
         if !self.has_extra() {
             return Ok(None);
         }
-        self.repack_uri()
+        self.repack_octets()
     }
 
     // The sole additional has already been validated, with its owner
     // expanded. Repack once before racing the transports. Keep the original
     // question for debug_print, local replies and subsequent rule calls.
     #[cold]
-    fn repack_uri(&self) -> Result<Option<Self>, &'static str> {
+    fn repack_octets(&self) -> Result<Option<Self>, &'static str> {
         use domain::base::ParsedRecord;
         use octseq::parse::Parser;
         let mut src = Parser::from_ref(self.raw.as_ref());
         src.advance(self.end)
             .map_err(|_| "missing additional record")?;
         let rr = ParsedRecord::parse(&mut src).map_err(|_| "invalid additional record")?;
-        if rr.rtype().to_int() != 256 {
-            return Ok(None);
-        }
         let offset = src.pos() - usize::from(rr.rdlen());
-        let target = &self.raw[offset + 4..];
-        if target.len() > 1025 {
-            return Err("URI target exceeds packing limit");
+        // Only the final octet string is escaped. Preserve both URI
+        // integers or the entire CAA flags, tag length and tag.
+        let prefix = match rr.rtype().to_int() {
+            256 => 4,
+            257 => 2 + usize::from(*self.raw.get(offset + 1).ok_or("missing CAA tag length")?),
+            _ => return Ok(None),
+        };
+        let value = self
+            .raw
+            .get(offset + prefix..)
+            .ok_or("short octet record")?;
+        if value.len() > 1025 {
+            return Err("octet string exceeds packing limit");
         }
-        if !target.contains(&b'\\') {
+        if !value.contains(&b'\\') {
             return Ok(None);
         }
         let mut q = self.clone();
         let packet = q.raw.to_mut();
-        packet.truncate(offset + 4);
-        packet.extend(escaped_octets(target).map(|(byte, _)| byte));
+        packet.truncate(offset + prefix);
+        packet.extend(escaped_octets(value).map(|(byte, _)| byte));
         let len = (packet.len() - offset) as u16;
         packet[offset - 2..offset].copy_from_slice(&len.to_be_bytes());
         Ok(Some(q))

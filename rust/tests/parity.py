@@ -859,18 +859,20 @@ class Parity(unittest.TestCase):
                     ask(c, a, 3, False)
                 resolve(reader, plugins, [], exchange=restore)
 
-    def test_uri_additional_packing(self):
+    def test_octet_additional_packing(self):
         with socket.socket(type=socket.SOCK_DGRAM) as upstream:
             upstream.bind(("127.0.0.1", 0))
             upstream.settimeout(2)
             plugins = [sequence("main", f"forward 127.0.0.1:{upstream.getsockname()[1]}")]
-            def exchange(client, addr):
+            def exchange(client, addr, kind, prefix):
                 name = b"\x04test\0"
                 question = name + b"\0\x01\0\x01"
                 def extra(target):
-                    return struct.pack("!HHIHHH", 256, 1, 60, 4 + len(target), 1, 2) + target
+                    return struct.pack("!HHIH", kind, 1, 60, len(prefix) + len(target)) + prefix + target
                 for i, (raw, expected) in enumerate([
                     (br"https://host/\097\.\999\z" + b"\\", b"https://host/a.\xe7z"),
+                    (br"a\000b\255c\\d", b"a\0b\xffc\\d"),
+                    (br"\097"*256 + b"a", b"a"*257),
                     (b"", b""), (b"x"*1025, b"x"*1025), (b"x"*1026, None),
                 ]):
                     packet = struct.pack("!6H", 42+i, 256, 1, 0, 0, 1) + question + b"\xc0\x0c" + extra(raw)
@@ -884,8 +886,11 @@ class Parity(unittest.TestCase):
                     self.assertEqual(response[:4], struct.pack("!HH", 42+i, 0x8182 if expected is None else 0x8180))
                 self.assertFalse(select.select([upstream], [], [], .05)[0])
             for binary in (GO, RUST):
-                with self.subTest(binary=binary):
-                    resolve(binary, plugins, [], exchange=exchange)
+                for kind, prefix in [(256, struct.pack("!HH", 1, 2)),
+                                     (257, b"\x80\x05issue"),
+                                     (257, b"\0\x09IssueWild")]:
+                    with self.subTest(binary=binary, kind=kind, prefix=prefix):
+                        resolve(binary, plugins, [], exchange=lambda c, a: exchange(c, a, kind, prefix))
 
     def test_single_additional_record(self):
         original = b"\x05LoCal\x04TeSt\0"
