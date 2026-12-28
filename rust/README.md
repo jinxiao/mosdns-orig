@@ -197,7 +197,7 @@ MOSDNS_PPROF=1 _RJEM_MALLOC_CONF=prof:true,prof_active:true,lg_prof_sample:19 \
 
 ### 缓存文件
 
-命名 cache 可设置 dump_file，例如 `args: {size: 8192, dump_file: cache.dump, dump_interval: 600}`。启动时读取 Go 的 mosdns_cache_v3 文件。损坏的文件会记录错误并以空缓存启动。每隔 dump_interval 秒（默认 600）检查一次，累计至少 1024 次写入后保存快照。在正常收到 SIGTERM 或 SIGINT 时也会保存。先写临时文件，再在同目录替换旧文件。配置检查不会读取或改写缓存文件。
+命名和内联 cache 在 size 非正时均使用默认容量 1024。dump_interval 非正时使用默认间隔 600 秒。命名 cache 可设置 dump_file，例如 `args: {size: 8192, dump_file: cache.dump, dump_interval: 600}`。启动时读取 Go 的 mosdns_cache_v3 文件。损坏的文件会记录错误并以空缓存启动。每隔 dump_interval 秒（默认 600）检查一次，累计至少 1024 次写入后保存快照。在正常收到 SIGTERM 或 SIGINT 时也会保存。先写临时文件，再在同目录替换旧文件。配置检查不会读取或改写缓存文件。
 
 支持与 Go 互读 ECS 分区和对应的上游作用域。跳过超过 16 KiB 的记录、问题与键不匹配或子网不一致的记录。恢复时会遵守新配置中更短的负缓存期限。切换版本前建议保留原文件备份。
 

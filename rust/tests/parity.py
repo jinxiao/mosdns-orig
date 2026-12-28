@@ -1268,7 +1268,15 @@ class Parity(unittest.TestCase):
                         dict(addr="tcp://127.0.0.1:53", idle_timeout=-1),
                         dict(addr="tls://resolver.test", idle_timeout="-2")])), True),
                     (dict(type="hosts", args=dict(entries=None)), True),
+                    (dict(type="cache", args=dict(size=-1, dump_interval="-1", dump_file=None)), True),
+                    (dict(type="cache", args=dict(size="-1", dump_interval=-1)), True),
+                    (dict(type="cache", args=dict(nxdomain_ttl=-1)), False),
+                    (dict(type="cache", args=dict(servfail_ttl=-1)), False),
+                    (dict(type="cache", args=dict(unknown=None)), False),
+                    (dict(type="udp_server", args=dict(entry="main", listen=None)), True),
                     (dict(type="sleep", args=dict(duration=None)), True),
+                    (dict(type="sleep", args=dict(duration=-1)), True),
+                    (dict(type="sleep", args=dict(duration="-1")), False),
                     (dict(type="sleep", args=dict(duration="+1")), False),
                     (dict(type="sleep", args=dict(duration="-0")), False),
                     (dict(type="rate_limiter", args=dict(qps="1_000.5")), True),
@@ -1292,6 +1300,28 @@ class Parity(unittest.TestCase):
                         p = subprocess.run([binary, "config", "check", "-c", path],
                                            env=ENV, capture_output=True, timeout=5)
                         self.assertEqual(p.returncode == 0, ok, (binary, extra, p.stdout, p.stderr))
+
+    def test_weak_defaults_at_runtime(self):
+        network = dict(bootstrap=None, socks5=None, bind_to_device=None)
+        up = dict(tag=None, addr="127.0.0.1:1", **network)
+        plugins = [
+            dict(type="forward", args=dict(strategy=None, health_check=dict(domain=None),
+                                           upstreams=[up], **network)),
+            dict(type="cache", tag="store", args=dict(size="-1", dump_file=None, dump_interval=-1)),
+            dict(type="sleep", tag="wait", args=dict(duration=-1)),
+            sequence("main", "$wait", "$store", dict(matches="has_resp", exec="black_hole 192.0.2.11"),
+                     dict(matches="has_resp", exec="accept"), "cache -1", "black_hole 192.0.2.10")]
+        for binary in (GO, RUST):
+            results = resolve(binary, plugins, [("test", 1), ("test", 1)])
+            self.assertEqual([r[-1][-1] for r in results], [socket.inet_aton(f"192.0.2.{n}") for n in (10, 11)])
+            with tempfile.TemporaryDirectory() as folder:
+                path = Path(folder) / "config.json"
+                for interval, ok in [(False, True), (True, False)]:
+                    log = dict(file=None, format=None, level=None, buffer=dict(flush_interval=interval))
+                    path.write_text(json.dumps(dict(api=dict(http=None), log=log, plugins=plugins)))
+                    proc = subprocess.run([binary, "config", "check", "-c", path],
+                                          env=ENV, capture_output=True, timeout=5)
+                    self.assertEqual(proc.returncode == 0, ok, (binary, interval, proc.stderr))
 
     def test_dotenv_configuration(self):
         with tempfile.TemporaryDirectory() as folder:

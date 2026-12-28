@@ -22,6 +22,14 @@ fn singleton(value: &mut Value) {
 fn coerce(field: &str, value: &mut Value) -> Result<()> {
     match field {
         "matches" | "dial_addr" if value.is_null() => {}
+        // Only default string fields. Keep null on optional destinations
+        // distinct from an explicitly supplied empty string.
+        "tag" | "socks5" | "bind_to_device" | "bootstrap" | "strategy" | "domain" | "dump_file"
+        | "listen" | "http" | "level" | "format" | "file"
+            if value.is_null() =>
+        {
+            *value = Value::String(String::new())
+        }
         "args" | "health_check" | "log" | "api" | "buffer" | "rotation" | "sampling"
             if value.is_null() =>
         {
@@ -89,7 +97,11 @@ fn coerce(field: &str, value: &mut Value) -> Result<()> {
             _ => {}
         },
         // The logger interprets a bare number as nanoseconds.
-        "flush_interval" => {}
+        "flush_interval" => {
+            if let Value::Bool(b) = value {
+                *value = Value::from(u8::from(*b));
+            }
+        }
         _ => match value {
             Value::Number(n) => {
                 *value = Value::String(
@@ -101,6 +113,11 @@ fn coerce(field: &str, value: &mut Value) -> Result<()> {
             Value::Bool(b) => *value = Value::String(u8::from(*b).to_string()),
             _ => {}
         },
+    }
+    // Signed strings are invalid for Go's unsigned sleep duration, but
+    // negative numeric milliseconds result in a no-op sleep on 64-bit Go.
+    if field == "duration" && value.as_i64().is_some_and(|n| n < 0) {
+        *value = 0.into();
     }
     Ok(())
 }

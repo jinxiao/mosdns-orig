@@ -21,12 +21,12 @@ pub const MAX_WIRE: usize = 16384;
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Options {
-    pub size: usize,
+    pub size: i64,
     nxdomain_ttl: Option<u32>,
     servfail_ttl: Option<u32>,
     lazy_cache_ttl: i64,
     dump_file: String,
-    dump_interval: u32,
+    dump_interval: i64,
 }
 
 type RefreshKeys = Arc<Mutex<HashSet<Arc<[u8]>>>>;
@@ -93,7 +93,11 @@ pub struct Cache {
 
 impl Cache {
     pub fn new(o: Options) -> Result<Self> {
-        let size = if o.size == 0 { 1024 } else { o.size };
+        let size = if o.size <= 0 {
+            1024
+        } else {
+            usize::try_from(o.size)?
+        };
         let nx = o.nxdomain_ttl.unwrap_or(30);
         let fail = o.servfail_ttl.unwrap_or(5);
         ensure!(
@@ -118,7 +122,7 @@ impl Cache {
             lazy: o.lazy_cache_ttl.max(0).try_into()?,
             explicit_nx: o.nxdomain_ttl.is_some(),
             explicit_fail: o.servfail_ttl.is_some(),
-            file: dump::FileOptions::new(o.dump_file, o.dump_interval),
+            file: dump::FileOptions::new(o.dump_file, o.dump_interval.max(0).try_into()?),
             updating: RefreshKeys::default(),
         })
     }
@@ -302,7 +306,7 @@ impl Cache {
     }
 }
 impl Options {
-    pub fn with_size(size: usize) -> Self {
+    pub fn with_size(size: i64) -> Self {
         Self {
             size,
             ..Default::default()
