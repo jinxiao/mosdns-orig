@@ -223,7 +223,16 @@ pub(super) fn special(out: &mut String, kind: u16, data: &[u8]) -> Option<bool> 
             write!(out, "{} {} {} ", data[0], data[1], data[2]).ok()?;
             hex(out, &data[3..], false);
         }
-        16 | 20 | 56 | 99 | 100 | 258 | 261 => strings(out, data, false)?,
+        16 | 20 | 56 | 99 | 100 | 258 | 261 => {
+            strings(out, data, false)?;
+            if kind == 20
+                && data
+                    .first()
+                    .is_some_and(|&n| usize::from(n) + 1 == data.len())
+            {
+                out.push_str(" \"\"");
+            }
+        }
         108 | 109 => {
             for (i, b) in data.iter().enumerate() {
                 if i != 0 {
@@ -291,30 +300,17 @@ fn prefixes(out: &mut String, mut data: &[u8]) -> Option<()> {
     Some(())
 }
 
-pub(super) fn bitmap(out: &mut String, mut data: &[u8]) -> Option<()> {
-    let mut previous = None;
-    while !data.is_empty() {
-        let header = data.get(..2)?;
-        if previous.is_some_and(|window| window >= header[0]) {
-            return None;
-        }
-        previous = Some(header[0]);
-        let len = usize::from(header[1]);
-        if !(1..=32).contains(&len) {
-            return None;
-        }
-        let (block, tail) = data[2..].split_at_checked(len)?;
+pub(super) fn bitmap(out: &mut String, data: &[u8]) -> Option<()> {
+    crate::wire::extra::windows(data, |window, block| {
         for (idx, b) in block.iter().enumerate() {
             for bit in 0..8 {
                 if b & (128 >> bit) != 0 {
-                    let kind = u16::from_be_bytes([header[0], (idx * 8 + bit) as u8]);
-                    write!(out, " {}", super::type_name(kind)).ok()?;
+                    let kind = u16::from_be_bytes([window, (idx * 8 + bit) as u8]);
+                    write!(out, " {}", super::type_name(kind)).unwrap();
                 }
             }
         }
-        data = tail;
-    }
-    Some(())
+    })
 }
 
 // Preserve printable bytes without allowing binary RDATA to insert log lines.

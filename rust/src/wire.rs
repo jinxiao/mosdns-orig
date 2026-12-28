@@ -1,5 +1,6 @@
 //! Single-question DNS codec. Only emit pointers into our literal question.
 //! Validate simple address sets in place. Decode other replies with Hickory.
+pub(crate) mod extra;
 use hickory_proto::op::{Edns, Message, MessageType, OpCode};
 use std::{borrow::Cow, net::IpAddr};
 
@@ -97,26 +98,6 @@ pub(crate) fn type_mnemonic(kind: u16) -> Option<&'static str> {
     }
 }
 
-// Additional structured types without embedded names that the current
-// domain crate stores as Unknown. Validate their framing before forwarding.
-fn flat_record(kind: u16, mut data: &[u8]) -> bool {
-    match kind {
-        99 if !data.is_empty() => {
-            while let Some(&len) = data.first() {
-                let Some(rest) = data.get(1 + usize::from(len)..) else {
-                    return false;
-                };
-                data = rest;
-            }
-            true
-        }
-        108 => data.len() == 6,
-        109 => data.len() == 8,
-        256 => data.len() >= 4,
-        _ => false,
-    }
-}
-
 // Decode DNS escapes in zone text and Go URI octet fields. Only the
 // presentation form of a URI needs to retain an escaped dot.
 pub fn escaped_octets(mut data: &[u8]) -> impl Iterator<Item = (u8, bool)> {
@@ -198,12 +179,15 @@ fn ordinary_additional(packet: &[u8], end: usize) -> Option<Cow<'_, [u8]>> {
         return None;
     }
     let record = rr.to_record::<ZoneRecordData<_, _>>().ok()??;
-    // Transparent data must be a validated flat record or an unassigned type.
+    // Transparent data must be a validated relocatable record or an unassigned type.
     let opaque = matches!(record.data(), ZoneRecordData::Unknown(_));
+    let mut normalized = None;
     if opaque {
         let data = &packet[packet.len() - usize::from(rr.rdlen())..];
-        if !opaque_type(kind) && !flat_record(kind, data) {
-            return None;
+        if !opaque_type(kind)
+            && let Cow::Owned(bytes) = extra::normalize(kind, data)?
+        {
+            normalized = Some(bytes);
         }
     } else if rr.rdlen() == 0 {
         return None;
@@ -213,7 +197,8 @@ fn ordinary_additional(packet: &[u8], end: usize) -> Option<Cow<'_, [u8]>> {
     // local answers can keep borrowing even large opaque payloads.
     // A pointer-only owner can resolve to a flat name elsewhere in
     // the packet. Require its literal bytes at the actual RR boundary.
-    if (opaque || matches!(kind, 1 | 16 | 28))
+    if normalized.is_none()
+        && (opaque || matches!(kind, 1 | 16 | 28))
         && rr
             .owner()
             .as_flat_slice()
@@ -231,7 +216,11 @@ fn ordinary_additional(packet: &[u8], end: usize) -> Option<Cow<'_, [u8]>> {
     // the actual emitted length before storing it in the RR header.
     let offset = out.len();
     out.extend_from_slice(&[0, 0]);
-    record.data().compose_rdata(&mut out).ok()?;
+    if let Some(bytes) = normalized {
+        out.extend_from_slice(&bytes);
+    } else {
+        record.data().compose_rdata(&mut out).ok()?;
+    }
     if out.len() + 11 > usize::from(u16::MAX) {
         return None;
     }
@@ -911,15 +900,59 @@ mod tests {
     }
 
     #[test]
+    fn uncompressed_owner_still_normalizes_additional_data() {
+        let original = b"\x01A\0";
+        for (kind, raw, expected) in [
+            (20u16, &b"\x01a"[..], &b"\x01a\0"[..]),
+            (42, &[0, 1, 23, 3, 192, 0, 3], &[0, 1, 23, 3, 192, 0, 2]),
+            (42, &[0, 1, 24, 4, 192, 0, 2, 1], &[0, 1, 24, 3, 192, 0, 2]),
+        ] {
+            let mut packet = b"\0\x01\x01\0\0\x01\0\0\0\0\0\x01\x01A\0\0\x01\0\x01".to_vec();
+            packet.extend(original);
+            packet.extend(kind.to_be_bytes());
+            packet.extend([0, 1, 0, 0, 0, 60, 0, raw.len() as u8]);
+            packet.extend(raw);
+            let q = Query::parse(&packet).unwrap();
+            let rr = &q.raw[q.end..];
+            assert_eq!(&rr[..3], original);
+            assert_eq!(usize::from(word(rr, 11)), expected.len());
+            assert_eq!(&rr[13..], expected);
+        }
+    }
+
+    #[test]
     fn flat_additional_requires_complete_fields() {
         for (kind, data) in [
-            (99u16, b"\x03abc\x01".as_slice()),
+            (18u16, &[0, 1, 192, 12][..]),
+            (19, &[0, 0]),
+            (20, &[0, 0, 0]),
+            (21, &[0, 1]),
+            (23, &[1, b'a', 0, 0]),
+            (25, &[0; 3]),
+            (26, &[0, 1, 0, 192, 12]),
+            (27, &[0, 0]),
+            (29, &[0; 15]),
+            (30, &[0, 1, 1, 128, 1, 1, 128]),
+            (37, &[0; 4]),
+            (42, &[0, 1, 33, 0]),
+            (42, &[0, 2, 64, 0x82, 1]),
+            (42, &[0, 1, 16, 2, 1, 0]),
+            (53, &[0; 2]),
+            (55, &[1, 2, 255, 255]),
+            (55, &[0, 2, 0, 0, 192, 12]),
+            (58, &[0]),
+            (62, &[0, 0, 0, 0, 0, 0, 0, 32, 1]),
+            (99, b"\x03abc\x01"),
             (99, b""),
             (108, &[0; 5]),
             (108, &[0; 7]),
             (109, &[0; 7]),
             (109, &[0; 9]),
+            (128, &[0]),
             (256, &[0; 3]),
+            (260, &[0, 0x83, 192, 12]),
+            (260, &[0, 1, 127, 0, 0]),
+            (260, &[0, 4]),
         ] {
             let mut packet =
                 b"\0\x01\x01\0\0\x01\0\0\0\0\0\x01\x01A\0\0\x01\0\x01\xc0\x0c".to_vec();

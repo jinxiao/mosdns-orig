@@ -439,6 +439,7 @@ class Parity(unittest.TestCase):
                    + param(7, b"/dns-query{?dns}") + param(8, b"") + param(65001, b'a;" \\'))
         cases = {
             2: name, 6: name + name + struct.pack("!5I", 1, 2, 3, 4, 5), 12: name,
+            10: b"", 20: b"\x041234", 42: b"",
             13: b"\x03x86\x05Linux", 16: b"\x03abc\x03def", 17: name + name,
             28: bytes.fromhex("00000000000000000000ffffc0000201"),
             33: struct.pack("!3H", 2, 3, 4) + name, 35: struct.pack("!HH", 1, 2) + b"\x01a\x03sip\0" + name,
@@ -676,6 +677,17 @@ class Parity(unittest.TestCase):
         cname = b"\x01b\0" + struct.pack("!HHI", 5, 1, 60)
         cases = [(b"\xc0\x0c" + additional, original + additional),
                  (cname + b"\0\x02\xc0\x0c", cname + struct.pack("!H", len(original)) + original)]
+        # An absent ISDN subaddress is serialized as a second empty string.
+        for kind, payload, expected_data in [
+            (42, bytes.fromhex("00011804c0000201"), bytes.fromhex("00011803c00002")),
+            (42, bytes.fromhex("00011803c000020002218520010db8ff0001000401020304000108010a"),
+                 bytes.fromhex("00011803c000020002218520010db88000010000000108010a")),
+            (10, b"", b""), (42, b"", b""), (20, b"\x041234", b"\x041234\0"),
+            (20, b"\0", b"\0\0"), (20, b"\0\0", b"\0\0"),
+        ]:
+            h = struct.pack("!HHI", kind, 1, 60)
+            cases.append((b"\xc0\x0c" + h + struct.pack("!H", len(payload)) + payload,
+                          original + h + struct.pack("!H", len(expected_data)) + expected_data))
         for kind, payload in [(66,b"\xc0\x0c"),(98,b""),(99,b"\x03spf\x02ok"),
                               (108,bytes(range(6))),(109,bytes(range(8))),
                               (256,b"\0\x01\0\x02https://example.com"),(110,b"unknown"),(127,b""),
@@ -711,6 +723,58 @@ class Parity(unittest.TestCase):
                         for extra, expected in cases:
                             with self.subTest(binary=binary, forward=forward, extra=extra, opcode=opcode):
                                 resolve(binary, plugins, [], exchange=exchange)
+
+    def test_additional_inventory(self):
+        # Generate RDATA through the reference service. Keep the same owner
+        # and offsets until redirect. SIG may be a transaction signature.
+        samples = json.loads((Path(__file__).parent / "testdata" / "zone.json").read_text())
+        del samples["24"]
+        rules = [f"$ORIGIN zone.test.\ninventory.example. 60 IN {body}" for body in samples.values()]
+        original = b"\x09inventory\x07example\0"
+        records = {}
+        def collect(client, addr):
+            for key in samples:
+                kind = int(key)
+                q = original + struct.pack("!HH", kind, 1)
+                client.sendto(struct.pack("!6H", kind, 256, 1, 0, 0, 0) + q, addr)
+                reply = client.recv(4096)
+                header = struct.pack("!6H", kind, 0x8180, 1, 1, 0, 0) + q
+                self.assertTrue(reply.startswith(header), kind)
+                rr = reply[len(header):]
+                owner = b"\xc0\x0c" if rr.startswith(b"\xc0\x0c") else original
+                self.assertTrue(rr.startswith(owner))
+                data = rr[len(owner):]
+                self.assertEqual(data[:10], struct.pack("!HHIH", kind, 1, 60, len(data)-10))
+                records[kind] = data
+        resolve(GO, [dict(type="arbitrary", tag="zone", args=dict(rules=rules)),
+                     sequence("main", "$zone")], [], exchange=collect)
+        with socket.socket(type=socket.SOCK_DGRAM) as upstream:
+            upstream.bind(("127.0.0.1", 0))
+            upstream.settimeout(2)
+            plugins = [dict(type="redirect", tag="alias", args=dict(rules=["inventory.example x.org"])),
+                       sequence("main", "$alias", f"forward 127.0.0.1:{upstream.getsockname()[1]}")]
+            fields = bytes.fromhex("00010001")
+            target = b"\x01x\x03org\0" + fields
+            opt = bytes.fromhex("00002904b0000000000000")
+            def exchange(client, addr):
+                for opcode in (0, 4, 5):
+                    flags = 256 | opcode << 11
+                    reply_flags = 0x8183 if opcode == 0 else (opcode << 11) | 0x8083
+                    for kind, rr in records.items():
+                        header = struct.pack("!6H", kind, flags, 1, 0, 0, 1)
+                        client.sendto(header + original + fields + b"\xc0\x0c" + rr, addr)
+                        try:
+                            packet, peer = upstream.recvfrom(4096)
+                        except socket.timeout:
+                            self.fail((binary, opcode, kind, "not forwarded"))
+                        self.assertEqual(packet[2:], struct.pack("!5H", flags, 1, 0, 0, 2)
+                                         + target + original + rr + opt, (binary, opcode, kind))
+                        upstream.sendto(packet[:2] + struct.pack("!5H", reply_flags, 1, 0, 0, 0) + target, peer)
+                        answer = client.recv(4096)
+                        self.assertTrue(answer.startswith(struct.pack("!6H", kind, reply_flags, 1, 1, 0, 0)
+                                                          + original + fields), (binary, opcode, kind))
+            for binary in GO, RUST:
+                resolve(binary, plugins, [], exchange=exchange)
 
     def test_single_question_opcodes(self):
         with socket.socket(type=socket.SOCK_DGRAM) as upstream:

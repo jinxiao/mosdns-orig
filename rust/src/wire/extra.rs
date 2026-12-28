@@ -1,0 +1,156 @@
+//! Additional records that domain stores as Unknown. Only accept data that
+//! can move intact when a redirect changes the offsets in the DNS message.
+//! Parse embedded names from RDATA alone and reject compression pointers.
+use super::word;
+use octseq::parse::Parser;
+use std::borrow::Cow;
+
+pub(super) fn normalize(kind: u16, data: &[u8]) -> Option<Cow<'_, [u8]>> {
+    let valid = match kind {
+        10 => true,
+        31 | 32 | 34 | 49 | 103 => !data.is_empty(),
+        18 | 21 | 23 | 26 | 30 | 36 | 55 | 58 | 107 | 260 => names(kind, data).is_some(),
+        19 | 20 | 27 | 56 | 99 | 100 | 258 | 261 => strings(kind, data),
+        25 | 57 | 256 | 32768 | 32769 => data.len() >= 4,
+        29 => data.len() == 16,
+        37 => data.len() >= 5,
+        42 => return prefixes(data),
+        53 => data.len() >= 3,
+        62 => data.len() >= 6 && windows(&data[6..], |_, _| {}).is_some(),
+        101 | 102 => data.len() == 4,
+        104 | 106 => data.len() == 10,
+        105 | 108 => data.len() == 6,
+        109 => data.len() == 8,
+        128 => data.is_empty(),
+        _ => false,
+    };
+    if !valid {
+        return None;
+    }
+    if kind == 20 && usize::from(data[0]) + 1 == data.len() {
+        // Go always writes a subaddress, including an absent one.
+        let mut full = Vec::with_capacity(data.len() + 1);
+        full.extend_from_slice(data);
+        full.push(0);
+        return Some(Cow::Owned(full));
+    }
+    Some(Cow::Borrowed(data))
+}
+
+fn strings(kind: u16, mut data: &[u8]) -> bool {
+    let mut n = 0;
+    while let Some(&len) = data.first() {
+        let Some(rest) = data.get(1 + usize::from(len)..) else {
+            return false;
+        };
+        n += 1;
+        data = rest;
+    }
+    match kind {
+        19 | 100 => n == 1,
+        20 => matches!(n, 1 | 2),
+        27 => n == 3,
+        _ => n > 0,
+    }
+}
+
+fn names(kind: u16, data: &[u8]) -> Option<()> {
+    let mut src = Parser::from_ref(data);
+    let parse_name = |src: &mut Parser<'_, [u8]>| domain::base::Name::parse(src).ok().map(drop);
+    match kind {
+        55 => {
+            let hit = src.parse_u8().ok()?;
+            src.advance(1).ok()?;
+            let key = src.parse_u16_be().ok()?;
+            src.advance(usize::from(hit) + usize::from(key)).ok()?;
+            while src.remaining() > 0 {
+                parse_name(&mut src)?;
+            }
+        }
+        260 => {
+            src.advance(1).ok()?;
+            match src.parse_u8().ok()? & 127 {
+                0 => {}
+                1 => src.advance(4).ok()?,
+                2 => src.advance(16).ok()?,
+                3 => parse_name(&mut src)?,
+                _ => return None,
+            }
+        }
+        _ => {
+            if !matches!(kind, 23 | 30 | 58) {
+                src.advance(2).ok()?;
+            }
+            parse_name(&mut src)?;
+            if matches!(kind, 26 | 58) {
+                parse_name(&mut src)?;
+            } else if kind == 30 {
+                return windows(src.peek_all(), |_, _| {});
+            }
+        }
+    }
+    (src.remaining() == 0).then_some(())
+}
+
+fn prefixes(input: &[u8]) -> Option<Cow<'_, [u8]>> {
+    let mut data = input;
+    let mut out = None;
+    while !data.is_empty() {
+        let header = data.get(..4)?;
+        let width = match word(header, 0) {
+            1 => 4,
+            2 => 16,
+            _ => return None,
+        };
+        let len = header[3] & 127;
+        if header[2] > width * 8 || len > width {
+            return None;
+        }
+        let (addr, rest) = data[4..].split_at_checked(usize::from(len))?;
+        if addr.last() == Some(&0) {
+            return None;
+        }
+        // Match Go's packer: mask host bits, then omit trailing zeroes.
+        let bits = header[2];
+        let mut network = [0u8; 16];
+        let mut size = addr.len().min(usize::from(bits.div_ceil(8)));
+        network[..size].copy_from_slice(&addr[..size]);
+        if bits % 8 != 0 {
+            network[usize::from(bits / 8)] &= 0xff << (8 - bits % 8);
+        }
+        while size != 0 && network[size - 1] == 0 {
+            size -= 1;
+        }
+        let canonical = &network[..size];
+        if canonical != addr || out.is_some() {
+            let bytes = out.get_or_insert_with(|| {
+                let mut bytes = Vec::with_capacity(input.len());
+                bytes.extend_from_slice(&input[..input.len() - data.len()]);
+                bytes
+            });
+            bytes.extend_from_slice(&header[..3]);
+            bytes.push((header[3] & 128) | size as u8);
+            bytes.extend_from_slice(canonical);
+        }
+        data = rest;
+    }
+    Some(out.map_or(Cow::Borrowed(input), Cow::Owned))
+}
+
+// The same window framing is used by NSEC, NSEC3, NXT and CSYNC. A
+// strictly increasing window number also bounds the expanded list.
+pub(crate) fn windows(mut data: &[u8], mut visit: impl FnMut(u8, &[u8])) -> Option<()> {
+    let mut previous = None;
+    while !data.is_empty() {
+        let header = data.get(..2)?;
+        let len = usize::from(header[1]);
+        if previous.is_some_and(|window| window >= header[0]) || !(1..=32).contains(&len) {
+            return None;
+        }
+        previous = Some(header[0]);
+        let (block, tail) = data[2..].split_at_checked(len)?;
+        visit(header[0], block);
+        data = tail;
+    }
+    Some(())
+}
