@@ -401,10 +401,21 @@ mod tests {
     }
 
     #[test]
+    fn shard_mapping_matches_remainder() {
+        for (size, count) in [(256, 1), (768, 3), (1024, 4), (16384, 32)] {
+            let cache = Cache::new(Options::with_size(size)).unwrap();
+            assert_eq!(cache.shards.len(), count);
+            for len in 1..=278 {
+                let key = &([len as u8; 278])[..len];
+                assert_eq!(cache.index(key), cache.hash.hash_one(key) as usize % count);
+            }
+        }
+    }
+
+    #[test]
     #[ignore = "cache lookup benchmark"]
     fn bench_lookup_distribution() {
         use std::hint::black_box;
-        let cache = Cache::new(Options::with_size(16384)).unwrap();
         let queries: Vec<_> = (0..16384u32)
             .map(|i| {
                 let mut packet = *b"\0*\x01\0\0\x01\0\0\0\0\0\0\x04name\x04test\0\0\x01\0\x01";
@@ -412,34 +423,37 @@ mod tests {
                 Query::parse(&packet).unwrap().into_owned()
             })
             .collect();
-        for q in &queries[..8192] {
-            cache.put(q, &q.local(&["192.0.2.1".parse().unwrap()]).unwrap(), None);
-        }
-        // Keep every hit on the aged TTL path, even in the warmup round.
-        let saved = Instant::now() - Duration::from_secs(2);
-        for shard in &cache.shards {
-            for (_, entry) in shard.lock().unwrap().iter_mut() {
-                entry.saved = saved;
+        for size in [256, 768, 1024, 16384] {
+            let cache = Cache::new(Options::with_size(size)).unwrap();
+            let resident = if size == 16384 { 8192 } else { 128 };
+            for q in &queries[..resident] {
+                cache.put(q, &q.local(&["192.0.2.1".parse().unwrap()]).unwrap(), None);
             }
-        }
-        let n = if cfg!(debug_assertions) { 8192 } else { 262144 };
-        for round in 0..6 {
-            for (name, start, mask) in [
-                ("hot", 0, 0),
-                ("few", 0, 7),
-                ("many", 0, 8191),
-                ("miss", 8192, 8191),
-            ] {
-                let begin = Instant::now();
-                let mut hits = 0;
-                for i in 0..n {
-                    let q = &queries[start + (i & mask)];
-                    hits += usize::from(black_box(cache.get(black_box(q))).is_some());
+            // Keep every hit on the aged TTL path, even in the warmup round.
+            let saved = Instant::now() - Duration::from_secs(2);
+            for shard in &cache.shards {
+                for (_, entry) in shard.lock().unwrap().iter_mut() {
+                    entry.saved = saved;
                 }
-                let elapsed = begin.elapsed().as_nanos() as f64 / n as f64;
-                assert_eq!(hits, if start == 0 { n } else { 0 });
-                if round != 0 {
-                    println!("round={round} lookup={name} ns={elapsed:.2}");
+            }
+            let n = if cfg!(debug_assertions) { 8192 } else { 262144 };
+            for round in 0..6 {
+                for (name, start, mask) in [
+                    ("hot", 0, 0),
+                    ("resident", 0, resident - 1),
+                    ("miss", 8192, 8191),
+                ] {
+                    let begin = Instant::now();
+                    let mut hits = 0;
+                    for i in 0..n {
+                        let q = &queries[start + (i & mask)];
+                        hits += usize::from(black_box(cache.get(black_box(q))).is_some());
+                    }
+                    let elapsed = begin.elapsed().as_nanos() as f64 / n as f64;
+                    assert_eq!(hits, if start == 0 { n } else { 0 });
+                    if round != 0 {
+                        println!("capacity={size} round={round} lookup={name} ns={elapsed:.2}");
+                    }
                 }
             }
         }
