@@ -1250,6 +1250,43 @@ class UDP(unittest.TestCase):
                 d = client.recv(2048)
                 self.assertEqual((d[1], d[2] & 2, d[7]), (91, 0, 1))
 
+    def test_bound_datagram_bursts(self):
+        rules = """      - matches: qname full:slow
+        exec: sleep 5
+      - exec: black_hole 192.0.2.55"""
+        cases = [(socket.AF_INET, "127.0.0.1", "127.0.0.1")]
+        if socket.has_ipv6:
+            cases.append((socket.AF_INET6, "[::1]", "::1"))
+        for family, listen, host in cases:
+            with self.subTest(host=host), running(rules, listen=listen, workers=1) as port, \
+                    contextlib.ExitStack() as clients:
+                sockets = [clients.enter_context(socket.socket(family, socket.SOCK_DGRAM))
+                           for _ in range(4)]
+                for client in sockets:
+                    client.settimeout(2)
+                    client.connect((host, port))
+                expected = [{} for _ in sockets]
+                for i in range(67):
+                    index = i % len(sockets)
+                    client = sockets[index]
+                    wire = query(i, b"slow" if i % 5 == 0 else f"n{i}".encode())
+                    expected[index][i] = wire[12:-11]
+                    if i % 7 == 0:
+                        client.send(wire[:-2])  # A malformed datagram must not lose its neighbors.
+                    if i in (15, 32):
+                        option = struct.pack("!HH", 65001, 64000) + bytes(64000)
+                        wire = wire[:-2] + struct.pack("!H", len(option)) + option
+                    client.send(wire)
+                for client, outstanding in zip(sockets, expected):
+                    while outstanding:
+                        reply = client.recv(4096)
+                        key, flags, qd, an, ns, ar = struct.unpack_from("!6H", reply)
+                        self.assertEqual((flags, qd, an, ns, ar), (0x8190, 1, 1, 0, 1))
+                        self.assertIn(key, outstanding)
+                        question = outstanding.pop(key)
+                        self.assertEqual(reply[12:12+len(question)], question)
+                        self.assertEqual(reply[-15:-11], socket.inet_aton("192.0.2.55"))
+
     @unittest.skipUnless(socket.has_ipv6, "no IPv6")
     def test_ipv6(self):
         with running("      - exec: black_hole 2001:db8::1", listen="[::]") as port:

@@ -1,5 +1,5 @@
 //! Linux wildcard listeners must reply from the exact address the client
-//! queried. Bound single-address sockets use Tokio's regular recv_from.
+//! queried. Bound single-address sockets can receive batches on Linux.
 use crate::{config::Listener, engine, wire::Query};
 use nix::{
     libc,
@@ -94,8 +94,15 @@ impl Peer {
 
 pub async fn serve(sock: std::net::UdpSocket, listener: Arc<Listener>) -> io::Result<()> {
     let sock = Arc::new(UdpSocket::from_std(sock)?);
+    let address = sock.local_addr()?;
+    let wildcard = address.ip().is_unspecified();
+    #[cfg(target_os = "linux")]
+    if !wildcard {
+        // If recvmmsg is unavailable, stay on the portable receive path
+        // for the rest of this listener's lifetime.
+        batch::serve(&sock, &listener, address.is_ipv6()).await?;
+    }
     let mut buf = vec![0; 65535];
-    let wildcard = sock.local_addr()?.ip().is_unspecified();
     loop {
         let packet = if wildcard {
             tokio::task::consume_budget().await;
@@ -108,43 +115,140 @@ pub async fn serve(sock: std::net::UdpSocket, listener: Arc<Listener>) -> io::Re
         };
         let (n, peer) = match packet {
             Ok(v) => v,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::NetworkUnreachable
-                        | io::ErrorKind::HostUnreachable
-                        | io::ErrorKind::ConnectionRefused
-                        | io::ErrorKind::InvalidData
-                        | io::ErrorKind::Interrupted
-                ) =>
-            {
-                continue;
-            }
+            Err(e) if recoverable(&e) => continue,
             Err(e) => return Err(e),
         };
-        let Some(mut q) = Query::parse(&buf[..n]) else {
-            continue;
-        };
-        q.client = peer.ip();
+        process(&sock, &listener, &buf[..n], peer);
+    }
+}
 
-        let send = move |socket: &UdpSocket, reply: &[u8], log: &crate::logging::Logger| {
-            if !reply.is_empty()
-                && let Err(e) = peer.send(socket, reply)
-            {
-                log.event(
-                    crate::logging::Level::Warn,
-                    "",
-                    "UDP send failed",
-                    || serde_json::json!({"error":e.to_string()}),
-                );
+fn recoverable(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::InvalidData
+            | io::ErrorKind::Interrupted
+    )
+}
+
+fn process(sock: &Arc<UdpSocket>, listener: &Arc<Listener>, packet: &[u8], peer: Peer) {
+    let Some(mut q) = Query::parse(packet) else {
+        return;
+    };
+    q.client = peer.ip();
+
+    let send = move |socket: &UdpSocket, reply: &[u8], log: &crate::logging::Logger| {
+        if !reply.is_empty()
+            && let Err(e) = peer.send(socket, reply)
+        {
+            log.event(
+                crate::logging::Level::Warn,
+                "",
+                "UDP send failed",
+                || serde_json::json!({"error":e.to_string()}),
+            );
+        }
+    };
+    match engine::resolve(listener, q) {
+        ControlFlow::Break(reply) => send(sock, &reply, &listener.logger),
+        ControlFlow::Continue(pending) => {
+            let socket = sock.clone();
+            let log = listener.logger.clone();
+            tokio::spawn(async move { send(&socket, &pending.await, &log) });
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod batch {
+    use super::*;
+    use nix::sys::socket::{MultiHeaders, SockaddrIn, SockaddrIn6, SockaddrLike};
+    use std::cell::RefCell;
+
+    const COUNT: usize = 8;
+    // One set of buffers per runtime thread, shared across bound addresses.
+    // Keep separate header arrays: recvmmsg writes the peer sockaddr length
+    // back into each header, and v4 and v6 require different storage sizes.
+    struct Scratch {
+        buffers: [Vec<u8>; COUNT],
+        v4: MultiHeaders<SockaddrIn>,
+        v6: MultiHeaders<SockaddrIn6>,
+    }
+    thread_local! {
+        static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch {
+            buffers: std::array::from_fn(|_| vec![0; 65535]),
+            v4: MultiHeaders::preallocate(COUNT, None),
+            v6: MultiHeaders::preallocate(COUNT, None),
+        });
+    }
+
+    fn read<A: SockaddrLike + Copy + Into<SocketAddr>>(
+        socket: &Arc<UdpSocket>,
+        listener: &Arc<Listener>,
+        buffers: &mut [Vec<u8>; COUNT],
+        headers: &mut MultiHeaders<A>,
+    ) -> io::Result<usize> {
+        let mut peers = [None; COUNT];
+        let mut slices = buffers.each_mut().map(|buf| [IoSliceMut::new(buf)]);
+        let packets = socket::recvmmsg(
+            socket.as_raw_fd(),
+            headers,
+            &mut slices,
+            MsgFlags::MSG_DONTWAIT,
+            None,
+        )?;
+        let mut count = 0;
+        for (slot, packet) in peers.iter_mut().zip(packets) {
+            count += 1;
+            if !packet.flags.contains(MsgFlags::MSG_TRUNC) {
+                *slot = packet.address.map(|addr| (packet.bytes, addr.into()));
             }
-        };
-        match engine::resolve(&listener, q) {
-            ControlFlow::Break(reply) => send(&sock, &reply, &listener.logger),
-            ControlFlow::Continue(pending) => {
-                let socket = sock.clone();
-                let log = listener.logger.clone();
-                tokio::spawn(async move { send(&socket, &pending.await, &log) });
+        }
+        for (buf, peer) in buffers.iter().zip(peers).take(count) {
+            if let Some((n, addr)) = peer {
+                process(socket, listener, &buf[..n], Peer::Simple(addr));
+            }
+        }
+        Ok(count)
+    }
+
+    pub(super) async fn serve(
+        socket: &Arc<UdpSocket>,
+        listener: &Arc<Listener>,
+        v6: bool,
+    ) -> io::Result<()> {
+        loop {
+            // Never wait for a batch to fill. Hold the thread-local borrow
+            // only during this synchronous call, including immediate replies.
+            let result = socket
+                .async_io(Interest::READABLE, || {
+                    SCRATCH.with_borrow_mut(|scratch| {
+                        if v6 {
+                            read(socket, listener, &mut scratch.buffers, &mut scratch.v6)
+                        } else {
+                            read(socket, listener, &mut scratch.buffers, &mut scratch.v4)
+                        }
+                    })
+                })
+                .await;
+            let count = match result {
+                Ok(n) => n,
+                Err(e)
+                    if matches!(
+                        e.raw_os_error(),
+                        Some(libc::ENOSYS | libc::EPERM | libc::EOPNOTSUPP)
+                    ) =>
+                {
+                    return Ok(());
+                }
+                Err(e) if recoverable(&e) => 1,
+                Err(e) => return Err(e),
+            };
+            // Charge each packet so bursts cannot starve outstanding replies.
+            for _ in 0..count {
+                tokio::task::consume_budget().await;
             }
         }
     }
