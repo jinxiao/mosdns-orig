@@ -262,7 +262,7 @@ impl Registry {
         }
         if let Some(profile) = profile {
             let analysis: &[&str] = match profile {
-                Profile::Heap => &["/heap"],
+                Profile::Heap => &["/heap", "/allocs"],
                 Profile::Cpu => &["/profile", "/symbol"],
             };
             for path in ["", "/", "/cmdline", "/trace"].iter().chain(analysis) {

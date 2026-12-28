@@ -1,5 +1,8 @@
 //! Opt-in, loopback-only diagnostics. SIGPROF and ITIMER_PROF are process
 //! resources. Hold the permit until the guard is dropped, even on disconnect.
+#[cfg(feature = "heap-profile")]
+mod allocs;
+
 use crate::metrics::Workers;
 use axum::{
     Router,
@@ -28,7 +31,9 @@ pub(super) fn router(workers: Workers, heap: bool) -> Router {
     // Never interrupt jemalloc's stack sampling with a second profiler.
     let router = if heap {
         #[cfg(feature = "heap-profile")]
-        let router = router.route("/debug/pprof/heap", get(heap_snapshot));
+        let router = router
+            .route("/debug/pprof/heap", get(|| heap_snapshot(false)))
+            .route("/debug/pprof/allocs", get(|| heap_snapshot(true)));
         router
     } else {
         router
@@ -83,7 +88,7 @@ async fn protect(req: Request, next: Next) -> Response {
 
 async fn index(heap: bool) -> Html<String> {
     let profile = if heap {
-        r#"<a href="/debug/pprof/heap">Live heap profile</a> (gzip pprof)"#
+        r#"<a href="/debug/pprof/heap">Live heap profile</a> · <a href="/debug/pprof/allocs">Cumulative allocations</a> (requires prof_accum:true)"#
     } else {
         r#"<a href="/debug/pprof/profile?seconds=30">CPU profile</a> (gzip pprof, 30 seconds) · <a href="/debug/pprof/symbol">Sampled symbols</a>"#
     };
@@ -97,17 +102,32 @@ async fn index(heap: bool) -> Html<String> {
 }
 
 #[cfg(feature = "heap-profile")]
-async fn heap_snapshot() -> Result<Response, StatusCode> {
+async fn heap_snapshot(cumulative: bool) -> Result<Response, StatusCode> {
     let ctl = jemalloc_pprof::PROF_CTL
         .as_ref()
         .ok_or(StatusCode::NOT_FOUND)?;
-    let bytes = capture(move |_| ctl.blocking_lock().dump_pprof()).await?;
+    let bytes = capture(move |_| {
+        let file = ctl.blocking_lock().dump()?;
+        allocs::dump(file, cumulative)
+    })
+    .await?;
+    if bytes.is_empty() {
+        return Ok((
+            StatusCode::CONFLICT,
+            "No cumulative samples. Enable prof_accum:true at startup.",
+        )
+            .into_response());
+    }
     Ok((
         [
             (header::CONTENT_TYPE, "application/octet-stream"),
             (
                 header::CONTENT_DISPOSITION,
-                "attachment; filename=\"heap.pb.gz\"",
+                if cumulative {
+                    "attachment; filename=\"allocs.pb.gz\""
+                } else {
+                    "attachment; filename=\"heap.pb.gz\""
+                },
             ),
         ],
         bytes,

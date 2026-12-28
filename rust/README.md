@@ -159,6 +159,8 @@ MOSDNS_PPROF=1 _RJEM_MALLOC_CONF=prof:true,prof_active:true,lg_prof_sample:19 \
 
 另一终端执行 `go tool pprof -top http://127.0.0.1:9091/debug/pprof/heap`，查看采样时仍在使用的堆内存及分配调用栈。示例平均每分配 512 KiB 采一次样，结果是估计值。启用堆采样时关闭 CPU 采样和符号查询，避免两种分析器互相干扰。导出在后台线程完成，临时文件包含内存地址和程序路径，需有可写且可信的临时目录。采样和导出会增加 CPU、内存和磁盘开销。开销随采样调用栈数量增长。客户端断开后，已经开始的堆导出仍会运行到结束并占用采样名额。默认构建保留系统分配器。
 
+如需把已经释放的内存也计入分配量，可在上述 `_RJEM_MALLOC_CONF` 值末尾添加 `,prof_accum:true`，然后用 `go tool pprof -top http://127.0.0.1:9091/debug/pprof/allocs` 查看累计分配字节数。此模式持续保留不同调用栈的信息，可能显著增加内存用量。没有累计样本时返回 HTTP 409。在用堆和累计分配量共用 64 MiB 的原始快照上限，超过上限时停止转换。
+
 验证堆采样可执行 `MOSDNS_TEST_HEAP=1 python3 tests/parity.py ../mosdns-go target/heap/release/mosdns-rust -k native_heap_profile`。
 
 ### 过期缓存

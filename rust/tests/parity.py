@@ -2116,14 +2116,22 @@ $GENERATE 1-2 new$ A (
             get(port, heap, 403, {"Host":"other.test"})
             get(port, heap, 403, {"Origin":"https://other.test"})
             get(port, "/debug/pprof/profile?seconds=1", 404)
+            allocs = "/debug/pprof/allocs"
+            get(port, allocs, 403, {"Host":"other.test"})
+            if not cumulative:
+                get(port, allocs, 409)
+            else:
+                assert_profile(get(port, allocs, 200), b"alloc_space/bytes")
+            assert_profile(get(port, heap, 200), b"inuse_space/bytes")
+
+        def assert_profile(data, sample):
             with tempfile.NamedTemporaryFile(suffix=".pb.gz") as profile:
-                data = get(port, heap, 200)
                 self.assertEqual(data[:2], bytes.fromhex("1f8b"))
                 profile.write(data)
                 profile.flush()
                 raw = subprocess.check_output(["go", "tool", "pprof", "-raw", profile.name],
                                               env=ENV, timeout=30)
-                self.assertIn(b"inuse_space/bytes", raw)
+                self.assertIn(sample, raw)
                 self.assertIn(b"mosdns_rust::", raw)
                 self.assertRegex(raw, rb"(?m)^\s*[1-9]\d*:\s+\d+")
         env = dict(ENV, MOSDNS_PPROF="1", _RJEM_MALLOC_CONF="prof:true,prof_active:true,lg_prof_sample:14")
@@ -2135,8 +2143,12 @@ $GENERATE 1-2 new$ A (
         # Keep a populated hosts table live while profiling.
         hosts = [f"host{i}.test 192.0.2.91" for i in range(10000)]
         rules = [dict(type="hosts", tag="h", args=dict(entries=hosts)), sequence("main", "$h")]
-        result = resolve(RUST, rules, [("host1.test", 1)], env=env, before=inspect)
-        self.assertEqual(result[0][-1][1], socket.inet_aton("192.0.2.91"))
+        for cumulative in (False, True):
+            conf = env["_RJEM_MALLOC_CONF"] + (",prof_accum:true" if cumulative else "")
+            with self.subTest(cumulative=cumulative):
+                result = resolve(RUST, rules, [("host1.test", 1)],
+                                 env=dict(env, _RJEM_MALLOC_CONF=conf), before=inspect)
+                self.assertEqual(result[0][-1][1], socket.inet_aton("192.0.2.91"))
 
     def test_api_directory(self):
         def directory(port):
