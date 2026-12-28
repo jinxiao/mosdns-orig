@@ -121,7 +121,7 @@ async fn resolve(server: NumericAddress, question: Query) -> Result<(IpAddr, u32
         if let Ok(result) = timeout(Duration::from_secs(1), socket.recv(&mut buf)).await {
             let n = result?;
             ensure!(n <= 1200, "oversized bootstrap response");
-            return answer(&request, &Message::from_vec(&buf[..n])?);
+            return answer(&request, &crate::wire::decode_message(&buf[..n])?);
         }
     }
 }

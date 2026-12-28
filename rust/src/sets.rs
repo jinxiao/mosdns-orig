@@ -8,7 +8,7 @@ use crate::{
 };
 use aho_corasick::AhoCorasick;
 use anyhow::{Context, Result, bail, ensure};
-use hickory_proto::{op::Message, rr::RData};
+use hickory_proto::rr::RData;
 use ipnet::IpNet;
 use regex::RegexSet;
 use serde::Deserialize;
@@ -388,7 +388,7 @@ impl Names {
     }
 
     pub fn cname(&self, data: &[u8], aliases: &crate::redirect::Aliases) -> bool {
-        Message::from_vec(data).is_ok_and(|msg| {
+        crate::wire::decode_message(data).is_ok_and(|msg| {
             msg.answers().iter().enumerate().any(|(i, r)| {
                 if let RData::CNAME(name) = r.data() {
                     if let Some(text) = aliases.get(i) {

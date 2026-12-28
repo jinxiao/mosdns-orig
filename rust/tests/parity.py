@@ -649,14 +649,26 @@ class Parity(unittest.TestCase):
                     self.assertEqual(actual[i*2:i*2+2], expected[i*2:i*2+2])
 
     def test_srv_target_case(self):
-        # Each section has a distinct target. SRV RDATA must stay uncompressed,
+        self.check_target_case(33, struct.pack("!3H", 1, 2, 443))
+
+    def test_naptr_flags(self):
+        # The resolver relays the character strings without interpreting
+        # application-specific flags or executing the replacement expression.
+        prefix = struct.pack("!HH", 1, 2)
+        cases = [(35, prefix + b"\x01" + bytes([flag]) + b"\x03sip\0\x02Mx\0")
+                 for flag in range(256)]
+        self.compare_debug_print_records(cases)
+        self.check_target_case(35, prefix + b"\x04X!\0\xff\x03sip\0")
+
+    def check_target_case(self, kind, prefix):
+        # Each section has a distinct target. RDATA must stay uncompressed,
         # including when a redirect inserts a CNAME before the cached records.
         for writer, reader in [(RUST, GO), (GO, RUST), (RUST, RUST)]:
             with self.subTest(writer=writer, reader=reader), tempfile.TemporaryDirectory() as folder, \
                     socket.socket(type=socket.SOCK_DGRAM) as upstream:
                 upstream.bind(("127.0.0.1", 0))
                 upstream.settimeout(2)
-                path = str(Path(folder) / "srv.dump")
+                path = str(Path(folder) / f"{kind}.dump")
                 base = [
                     dict(type="cache", tag="store", args=dict(dump_file=path)),
                     dict(type="redirect", tag="alias", args=dict(rules=["src.test dst.test"])),
@@ -665,10 +677,10 @@ class Parity(unittest.TestCase):
                     return [*base, sequence("main", "$alias", "$store",
                                             dict(matches="has_resp", exec="accept"), last)]
                 targets = [b"\x03One\x04Test\0", b"\x03TWO\x04Test\0", b"\x03tHr\x04test\0"]
-                payloads = [struct.pack("!3H", 1, 2, 443) + target for target in targets]
+                payloads = [prefix + target for target in targets]
                 def ask(client, addr, miss, redirect):
                     name = b"\x03src" if redirect else b"\x03dst"
-                    question = name + b"\x04test\0" + struct.pack("!HH", 33, 1)
+                    question = name + b"\x04test\0" + struct.pack("!HH", kind, 1)
                     client.sendto(struct.pack("!6H", 42, 256, 1, 0, 0, 0) + question, addr)
                     if miss:
                         query, peer = upstream.recvfrom(4096)
@@ -677,7 +689,7 @@ class Parity(unittest.TestCase):
                         # Accept a legacy compressed target in the additional
                         # section. Offset 16 names the question's test suffix.
                         for body in [*payloads[:2], payloads[2][:-6] + b"\xc0\x10"]:
-                            answer += struct.pack("!HHHIH", 0xc00c, 33, 1, 120, len(body)) + body
+                            answer += struct.pack("!HHHIH", 0xc00c, kind, 1, 120, len(body)) + body
                         upstream.sendto(answer, peer)
                     response = client.recv(4096)
                     header = struct.pack("!6H", 42, 0x8180, 1, 1+redirect, 1, 1)

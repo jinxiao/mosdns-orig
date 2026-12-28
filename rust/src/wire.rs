@@ -1,7 +1,9 @@
 //! Single-question DNS codec. Only emit pointers into our literal question.
 //! Validate simple address sets in place. Decode other replies with Hickory.
 pub(crate) mod extra;
+mod naptr;
 use hickory_proto::op::{Edns, Message, MessageType, OpCode};
+pub(crate) use naptr::decode_message;
 use std::{borrow::Cow, net::IpAddr};
 
 pub fn word(b: &[u8], at: usize) -> u16 {

@@ -16,7 +16,7 @@ use axum::{
     routing::{get, post},
 };
 pub use graph::{Builder, address};
-use hickory_proto::{op::Message, rr::RData};
+use hickory_proto::rr::RData;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -202,7 +202,7 @@ impl Service {
             source.as_object_mut().unwrap().remove("address");
         }
         let (events, overflow) = recorder.finish();
-        let reply = Message::from_vec(&answer)
+        let reply = crate::wire::decode_message(&answer)
             .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "invalid response"))?;
         let mut truncated = overflow || reply.truncated();
         let mut records = Vec::new();

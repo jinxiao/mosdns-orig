@@ -74,7 +74,7 @@ async fn send(
 async fn receive(stream: &mut (impl AsyncRead + Unpin)) -> Result<u16> {
     let mut data = vec![0; stream.read_u16().await? as usize];
     stream.read_exact(&mut data).await?;
-    let message = Message::from_vec(&data)?;
+    let message = crate::wire::decode_message(&data)?;
     ensure!(
         message.message_type() == MessageType::Response,
         "expected DNS response"

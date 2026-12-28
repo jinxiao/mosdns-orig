@@ -8,7 +8,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use flate2::{Compression, GzBuilder, read::MultiGzDecoder};
-use hickory_proto::op::{Message, MessageType, OpCode};
+use hickory_proto::op::{MessageType, OpCode};
 use lru::LruCache;
 use prost::Message as Proto;
 use std::{
@@ -239,7 +239,7 @@ impl Cache {
         let Some(partition) = Partition::from_key(&e.key) else {
             return Ok(None);
         };
-        let mut msg = Message::from_vec(&e.msg)?;
+        let mut msg = crate::wire::decode_message(&e.msg)?;
         let scope = if msg.extensions_mut().take().is_some() {
             let Some(range) = crate::records::options(&e.msg) else {
                 return Ok(None);

@@ -3,7 +3,6 @@
 use crate::{hosts::Table, wire::Query};
 use anyhow::{Result, ensure};
 use hickory_proto::{
-    op::Message,
     rr::{Name, RData, Record, rdata::CNAME},
     serialize::binary::BinDecodable,
 };
@@ -95,7 +94,7 @@ impl Redirect {
 }
 
 pub fn restore(reply: &[u8], original: &Query, redirected: &Query) -> Option<Vec<u8>> {
-    let mut message = Message::from_vec(reply).ok()?;
+    let mut message = crate::wire::decode_message(reply).ok()?;
     let name = Name::from_bytes(original.name()).ok()?;
     let target = Name::from_bytes(redirected.name()).ok()?;
     for question in message.queries_mut() {
@@ -155,7 +154,7 @@ mod tests {
         let packet = x.records(4093, &rr.repeat(4093));
         let data = q.finish(restore(&packet, &q, &x).unwrap());
         assert!(data.len() <= 1232);
-        let msg = Message::from_vec(&data).unwrap();
+        let msg = hickory_proto::op::Message::from_vec(&data).unwrap();
         assert!(msg.truncated() && msg.answers().len() > 1 && msg.extensions().is_some());
         let stream = Query::parse_stream(raw).unwrap();
         assert!(restore(&packet, &stream, &x).is_none());

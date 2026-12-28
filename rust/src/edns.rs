@@ -159,8 +159,7 @@ fn add_network(out: &mut Vec<u8>, family: u8, ip: &[u8], bits: u8, scope: u8) ->
 // exceptional, already validated ECS as opaque data at the same offsets.
 // The original option stream remains authoritative and is repacked above.
 pub fn decode(data: &[u8]) -> Option<hickory_proto::op::Message> {
-    use hickory_proto::op::Message;
-    if let Ok(msg) = Message::from_vec(data) {
+    if let Ok(msg) = crate::wire::decode_message(data) {
         return Some(msg);
     }
     let range = crate::records::options(data)?;
@@ -179,7 +178,7 @@ pub fn decode(data: &[u8]) -> Option<hickory_proto::op::Message> {
         pos += part.len();
     }
     match copy {
-        std::borrow::Cow::Owned(wire) => Message::from_vec(&wire).ok(),
+        std::borrow::Cow::Owned(wire) => crate::wire::decode_message(&wire).ok(),
         _ => None,
     }
 }
