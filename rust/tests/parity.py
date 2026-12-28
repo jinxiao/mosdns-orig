@@ -22,6 +22,11 @@ import unittest
 GO, RUST = (str(Path(sys.argv.pop(1)).resolve()) for _ in range(2))
 ENV = dict(os.environ, MOSDNS_WORKERS="1", MOSDNS_TEST_MODE="compare")
 ENV.pop("MOSDNS_GO", None)
+# A static Rust executable can run on a glibc test host.
+WORKER_TRACE = sys.platform == "linux" and (sys.maxsize > 2**32
+    or platform.machine() in ("i686", "armv7l", "armv8l"))
+GNU_PROFILER = (WORKER_TRACE and platform.machine() in ("x86_64", "aarch64")
+                and os.getenv("MOSDNS_TEST_LIBC", platform.libc_ver()[0]) == "glibc")
 
 
 def resolve(binary, plugins, queries, env=ENV, before=None, after=None, exchange=None, log=None, api_options=None, log_options=None):
@@ -2065,8 +2070,7 @@ $GENERATE 1-2 new$ A (
                     if binary == RUST or reuse:
                         resolve(binary, plugins, [], env=dict(ENV, MOSDNS_WORKERS="2"), exchange=check)
 
-    @unittest.skipUnless(sys.platform == "linux" and platform.libc_ver()[0] == "glibc"
-                         and platform.machine() in ("x86_64", "aarch64"), "GNU/Linux profiler")
+    @unittest.skipUnless(WORKER_TRACE, "Linux worker trace")
     def test_native_worker_trace(self):
         ports = []
         def check(client, addr):
@@ -2082,6 +2086,14 @@ $GENERATE 1-2 new$ A (
                     conn.close()
             path = "/debug/pprof/trace"
             get(path, 403, {"Host": "other.test"})
+            root = get("/debug/pprof/", 200)
+            self.assertIn(path.encode(), root)
+            self.assertEqual(get("/debug/pprof/cmdline", 200).split(b"\0")[0], os.fsencode(RUST))
+            if not GNU_PROFILER:
+                for kind in ("profile", "heap", "allocs", "symbol", "goroutine"):
+                    endpoint = "/debug/pprof/" + kind
+                    self.assertNotIn(endpoint.encode(), root)
+                    get(endpoint, 404)
             for invalid in ("nan", "0", "-1", "60.1"):
                 get(path + "?seconds=" + invalid, 400)
             c = HTTPConnection("127.0.0.1", port, timeout=3)
@@ -2141,8 +2153,7 @@ $GENERATE 1-2 new$ A (
         resolve(RUST, [sequence("main", "reject 3")], [], env=dict(ENV, MOSDNS_WORKERS="2",
                 MOSDNS_PPROF="1"), before=ports.append, exchange=check)
 
-    @unittest.skipUnless(sys.platform == "linux" and platform.libc_ver()[0] == "glibc"
-                         and platform.machine() in ("x86_64", "aarch64"), "GNU/Linux profiler")
+    @unittest.skipUnless(GNU_PROFILER, "GNU/Linux profiler")
     def test_native_cpu_profile(self):
         plugins = [sequence("main", "reject 3")]
         def request(port, path, code, method="GET", headers=None):
@@ -2228,8 +2239,7 @@ $GENERATE 1-2 new$ A (
         resolve(RUST, plugins, [("local.test", 1)], before=ports.append,
                 exchange=check, env=dict(ENV, MOSDNS_PPROF="1"))
 
-    @unittest.skipUnless(sys.platform == "linux" and platform.libc_ver()[0] == "glibc"
-                         and platform.machine() in ("x86_64", "aarch64"), "GNU/Linux profiler")
+    @unittest.skipUnless(GNU_PROFILER, "GNU/Linux profiler")
     def test_native_task_profile(self):
         path = "/debug/pprof/goroutine"
         enabled = os.getenv("MOSDNS_TEST_TASKS") == "1"
@@ -2368,7 +2378,8 @@ $GENERATE 1-2 new$ A (
                 self.assertEqual("POST /status/trace" in entries, status)
                 if binary == RUST:
                     self.assertEqual("GET /debug/pprof/profile" in lines, profile)
-                    self.assertEqual("GET /debug/pprof/trace" in lines, profile)
+                    self.assertEqual("GET /debug/pprof/trace" in lines, status and WORKER_TRACE)
+                    self.assertEqual("GET /debug/pprof/cmdline" in lines, status and WORKER_TRACE)
                 results.append(entries)
             finally:
                 conn.close()
@@ -2379,11 +2390,10 @@ $GENERATE 1-2 new$ A (
                    sequence("main", "reject 3")]
         for status in [False, True]:
             results = []
-            profile = (status and sys.platform == "linux" and platform.libc_ver()[0] == "glibc"
-                       and platform.machine() in ("x86_64", "aarch64"))
+            profile = status and GNU_PROFILER
             for binary in (GO, RUST):
                 resolve(binary, plugins, [], before=directory, api_options=dict(status=status),
-                        env=dict(ENV, MOSDNS_PPROF=str(int(profile))))
+                        env=dict(ENV, MOSDNS_PPROF=str(int(status))))
             self.assertEqual(*results)
 
     def test_api_directory_nested_tags(self):

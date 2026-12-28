@@ -19,21 +19,27 @@ use std::{
 };
 use tokio::{sync::Mutex, task::JoinSet};
 
-#[cfg(all(
-    target_os = "linux",
-    target_env = "gnu",
-    any(target_arch = "x86_64", target_arch = "aarch64")
-))]
+#[cfg(all(target_os = "linux", target_has_atomic = "64"))]
 mod profile;
 
 #[derive(Clone, Copy)]
 enum Profile {
+    Trace,
     Cpu,
     Heap,
 }
 
 impl Profile {
+    const SAMPLING: bool = cfg!(all(
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ));
+    const TASKS: bool = Self::SAMPLING && cfg!(tokio_unstable);
     fn configured() -> Self {
+        if !Self::SAMPLING {
+            return Self::Trace;
+        }
         if heap_active() { Self::Heap } else { Self::Cpu }
     }
 }
@@ -264,9 +270,11 @@ impl Registry {
             let analysis: &[&str] = match profile {
                 Profile::Heap => &["/heap", "/allocs"],
                 Profile::Cpu => &["/profile", "/symbol"],
+                Profile::Trace => &[],
             };
-            #[cfg(tokio_unstable)]
-            paths.push(("/debug/pprof/goroutine".to_owned(), "GET"));
+            if Profile::TASKS {
+                paths.push(("/debug/pprof/goroutine".to_owned(), "GET"));
+            }
             for path in ["", "/", "/cmdline", "/trace"].iter().chain(analysis) {
                 paths.push((format!("/debug/pprof{path}"), "GET"));
             }
@@ -350,11 +358,8 @@ impl Background {
         let local = self
             .local_addr()?
             .is_some_and(|addr| addr.ip().to_canonical().is_loopback());
-        let profiling = cfg!(all(
-            target_os = "linux",
-            target_env = "gnu",
-            any(target_arch = "x86_64", target_arch = "aarch64")
-        )) && local
+        let profiling = cfg!(all(target_os = "linux", target_has_atomic = "64"))
+            && local
             && std::env::var_os("MOSDNS_PPROF").is_some_and(|v| v == "1");
         let profile = profiling.then(Profile::configured);
         let directory = self
@@ -421,13 +426,9 @@ impl Background {
             } else {
                 router
             };
-            #[cfg(all(
-                target_os = "linux",
-                target_env = "gnu",
-                any(target_arch = "x86_64", target_arch = "aarch64")
-            ))]
+            #[cfg(all(target_os = "linux", target_has_atomic = "64"))]
             let router = if let Some(profile) = profile {
-                router.merge(profile::router(workers, matches!(profile, Profile::Heap)))
+                router.merge(profile::router(workers, profile))
             } else {
                 router
             };

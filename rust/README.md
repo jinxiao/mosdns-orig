@@ -145,7 +145,7 @@ TCP 和 DoT 配置 enable_pipeline 为 true，或使用 tcp+pipeline:// 和 tls+
 
 用 `GET /metrics` 抓取指标。命名缓存按 tag 统计，forward 为插件统计整体失败次数，并为有标签的上游按 tag 和 upstream 统计连接、请求、超时、取消、健康状态与延迟。把 `metrics_collector incoming` 放在序列开头，可按 name 统计后续规则的请求量、处理中的请求数、失败数和有应答请求的毫秒延迟分布。Linux 还提供进程指标。Tokio 运行时按 worker 暴露 tokio_alive_tasks 和 tokio_global_queue_depth，支持 64 位原子操作的平台还提供 tokio_worker_busy_seconds_total 和 tokio_worker_parks_total。
 
-在 Linux GNU 的 x86-64 和 AArch64 上，设置 `MOSDNS_PPROF=1` 并将 `api.http` 绑定到回环地址，可从本机打开 `/debug/pprof/`。它会暴露启动参数、函数名称和地址，请只在可信的本地环境按需开启，避免通过代理公开。CPU 采样独占 SIGPROF 和 ITIMER_PROF，请勿与使用同一信号或计时器的其他分析器同时运行。
+在支持 64 位原子操作的 Linux 上，设置 `MOSDNS_PPROF=1` 并将 `api.http` 绑定到回环地址，可从本机打开 `/debug/pprof/`。它会暴露启动参数、函数名称和地址，请只在可信的本地环境按需开启，避免通过代理公开。musl 静态版提供工作线程追踪与启动参数。Linux GNU 的 x86-64 和 AArch64 构建还支持以下采样功能。CPU 采样独占 SIGPROF 和 ITIMER_PROF，请勿与使用同一信号或计时器的其他分析器同时运行。
 
 ```sh
 go tool pprof -top 'http://127.0.0.1:9091/debug/pprof/profile?seconds=10'
@@ -230,6 +230,16 @@ cargo build --release --locked
 python3 tests/udp.py target/release/mosdns-rust -v
 # 在仓库根目录构建 mosdns-go 后，比较 Go 和 Rust 的实际应答
 python3 tests/parity.py ../mosdns-go target/release/mosdns-rust -v
+```
+
+在 x86-64 Linux 上，安装 musl-gcc 与 Rust 对应目标后，也可以在同一主机验证静态构建。测试脚本用 `MOSDNS_TEST_LIBC` 区分目标程序和 Python 所使用的 C 库。它会检查静态版的追踪和启动参数，并验证采样接口没有注册。
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+cargo build --release --locked --target x86_64-unknown-linux-musl
+exe=target/x86_64-unknown-linux-musl/release/mosdns-rust
+MOSDNS_TEST_LIBC=musl python3 tests/parity.py ../mosdns-go "$exe"
+python3 tests/udp.py "$exe"
 ```
 
 集成测试仅使用本机回环，覆盖来源地址、IPv6、EDNS、错包过滤、请求合并、过期重查、重试、竞速、TCP 回退、DoT 证书验证、TCP 流水线与半帧、并发上限和超时恢复。
