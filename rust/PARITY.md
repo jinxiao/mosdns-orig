@@ -45,6 +45,12 @@
 
 [Rust CI](../.github/workflows/rust.yml) 对 GNU 和 musl 两种目标分别执行单测、Go 参考测试、启动检查与两组集成测试。Go 源码和依赖、Rust 代码与共享状态页资源变更都会触发。Linux 上可以用 `cargo test --locked systemd_offline -- --ignored` 独立复测生成的 systemd 单元，所有 systemctl 调用都使用临时根目录。
 
+## 配置文件格式
+
+Go 与 Rust 用相同样例验证了 YAML、YML、TOML、JSON、ENV 和 DOTENV。两种 dotenv 扩展名对照模板生成、默认文件发现、点分键、变量优先级、单引号、双引号、多行值、带 BOM 的 UTF-8 与 UTF-16 以及无效输入。另用环境变量指定 include 引用的 YAML 规则，在两端启动真实 UDP 服务并核对应答。模板中的插件列表在两端都无法从 dotenv 文本还原。Rust 拒绝冲突键和过度展开。极端浮点数的文本表示、键名大小写冲突和部分转义仍可能有差异。
+
+Go 的帮助还列出 properties、props、prop、hcl、tfvars 和 ini。在本次 Go 构建中逐个调用 `config gen` 均返回找不到编码器。Rust 也不生成这些格式，拒绝时不创建空文件。
+
 ## Linux 静态构建
 
 在 x86-64 Linux 上用 musl-gcc 和 Rust 的 `x86_64-unknown-linux-musl` 标准库生成静态 PIE。通过与 GNU 版相同的回环用例验证 DNS 服务和管理接口，并在隔离网络中验证 IPv4、IPv6 内核集合、套接字标记及双网卡路由。此处使用同一台 Linux 主机，未在路由器硬件上测试。

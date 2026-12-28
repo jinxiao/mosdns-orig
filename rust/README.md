@@ -17,7 +17,7 @@ MOSDNS_WORKERS=2 "$bin" start -c rust/examples/core.yaml
 
 | 配置 | 支持范围 |
 |---|---|
-| CLI | `start`、`config check` 支持 `-c` 和 `--config`，自动查找 config.json、config.toml、config.yaml、config.yml。支持 `version`、`config gen`、`config conv`。 |
+| CLI | `start`、`config check` 支持 `-c` 和 `--config`，自动查找 config.json、config.toml、config.yaml、config.yml、config.dotenv、config.env。支持 `version`、`config gen`、`config conv`。 |
 | 顶层 | `include`、`plugins`、`log` 与管理 API。 |
 | log | 支持 level、file、format（pretty、console 或 json）、production、rotation、buffer、sampling。文件权限、备份保留、异步写入和告警采样参数见[日志配置](../docs/logging.md)。启动就绪提示另写标准错误。 |
 | udp_server | 多监听器，entry 引用已定义的可执行插件，listen 支持 IP 和端口、`:端口` 双栈以及默认 127.0.0.1:53。 |
@@ -69,6 +69,10 @@ Linux 集合写入直接使用 netfilter netlink，无需调用外部命令。�
 ### 配置文件和工作目录
 
 `mosdns-rust config gen config.yaml` 写入与 Go 相同的模板，会覆盖目标文件。`mosdns-rust config conv -i config.yaml -o config.toml` 可在 YAML、JSON 和 TOML 之间转换，目标文件须不存在。转换不展开 include，不保留注释。检查时可以只校验一部分配置，无需监听器。启动时支持只启用管理 API。
+
+也支持 `.env` 和 `.dotenv`。例如 `log.level=info` 和 `api.status=false` 使用点号分层。双引号或未加引号的值中，`$NAME` 和 `${NAME}` 优先引用进程环境，再查找文件中已定义的变量。单引号保留原文。请只读取可信配置，环境变量可能包含敏感值。从 dotenv 转换时新建的文件仅属主可读写。输入和展开后的值分别限制为 16 MiB，键最多 64 层，所有赋值累计不超过 100,000 个路径片段。
+
+与 Go 的 Viper 一样，dotenv 输出把嵌套键用下划线连接并大写，把列表格式化为字符串。输出不带 Shell 转义，不应当作为命令脚本执行。`config gen config.env` 的插件列表无法直接重新载入，完整服务配置应使用 YAML、JSON 或 TOML。
 
 `mosdns-rust start -d /etc/mosdns -c config.yaml --cpu 2` 先切换目录，再读配置。正数 --cpu 优先于 MOSDNS_WORKERS，表示 Rust 工作线程数量。配置内可用 `include: [sets.yaml, rules.yaml]`，先递归加载子文件里的插件，再按顺序加载本文件里的插件。也支持单个文件名或英文逗号分隔的字符串。最多嵌套 8 层，所有相对路径都以工作目录为基准。log 和 api 采用根配置的设置。
 

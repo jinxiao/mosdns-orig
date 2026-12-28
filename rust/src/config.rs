@@ -482,11 +482,14 @@ fn expand(
     depth: usize,
     plugins: &mut Vec<Plugin>,
     tags: &mut HashSet<String>,
+    sensitive: &mut bool,
 ) -> Result<()> {
     ensure!(depth <= 8, "maximum include depth reached");
     for path in &cfg.include {
+        *sensitive |= crate::cli::is_dotenv(path);
         let mut child = decode::decode(crate::cli::read(path)?)?;
-        expand(&mut child, depth + 1, plugins, tags).with_context(|| format!("include {path}"))?;
+        expand(&mut child, depth + 1, plugins, tags, sensitive)
+            .with_context(|| format!("include {path}"))?;
     }
     for mut plugin in cfg.plugins.drain(..) {
         if plugin.tag.is_empty() {
@@ -504,21 +507,31 @@ fn expand(
 }
 
 pub fn load(path: &str) -> Result<Plan> {
-    build(decode::decode(crate::cli::read(path)?)?)
+    // An expanded value may become a plugin argument or a path. Keep
+    // downstream errors from echoing it, including across nested includes.
+    let mut sensitive = crate::cli::is_dotenv(path);
+    let raw = crate::cli::read(path)?;
+    let result = decode::decode(raw).and_then(|cfg| build(cfg, &mut sensitive));
+    if sensitive {
+        result.map_err(|_| anyhow::anyhow!("invalid configuration containing dotenv data"))
+    } else {
+        result
+    }
 }
 
 #[cfg(test)]
 pub fn compile(yaml: &str) -> Result<Plan> {
-    build(decode::decode(serde_yaml_ng::from_str(yaml)?)?)
+    build(decode::decode(serde_yaml_ng::from_str(yaml)?)?, &mut false)
 }
 
-fn build(mut cfg: Config) -> Result<Plan> {
+fn build(mut cfg: Config, sensitive: &mut bool) -> Result<Plan> {
     let mut ordered = Vec::new();
     expand(
         &mut cfg,
         0,
         &mut ordered,
         &mut HashSet::from(["_sleep_500ms".to_owned()]),
+        sensitive,
     )?;
     let mut snapshots = Vec::new();
     let mut paths = HashSet::new();

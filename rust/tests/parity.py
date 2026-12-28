@@ -29,7 +29,7 @@ GNU_PROFILER = (WORKER_TRACE and platform.machine() in ("x86_64", "aarch64")
                 and os.getenv("MOSDNS_TEST_LIBC", platform.libc_ver()[0]) == "glibc")
 
 
-def resolve(binary, plugins, queries, env=ENV, before=None, after=None, exchange=None, log=None, api_options=None, log_options=None):
+def resolve(binary, plugins, queries, env=ENV, before=None, after=None, exchange=None, log=None, api_options=None, log_options=None, dotenv=False):
     with socket.socket(type=socket.SOCK_DGRAM) as probe:
         probe.bind(("127.0.0.1", 0))
         addr = probe.getsockname()
@@ -45,6 +45,10 @@ def resolve(binary, plugins, queries, env=ENV, before=None, after=None, exchange
                 port = probe.getsockname()[1]
             config["api"] = dict(http=f"127.0.0.1:{port}", **({"status": False} if api_options is None else api_options))
         path.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
+        if dotenv:
+            path = Path(folder) / "config.env"
+            path.write_text('log.level=info\ninclude="$MOSDNS_DOT_INCLUDE"\n')
+            env = dict(env, MOSDNS_DOT_INCLUDE="test.yaml")
         proc = subprocess.Popen([binary, "start", "-c", path], cwd=folder, env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         try:
@@ -1019,6 +1023,94 @@ class Parity(unittest.TestCase):
                         p = subprocess.run([binary, "config", "check", "-c", path],
                                            env=ENV, capture_output=True, timeout=5)
                         self.assertEqual(p.returncode == 0, ok, (binary, extra, p.stdout, p.stderr))
+
+    def test_dotenv_configuration(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            env = dict(ENV)
+            env.pop("MOSDNS_DOT_TEST", None)
+            def config(binary, *args, ok=True):
+                result = subprocess.run([binary, "config", *args], cwd=root, env=env,
+                                        capture_output=True, timeout=5)
+                self.assertEqual(result.returncode == 0, ok, (args, binary, result.stderr))
+            def converted(source, ext):
+                result = []
+                for idx, binary in enumerate((GO, RUST)):
+                    out = root / f"output{idx}.{ext}"
+                    config(binary, "conv", "-i", source, "-o", out)
+                    result.append(json.loads(out.read_bytes()) if ext == "json" else out.read_bytes())
+                    if binary == RUST and source.suffix in (".env", ".dotenv"):
+                        self.assertFalse(out.stat().st_mode & 0o077)
+                    out.unlink()
+                self.assertEqual(*result)
+                return result[0]
+            for ext in ("env", "dotenv"):
+                templates = []
+                for binary in (GO, RUST):
+                    out = root / f"sample.{ext}"
+                    config(binary, "gen", out)
+                    templates.append(out.read_bytes())
+                    # Viper writes sequences as a string, which cannot reload as plugins.
+                    config(binary, "check", "-c", out, ok=False)
+                self.assertEqual(*templates)
+                sample = root / f"config.{ext}"
+                sample.write_text('export LOG.level=info # text\napi.status: false\napi.http="127.0.0.1:0"\n')
+                for binary in (GO, RUST):
+                    config(binary, "check")
+                    config(binary, "check", "-c", sample)
+                self.assertEqual(converted(sample, "json"),
+                                 {"log": {"level": "info"}, "api": {"status": "false", "http": "127.0.0.1:0"}})
+                sample.unlink()
+            dotted = root / "sample.env"
+            lines = ("MOSDNS_DOT_TEST=lower\nMOSDNS_TEST_MODE=ignored\n"
+                     'X=$MOSDNS_DOT_TEST\nY="${MOSDNS_TEST_MODE}\\n# ok" # comment\n'
+                     "Z='$MOSDNS_DOT_TEST'\nLITERAL=\\$MOSDNS_DOT_TEST\n"
+                     'MULTI="one\ntwo"\nkey.empty=\n')
+            for encoding in ("utf-8-sig", "utf-16"):
+                dotted.write_bytes(lines.replace("\n", "\r\n").encode(encoding))
+                values = converted(dotted, "json")
+                self.assertEqual(values["y"], "compare\n# ok")
+                self.assertEqual(values["x"], "lower")
+                self.assertEqual(values["z"], "$MOSDNS_DOT_TEST")
+                self.assertEqual(values["literal"], "$MOSDNS_DOT_TEST")
+                self.assertEqual(values["multi"], "one\ntwo")
+            structured = root / "source.yml"
+            structured.write_text("A: {B: x, C: false}\nother: [null, true, {A: name, b: val}]\nlist: []\nn: null\nnum: 1.25\n")
+            converted(structured, "env")
+            for data in ("BAD-KEY=value\n", 'log.level="unfinished', "invalid\n"):
+                dotted.write_text(data)
+                for binary in (GO, RUST):
+                    config(binary, "conv", "-i", dotted, "-o", "bad.json", ok=False)
+                    self.assertFalse((root / "bad.json").exists())
+
+    def test_dotenv_runtime(self):
+        for binary in (GO, RUST):
+            result = resolve(binary, [sequence("main", "black_hole 192.0.2.71")],
+                             [("local.test", 1)], dotenv=True)
+            self.assertEqual(result[0][-1][1], socket.inet_aton("192.0.2.71"))
+
+    def test_dotenv_sensitive_errors(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for source in ("ss: x\nß: y", "A: x\na: y", "a: {b: x}\na_b: y"):
+                (root / "keys.yaml").write_text(source, encoding="utf-8")
+                proc = subprocess.run([RUST, "config", "conv", "-i", "keys.yaml", "-o", "keys.env"],
+                                      env=ENV, cwd=root, capture_output=True, timeout=5)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertFalse((root / "keys.env").exists())
+            sentinel = "test-only-secret-63571"
+            env = dict(ENV, MOSDNS_DOT_SECRET=sentinel)
+            path = root / "test.env"
+            (root / "config.yaml").write_text("include: [child.yaml]\n")
+            (root / "child.yaml").write_text("include: [test.env]\n")
+            for name in ("test.env", "config.yaml"):
+                for key in ("plugins", "include", "api.status"):
+                    path.write_text(key + "=$MOSDNS_DOT_SECRET\n")
+                    proc = subprocess.run([RUST, "config", "check", "-c", name],
+                                          env=env, cwd=root, capture_output=True, timeout=5)
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertIn(b"dotenv", proc.stderr)
+                    self.assertNotIn(sentinel.encode(), proc.stdout + proc.stderr)
 
     def test_config_formats_and_includes(self):
         with tempfile.TemporaryDirectory() as folder:

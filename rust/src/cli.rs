@@ -1,23 +1,34 @@
 //! Configuration discovery, conversion, and command-line options.
 use anyhow::{Context, Result, bail, ensure};
-use serde::de::DeserializeOwned;
 use serde_yaml_ng::Value;
 use std::{fs, io::Write, path::Path};
 
+mod dotenv;
 mod service;
 use clap::{Arg, ArgMatches, Command, ValueHint};
 
 fn format(path: &str) -> String {
-    Path::new(path)
-        .extension()
+    let path = Path::new(path);
+    if let Some(name @ (".env" | ".dotenv")) = path.file_name().and_then(|v| v.to_str()) {
+        return name[1..].to_string();
+    }
+    path.extension()
         .and_then(|v| v.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase()
 }
 
-pub fn read<T: DeserializeOwned>(path: &str) -> Result<T> {
+pub fn is_dotenv(path: &str) -> bool {
+    matches!(format(path).as_str(), "env" | "dotenv")
+}
+
+pub fn read(path: &str) -> Result<Value> {
+    let ext = format(path);
+    if matches!(ext.as_str(), "env" | "dotenv") {
+        return dotenv::read(path).with_context(|| format!("read dotenv {path}"));
+    }
     let data = fs::read_to_string(path).with_context(|| format!("read {path}"))?;
-    match format(path).as_str() {
+    match ext.as_str() {
         "toml" => toml::from_str(&data).with_context(|| format!("parse TOML {path}")),
         "json" => serde_json::from_str(&data).with_context(|| format!("parse JSON {path}")),
         // Preserve support for explicit YAML configuration paths without an extension.
@@ -25,16 +36,24 @@ pub fn read<T: DeserializeOwned>(path: &str) -> Result<T> {
     }
 }
 
-fn write(path: &str, value: Value, replace: bool) -> Result<()> {
+fn write(path: &str, value: Value, source: Option<&str>) -> Result<()> {
+    let replace = source.is_none();
     ensure!(value.is_mapping(), "expected a configuration map");
     let data = match format(path).as_str() {
         "" if replace => serde_yaml_ng::to_string(&value)?,
         "yaml" | "yml" => serde_yaml_ng::to_string(&value)?,
         "toml" => toml::to_string_pretty(&value)?,
         "json" => serde_json::to_string_pretty(&value)?,
-        _ => bail!("expected a YAML, TOML or JSON output file"),
+        "env" | "dotenv" => dotenv::encode(&value)?,
+        _ => bail!("expected a YAML, TOML, JSON or dotenv output file"),
     };
-    let mut file = fs::OpenOptions::new()
+    // Converted files may contain values expanded from the environment.
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = fs::OpenOptions::new();
+    if source.is_some_and(is_dotenv) {
+        options.mode(0o600);
+    }
+    let mut file = options
         .write(true)
         .create_new(!replace)
         .create(replace)
@@ -57,7 +76,14 @@ pub struct Options {
 impl Options {
     pub fn config(&self) -> &str {
         if self.file.is_empty() {
-            for path in ["config.json", "config.toml", "config.yaml", "config.yml"] {
+            for path in [
+                "config.json",
+                "config.toml",
+                "config.yaml",
+                "config.yml",
+                "config.dotenv",
+                "config.env",
+            ] {
                 if Path::new(path).is_file() {
                     return path;
                 }
@@ -164,7 +190,7 @@ fn commands(descriptions: bool) -> Command {
                     ),
                 )
                 .subcommand(
-                    cmd("conv", "Convert between YAML, JSON and TOML")
+                    cmd("conv", "Convert between YAML, JSON, TOML and dotenv")
                         .arg(
                             Arg::new("in")
                                 .short('i')
@@ -238,9 +264,12 @@ pub fn parse(args: &[String]) -> Result<Option<Options>> {
                     "gen" => write(
                         value(opts, "file"),
                         serde_yaml_ng::from_str(include_str!("../examples/default.yaml"))?,
-                        true,
+                        None,
                     )?,
-                    "conv" => write(value(opts, "out"), read(value(opts, "in"))?, false)?,
+                    "conv" => {
+                        let source = value(opts, "in");
+                        write(value(opts, "out"), read(source)?, Some(source))?
+                    }
                     _ => bail!("unknown config command"),
                 },
                 "probe" => crate::probe::run(sub, value(opts, "address"))?,
