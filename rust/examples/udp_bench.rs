@@ -33,7 +33,7 @@ fn run(socket: &UdpSocket, start: u32, batches: u32, forward: bool) -> io::Resul
             let i = u16::from_be_bytes([reply[0], reply[1]]).wrapping_sub(base);
             assert!(i < BATCH && seen & (1 << i) == 0, "unexpected response ID");
             seen |= 1 << i;
-            assert_eq!(&reply[2..8], &[0x81, 0, 0, 1, 0, 1]);
+            assert_eq!(&reply[2..8], &[0x81, 0x80, 0, 1, 0, 1]);
             if forward {
                 set_label(
                     &mut query,

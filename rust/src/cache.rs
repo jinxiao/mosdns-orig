@@ -1,4 +1,7 @@
-use crate::wire::word;
+use crate::{
+    records::{offsets, ttl},
+    wire::word,
+};
 use anyhow::{Result, ensure};
 use lru::LruCache;
 use serde::Deserialize;
@@ -33,37 +36,6 @@ pub struct Cache {
     hash: RandomState,
     nx: u32,
     fail: u32,
-}
-
-// Only walk packets produced by wire.rs. Compressed names end at the
-// pointer: we need the field boundaries, never the expanded name.
-fn after_name(data: &[u8], mut p: usize) -> Option<usize> {
-    loop {
-        match *data.get(p)? {
-            0 => return Some(p + 1),
-            n @ 1..=63 => p += 1 + n as usize,
-            192..=255 => return Some(p + 2),
-            _ => return None,
-        }
-    }
-}
-fn offsets(b: &[u8]) -> Option<Vec<usize>> {
-    let mut p = after_name(b, 12)? + 4;
-    let mut result = Vec::new();
-    for _ in 0..(word(b, 6) as usize + word(b, 8) as usize + word(b, 10) as usize) {
-        p = after_name(b, p)?;
-        let head = b.get(p..p + 10)?;
-        if word(head, 0) != 41 {
-            result.push(p + 4);
-        } else if head[4] != 0 {
-            return None;
-        }
-        p += 10 + word(head, 8) as usize;
-    }
-    (p == b.len()).then_some(result)
-}
-fn ttl(wire: &[u8], i: usize) -> u32 {
-    u32::from_be_bytes(wire[i..i + 4].try_into().unwrap())
 }
 
 impl Cache {

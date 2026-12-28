@@ -3,6 +3,7 @@
 use crate::{
     cache::{self, Cache},
     forward::Forward,
+    records::{self, Ttl},
     wire::Query,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -81,11 +82,23 @@ pub enum Action {
     Local(Vec<IpAddr>),
     Reject(u8),
     Accept,
+    Return,
+    Jump(Arc<Vec<Rule>>),
+    Goto(Arc<Vec<Rule>>),
+    DropResponse,
+    Mark(Vec<u32>),
+    Ttl(Ttl),
     Call(Arc<Vec<Rule>>),
 }
 
 enum Test {
     HasResponse,
+    HasWantedAnswer,
+    Constant(bool),
+    Random(f64),
+    Class(Vec<u16>),
+    Rcode(Vec<u16>),
+    Mark(Vec<u32>),
     Type(Vec<u16>),
     Names(Vec<(bool, Vec<u8>)>),
 }
@@ -94,10 +107,18 @@ pub struct Rule {
     pub action: Action,
 }
 impl Rule {
-    pub fn matches(&self, q: &Query, has: bool) -> bool {
+    pub fn matches(&self, q: &Query, answer: Option<&[u8]>, marks: &[u32]) -> bool {
         self.tests.iter().all(|(invert, t)| {
             let yes = match t {
-                Test::HasResponse => has,
+                Test::HasResponse => answer.is_some(),
+                Test::HasWantedAnswer => {
+                    answer.is_some_and(|b| records::has_answer(b, q.qtype(), q.qclass()))
+                }
+                Test::Class(values) => values.contains(&q.qclass()),
+                Test::Rcode(values) => answer.is_some_and(|b| values.contains(&records::rcode(b))),
+                Test::Constant(v) => *v,
+                Test::Random(p) => rand::random::<f64>() < *p,
+                Test::Mark(values) => values.iter().any(|m| marks.contains(m)),
                 Test::Type(values) => values.contains(&q.qtype()),
                 Test::Names(names) => names.iter().any(|(exact, suffix)| {
                     let mut name = q.name();
@@ -137,6 +158,13 @@ fn domain(s: &str) -> Result<(bool, Vec<u8>)> {
     ensure!(wire.len() <= 255, "domain too long");
     Ok((exact, wire))
 }
+fn numbers<T: std::str::FromStr>(args: &[&str]) -> Result<Vec<T>>
+where
+    T::Err: std::error::Error + Send + Sync + 'static,
+{
+    Ok(args.iter().map(|s| s.parse()).collect::<Result<_, _>>()?)
+}
+
 fn condition(s: &str) -> Result<(bool, Test)> {
     let s = s.trim();
     let inv = s.starts_with('!');
@@ -147,9 +175,16 @@ fn condition(s: &str) -> Result<(bool, Test)> {
         .collect();
     let test = match words.as_slice() {
         ["has_resp"] => Test::HasResponse,
-        ["qtype", v @ ..] if !v.is_empty() => {
-            Test::Type(v.iter().map(|x| x.parse()).collect::<Result<_, _>>()?)
-        }
+        ["has_wanted_ans"] => Test::HasWantedAnswer,
+        ["_true"] => Test::Constant(true),
+        ["_false"] => Test::Constant(false),
+        ["random", p] => Test::Random(p.parse()?),
+        ["env", key] => Test::Constant(std::env::var_os(key).is_some()),
+        ["env", key, value] => Test::Constant(std::env::var(key).as_deref() == Ok(*value)),
+        ["qtype", v @ ..] => Test::Type(numbers(v)?),
+        ["qclass", v @ ..] => Test::Class(numbers(v)?),
+        ["rcode", v @ ..] => Test::Rcode(numbers(v)?),
+        ["mark", v @ ..] => Test::Mark(numbers(v)?),
         ["qname", v @ ..] if !v.is_empty() => {
             Test::Names(v.iter().map(|s| domain(s)).collect::<Result<_>>()?)
         }
@@ -171,7 +206,21 @@ fn step(s: Step, plugins: &HashMap<String, Action>) -> Result<Rule> {
             .get(&tag[1..])
             .context("unknown executable tag")?
             .clone(),
-        ["accept"] | ["return"] => Action::Accept,
+        ["accept"] => Action::Accept,
+        ["return"] => Action::Return,
+        ["drop_resp"] => Action::DropResponse,
+        ["mark", v @ ..] => Action::Mark(numbers(v)?),
+        ["ttl", v] => Action::Ttl(Ttl::parse(v)?),
+        [op @ ("jump" | "goto"), tag] => {
+            let Some(Action::Call(chain)) = plugins.get(*tag) else {
+                bail!("unknown sequence {tag}");
+            };
+            if *op == "jump" {
+                Action::Jump(chain.clone())
+            } else {
+                Action::Goto(chain.clone())
+            }
+        }
         ["reject"] => Action::Reject(5),
         ["reject", code] => {
             let c = code.parse()?;

@@ -96,7 +96,7 @@ class UDP(unittest.TestCase):
                 for kind in (1, 28, 16):
                     s.send(query(77, b"TeSt", kind))
                     d = s.recv(2048)
-                    self.assertEqual(d[:4], bytes.fromhex("004d8113" if kind == 16 else "004d8110"))
+                    self.assertEqual(d[:4], bytes.fromhex("004d8193" if kind == 16 else "004d8190"))
                     self.assertEqual(d[-11:], bytes.fromhex("00002904b0000080000000"))
                     self.assertEqual(d[7], int(kind != 16))
                 s.send(query(78, b"nottest", edns=False))

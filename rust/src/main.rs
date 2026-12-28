@@ -4,6 +4,7 @@ mod config;
 mod engine;
 mod forward;
 mod pool;
+mod records;
 mod tcp;
 mod udp;
 mod wire;

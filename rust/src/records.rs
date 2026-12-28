@@ -1,0 +1,125 @@
+//! Walk validated responses without expanding compressed owner names. Offsets
+//! remain valid when actions change TTLs, since they never change record sizes.
+use crate::wire::word;
+use anyhow::Result;
+
+fn after_name(data: &[u8], mut p: usize) -> Option<usize> {
+    loop {
+        match *data.get(p)? {
+            0 => return Some(p + 1),
+            n @ 1..=63 => p += 1 + n as usize,
+            192..=255 => return Some(p + 2),
+            _ => return None,
+        }
+    }
+}
+
+struct Record {
+    kind: u16,
+    class: u16,
+    ttl: usize,
+}
+
+struct Cursor {
+    pos: usize,
+    remaining: usize,
+}
+
+impl Cursor {
+    fn new(b: &[u8], answers_only: bool) -> Option<Self> {
+        let pos = after_name(b, 12)? + 4;
+        let mut remaining = word(b, 6) as usize;
+        if !answers_only {
+            remaining += word(b, 8) as usize + word(b, 10) as usize;
+        }
+        Some(Self { pos, remaining })
+    }
+
+    fn next(&mut self, b: &[u8]) -> Option<Record> {
+        self.remaining = self.remaining.checked_sub(1)?;
+        let p = after_name(b, self.pos)?;
+        let head = b.get(p..p + 10)?;
+        self.pos = p + 10 + word(head, 8) as usize;
+        (self.pos <= b.len()).then(|| Record {
+            kind: word(head, 0),
+            class: word(head, 2),
+            ttl: p + 4,
+        })
+    }
+}
+
+pub fn has_answer(data: &[u8], kind: u16, class: u16) -> bool {
+    let Some(mut c) = Cursor::new(data, true) else {
+        return false;
+    };
+    while let Some(r) = c.next(data) {
+        if r.kind == kind && r.class == class {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn rcode(data: &[u8]) -> u16 {
+    let low = u16::from(data[3] & 15);
+    if word(data, 10) != 0
+        && let Some(mut c) = Cursor::new(data, false)
+    {
+        while let Some(r) = c.next(data) {
+            if r.kind == 41 {
+                return low | (u16::from(data[r.ttl]) << 4);
+            }
+        }
+    }
+    low
+}
+
+pub fn offsets(b: &[u8]) -> Option<Vec<usize>> {
+    let mut cursor = Cursor::new(b, false)?;
+    let mut result = Vec::new();
+    while cursor.remaining > 0 {
+        let record = cursor.next(b)?;
+        if record.kind != 41 {
+            result.push(record.ttl);
+        } else if b[record.ttl] != 0 {
+            return None;
+        }
+    }
+    (cursor.pos == b.len()).then_some(result)
+}
+
+pub fn ttl(wire: &[u8], i: usize) -> u32 {
+    u32::from_be_bytes(wire[i..i + 4].try_into().unwrap())
+}
+
+#[derive(Clone, Copy)]
+pub struct Ttl {
+    min: u32,
+    max: u32,
+}
+
+impl Ttl {
+    pub fn parse(s: &str) -> Result<Self> {
+        let (low, high) = s.split_once('-').unwrap_or((s, s));
+        Ok(Self {
+            min: low.parse()?,
+            max: high.parse()?,
+        })
+    }
+
+    pub fn apply(self, wire: &mut [u8]) {
+        let Some(mut cursor) = Cursor::new(wire, false) else {
+            return;
+        };
+        while let Some(r) = cursor.next(wire) {
+            if r.kind == 41 {
+                continue;
+            }
+            let mut value = ttl(wire, r.ttl).max(self.min);
+            if self.max > 0 {
+                value = value.min(self.max);
+            }
+            wire[r.ttl..r.ttl + 4].copy_from_slice(&value.to_be_bytes());
+        }
+    }
+}

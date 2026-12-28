@@ -109,6 +109,9 @@ impl<'a> Query<'a> {
     pub fn qtype(&self) -> u16 {
         word(&self.raw, self.end - 4)
     }
+    pub fn qclass(&self) -> u16 {
+        word(&self.raw, self.end - 2)
+    }
     pub fn name(&self) -> &[u8] {
         &self.raw[12..self.end - 4]
     }
@@ -123,7 +126,7 @@ impl<'a> Query<'a> {
         let mut out = Vec::with_capacity(self.end + 40);
         out.extend(&self.raw[..self.end]);
         out[2] = 128 | (out[2] & 1);
-        out[3] = (out[3] & 16) | code;
+        out[3] = 128 | (out[3] & 16) | code;
         out[11] = 0;
         out
     }
@@ -182,10 +185,17 @@ impl<'a> Query<'a> {
         Some(out)
     }
     pub fn finish(&self, mut out: Vec<u8>) -> Vec<u8> {
+        // Match the Go entry handler: this server provides recursion even
+        // when the selected upstream omits RA.
+        out[3] |= 128;
         if out.len() > self.limit {
             let mut short = self.error(out[3] & 15);
             short[2] = out[2] | 2;
             short[3] = out[3];
+            if self.edns {
+                let ext = short.len() - 6;
+                short[ext] = (crate::records::rcode(&out) >> 4) as u8;
+            }
             return short;
         }
         out[..2].copy_from_slice(&self.raw[..2]);

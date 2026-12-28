@@ -19,7 +19,7 @@ MOSDNS_WORKERS=2 "$bin" start -c rust/examples/core.yaml
 | 顶层 | `plugins`，`log.level` 可省略或用 info、warn、error。只提供基础启动和发送错误日志。 |
 | udp_server | 多监听器，entry 引用已定义的可执行插件，listen 支持 IP 和端口、`:端口` 双栈以及默认 127.0.0.1:53。 |
 | tcp_server | 与 UDP 共用规则和缓存，可用同一端口。支持 idle_timeout（秒，默认 10）和 cert、key（PEM，须同时指定，启用 DoT）。每个监听器最多 4096 条连接，每条连接最多 32 个并行转发。 |
-| sequence | 按顺序执行，支持引用此前定义的 `$tag`、内联 cache、forward、black_hole、reject（0–15）、accept 和 return。matches 可用字符串或列表，支持 !、has_resp、数字 qtype、qname 的普通 ASCII 域名、domain: 和 full:。 |
+| sequence | 按顺序执行，支持引用此前定义的 `$tag`、内联 cache、forward、black_hole、reject（0–15）、accept、return、jump、goto、mark、drop_resp、ttl。matches 可用字符串或列表，支持 !、_true、_false、has_resp、has_wanted_ans、env、random、mark、数字 qtype、qclass、rcode 和 qname 的普通 ASCII 域名、domain: 和 full:。 |
 | cache | size、nxdomain_ttl、servfail_ttl。命中后用 has_resp 和 accept 提前结束。 |
 | forward | 数字 IP、可选端口、udp:// 和 tcp://，upstreams 下的 addr、tag 和 idle_timeout（秒），strategy、concurrent、timeout_ms、retries。默认 race 每轮一个，显式并发上限 3，round_robin 每轮一个。UDP 收到有效 TC 应答时向同一上游改用 TCP。 |
 
@@ -35,9 +35,11 @@ MOSDNS_WORKERS=2 "$bin" start -c rust/examples/core.yaml
       idle_timeout: 10
 ```
 
+`jump child` 在 child 结束或执行 `return` 时继续原序列。执行 `accept` 或 `reject` 会同时结束跳转来源的后续处理。`goto child` 不保留返回位置。`$child` 是独立调用，子序列在返回前写入自己的缓存。TTL 动作接受固定值（如 `ttl 60`）和范围（如 `ttl 30-300`），保留 OPT 中的 EDNS 标志。
+
 ### 现有完整配置
 
-原生检查会拒绝未实现的字段或插件，例如 include、API、DoH/DoQ 入站、加密上游、健康检查、lazy_cache_ttl、持久化缓存、GeoSite、ECS 策略、jump 和 goto。不会跳过不认识的策略继续解析。需要这些能力时可保留现有 Go 启动方式，或显式提供原版程序的绝对路径。
+原生检查会拒绝未实现的字段或插件，例如 include、API、DoH/DoQ 入站、加密上游、健康检查、lazy_cache_ttl、持久化缓存、GeoSite 和 ECS 策略。不会跳过不认识的策略继续解析。需要这些能力时可保留现有 Go 启动方式，或显式提供原版程序的绝对路径。
 
 ```sh
 go version
@@ -68,6 +70,8 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --release --locked
 python3 tests/udp.py target/release/mosdns-rust -v
+# 在仓库根目录构建 mosdns-go 后，比较 Go 和 Rust 的实际应答
+python3 tests/parity.py ../mosdns-go target/release/mosdns-rust -v
 ```
 
 集成测试仅使用本机回环，覆盖来源地址、IPv6、EDNS、错包过滤、请求合并、过期重查、重试、竞速、TCP 回退、DoT 证书验证、TCP 流水线与半帧、并发上限和超时恢复。

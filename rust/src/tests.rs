@@ -132,3 +132,138 @@ fn tcp_config_and_tls_checks() {
         assert!(config::compile(&format!("{example}      {extra}\n")).is_err());
     }
 }
+
+fn inline_reply(yaml: &str) -> Vec<u8> {
+    let listener = config::compile(yaml).unwrap().remove(0);
+    let pkt = packet();
+    let std::ops::ControlFlow::Break(reply) =
+        engine::resolve(&listener, Query::parse(&pkt).unwrap())
+    else {
+        panic!("unexpected forward");
+    };
+    reply
+}
+
+#[test]
+fn jump_return_accept_reject_and_goto() {
+    for (call, end, expected) in [
+        ("jump child", "return", 5),
+        ("jump child", "mark 1", 5),
+        ("jump child", "accept", 0),
+        ("jump child", "reject 3", 3),
+        ("jump child", "goto other", 2),
+        ("goto child", "return", 0),
+        ("$child", "accept", 5),
+    ] {
+        let yaml = format!(
+            r#"plugins:
+  - tag: other
+    type: sequence
+    args:
+      - exec: reject 2
+  - tag: child
+    type: sequence
+    args:
+      - exec: black_hole 192.0.2.5
+      - exec: {end}
+  - tag: main
+    type: sequence
+    args:
+      - exec: {call}
+      - exec: reject 5
+  - type: udp_server
+    args: {{entry: main}}
+"#
+        );
+        let reply = inline_reply(&yaml);
+        assert_eq!(reply[3] & 15, expected, "{call} -> {end}");
+    }
+}
+
+#[test]
+fn match_and_edit_response_preserving_opt() {
+    let yaml = r#"plugins:
+  - tag: child
+    type: sequence
+    args:
+      - matches: ["qclass 1", "_true", "!_false", "random 1", "!random 0"]
+        exec: mark 12 45
+      - matches: "mark 45 50"
+        exec: black_hole 192.0.2.4
+      - matches: ["rcode 0", "has_wanted_ans"]
+        exec: drop_resp
+      - matches: "!has_resp"
+        exec: black_hole 192.0.2.5
+  - tag: main
+    type: sequence
+    args:
+      - exec: jump child
+      - matches: ["mark 12", "has_wanted_ans"]
+        exec: ttl 99
+      - exec: ttl 100-150
+  - type: udp_server
+    args: {entry: main}
+"#;
+    let reply = inline_reply(yaml);
+    let message = Message::from_vec(&reply).unwrap();
+    assert_eq!(message.answers()[0].ttl(), 100);
+    assert_eq!(message.answers()[0].data().to_string(), "192.0.2.5");
+    assert_eq!(
+        &reply[reply.len() - 11..],
+        &[0, 0, 41, 4, 176, 0, 0, 128, 0, 0, 0]
+    );
+}
+
+#[test]
+fn truncated_response_keeps_extended_rcode() {
+    let mut pkt = packet();
+    let size = pkt.len() - 8;
+    pkt[size..size + 2].copy_from_slice(&512u16.to_be_bytes());
+    let query = Query::parse(&pkt).unwrap();
+    let mut reply = query.local(&["192.0.2.1".parse().unwrap(); 80]).unwrap();
+    let ext = reply.len() - 6;
+    reply[ext] = 1;
+    let short = query.finish(reply);
+    assert_eq!(crate::records::rcode(&short), 16);
+    assert_ne!(short[2] & 2, 0);
+    assert_eq!(word(&short, 6), 0);
+    assert_ne!(short[3] & 128, 0);
+}
+
+#[test]
+fn jump_cache_retains_existing_answer_at_return_boundary() {
+    for (call, expected) in [("jump child", 60), ("$child", 300)] {
+        let yaml = format!(
+            r#"plugins:
+  - tag: shared
+    type: cache
+    args: {{size: 1024}}
+  - tag: child
+    type: sequence
+    args:
+      - exec: $shared
+      - exec: return
+  - tag: main
+    type: sequence
+    args:
+      - exec: black_hole 192.0.2.1
+      - exec: {call}
+      - exec: ttl 60
+  - type: udp_server
+    args: {{entry: main}}
+  - type: tcp_server
+    args: {{entry: shared}}
+"#
+        );
+        let servers = config::compile(&yaml).unwrap();
+        let pkt = packet();
+        for (idx, ttl) in [(0, 60), (1, expected)] {
+            let std::ops::ControlFlow::Break(wire) =
+                engine::resolve(&servers[idx], Query::parse(&pkt).unwrap())
+            else {
+                panic!("unexpected forward");
+            };
+            assert_eq!(Message::from_vec(&wire).unwrap().answers()[0].ttl(), ttl);
+        }
+    }
+}

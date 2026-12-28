@@ -17,6 +17,9 @@ struct Frame {
     rules: Arc<Vec<Rule>>,
     next: usize,
     stores: Vec<(Arc<Cache>, usize)>,
+    // Jump targets share the caller's cache scope. Only a $tag call
+    // establishes an independent frame.
+    jumps: Vec<(Arc<Vec<Rule>>, usize)>,
 }
 
 impl Frame {
@@ -25,6 +28,7 @@ impl Frame {
             rules: rules.clone(),
             next: 0,
             stores: Vec::new(),
+            jumps: Vec::new(),
         }
     }
 }
@@ -35,6 +39,7 @@ struct Request {
     fuel: usize,
     answer: Option<Vec<u8>>,
     generation: usize,
+    marks: Vec<u32>,
 }
 
 impl Request {
@@ -53,11 +58,48 @@ impl Request {
                 }
                 self.fuel -= 1;
                 self.frame.next += 1;
-                if !rule.matches(q, self.answer.is_some()) {
+                if !rule.matches(q, self.answer.as_deref(), &self.marks) {
                     continue;
                 }
                 match &rule.action {
                     Action::Accept => (),
+                    Action::Return => {
+                        if let Some((rules, next)) = self.frame.jumps.pop() {
+                            self.frame.rules = rules;
+                            self.frame.next = next;
+                            continue;
+                        }
+                    }
+                    Action::Jump(chain) | Action::Goto(chain) => {
+                        if matches!(rule.action, Action::Jump(_)) {
+                            self.frame
+                                .jumps
+                                .push((self.frame.rules.clone(), self.frame.next));
+                        } else {
+                            self.frame.jumps.clear();
+                        }
+                        self.frame.rules = chain.clone();
+                        self.frame.next = 0;
+                        continue;
+                    }
+                    Action::Mark(values) => {
+                        for m in values {
+                            if !self.marks.contains(m) {
+                                self.marks.push(*m);
+                            }
+                        }
+                        continue;
+                    }
+                    Action::DropResponse => {
+                        self.answer = None;
+                        continue;
+                    }
+                    Action::Ttl(ttl) => {
+                        if let Some(wire) = &mut self.answer {
+                            ttl.apply(wire);
+                        }
+                        continue;
+                    }
                     Action::Reject(code) => self.set_answer(q.error(*code)),
                     Action::Local(ips) => {
                         if let Some(reply) = q.local(ips) {
@@ -68,7 +110,13 @@ impl Request {
                     Action::Cache(cache) => {
                         let hit = cache.get(q.key());
                         // A hit alone must not refresh its own expiration.
-                        let when = self.generation + usize::from(hit.is_some());
+                        // A miss may already have an answer at entry. Go stores
+                        // it even when subsequent rules only adjust its TTL.
+                        let when = if hit.is_some() {
+                            self.generation + 1
+                        } else {
+                            0
+                        };
                         self.frame.stores.push((cache.clone(), when));
                         if let Some(reply) = hit {
                             self.set_answer(reply);
@@ -85,6 +133,10 @@ impl Request {
                     }
                     Action::Forward(up) => return Continue(up.clone()),
                 }
+            } else if let Some((rules, next)) = self.frame.jumps.pop() {
+                self.frame.rules = rules;
+                self.frame.next = next;
+                continue;
             }
             if let Some(answer) = &self.answer {
                 for (cache, when) in self.frame.stores.drain(..).rev() {
@@ -112,6 +164,7 @@ pub fn resolve(
         fuel: 65536,
         answer: None,
         generation: 0,
+        marks: Vec::new(),
     };
     let mut up = req.advance(&query)?;
     // Only forwards outlive the receive buffer and need a task and a permit.
