@@ -169,14 +169,73 @@ fn sorted(map: &Mapping) -> Result<BTreeMap<String, &Value>> {
     Ok(result)
 }
 
+// Go's default %v for float64 uses shortest, round-to-even digits and
+// switches to scientific notation outside decimal exponents -4..=5.
+// Reuse Ryū's digits rather than rounding the mantissa a second time.
+fn float(out: &mut String, value: f64) {
+    if value.is_nan() {
+        out.push_str("NaN");
+        return;
+    }
+    if value.is_sign_negative() {
+        out.push('-');
+    }
+    if value.is_infinite() {
+        out.push_str(if value.is_sign_negative() {
+            "Inf"
+        } else {
+            "+Inf"
+        });
+        return;
+    }
+    let mut buffer = ryu::Buffer::new();
+    let text = buffer.format_finite(value.abs());
+    let text = text.strip_suffix(".0").unwrap_or(text);
+    if let Some((digits, exp)) = text.split_once('e') {
+        out.push_str(digits);
+        out.push('e');
+        let sign = if exp.starts_with('-') { '-' } else { '+' };
+        out.push(sign);
+        let exp = exp.trim_start_matches(['-', '+']);
+        if exp.len() == 1 {
+            out.push('0');
+        }
+        out.push_str(exp);
+    } else if let Some(digits) = text.strip_prefix("0.0000") {
+        // Ryū uses fixed-point notation down to 1e-5.
+        out.push_str(&digits[..1]);
+        if digits.len() > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        out.push_str("e-05");
+    } else if value.abs() >= 1e6 {
+        let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+        let rest = whole[1..].trim_end_matches('0');
+        out.push_str(&whole[..1]);
+        if !fraction.is_empty() {
+            out.push('.');
+            out.push_str(&whole[1..]);
+            out.push_str(fraction);
+        } else if !rest.is_empty() {
+            out.push('.');
+            out.push_str(rest);
+        }
+        write!(out, "e+{:02}", whole.len() - 1).unwrap();
+    } else {
+        out.push_str(text);
+    }
+}
+
 // Viper formats sequences as a single Go-style string. This format is
 // lossy and should not be used for round trips with structured data.
-fn display(out: &mut String, value: &Value, depth: usize) -> Result<()> {
+fn display(out: &mut String, value: &Value, depth: usize, json: bool) -> Result<()> {
     ensure!(depth <= MAX_DEPTH, "dotenv nesting too deep");
     match value {
         Value::Null => out.push_str("<nil>"),
         Value::Bool(b) => write!(out, "{b}")?,
-        Value::Number(n) if n.is_f64() => write!(out, "{}", n.as_f64().unwrap())?,
+        // Go decodes all JSON numbers into float64 for config conversion.
+        Value::Number(n) if json || n.is_f64() => float(out, n.as_f64().unwrap()),
         Value::Number(n) => write!(out, "{n}")?,
         Value::String(s) => out.push_str(s),
         Value::Sequence(seq) => {
@@ -185,7 +244,7 @@ fn display(out: &mut String, value: &Value, depth: usize) -> Result<()> {
                 if i > 0 {
                     out.push(' ')
                 }
-                display(out, part, depth + 1)?;
+                display(out, part, depth + 1, json)?;
             }
             out.push(']');
         }
@@ -196,7 +255,7 @@ fn display(out: &mut String, value: &Value, depth: usize) -> Result<()> {
                     out.push(' ')
                 }
                 write!(out, "{name}:")?;
-                display(out, part, depth + 1)?;
+                display(out, part, depth + 1, json)?;
             }
             out.push(']');
         }
@@ -205,7 +264,7 @@ fn display(out: &mut String, value: &Value, depth: usize) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn encode(value: &Value) -> Result<String> {
+pub(super) fn encode(value: &Value, json: bool) -> Result<String> {
     fn flatten<'a>(
         dest: &mut BTreeMap<String, &'a Value>,
         prefix: &str,
@@ -249,7 +308,7 @@ pub(super) fn encode(value: &Value) -> Result<String> {
             emitted.insert(uppercase),
             "conflicting uppercase dotenv keys"
         );
-        display(&mut out, val, 0)?;
+        display(&mut out, val, 0, json)?;
         out.push('\n');
     }
     Ok(out)
@@ -258,6 +317,32 @@ pub(super) fn encode(value: &Value) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn go_float_exponents_and_rounding() {
+        let mut text = String::new();
+        for (value, formatted) in [
+            (-0.0, "-0"),
+            (0.0, "0"),
+            (1e-4, "0.0001"),
+            (1e-5, "1e-05"),
+            (-1.23e-5, "-1.23e-05"),
+            (1e-6, "1e-06"),
+            (1e6_f64.next_down(), "999999.9999999999"),
+            (1e6, "1e+06"),
+            (1e6_f64.next_up(), "1.0000000000000001e+06"),
+            (-1.21e15, "-1.21e+15"),
+            (f64::from_bits(1), "5e-324"),
+            (f64::MAX, "1.7976931348623157e+308"),
+            (f64::NAN, "NaN"),
+            (f64::INFINITY, "+Inf"),
+            (f64::NEG_INFINITY, "-Inf"),
+        ] {
+            text.clear();
+            float(&mut text, value);
+            assert_eq!(text, formatted);
+        }
+    }
+
     #[test]
     fn bound_expansion_and_keys() {
         let mut budget = 2;
@@ -268,9 +353,9 @@ mod tests {
         assert!(decode(b"API.http=127.0.0.1:53\napi=x").is_err());
         assert!(decode(b"api.status=true\nAPI.STATUS=false").is_err());
         let collision: Value = serde_yaml_ng::from_str("A: x\na: y").unwrap();
-        assert!(encode(&collision).is_err());
+        assert!(encode(&collision, false).is_err());
         let collision: Value = serde_yaml_ng::from_str("ss: x\nß: y").unwrap();
-        assert!(encode(&collision).is_err());
+        assert!(encode(&collision, false).is_err());
         assert_eq!(decode(b"A=one\nA=two").unwrap()["a"], "two");
         assert!(decode(&[0xfe, 0xff, 0x41]).is_err());
         assert!(
@@ -280,6 +365,6 @@ mod tests {
                 .contains("hidden")
         );
         let collision: Value = serde_yaml_ng::from_str("a: {b: 1}\na_b: 2").unwrap();
-        assert!(encode(&collision).is_err());
+        assert!(encode(&collision, false).is_err());
     }
 }

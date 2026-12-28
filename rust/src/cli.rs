@@ -44,7 +44,9 @@ fn write(path: &str, value: Value, source: Option<&str>) -> Result<()> {
         "yaml" | "yml" => serde_yaml_ng::to_string(&value)?,
         "toml" => toml::to_string_pretty(&value)?,
         "json" => serde_json::to_string_pretty(&value)?,
-        "env" | "dotenv" => dotenv::encode(&value)?,
+        "env" | "dotenv" => {
+            dotenv::encode(&value, source.is_some_and(|path| format(path) == "json"))?
+        }
         _ => bail!("expected a YAML, TOML, JSON or dotenv output file"),
     };
     // Converted files may contain values expanded from the environment.

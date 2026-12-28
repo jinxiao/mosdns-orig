@@ -1260,6 +1260,7 @@ dependencies = [
  "regex-syntax",
  "rustix 1.1.7",
  "rustls-native-certs",
+ "ryu",
  "serde",
  "serde_json",
  "serde_yaml_ng",

@@ -1977,6 +1977,35 @@ class Parity(unittest.TestCase):
                     config(binary, "conv", "-i", dotted, "-o", "bad.json", ok=False)
                     self.assertFalse((root / "bad.json").exists())
 
+    def test_dotenv_numbers(self):
+        with tempfile.TemporaryDirectory() as folder:
+            def convert(raw, ext, dest):
+                src = Path(folder) / f"input.{ext}"
+                src.write_text(raw)
+                result = []
+                for i, binary in enumerate((GO, RUST)):
+                    out = Path(folder) / f"output-{ext}-{i}.{dest}"
+                    subprocess.run([binary, "config", "conv", "-i", src, "-o", out],
+                                   env=ENV, check=True, timeout=10, capture_output=True)
+                    result.append(out.read_bytes())
+                return result
+
+            values = ("0.0, -0.0, 0.000001, 0.00001, 0.0000123, 0.0001, 999999.9999999999, "
+                      "1000000.0, -1000001.001, 10000000.25, 1000000000000000.5, "
+                      "1.0e+16, 1.0e+23, 1.7976931348623157e+308, 5.0e-324, -5.0e-324, "
+                      "1000000, 9007199254740993, 9223372036854775807")
+            for ext, raw in [
+                ("json", '{"numbers":[' + values + ',-0,18446744073709551615,{"ttl":1000000}]}'),
+                ("yaml", 'numbers: [' + values + ',-0,18446744073709551615,.inf,-.inf,.nan,{ttl: 1000000}]'),
+                ("toml", 'numbers = [' + values + ',inf,-inf,nan,{ttl=1000000}]'),
+            ]:
+                for dest in ("env", "dotenv"):
+                    with self.subTest(ext=ext, dest=dest):
+                        expected, actual = convert(raw, ext, dest)
+                        self.assertEqual(actual, expected)
+                        integer = b"1e+06" if ext == "json" else b"1000000"
+                        self.assertIn(b"map[ttl:" + integer + b"]", actual)
+
     def test_dotenv_runtime(self):
         for binary in (GO, RUST):
             result = resolve(binary, [sequence("main", "black_hole 192.0.2.71")],
