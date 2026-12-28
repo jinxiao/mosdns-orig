@@ -29,7 +29,28 @@ GNU_PROFILER = (WORKER_TRACE and platform.machine() in ("x86_64", "aarch64")
                 and os.getenv("MOSDNS_TEST_LIBC", platform.libc_ver()[0]) == "glibc")
 
 
-def resolve(binary, plugins, queries, env=ENV, before=None, after=None, exchange=None, log=None, api_options=None, log_options=None, dotenv=False):
+def wait_go_shutdown_handler(port):
+    # Go logs UDP readiness and plugin loading before signal.Notify.
+    # Only the select in coremain/run.go proves the writer is ready for
+    # SIGTERM. Inspect our loopback-only Go fixture, never a live service.
+    until = time.monotonic() + 3
+    while time.monotonic() < until:
+        api = HTTPConnection("127.0.0.1", port, timeout=2)
+        try:
+            api.request("GET", "/debug/pprof/goroutine?debug=2")
+            response = api.getresponse()
+            if response.status != 200:
+                raise AssertionError(("Go writer profile", response.status))
+            if re.search(rb"(?m)^goroutine 1 \[select[^\]]*\]:\n[^\n]+\n\s*[^\n]*/coremain/run\.go:",
+                         response.read()):
+                return
+        finally:
+            api.close()
+        time.sleep(.01)
+    raise AssertionError("Go writer did not enter its signal wait in coremain/run.go")
+
+
+def resolve(binary, plugins, queries, env=ENV, before=None, after=None, exchange=None, log=None, api_options=None, log_options=None, dotenv=False, dump_path=None):
     with socket.socket(type=socket.SOCK_DGRAM) as probe:
         probe.bind(("127.0.0.1", 0))
         addr = probe.getsockname()
@@ -39,7 +60,8 @@ def resolve(binary, plugins, queries, env=ENV, before=None, after=None, exchange
         config = dict(plugins=[*plugins, server])
         if log:
             config["log"] = dict(file=str(log), **(dict(format="json") if log_options is None else log_options))
-        if before or after:
+        wait_go = dump_path is not None and binary == GO
+        if before or after or wait_go:
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1", 0))
                 port = probe.getsockname()[1]
@@ -72,7 +94,7 @@ def resolve(binary, plugins, queries, env=ENV, before=None, after=None, exchange
                     if not data:
                         raise AssertionError(logs)
                     logs.extend(data)
-                if before or after:
+                if before or after or wait_go:
                     until = time.monotonic() + 3
                     while True:
                         try:
@@ -82,6 +104,8 @@ def resolve(binary, plugins, queries, env=ENV, before=None, after=None, exchange
                             if time.monotonic() >= until:
                                 raise
                             time.sleep(.01)
+                if wait_go:
+                    wait_go_shutdown_handler(port)
                 if before:
                     before(port)
                 s.settimeout(2)
@@ -115,9 +139,22 @@ def resolve(binary, plugins, queries, env=ENV, before=None, after=None, exchange
                     after(port)
                 return results
         finally:
+            verify_dump = dump_path is not None and sys.exc_info()[0] is None
             proc.terminate()
-            proc.wait(timeout=3)
-            proc.stdout.close()
+            try:
+                code = proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+                raise
+            finally:
+                proc.stdout.close()
+            if verify_dump:
+                if code != 0:
+                    raise AssertionError((binary, "cache writer exit", code))
+                with Path(dump_path).open("rb") as snapshot:
+                    if snapshot.read(2) != b"\x1f\x8b":
+                        raise AssertionError((binary, "invalid cache dump header"))
 
 
 def sequence(tag, *steps):
@@ -665,7 +702,7 @@ class Parity(unittest.TestCase):
                     self.assertEqual(result[7], 1)
                     self.assertTrue(result.endswith(opt(scope)), result.hex())
                     self.assertEqual(result[-1-len(opt(scope))], subnet)
-                resolve(writer, plugins, [], exchange=lambda c, a: ask(c, a, 2, True))
+                resolve(writer, plugins, [], exchange=lambda c, a: ask(c, a, 2, True), dump_path=path)
                 def restore(c, a):
                     ask(c, a, 2, False)
                     ask(c, a, 3, True)
@@ -2009,9 +2046,7 @@ $GENERATE 1-2 new$ A (
                                  "black_hole " + address + " 2001:db8::1"),
                     ]
                 queries = [("MiXeD.test", 1), ("negative.test", 1), ("mixed.test", 28)]
-                first = resolve(writer, plugins("192.0.2.10", 30), queries)
-                self.assertTrue(path.exists())
-                self.assertEqual(path.read_bytes()[:2], b"\x1f\x8b")
+                first = resolve(writer, plugins("192.0.2.10", 30), queries, dump_path=path)
                 after = resolve(reader, plugins("192.0.2.20", 0), queries + [("new.test", 1)])
                 self.assertEqual(after[0][-1][1], first[0][-1][1])
                 self.assertGreater(after[0][-1][0][2], 0)
