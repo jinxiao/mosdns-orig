@@ -635,6 +635,52 @@ class Parity(unittest.TestCase):
                                      env=ENV, capture_output=True, timeout=3)
             self.assertNotEqual(invalid.returncode, 0)
 
+    def test_weak_config_types(self):
+        plugins = [
+            dict(type="sleep", tag="wait", args=dict(Duration="0x1")),
+            dict(type="domain_set", tag="sites", args=dict(
+                exps="full:local.test", auto_reload="FALSE", manual_reload=0)),
+            dict(type="hosts", tag="h", args=dict(entries="local.test 192.0.2.91")),
+            dict(type="cache", tag="store", args=dict(size="0o20", nxdomain_ttl="30")),
+            dict(type="rate_limiter", tag="limit", args=dict(qps="3.5", burst="4")),
+            dict(type="forward", tag="unused", args=dict(
+                timeout_ms="1_500", retries="1", health_check=dict(enabled="0"),
+                upstreams=dict(addr="tcp://127.0.0.1:1", enable_pipeline="True",
+                               idle_timeout="30", dial_addr="127.0.0.1"))),
+            dict(type="sequence", tag="local", args=dict(matches="qname $sites", exec="$h")),
+            sequence("main", "$wait", "$store", "$local", dict(matches="!has_resp", exec="reject 3"))]
+        results = self.compare(plugins, [("local.test", 1), ("other.test", 1)])
+        self.assertEqual(results[0][-1][1], socket.inet_aton("192.0.2.91"))
+        self.assertEqual(results[1][0] & 15, 3)
+        with tempfile.TemporaryDirectory() as folder:
+            for extension in ("json", "yaml"):
+                path = Path(folder) / ("weak." + extension)
+                for extra, ok in [
+                    ({}, True),
+                    (dict(type="sequence", args=[dict(matches=None, exec="reject")]), True),
+                    (dict(type="forward", args=dict(health_check=dict(enabled=None),
+                         upstreams=[dict(addr="127.0.0.1:1", dial_addr=None, idle_timeout=None)])), True),
+                    (dict(type="hosts", args=dict(entries=None)), True),
+                    (dict(type="sleep", args=dict(duration=None)), True),
+                    (dict(type="sleep", args=dict(duration="+1")), False),
+                    (dict(type="sleep", args=dict(duration="-0")), False),
+                    (dict(type="rate_limiter", args=dict(qps="1_000.5")), True),
+                    (dict(type="rate_limiter", args=dict(qps="0x1.8p1")), True),
+                    (dict(type="rate_limiter", args=dict(qps="1__0")), False),
+                    (dict(type="sleep", args=dict(duration="08")), False),
+                    (dict(type="sleep", args=dict(duration="0x-2")), False),
+                    (dict(type="sleep", args=dict(duratio="10")), False),
+                    (dict(type="domain_set", args=dict(auto_reload="on")), False),
+                ]:
+                    path.write_text(json.dumps(dict(
+                        log=dict(production="0", sampling=dict(initial="20", enabled="T")),
+                        api=dict(status="true", status_details="f"),
+                        plugins=plugins + ([extra] if extra else []))))
+                    for binary in (GO, RUST):
+                        p = subprocess.run([binary, "config", "check", "-c", path],
+                                           env=ENV, capture_output=True, timeout=5)
+                        self.assertEqual(p.returncode == 0, ok, (binary, extra, p.stdout, p.stderr))
+
     def test_config_formats_and_includes(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

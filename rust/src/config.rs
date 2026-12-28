@@ -95,6 +95,7 @@ pub struct Fallback {
 }
 
 mod address;
+mod decode;
 pub use address::Address;
 
 pub struct Listener {
@@ -470,7 +471,7 @@ fn expand(
 ) -> Result<()> {
     ensure!(depth <= 8, "maximum include depth reached");
     for path in &cfg.include {
-        let mut child = crate::cli::read(path)?;
+        let mut child = decode::decode(crate::cli::read(path)?)?;
         expand(&mut child, depth + 1, plugins, tags).with_context(|| format!("include {path}"))?;
     }
     for mut plugin in cfg.plugins.drain(..) {
@@ -489,12 +490,12 @@ fn expand(
 }
 
 pub fn load(path: &str) -> Result<Plan> {
-    build(crate::cli::read(path)?)
+    build(decode::decode(crate::cli::read(path)?)?)
 }
 
 #[cfg(test)]
 pub fn compile(yaml: &str) -> Result<Plan> {
-    build(serde_yaml_ng::from_str(yaml)?)
+    build(decode::decode(serde_yaml_ng::from_str(yaml)?)?)
 }
 
 fn build(mut cfg: Config) -> Result<Plan> {
