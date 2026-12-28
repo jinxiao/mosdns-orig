@@ -238,6 +238,8 @@ cargo build --release --locked
 python3 tests/udp.py target/release/mosdns-rust -v
 # 在仓库根目录构建 mosdns-go 后，比较 Go 和 Rust 的实际应答
 python3 tests/parity.py ../mosdns-go target/release/mosdns-rust -v
+# 可选。逐个替换配置清单中的标量，输出每组检查的退出码
+MOSDNS_TEST_SCALARS=1 python3 tests/parity.py ../mosdns-go target/release/mosdns-rust -k enabled_plugin_inventory > scalars.jsonl
 ```
 
 在 x86-64 Linux 上，安装 musl-gcc 与 Rust 对应目标后，也可以在同一主机验证静态构建。测试脚本用 `MOSDNS_TEST_LIBC` 区分目标程序和 Python 所使用的 C 库。它会检查静态版的追踪和启动参数，并验证采样接口没有注册。

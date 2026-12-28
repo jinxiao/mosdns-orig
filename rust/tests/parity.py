@@ -2084,6 +2084,50 @@ $GENERATE 1-2 new$ A (
                        check=True, capture_output=True)
         return cert, key
 
+    def compare_scalar_options(self, path, config, named):
+        # Vary one scalar at a time while retaining valid referenced tags,
+        # data files and TLS key pairs. Keep temporary mutations local.
+        def fields(prefix, example):
+            if isinstance(example, list):
+                if example and isinstance(example[0], dict):
+                    yield from fields(prefix, example[0])
+            elif isinstance(example, dict):
+                for key, value in example.items():
+                    label = f"{prefix}.{key}"
+                    if isinstance(value, (dict, list)):
+                        yield from fields(label, value)
+                    else:
+                        yield label, example, key, value
+
+        def run(binary, command):
+            return subprocess.run([binary, *command, "-c", path], env=ENV, cwd=path.parent,
+                                  capture_output=True, timeout=5).returncode
+
+        for name, example in [*named.items(), ("api", config["api"]), ("log", config["log"])]:
+            for label, parent, key, default in fields(name, example):
+                values = [None, "", False, -1]
+                if type(default) is int:
+                    values.extend(["-1", "0x10", 1.25])
+                for value in values:
+                    with self.subTest(field=label, value=value):
+                        parent[key] = value
+                        try:
+                            path.write_text(json.dumps(config))
+                        finally:
+                            parent[key] = default
+                        go, rust = [run(binary, ("config", "check")) for binary in (GO, RUST)]
+                        print(json.dumps(dict(field=label, input=value, go=go, rust=rust, same=go == rust)))
+                        self.assertIn(go, (0, 1))
+                        if label == "api.http" and (value is False or value == -1):
+                            # Go defers validation of these portless addresses
+                            # until startup. Neither program can listen there.
+                            self.assertEqual((go, rust), (0, 1))
+                            path.write_text(json.dumps(dict(api=dict(http=value))))
+                            for binary in (GO, RUST):
+                                self.assertEqual(run(binary, ("start",)), 1)
+                        else:
+                            self.assertEqual(go, rust)
+
     def test_enabled_plugin_inventory(self):
         # Compare each registration kind separately. Some packages (mark,
         # sequence, dual_selector) register several independent entry points.
@@ -2214,6 +2258,9 @@ $GENERATE 1-2 new$ A (
                 self.assertEqual(proc.returncode, 0, (binary, proc.stdout[-500:], proc.stderr[-500:]))
                 if binary == RUST:
                     self.assertIn(b"native Rust",proc.stdout)
+
+            if os.getenv("MOSDNS_TEST_SCALARS") == "1":
+                self.compare_scalar_options(path, config, named)
 
             # Also construct the full registry at runtime. Keep all forward
             # and firewall actions unreachable and all listeners on loopback.
