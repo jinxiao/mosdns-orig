@@ -374,6 +374,78 @@ mod tests {
     use crate::wire::Query;
 
     #[test]
+    fn repeated_hits_still_evict_the_least_recent_key() {
+        let cache = Cache::new(Options::with_size(2)).unwrap();
+        let query = |label| {
+            let mut packet = *b"\0*\x01\0\0\x01\0\0\0\0\0\0\x01a\0\0\x01\0\x01";
+            packet[13] = label;
+            Query::parse(&packet).unwrap().into_owned()
+        };
+        let [a, b, c] = [b'a', b'b', b'c'].map(query);
+        let reply = |q: &Query| q.local(&["192.0.2.1".parse().unwrap()]).unwrap();
+        let check = |q: &Query| {
+            let data = cache.get(q).unwrap().data;
+            assert!(q.matches_question(&data));
+            assert!(data.ends_with(&[192, 0, 2, 1]));
+        };
+        cache.put(&a, &reply(&a), None);
+        cache.put(&b, &reply(&b), None);
+        for _ in 0..3 {
+            check(&a);
+            assert!(cache.get(&c).is_none());
+        }
+        cache.put(&c, &reply(&c), None);
+        assert!(cache.get(&b).is_none());
+        check(&c);
+        check(&a);
+    }
+
+    #[test]
+    #[ignore = "cache lookup benchmark"]
+    fn bench_lookup_distribution() {
+        use std::hint::black_box;
+        let cache = Cache::new(Options::with_size(16384)).unwrap();
+        let queries: Vec<_> = (0..16384u32)
+            .map(|i| {
+                let mut packet = *b"\0*\x01\0\0\x01\0\0\0\0\0\0\x04name\x04test\0\0\x01\0\x01";
+                packet[13..17].copy_from_slice(&i.to_be_bytes());
+                Query::parse(&packet).unwrap().into_owned()
+            })
+            .collect();
+        for q in &queries[..8192] {
+            cache.put(q, &q.local(&["192.0.2.1".parse().unwrap()]).unwrap(), None);
+        }
+        // Keep every hit on the aged TTL path, even in the warmup round.
+        let saved = Instant::now() - Duration::from_secs(2);
+        for shard in &cache.shards {
+            for (_, entry) in shard.lock().unwrap().iter_mut() {
+                entry.saved = saved;
+            }
+        }
+        let n = if cfg!(debug_assertions) { 8192 } else { 262144 };
+        for round in 0..6 {
+            for (name, start, mask) in [
+                ("hot", 0, 0),
+                ("few", 0, 7),
+                ("many", 0, 8191),
+                ("miss", 8192, 8191),
+            ] {
+                let begin = Instant::now();
+                let mut hits = 0;
+                for i in 0..n {
+                    let q = &queries[start + (i & mask)];
+                    hits += usize::from(black_box(cache.get(black_box(q))).is_some());
+                }
+                let elapsed = begin.elapsed().as_nanos() as f64 / n as f64;
+                assert_eq!(hits, if start == 0 { n } else { 0 });
+                if round != 0 {
+                    println!("round={round} lookup={name} ns={elapsed:.2}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn packed_ttl_positions_stay_out_of_responses() {
         let raw =
             b"\0\x01\x01\0\0\x01\0\0\0\0\0\x01\x01x\0\0\x01\0\x01\0\0\x29\x04\xd0\0\0\0\0\0\0";
