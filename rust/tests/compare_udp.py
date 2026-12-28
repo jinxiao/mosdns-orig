@@ -11,6 +11,7 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 CASES = {"cached": [], "local": [], "codes": [], "marks": [], "marks-small": [],
+         "regex-hit": [], "regex-miss": [],
          "svcb": ["--forward-svcb"], "https": ["--forward-https"], "alpn": ["--forward-alpn"],
          "txt-long": ["--forward-txt-long"], "txt-mixed": ["--forward-txt-mixed"],
          "txt": ["--forward-txt"], "srv": ["--forward-srv"], "naptr": ["--forward-naptr"],
@@ -33,7 +34,7 @@ def wait_ready(proc, marker, log):
 def trial(case, engine, binary, client, cores, wildcard=False):
     source = "forward.yaml" if CASES[case] else "core.yaml"
     cfg = (ROOT / "examples" / source).read_text().replace("level: warn", "level: info")
-    if case in ("local", "codes", "marks", "marks-small"):
+    if case in ("local", "codes", "marks", "marks-small", "regex-hit", "regex-miss"):
         cached = "      - exec: $local_cache\n      - matches: has_resp\n        exec: accept\n"
         if cfg.count(cached) != 1:
             raise ValueError("unexpected cache rules in core.yaml")
@@ -45,6 +46,17 @@ def trial(case, engine, binary, client, cores, wildcard=False):
             if cfg.count(needle) != 1:
                 raise ValueError("unexpected local rule in core.yaml")
             cfg = cfg.replace(needle, f"exec: mark {values}\n      - matches: mark {count-1}")
+        if case in ("regex-hit", "regex-miss"):
+            names = [f"regexp:^host{i:03}[.]test$" for i in range(256)]
+            if case == "regex-hit":
+                names[-1] = "regexp:^local[.]test$"
+            needle = "matches: qname domain:local.test"
+            if cfg.count(needle) != 1 or cfg.count("plugins:\n") != 1:
+                raise ValueError("unexpected plugin list in core.yaml")
+            provider = "  - tag: sites\n    type: domain_set\n    args:\n      exps: "
+            cfg = cfg.replace("plugins:\n", "plugins:\n" + provider + json.dumps(names) + "\n")
+            condition = "qname $sites" if case == "regex-hit" else "!qname $sites"
+            cfg = cfg.replace(needle, "matches: " + json.dumps(condition))
         if case == "codes":
             # Put the A record last to measure a full scan on the old build.
             codes = " ".join(map(str, range(4096, 0, -1)))

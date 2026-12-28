@@ -375,6 +375,8 @@ env -u MOSDNS_GO MOSDNS_WORKERS=1 target/release/mosdns-rust start -c examples/c
 python3 tests/compare_udp.py ../mosdns-go target/release/mosdns-rust
 ```
 
+使用 `--cases regex-hit regex-miss` 对照 [大型正则列表](PARITY.md#大型正则列表)中的精确匹配路径。两个场景均禁用缓存，以 256 条首尾锚定的域名正则匹配 `local.test`。未命中场景将条件取反，两组都返回相同的地址记录。此测试不衡量复杂正则的分组查询。
+
 使用 `--cases codes` 单独测试数字列表。此场景关闭缓存，将本地应答的匹配条件改成 4,096 个倒序排列的 qtype，查询命中最后的 A 类型。比较旧版 Rust 时加 `--baseline-rust` 并将第一个路径改为旧版可执行文件。
 
 每行 JSON 给出单轮结果或场景汇总。QPS 和 P50、P99 各取多轮中位数。延迟从一批 64 条请求开始发送算起，到最后一个应答校验完成为止，单位为微秒。服务进程 CPU 秒数取算术平均值，来自 /proc，包括启动与预热，精度受系统时钟节拍限制。
