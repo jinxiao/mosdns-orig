@@ -174,25 +174,30 @@ const STATUS_GET: &[&str] = &[
     "/status/upstreams",
 ];
 
+fn directory_reply(header: bytes::Bytes, entries: bytes::Bytes) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    use bytes::Buf;
+    (
+        [
+            ("content-type", "text/plain; charset=utf-8"),
+            ("cache-control", "no-store"),
+            ("x-content-type-options", "nosniff"),
+        ],
+        header.chain(entries),
+    )
+        .into_response()
+}
+
 // Go returns its API directory when the status page isn't mounted.
-// Use fixed paths so query strings and request bodies are never echoed.
 fn help_routes(directory: bytes::Bytes, disabled_local: bool) -> Router {
     use axum::routing::{MethodFilter, on};
-    use bytes::{Buf, Bytes};
-
     let route = |path: &'static str, method: &'static str, filter| {
-        let header = Bytes::from(format!("Invalid request {method} {path}\n\n"));
+        let header = bytes::Bytes::from(format!("Invalid request {method} {path}\n\n"));
         let entries = directory.clone();
-        on(filter, move || async move {
-            (
-                [
-                    ("content-type", "text/plain; charset=utf-8"),
-                    ("cache-control", "no-store"),
-                    ("x-content-type-options", "nosniff"),
-                ],
-                header.chain(entries),
-            )
-        })
+        on(
+            filter,
+            move || async move { directory_reply(header, entries) },
+        )
     };
     let mut router = Router::new().route("/", route("/", "GET", MethodFilter::GET));
     if disabled_local {
@@ -205,6 +210,22 @@ fn help_routes(directory: bytes::Bytes, disabled_local: bool) -> Router {
         );
     }
     router
+}
+
+// Install this only on the loopback router, before adding plugin and
+// profiling routes. Neither the query string nor the body belongs in help.
+fn local_method_help(mut router: Router, directory: bytes::Bytes) -> Router {
+    use axum::{extract::Request, routing::head};
+    let help = move |req: Request| async move {
+        let header = format!("Invalid request {} {}\n\n", req.method(), req.uri().path());
+        directory_reply(header.into(), directory)
+    };
+    // Axum otherwise treats HEAD as GET. Go returns directory metadata
+    // instead of running the asset or metrics handler.
+    for path in STATUS_GET.iter().copied().chain(["/", "/metrics"]) {
+        router = router.route(path, head(help.clone()));
+    }
+    router.method_not_allowed_fallback(help)
 }
 
 impl Registry {
@@ -457,23 +478,25 @@ impl Background {
                 self.registry.caches.clone(),
                 workers.clone(),
             ));
-            let router = Router::new()
-                .route("/metrics", axum::routing::get(move || scraper.scrape()))
-                .route("/plugins/{tag}/reload", post(manual))
-                .with_state(Arc::new(self.registry.manual))
-                .merge(help_routes(
-                    directory,
-                    local && self.registry.status.is_none(),
-                ))
+            let mut router =
+                help_routes(directory.clone(), local && self.registry.status.is_none())
+                    .route("/metrics", axum::routing::get(move || scraper.scrape()));
+            if let Some(status) = self.registry.status {
+                router = router.merge(status.build().router());
+            }
+            if local {
+                router = local_method_help(router, directory);
+            }
+            let router = router
+                .merge(
+                    Router::new()
+                        .route("/plugins/{tag}/reload", post(manual))
+                        .with_state(Arc::new(self.registry.manual)),
+                )
                 .fallback_service(crate::cache::api::router(
                     self.registry.caches,
                     self.registry.reverse,
                 ));
-            let router = if let Some(status) = self.registry.status {
-                router.merge(status.build().router())
-            } else {
-                router
-            };
             #[cfg(all(target_os = "linux", target_has_atomic = "64"))]
             let router = if let Some(profile) = profile {
                 router.merge(profile::router(workers, profile))

@@ -5056,6 +5056,45 @@ $GENERATE 1-2 new$ A (
                         env=dict(ENV, MOSDNS_PPROF=str(int(status))))
             self.assertEqual(*results)
 
+    def test_loopback_api_methods(self):
+        paths = ["/", "/metrics", "/status", "/status/", "/status/app.js", "/status/style.css",
+                 "/status/flow.js", "/status/graph", "/status/upstreams", "/status/trace"]
+        methods = ("GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS")
+        plugins = [dict(tag="store", type="cache"), sequence("main", "reject 3")]
+        def run(binary, status):
+            rows = []
+            def check(port):
+                for path in paths:
+                    for method in methods:
+                        if method == ("POST" if path == "/status/trace" else "GET"):
+                            continue
+                        c = HTTPConnection("127.0.0.1", port, timeout=3)
+                        try:
+                            target = path + "?token=private" if binary == RUST else path
+                            c.request(method, target, body=b"ignored")
+                            r = c.getresponse()
+                            body = r.read()
+                            self.assertEqual(r.status, 200, (method, path))
+                            self.assertEqual(r.getheader("Content-Type"), "text/plain; charset=utf-8")
+                            if method == "HEAD":
+                                self.assertEqual(body, b"")
+                                continue
+                            lines = body.decode().splitlines()
+                            self.assertEqual(lines[:3], [f"Invalid request {method} {path}", "",
+                                                         "Available api urls:"])
+                            self.assertNotIn(b"ignored", body)
+                            self.assertNotIn(b"private", body)
+                            self.assertIn("GET /plugins/store/flush", lines)
+                            self.assertEqual("POST /status/trace" in lines, status)
+                            rows.append([line for line in lines if "/debug/pprof" not in line])
+                        finally:
+                            c.close()
+            resolve(binary, plugins, [], before=check, api_options=dict(status=status))
+            return rows
+        for active in (False, True):
+            with self.subTest(status=active):
+                self.assertEqual(run(GO, active), run(RUST, active))
+
     def test_disabled_status_directory(self):
         plugins = [dict(type="cache", tag="store"),
                    sequence("main", "debug_print traced", "black_hole 192.0.2.65")]
