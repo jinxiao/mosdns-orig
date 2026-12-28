@@ -2784,6 +2784,46 @@ $GENERATE 1-2 new$ A (
                                            env=ENV, capture_output=True, timeout=5)
                     self.assertNotEqual(check.returncode, 0, (binary, pattern))
 
+    def test_nested_go_regexps(self):
+        def wrap(body, count, left="(", right=")"):
+            return left * count + body + right * count
+
+        deep = wrap(r"^deep[.]test$", 998)
+        other = wrap(r"^alias[.]test$", 1500, "(?:")
+        hosts = dict(type="hosts", tag="h", args=dict(entries=[
+            r"regexp:^first[.]test$ 192.0.2.1",
+            f"regexp:{deep} 192.0.2.2",
+            f"regexp:{other} 192.0.2.3",
+            r"regexp:^last[.]test$ 192.0.2.4"]))
+        names = ["first.test", "DEEP.test", "alias.test", "last.test", "x.deep.test"]
+        results = self.compare([hosts, sequence("main", "$h",
+            dict(matches="has_resp", exec="accept"), "reject 3")], [(name, 1) for name in names])
+        self.assertEqual([r[-1][1][-1] for r in results[:-1]], [1, 2, 3, 4])
+        self.assertEqual(results[-1][0] & 15, 3)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "depth.json"
+            for expr, limit, left, right in [
+                ("abc", 999, "(", ")"), ("a|b|bc", 998, "(", ")"),
+                ("a|bc|b", 996, "(", ")"), ("a|ab|abc", 995, "(", ")"),
+                ("(?i:é|Éb|Ébc)", 995, "(", ")"), ("(?i:σ|Σb|ςbc)", 995, "(", ")"),
+                ("[ab]|[ba]c|[ab]cd", 995, "(", ")"),
+                ("a{2,2}|a{2,2}b|a{2,2}bc", 995, "(", ")"),
+                ("b", 500, "(?:a", "){0}"), ("b", 500, "(?:a", "){1}"),
+                ("x", 4727, "(?:a", ")"), ("x", 3342, "(?:", "ab)"),
+            ]:
+                for count in [limit, limit+1]:
+                    rule = "regexp:" + wrap(expr, count, left, right)
+                    path.write_text(json.dumps(dict(plugins=[dict(type="domain_set", tag="d",
+                                                                 args=dict(exps=[rule]))])))
+                    for binary in (GO, RUST):
+                        check = subprocess.run([binary, "config", "check", "-c", path],
+                                               env=ENV, capture_output=True, timeout=10)
+                        self.assertGreaterEqual(check.returncode, 0)
+                        self.assertNotIn(b"panic", check.stderr.lower())
+                        self.assertEqual(check.returncode == 0, count == limit,
+                                         (binary, expr, count, check.stderr[-300:]))
+
     def test_unicode_regexp_properties(self):
         fields = dict(ENV, SCRIPT="\U00016ea0\U00010940\U00011db0\U0001e6c0",
                       LOWER="\U00016ebb", MARK="\u0345", OTHER="\u0295")

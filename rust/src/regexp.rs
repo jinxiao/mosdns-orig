@@ -4,6 +4,7 @@ use anyhow::{Result, ensure};
 use regex_automata::{Input, MatchKind, PatternSet, meta::Regex, nfa::thompson::WhichCaptures};
 use regex_syntax::hir::{Hir, HirKind, Look};
 use std::collections::HashSet;
+mod depth;
 mod prefix;
 #[cfg(test)]
 mod reference;
@@ -103,13 +104,23 @@ fn compile_set(
 ) -> Result<Patterns> {
     let mut budget = MAX_EXPANSION;
     let mut expressions = Vec::new();
+    let mut deep = Vec::new();
     for s in patterns {
         let input = s.as_ref();
         let pattern = translate(input, input.len().saturating_add(budget))?;
         budget = budget
             .checked_sub(pattern.len().saturating_sub(input.len()))
             .ok_or_else(|| anyhow::anyhow!("regexp expansion too large"))?;
-        let hir = regex_syntax::parse(&pattern)?;
+        let hir = match regex_syntax::parse(&pattern) {
+            Err(regex_syntax::Error::Parse(e))
+                if matches!(e.kind(), regex_syntax::ast::ErrorKind::NestLimitExceeded(_)) =>
+            {
+                deep.push((expressions.len(), pattern));
+                expressions.push(Hir::empty());
+                continue;
+            }
+            result => result?,
+        };
         // Only boolean domain matchers can merge literals into full names.
         // For value lookups (hosts, redirect) this would change precedence.
         if let Some(full) = &mut full
@@ -120,7 +131,15 @@ fn compile_set(
             expressions.push(hir);
         }
     }
-    Patterns::build(&expressions, NFA_LIMIT)
+    if deep.is_empty() {
+        return Patterns::build(&expressions, NFA_LIMIT);
+    }
+    depth::on_stack(|| {
+        for (id, pattern) in deep {
+            expressions[id] = depth::parse(&pattern)?;
+        }
+        Patterns::build(&expressions, NFA_LIMIT)
+    })
 }
 
 fn translate(pattern: &str, limit: usize) -> Result<String> {
@@ -642,6 +661,58 @@ fn escape(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deep_regexps_keep_indices_and_go_height_limits() {
+        let grouped = |name: &str, depth: usize| {
+            format!("{}{}{}", "(".repeat(depth), name, ")".repeat(depth))
+        };
+        let set = compile(["^first$".into(), grouped("abc", 999), "^last$".into()]).unwrap();
+        for (id, name) in ["first", "abc", "last"].iter().enumerate() {
+            assert_eq!(set.first_match(name), Some(id));
+        }
+        assert_eq!(set.first_match("none"), None);
+        for (body, limit) in [
+            ("a|b", 999),
+            ("a|b|bc", 998),
+            ("a|bc|b", 996),
+            ("a|ab|abc", 995),
+            ("a|ab|ac", 997),
+            ("ab|ac|bc|bd", 997),
+            ("a|(?:ab)", 997),
+            ("[ab]|[ba]c|[ab]cd", 995),
+            ("[ab]a|[ab]b", 998),
+            ("a{2,2}|a{2,2}b|a{2,2}bc", 995),
+            ("(?i:[a]|ab)", 997),
+            ("(?s:.a)|.b", 997),
+            ("(?i)a", 999),
+            ("(?i:é|Éb|Ébc)", 995),
+            ("(?i:σ|Σb|ςbc)", 995),
+        ] {
+            assert!(compile([grouped(body, limit)]).is_ok(), "{body}");
+            assert!(compile([grouped(body, limit + 1)]).is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn deep_repetitions_are_checked_before_simplification() {
+        for end in ["){0}", "){1}"] {
+            let nested = |depth| format!("{}b{}", "(?:a".repeat(depth), end.repeat(depth));
+            assert!(compile([nested(500)]).is_ok());
+            assert!(compile([nested(501)]).is_err());
+        }
+        let wrapped =
+            |body: &str, depth| format!("{}{}{}", "(?:".repeat(depth), body, ")".repeat(depth));
+        assert!(compile([wrapped("x", 5000)]).unwrap().is_match("x"));
+        assert!(compile([wrapped("x", 16385)]).is_err());
+        assert!(
+            compile([wrapped(r"^\x{d800}$", 999)])
+                .unwrap()
+                .is_match("�")
+        );
+        assert!(!compile([wrapped(r"\x{d800}", 999)]).unwrap().is_match("�"));
+        assert!(compile([wrapped(r"^\x{d800}$", 1025)]).is_err());
+    }
 
     #[test]
     fn split_regexps_keep_the_original_value_indices() {

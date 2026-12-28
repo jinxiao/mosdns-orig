@@ -396,7 +396,24 @@ impl Program<'_> {
 }
 
 pub(super) fn translate(out: String, markers: &[(usize, u32)]) -> Result<String> {
-    let ast = ast::parse::Parser::new().parse(&out)?;
+    match ast::parse::Parser::new().parse(&out) {
+        Ok(ast) => rewrite(out, markers, ast),
+        Err(e) if matches!(e.kind(), ast::ErrorKind::NestLimitExceeded(_)) => {
+            super::depth::on_stack(|| {
+                // Unlike general parsing this visitor descends into
+                // syntactic groups, including noncapturing ones.
+                let ast = ast::parse::ParserBuilder::new()
+                    .nest_limit(1024)
+                    .build()
+                    .parse(&out)?;
+                rewrite(out, markers, ast)
+            })
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn rewrite(out: String, markers: &[(usize, u32)], ast: Ast) -> Result<String> {
     let mut program = Program {
         source: &out,
         sets: Vec::new(),
