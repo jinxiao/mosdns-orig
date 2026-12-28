@@ -40,6 +40,7 @@ mod redirect;
 mod regexp;
 mod reload;
 mod reverse;
+mod scalar;
 mod secure;
 mod selector;
 mod sets;

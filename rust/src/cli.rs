@@ -96,7 +96,7 @@ fn commands(descriptions: bool) -> Command {
             .require_equals(true)
             .default_missing_value("true")
             .default_value("false")
-            .value_parser(clap::value_parser!(bool))
+            .value_parser(|s: &str| crate::scalar::boolean(s).ok_or("expected a boolean"))
     };
     let mut probe = cmd("probe", "Test a TCP or TLS DNS server");
     for (name, about) in [
@@ -143,8 +143,12 @@ fn commands(descriptions: bool) -> Command {
                     Arg::new("cpu")
                         .long("cpu")
                         .value_name("N")
-                        .allow_negative_numbers(true)
-                        .value_parser(clap::value_parser!(isize))
+                        .allow_hyphen_values(true)
+                        .value_parser(|s: &str| {
+                            crate::scalar::integer(s)
+                                .and_then(|value| isize::try_from(value).ok())
+                                .ok_or("expected an integer")
+                        })
                         .help(help("Worker count")),
                 )
                 .arg(switch("as-service").hide(true)),
@@ -261,4 +265,40 @@ pub fn parse(args: &[String]) -> Result<Option<Options>> {
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+    #[test]
+    fn cpu_and_service_flags() {
+        for (text, expected) in [
+            ("1_0", 10),
+            ("010", 8),
+            ("0o10", 8),
+            ("0b1_0", 2),
+            ("0X_10", 16),
+            ("-0x10", 0),
+        ] {
+            let opts = parse(&[
+                "start".into(),
+                "--cpu".into(),
+                text.into(),
+                "--as-service=T".into(),
+            ])
+            .unwrap()
+            .unwrap();
+            assert_eq!(opts.workers, expected);
+            assert!(opts.as_service);
+        }
+        for bad in [
+            "--cpu=08",
+            "--cpu=",
+            "--cpu=1__0",
+            "--as-service=",
+            "--as-service=on",
+        ] {
+            assert!(parse(&["start".into(), bad.into()]).is_err());
+        }
+    }
 }

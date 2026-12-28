@@ -101,6 +101,8 @@ listen 可指定 IP、主机名或带作用域的 IPv6 地址，例如 `localhos
 
 ### 命令补全与系统服务
 
+`start --cpu` 按 Go 的整数语法解析，支持十进制、二进制、八进制和十六进制。例如 `0x10` 表示 16，`010` 表示 8。正值优先于 `MOSDNS_WORKERS`，运行时最多 256 个工作线程。命令行布尔开关接受 `1`、`t`、`T`、`true`、`True`、`TRUE` 或对应的 `0`、`f`、`F`、`false`、`False`、`FALSE`。指定值时使用等号，例如 `--no-descriptions=1`。
+
 使用 `mosdns-rust help` 或 `mosdns-rust help service install` 查看命令。用 `mosdns-rust completion bash` 输出补全脚本，也支持 zsh、fish 和 powershell。可加 `--no-descriptions` 省略说明。差分测试会在可用时调用 Bash 和 Zsh 检查语法，并通过 Fish 和 PowerShell（`pwsh`）验证实际补全结果。
 
 在 Linux 上执行 `mosdns-rust service install -d /etc/mosdns -c config.yaml` 创建并启用服务，默认工作目录为可执行文件所在目录。安装需要系统服务管理权限，只应使用受信任的程序、目录和配置。已有同名服务时请先核实来源。命令操作的服务名和 Go 版相同，不能覆盖发行包安装的脚本。用 `service start` 启动服务，另有 stop、restart、status。卸载前先停止服务，再用 `service uninstall` 禁用并移除由本程序安装的文件。

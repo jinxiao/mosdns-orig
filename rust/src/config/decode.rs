@@ -45,10 +45,11 @@ fn coerce(field: &str, value: &mut Value) -> Result<()> {
         | "handle_ptr"
         | "always_standby" => match value {
             Value::String(s) => {
-                *value = Value::Bool(match s.as_str() {
-                    "true" | "True" | "TRUE" | "t" | "T" | "1" => true,
-                    "false" | "False" | "FALSE" | "f" | "F" | "0" | "" => false,
-                    _ => anyhow::bail!("invalid boolean for {field}"),
+                *value = Value::Bool(if s.is_empty() {
+                    false
+                } else {
+                    crate::scalar::boolean(s)
+                        .with_context(|| format!("invalid boolean for {field}"))?
                 })
             }
             Value::Null if !matches!(field, "status" | "production" | "enabled") => {
@@ -244,33 +245,13 @@ fn hex_float(text: &str) -> Option<f64> {
     value.is_finite().then_some(value)
 }
 
-// strconv.ParseInt with base 0 recognizes signed hex, octal and binary.
 fn integer(text: &str) -> Option<Value> {
     if text.is_empty() {
         return Some(0.into());
     }
-    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
-    let (radix, digits) = match digits.as_bytes() {
-        [b'0', b'x' | b'X', ..] => (16, &digits[2..]),
-        [b'0', b'o' | b'O', ..] => (8, &digits[2..]),
-        [b'0', b'b' | b'B', ..] => (2, &digits[2..]),
-        [b'0', ..] => (8, digits),
-        _ => (10, digits),
-    };
-    if digits.starts_with(['+', '-'])
-        || digits.ends_with('_')
-        || digits.contains("__")
-        || (radix == 10 && digits.starts_with('_'))
-    {
-        return None;
-    }
-    let clean = digits.replace('_', "");
-    if clean.starts_with(['+', '-']) {
-        return None;
-    }
-    let number = i128::from_str_radix(&clean, radix).ok()?;
+    let number = crate::scalar::integer(text)?;
     if text.starts_with('-') {
-        Some(i64::try_from(-number).ok()?.into())
+        Some(i64::try_from(number).ok()?.into())
     } else {
         Some(u64::try_from(number).ok()?.into())
     }

@@ -886,6 +886,26 @@ class Parity(unittest.TestCase):
                                      env=ENV, capture_output=True, timeout=3)
             self.assertNotEqual(invalid.returncode, 0)
 
+    def test_cli_scalar_flags(self):
+        for binary in (GO, RUST):
+            def run(*args, ok=True):
+                proc = subprocess.run([binary, *args], capture_output=True, timeout=4, env=ENV)
+                self.assertEqual(proc.returncode == 0, ok, (binary, args, proc.stderr))
+                return proc.stdout
+            for values in [("true", "True", "TRUE", "t", "T", "1"),
+                           ("false", "False", "FALSE", "f", "F", "0")]:
+                expected = run("completion", "fish", "--no-descriptions=" + values[0])
+                for text in values:
+                    self.assertEqual(run("completion", "fish", "--no-descriptions=" + text), expected)
+                    run("start", "--as-service=" + text, "--help")
+            for text in ("yes", "off", "TrUe", "2", ""):
+                run("completion", "fish", "--no-descriptions=" + text, ok=False)
+                run("start", "--as-service=" + text, "--help", ok=False)
+            for text in ("1_0", "010", "0o10", "0b1_0", "0X_10", "-0x10", "+2", str(sys.maxsize)):
+                run("start", "--cpu", text, "--help")
+            for text in ("", "08", "1__0", "0x", "-+1", "0b-1", str(sys.maxsize + 1)):
+                run("start", "--cpu=" + text, "--help", ok=False)
+
     def test_fish_and_powershell_completions(self):
         fish, pwsh = shutil.which("fish"), shutil.which("pwsh")
         if not (fish or pwsh):
