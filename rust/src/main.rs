@@ -274,7 +274,7 @@ fn main() -> Result<()> {
     if !options.dir.is_empty() {
         env::set_current_dir(&options.dir).context("change working directory")?;
     }
-    let servers = match config::load(options.config()).and_then(|plan| {
+    let servers = match config::load(options.config(), options.check).and_then(|plan| {
         ensure!(
             options.check || !plan.servers.is_empty() || plan.api.enabled(),
             "no DNS or API listener"

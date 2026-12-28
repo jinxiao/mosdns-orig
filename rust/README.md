@@ -68,7 +68,7 @@ Linux 集合写入直接使用 netfilter netlink，无需调用外部命令。�
 
 ### 配置文件和工作目录
 
-`mosdns-rust config gen config.yaml` 写入与 Go 相同的模板，会覆盖目标文件。`mosdns-rust config conv -i config.yaml -o config.toml` 可在 YAML、JSON 和 TOML 之间转换，目标文件须不存在。转换不展开 include，不保留注释。检查时可以只校验一部分配置，无需监听器。启动时支持只启用管理 API。
+`mosdns-rust config gen config.yaml` 写入与 Go 相同的模板，会覆盖目标文件。`mosdns-rust config conv -i config.yaml -o config.toml` 可在 YAML、JSON 和 TOML 之间转换，目标文件须不存在。转换不展开 include，不保留注释。离线 config check 和 Go 一样校验日志和插件，不启动监听器。api.http 地址格式有误时，Rust 会在标准错误输出警告，退出码仍由配置解码、日志和插件检查决定。start 会在绑定端口前拒绝该地址。启动时支持只启用管理 API。
 
 也支持 `.env` 和 `.dotenv`。例如 `log.level=info` 和 `api.status=false` 使用点号分层。双引号或未加引号的值中，`$NAME` 和 `${NAME}` 优先引用进程环境，再查找文件中已定义的变量。单引号保留原文。请只读取可信配置，环境变量可能包含敏感值。从 dotenv 转换时新建的文件仅属主可读写。输入和展开后的值分别限制为 16 MiB，键最多 64 层，所有赋值累计不超过 100,000 个路径片段。
 

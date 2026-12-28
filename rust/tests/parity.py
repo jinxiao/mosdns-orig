@@ -2118,15 +2118,7 @@ $GENERATE 1-2 new$ A (
                         go, rust = [run(binary, ("config", "check")) for binary in (GO, RUST)]
                         print(json.dumps(dict(field=label, input=value, go=go, rust=rust, same=go == rust)))
                         self.assertIn(go, (0, 1))
-                        if label == "api.http" and (value is False or value == -1):
-                            # Go defers validation of these portless addresses
-                            # until startup. Neither program can listen there.
-                            self.assertEqual((go, rust), (0, 1))
-                            path.write_text(json.dumps(dict(api=dict(http=value))))
-                            for binary in (GO, RUST):
-                                self.assertEqual(run(binary, ("start",)), 1)
-                        else:
-                            self.assertEqual(go, rust)
+                        self.assertEqual(go, rust)
 
     def test_enabled_plugin_inventory(self):
         # Compare each registration kind separately. Some packages (mark,
@@ -3370,6 +3362,35 @@ $GENERATE 1-2 new$ A (
                 self.assertEqual(get(path+"?ip=192.0.2.1"), b"local.test.")
             self.assertEqual(get("/plugins/team/dump"), snapshot)
         resolve(RUST, plugins, [("local.test", 1)], after=check)
+
+    def test_offline_api_address_diagnostics(self):
+        with tempfile.TemporaryDirectory() as folder:
+            config = Path(folder) / "api.json"
+            for address in (False, -1, "private-no-port", "127.0.0.1:99999", "[::1]:bad?"):
+                for binary in (GO, RUST):
+                    with self.subTest(address=address, binary=binary):
+                        config.write_text(json.dumps(dict(api=dict(http=address, status=True))))
+                        check = subprocess.run([binary, "config", "check", "-c", config],
+                                               env=ENV, capture_output=True, timeout=5)
+                        self.assertEqual(check.returncode, 0, check.stderr)
+                        if binary == RUST:
+                            self.assertIn(b"warning: invalid api.http", check.stderr)
+                            self.assertNotIn(b"private-no-port", check.stderr + check.stdout)
+                        start = subprocess.run([binary, "start", "-c", config],
+                                               env=ENV, capture_output=True, timeout=5)
+                        self.assertEqual(start.returncode, 1)
+            config.write_text(json.dumps(dict(api=dict(http="private-no-port"),
+                                              plugins=[dict(type="unknown-plugin")])))
+            for binary in (GO, RUST):
+                check = subprocess.run([binary, "config", "check", "-c", config],
+                                       env=ENV, capture_output=True, timeout=5)
+                self.assertEqual(check.returncode, 1)
+            dotenv = Path(folder) / "api.env"
+            dotenv.write_text("api.http=private-no-port\n")
+            check = subprocess.run([RUST, "config", "check", "-c", dotenv], env=ENV,
+                                   capture_output=True, timeout=5, check=True)
+            self.assertIn(b"warning: invalid api.http", check.stderr)
+            self.assertNotIn(b"private-no-port", check.stderr + check.stdout)
 
     def test_api_listeners(self):
         with tempfile.TemporaryDirectory() as folder:

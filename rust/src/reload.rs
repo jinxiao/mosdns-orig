@@ -165,6 +165,16 @@ impl Registry {
         })
     }
 
+    // Like Go's CheckConfig, validate plugins without building the API
+    // graph. Keep the address diagnostic, but never print a configured
+    // value here: it may have come from a dotenv expansion.
+    pub fn offline(api: &Api) -> Self {
+        if api.enabled() && api.address().is_err() {
+            diagnostic!("warning: invalid api.http address; server startup will fail");
+        }
+        Self::default()
+    }
+
     pub fn register<T: Send + Sync + 'static>(
         &mut self,
         tag: &str,

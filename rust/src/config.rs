@@ -526,12 +526,12 @@ fn expand(
     Ok(())
 }
 
-pub fn load(path: &str) -> Result<Plan> {
+pub fn load(path: &str, check: bool) -> Result<Plan> {
     // An expanded value may become a plugin argument or a path. Keep
     // downstream errors from echoing it, including across nested includes.
     let mut sensitive = crate::cli::is_dotenv(path);
     let raw = crate::cli::read(path)?;
-    let result = decode::decode(raw).and_then(|cfg| build(cfg, &mut sensitive));
+    let result = decode::decode(raw).and_then(|cfg| build(cfg, &mut sensitive, check));
     if sensitive {
         result.map_err(|_| anyhow::anyhow!("invalid configuration containing dotenv data"))
     } else {
@@ -541,10 +541,14 @@ pub fn load(path: &str) -> Result<Plan> {
 
 #[cfg(test)]
 pub fn compile(yaml: &str) -> Result<Plan> {
-    build(decode::decode(serde_yaml_ng::from_str(yaml)?)?, &mut false)
+    build(
+        decode::decode(serde_yaml_ng::from_str(yaml)?)?,
+        &mut false,
+        false,
+    )
 }
 
-fn build(mut cfg: Config, sensitive: &mut bool) -> Result<Plan> {
+fn build(mut cfg: Config, sensitive: &mut bool, check: bool) -> Result<Plan> {
     let mut ordered = Vec::new();
     expand(
         &mut cfg,
@@ -555,7 +559,11 @@ fn build(mut cfg: Config, sensitive: &mut bool) -> Result<Plan> {
     )?;
     let mut snapshots = Vec::new();
     let mut paths = HashSet::new();
-    let mut registry = crate::reload::Registry::new(&cfg.api)?;
+    let mut registry = if check {
+        crate::reload::Registry::offline(&cfg.api)
+    } else {
+        crate::reload::Registry::new(&cfg.api)?
+    };
     let logger = Arc::new(cfg.log.prepare()?);
     let mut plugins = HashMap::from([("_sleep_500ms".to_owned(), Action::Sleep(500))]);
     let mut sets = Sets::default();
