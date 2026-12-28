@@ -36,6 +36,35 @@ pub struct Query<'a> {
     pub meta: Option<std::sync::Arc<Meta>>,
 }
 
+// Hickory applies DNSSEC canonical casing when writing every SRV.
+// Serialize the already validated RDATA by itself to keep mixed-case
+// targets intact. A fresh encoder has no prior names to compress against,
+// as required by RFC 2782. Never copy pointers from the incoming wire.
+pub(crate) fn encode_reply(message: &mut Message) -> Result<Vec<u8>, hickory_proto::ProtoError> {
+    use hickory_proto::{
+        rr::{RData, Record, RecordType, rdata::NULL},
+        serialize::binary::BinEncodable,
+    };
+    fn preserve(records: &mut [Record]) -> Result<(), hickory_proto::ProtoError> {
+        for record in records {
+            if let RData::SRV(srv) = record.data()
+                && srv.target().iter().flatten().any(u8::is_ascii_uppercase)
+            {
+                let bytes = srv.to_bytes()?;
+                record.set_data(RData::Unknown {
+                    code: RecordType::SRV,
+                    rdata: NULL::with(bytes),
+                });
+            }
+        }
+        Ok(())
+    }
+    preserve(message.answers_mut())?;
+    preserve(message.name_servers_mut())?;
+    preserve(message.additionals_mut())?;
+    message.to_vec()
+}
+
 fn opt(out: &mut Vec<u8>, dnssec: bool) {
     out.extend([
         0,
@@ -64,20 +93,24 @@ pub fn push_label(name: &mut String, label: &[u8]) {
 }
 
 pub fn push_literal(name: &mut String, label: &[u8]) {
-    use std::fmt::Write;
     if !name.is_empty() {
         name.push('.');
     }
+    write_label(name, label).unwrap();
+}
+
+pub(crate) fn write_label(name: &mut impl std::fmt::Write, label: &[u8]) -> std::fmt::Result {
     for &b in label {
         if special(b) {
-            name.push('\\');
-            name.push(char::from(b));
+            name.write_char('\\')?;
+            name.write_char(char::from(b))?;
         } else if !b.is_ascii_graphic() {
-            write!(name, "\\{b:03}").unwrap();
+            write!(name, "\\{b:03}")?;
         } else {
-            name.push(char::from(b));
+            name.write_char(char::from(b))?;
         }
     }
+    Ok(())
 }
 
 // Go uses RFC 3597 encoding for every gap in its registry. The data is
@@ -351,7 +384,7 @@ impl<'a> Query<'a> {
     }
 
     pub fn encode_restored(&self, mut message: Message) -> Option<Vec<u8>> {
-        let data = message.to_vec().ok()?;
+        let data = encode_reply(&mut message).ok()?;
         let has_opt = message.extensions().is_some();
         if word(&data, 6) as usize == message.answers().len()
             && word(&data, 8) as usize == message.name_servers().len()
@@ -830,7 +863,7 @@ impl<'a> Query<'a> {
             opt
         });
         Some(Reply {
-            data: m.to_vec().ok()?,
+            data: encode_reply(&mut m).ok()?,
             options,
             cacheable: m.op_code() == OpCode::Query && rcode <= 15,
             rcode,

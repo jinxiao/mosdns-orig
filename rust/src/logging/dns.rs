@@ -144,6 +144,49 @@ pub(super) fn message(
                 )
                 .ok()?;
                 match record.data() {
+                    // Use Go's escaping for embedded names too, including
+                    // names decoded from compression pointers.
+                    ZoneRecordData::Ns(v) => write!(out, "{}", absolute(v.nsdname())).ok()?,
+                    ZoneRecordData::Md(v) => write!(out, "{}", absolute(v.madname())).ok()?,
+                    ZoneRecordData::Mf(v) => write!(out, "{}", absolute(v.madname())).ok()?,
+                    ZoneRecordData::Cname(v) => write!(out, "{}", absolute(v.cname())).ok()?,
+                    ZoneRecordData::Mb(v) => write!(out, "{}", absolute(v.madname())).ok()?,
+                    ZoneRecordData::Mg(v) => write!(out, "{}", absolute(v.madname())).ok()?,
+                    ZoneRecordData::Mr(v) => write!(out, "{}", absolute(v.newname())).ok()?,
+                    ZoneRecordData::Ptr(v) => write!(out, "{}", absolute(v.ptrdname())).ok()?,
+                    ZoneRecordData::Dname(v) => write!(out, "{}", absolute(v.dname())).ok()?,
+                    ZoneRecordData::Minfo(v) => {
+                        write!(out, "{} {}", absolute(v.rmailbx()), absolute(v.emailbx())).ok()?
+                    }
+                    ZoneRecordData::Rp(v) => {
+                        write!(out, "{} {}", absolute(v.mbox()), absolute(v.txt())).ok()?
+                    }
+                    ZoneRecordData::Mx(v) => {
+                        write!(out, "{} {}", v.preference(), absolute(v.exchange())).ok()?
+                    }
+                    ZoneRecordData::Soa(v) => write!(
+                        out,
+                        "{} {} {} {} {} {} {}",
+                        absolute(v.mname()),
+                        absolute(v.rname()),
+                        v.serial(),
+                        v.refresh().as_secs(),
+                        v.retry().as_secs(),
+                        v.expire().as_secs(),
+                        v.minimum().as_secs()
+                    )
+                    .ok()?,
+                    ZoneRecordData::Naptr(v) => write!(
+                        out,
+                        "{} {} {} {} {} {}",
+                        v.order(),
+                        v.preference(),
+                        v.flags().display_quoted(),
+                        v.services().display_quoted(),
+                        v.regexp().display_quoted(),
+                        absolute(v.replacement())
+                    )
+                    .ok()?,
                     ZoneRecordData::Srv(v) => write!(
                         out,
                         "{} {} {} {}",
@@ -154,7 +197,7 @@ pub(super) fn message(
                     )
                     .ok()?,
                     ZoneRecordData::Nsec(v) => {
-                        out.push_str(&absolute(v.next_name()));
+                        write!(out, "{}", absolute(v.next_name())).ok()?;
                         rdata::bitmap(&mut out, v.types().as_slice())?;
                     }
                     ZoneRecordData::Nsec3(v) => {
@@ -217,15 +260,19 @@ fn type_name(kind: u16) -> impl std::fmt::Display {
     })
 }
 
-fn absolute(name: &impl domain::base::ToName) -> String {
-    let mut text = String::new();
-    for label in name.iter_labels() {
-        if !label.is_root() {
-            crate::wire::push_literal(&mut text, label.as_slice());
+fn absolute(name: &impl domain::base::ToName) -> impl std::fmt::Display {
+    std::fmt::from_fn(move |out| {
+        for (index, label) in name.iter_labels().enumerate() {
+            if label.is_root() {
+                break;
+            }
+            if index != 0 {
+                out.write_char('.')?;
+            }
+            crate::wire::write_label(out, label.as_slice())?;
         }
-    }
-    text.push('.');
-    text
+        out.write_char('.')
+    })
 }
 
 fn options(out: &mut String, mut bytes: &[u8]) -> Option<()> {

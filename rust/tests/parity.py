@@ -600,12 +600,34 @@ class Parity(unittest.TestCase):
             65222: b"\x12\x34\xab\xef", 65223: b"",
             **{kind: bytes.fromhex("12340802") + bytes(range(32)) for kind in (59, 32768, 32769)},
         }
+        self.compare_debug_print_records(list(cases.items()))
+
+    def test_debug_print_octets(self):
+        # Include every octet in a DNS label and in character strings.
+        values = [b"plain", b'a.b"c,d\\e( )@;$', b'\0\x01\r\n\x1f\x7f\x80\xff',
+                  br"\097\.\\", b"\xc3\xa9"] + [bytes(range(i, i+32)) for i in range(0, 256, 32)]
+        cases = []
+        for value in values:
+            text = bytes([len(value)]) + value
+            name = text + b"\x02ex\0"
+            cases.extend((kind, name) for kind in [2, 3, 4, 5, 7, 8, 9, 12, 39])
+            cases.extend([
+                (14, name*2), (17, name*2), (6, name*2 + struct.pack("!5I", 1, 2, 3, 4, 5)),
+                (15, b"\0\x01" + name), (13, text*2), (16, text),
+                (35, b"\0\x01\0\x02\x01a" + text*2 + name),
+                (257, b"\0\x05issue" + value), (64, b"\0\x01" + name),
+                (33, b"\0\x01\0\x02\0\x03" + name), (47, name + b"\0\x01\x40"),
+            ])
+        self.compare_debug_print_records(cases)
+
+    def compare_debug_print_records(self, cases):
+        name = b"\x04test\0"
         with tempfile.TemporaryDirectory() as folder, socket.socket(type=socket.SOCK_DGRAM) as upstream:
             upstream.bind(("127.0.0.1", 0))
             upstream.settimeout(2)
             plugins = [sequence("main", f"forward 127.0.0.1:{upstream.getsockname()[1]}", "debug_print packet")]
             def exchange(client, addr):
-                for i, (kind, rdata) in enumerate(cases.items()):
+                for i, (kind, rdata) in enumerate(cases):
                     question = name + struct.pack("!HH", kind, 1)
                     client.sendto(struct.pack("!6H", 10+i, 256, 1, 0, 0, 0) + question, addr)
                     packet, peer = upstream.recvfrom(4096)
@@ -621,10 +643,56 @@ class Parity(unittest.TestCase):
                 self.assertEqual(len(texts), 2 * len(cases))
                 return texts
             expected, actual = run(GO), run(RUST)
-            for i, kind in enumerate(cases):
-                with self.subTest(kind=kind):
+            for i, (kind, rdata) in enumerate(cases):
+                with self.subTest(kind=kind, rdata=rdata):
                     self.assertIn(";; ANSWER SECTION:", expected[i*2+1])
                     self.assertEqual(actual[i*2:i*2+2], expected[i*2:i*2+2])
+
+    def test_srv_target_case(self):
+        # Each section has a distinct target. SRV RDATA must stay uncompressed,
+        # including when a redirect inserts a CNAME before the cached records.
+        for writer, reader in [(RUST, GO), (GO, RUST), (RUST, RUST)]:
+            with self.subTest(writer=writer, reader=reader), tempfile.TemporaryDirectory() as folder, \
+                    socket.socket(type=socket.SOCK_DGRAM) as upstream:
+                upstream.bind(("127.0.0.1", 0))
+                upstream.settimeout(2)
+                path = str(Path(folder) / "srv.dump")
+                base = [
+                    dict(type="cache", tag="store", args=dict(dump_file=path)),
+                    dict(type="redirect", tag="alias", args=dict(rules=["src.test dst.test"])),
+                ]
+                def plugins(last):
+                    return [*base, sequence("main", "$alias", "$store",
+                                            dict(matches="has_resp", exec="accept"), last)]
+                targets = [b"\x03One\x04Test\0", b"\x03TWO\x04Test\0", b"\x03tHr\x04test\0"]
+                payloads = [struct.pack("!3H", 1, 2, 443) + target for target in targets]
+                def ask(client, addr, miss, redirect):
+                    name = b"\x03src" if redirect else b"\x03dst"
+                    question = name + b"\x04test\0" + struct.pack("!HH", 33, 1)
+                    client.sendto(struct.pack("!6H", 42, 256, 1, 0, 0, 0) + question, addr)
+                    if miss:
+                        query, peer = upstream.recvfrom(4096)
+                        self.assertEqual(query[12:12+len(question)], question)
+                        answer = query[:2] + struct.pack("!5H", 0x8180, 1, 1, 1, 1) + question
+                        # Accept a legacy compressed target in the additional
+                        # section. Offset 16 names the question's test suffix.
+                        for body in [*payloads[:2], payloads[2][:-6] + b"\xc0\x10"]:
+                            answer += struct.pack("!HHHIH", 0xc00c, 33, 1, 120, len(body)) + body
+                        upstream.sendto(answer, peer)
+                    response = client.recv(4096)
+                    header = struct.pack("!6H", 42, 0x8180, 1, 1+redirect, 1, 1)
+                    self.assertTrue(response.startswith(header + question), response.hex())
+                    for body in payloads:
+                        self.assertIn(struct.pack("!H", len(body)) + body, response)
+                def hits(client, addr):
+                    ask(client, addr, False, False)
+                    ask(client, addr, False, True)
+                def fill(client, addr):
+                    ask(client, addr, True, False)
+                    hits(client, addr)
+                forward = f"forward 127.0.0.1:{upstream.getsockname()[1]}"
+                resolve(writer, plugins(forward), [], exchange=fill, dump_path=path)
+                resolve(reader, plugins("reject 5"), [], exchange=hits)
 
     def test_debug_print_messages(self):
         plugins = [

@@ -278,23 +278,35 @@ pub(super) fn special(
                 write!(out, "{b:02x}").ok()?;
             }
         }
+        257 if data.len() >= 2 => {
+            let (tag, value) = data[2..].split_at_checked(usize::from(data[1]))?;
+            write!(out, "{} ", data[0]).ok()?;
+            escaped(out, tag, Quoting::Text);
+            out.push_str(" \"");
+            quoted_octets(out, value);
+        }
         256 if data.len() >= 4 => {
             write!(out, "{} {} \"", word(data, 0), word(data, 2)).ok()?;
             let target = match spelling {
                 Some(Spelling::Uri(raw)) => raw.as_bytes(),
                 _ => &data[4..],
             };
-            for (b, dot) in crate::wire::escaped_octets(target) {
-                if dot {
-                    out.push('\\');
-                }
-                escaped(out, &[b], Quoting::Text);
-            }
-            out.push('"');
+            quoted_octets(out, target);
         }
         _ => return Some(false),
     }
     Some(true)
+}
+
+// Go presents CAA values and URI targets as escaped octet strings.
+fn quoted_octets(out: &mut String, data: &[u8]) {
+    for (b, dot) in crate::wire::escaped_octets(data) {
+        if dot {
+            out.push('\\');
+        }
+        escaped(out, &[b], Quoting::Text);
+    }
+    out.push('"');
 }
 
 // The generic zone parser does not interpret these RDATA formats. Bound
@@ -367,7 +379,7 @@ fn printable(out: &mut String, bytes: &[u8]) {
 
 fn name(out: &mut String, src: &mut Parser<'_, [u8]>) -> Option<()> {
     let value = domain::base::Name::parse(src).ok()?;
-    out.push_str(&super::absolute(&value));
+    write!(out, "{}", super::absolute(&value)).ok()?;
     Some(())
 }
 
