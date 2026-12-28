@@ -50,7 +50,7 @@ struct Server {
     #[serde(default)]
     max_concurrent: usize,
     #[serde(default)]
-    idle_timeout: Option<u32>,
+    idle_timeout: Option<i64>,
     #[serde(default)]
     cert: Option<String>,
     #[serde(default)]
@@ -685,7 +685,7 @@ fn build(mut cfg: Config, sensitive: &mut bool) -> Result<Plan> {
                 let is_http = kind == "http_server";
                 let quic = if kind == "quic_server" {
                     Some(crate::quic::Server::new(
-                        s.idle_timeout.unwrap_or_default(),
+                        s.idle_timeout.unwrap_or_default().max(0).try_into()?,
                         s.cert.as_deref().unwrap_or_default(),
                         s.key.as_deref().unwrap_or_default(),
                         needs_sni,

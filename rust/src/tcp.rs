@@ -45,7 +45,7 @@ pub struct Options {
 }
 
 impl Options {
-    pub fn new(idle: u32, cert: &str, key: &str, http: bool) -> Result<Self> {
+    pub fn new(idle: i64, cert: &str, key: &str, http: bool) -> Result<Self> {
         let tls = if cert.is_empty() && key.is_empty() {
             None
         } else {
@@ -60,7 +60,16 @@ impl Options {
             Some(TlsAcceptor::from(Arc::new(config)))
         };
         Ok(Self {
-            idle: Duration::from_secs(if idle == 0 { 10 } else { idle.into() }),
+            // A negative HTTP idle timeout disables keep-alive expiry.
+            // DNS over TCP always uses a finite idle timeout.
+            idle: match (http, idle) {
+                (true, ..0) => Duration::ZERO,
+                // Go's HTTP server leaves IdleTimeout unset by default,
+                // which falls back to the one-second ReadTimeout.
+                (true, 0) => Duration::from_secs(1),
+                (false, ..=0) => Duration::from_secs(10),
+                _ => Duration::from_secs(u32::try_from(idle)?.into()),
+            },
             tls,
             connections: Arc::new(Semaphore::new(4096)),
         })
@@ -165,7 +174,12 @@ where
             }
             Err(e) => return Err(e),
         };
-        let first = Instant::now() + opts.idle.min(Duration::from_secs(2));
+        let first = Instant::now()
+            + if listener.http.is_some() {
+                Duration::from_secs(1)
+            } else {
+                opts.idle.min(Duration::from_secs(2))
+            };
         let listener = listener.clone();
         tokio::spawn(async move {
             let _slot = slot;
@@ -289,5 +303,25 @@ async fn serve_frames(
             }
         }
         deadline = Instant::now() + idle;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protocol_idle_defaults() {
+        for (http, seconds, expected) in [
+            (false, -1, 10),
+            (false, 0, 10),
+            (false, 7, 7),
+            (true, -1, 0),
+            (true, 0, 1),
+            (true, 7, 7),
+        ] {
+            let options = Options::new(seconds, "", "", http).unwrap();
+            assert_eq!(options.idle, Duration::from_secs(expected));
+        }
     }
 }

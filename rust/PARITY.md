@@ -55,7 +55,9 @@
 
 [Rust CI](../.github/workflows/rust.yml) 对 GNU 和 musl 两种目标分别执行单测、Go 参考测试、启动检查与两组集成测试。Go 源码和依赖、Rust 代码与共享状态页资源变更都会触发。Linux 上可以用 `cargo test --locked systemd_offline -- --ignored` 独立复测生成的 systemd 单元，所有 systemctl 调用都使用临时根目录。
 
-### 上游地址
+### 连接与上游地址
+
+在两端的 HTTP/1.1 监听器上对照 idle_timeout 为 -1、1、0、省略和 10 的五种情况。等待 1.25 秒后仅 -1 和 10 仍可复用。Go 启动时没有调用 HTTP 参数的 init 方法，省略值和零均回退至 ReadTimeout 的 1 秒。另验证禁用空闲超时后仍会关闭未发送首个请求、完整请求后紧接半截请求、发送 HTTP/2 前言但没有发 SETTINGS 的连接。请求行完整但请求头不完整时两端均断开。若第二个请求连 HTTP 版本也未发送，Go 可能先返回 400，Rust 超时后直接断开。
 
 DoH 测试在本地 TLS 服务器读取两端发出的 11 组 HTTP/1.1 请求，核对路径、查询参数和 DNS 应答，包含中文、空格、保留字符、转义斜杠和片段。HTTP/3 另在 Go 测试服务器验证包含中文和空格的路径。
 

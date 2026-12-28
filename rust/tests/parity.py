@@ -1274,6 +1274,7 @@ class Parity(unittest.TestCase):
                     (dict(type="cache", args=dict(servfail_ttl=-1)), False),
                     (dict(type="cache", args=dict(unknown=None)), False),
                     (dict(type="udp_server", args=dict(entry="main", listen=None)), True),
+                    (dict(type="tcp_server", args=dict(entry="main", idle_timeout="-1")), True),
                     (dict(type="sleep", args=dict(duration=None)), True),
                     (dict(type="sleep", args=dict(duration=-1)), True),
                     (dict(type="sleep", args=dict(duration="-1")), False),
@@ -2353,6 +2354,63 @@ $GENERATE 1-2 new$ A (
                             plugins = [dict(type="forward", tag="up", args=opts), sequence("main", "$up")]
                             resolve(binary, plugins, [], exchange=check)
                             break
+
+    def test_http_server_idle_deadlines(self):
+        from contextlib import ExitStack
+        packet = struct.pack("!6H", 12, 256, 1, 0, 0, 0) + b"\x04test\0\0\1\0\1"
+
+        def request(conn):
+            conn.request("POST", "/dns-query", packet, {"Content-Type": "application/dns-message"})
+            reply = conn.getresponse()
+            self.assertEqual(reply.status, 200)
+            self.assertEqual(reply.read(), packet[:2] + b"\x81\x83" + packet[4:])
+
+        def exercise(_client, _dest):
+            with ExitStack() as stack:
+                clients = []
+                for port in ports:
+                    conn = HTTPConnection("127.0.0.1", port, timeout=3)
+                    stack.callback(conn.close)
+                    request(conn)
+                    clients.append((conn, conn.sock))
+                # Even with idle expiry disabled, the first request must
+                # arrive within the server's one-second read timeout.
+                silent = stack.enter_context(socket.create_connection(("127.0.0.1", ports[0]), 3))
+                partial = stack.enter_context(socket.create_connection(("127.0.0.1", ports[0]), 3))
+                partial.sendall(b"OPTIONS * HTTP/1.1\r\nHost: test\r\n\r\nGET /dns-query HTTP/1.1\r\n")
+                data = b""
+                while b"\r\n\r\n" not in data:
+                    chunk = partial.recv(2048)
+                    self.assertTrue(chunk)
+                    data += chunk
+                self.assertTrue(data.startswith(b"HTTP/1.1 200"))
+                time.sleep(1.25)
+                for sock in (silent, partial):
+                    self.assertTrue(select.select([sock], [], [], 0)[0])
+                    self.assertEqual(sock.recv(1), b"")
+                for i, (conn, original) in enumerate(clients):
+                    if i in (1, 2, 3):
+                        self.assertTrue(select.select([original], [], [], 0)[0])
+                        self.assertEqual(original.recv(1), b"")
+                    else:
+                        request(conn)
+                        self.assertIs(conn.sock, original)
+
+        for binary in (GO, RUST):
+            with self.subTest(binary=binary), ExitStack() as probes:
+                ports = []
+                plugins = [sequence("main", "reject 3")]
+                for idle in (-1, 1, 0, None, 10):
+                    sock = probes.enter_context(socket.socket())
+                    sock.bind(("127.0.0.1", 0))
+                    ports.append(sock.getsockname()[1])
+                    args = dict(listen=f"127.0.0.1:{ports[-1]}", idle_timeout=idle,
+                                entries=[dict(path="/dns-query", exec="main")])
+                    if idle is None:
+                        del args["idle_timeout"]
+                    plugins.append(dict(type="http_server", args=args))
+                probes.close()
+                resolve(binary, plugins, [], exchange=exercise)
 
     def test_doh_upstream_paths(self):
         paths = [
@@ -3490,7 +3548,7 @@ $GENERATE 1-2 new$ A (
                 sequence("main", dict(matches="string_exp server_name eq resolver.test",
                                       exec="black_hole 192.0.2.123 2001:db8::a")),
                 dict(type="tcp_server", args=dict(listen=f"127.0.0.1:{dot}", entry="main", **tls)),
-                dict(type="http_server", args=dict(listen=f"127.0.0.1:{doh}", **tls,
+                dict(type="http_server", args=dict(listen=f"127.0.0.1:{doh}", idle_timeout=-1, **tls,
                     entries=[dict(path="/dns-query", exec="main"), dict(path="/group/", exec="main")]))])))
             server = subprocess.Popen([binary, "start", "-c", cfg], cwd=folder, env=env,
                                       stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -3509,6 +3567,17 @@ $GENERATE 1-2 new$ A (
                 with socket.create_connection(("127.0.0.1", doh), 2) as raw:
                     with ctx.wrap_socket(raw, server_hostname="resolver.test") as tls_sock:
                         self.assertEqual(tls_sock.selected_alpn_protocol(), "h2")
+                        tls_sock.settimeout(4)
+                        tls_sock.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n")
+                        # The server sends its SETTINGS first, then closes
+                        # the connection if the client never sends its own.
+                        start = time.monotonic()
+                        frames = bytearray()
+                        while chunk := tls_sock.recv(4096):
+                            frames.extend(chunk)
+                            self.assertLess(time.monotonic() - start, 4)
+                        self.assertGreater(time.monotonic() - start, 1.5)
+                        self.assertEqual(frames[3:4], b"\x04")
                 # Connect to the loopback socket using a trusted IP subject name.
                 ctx.set_alpn_protocols(["http/1.1"])
                 c = HTTPSConnection("127.0.0.1", doh, context=ctx, timeout=2)

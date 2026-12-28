@@ -1,5 +1,6 @@
 //! RFC 8484 service. Use the same resolver, concurrency budget and cache
 //! as the DNS listeners, and keep path and client metadata per request.
+mod deadlines;
 mod pattern;
 use crate::{
     config::{Listener, Rule},
@@ -11,7 +12,7 @@ use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     Method, Request, Response, StatusCode,
-    body::{Bytes, Incoming},
+    body::{Body, Bytes, Incoming},
     header::{ACCEPT, CONTENT_TYPE, HeaderName},
     server::conn::{http1, http2},
     service::service_fn,
@@ -349,15 +350,24 @@ async fn handle(
 
 // Idle time starts after the last active stream finishes, including when
 // the peer cancels an HTTP/2 stream before DNS resolution completes.
-#[derive(Clone, Copy)]
 struct Activity {
+    headers: Option<deadlines::Headers>,
     busy: usize,
     header_deadline: Option<Instant>,
 }
 struct Active(watch::Sender<Activity>);
 impl Drop for Active {
     fn drop(&mut self) {
-        self.0.send_modify(|state| state.busy -= 1);
+        self.0.send_modify(|state| {
+            state.busy -= 1;
+            if state
+                .headers
+                .as_mut()
+                .is_some_and(deadlines::Headers::buffered)
+            {
+                state.header_deadline = Some(Instant::now() + Duration::from_secs(1));
+            }
+        });
     }
 }
 
@@ -371,13 +381,32 @@ pub async fn serve(
 ) -> io::Result<()> {
     let (active, mut rx) = watch::channel(Activity {
         busy: 0,
-        header_deadline: None,
+        headers: (!h2).then(deadlines::Headers::default),
+        // Go's ReadTimeout applies immediately to the first HTTP/1
+        // request. Subsequent headers get a deadline on the first byte.
+        header_deadline: Some(if h2 {
+            deadlines::Preface::deadline()
+        } else {
+            Instant::now() + Duration::from_secs(1)
+        }),
     });
     let reads = active.clone();
     let read_deadline = || Instant::now() + Duration::from_secs(1);
+    let mut preface = h2.then(deadlines::Preface::default);
     let stream = tokio_util::io::InspectReader::new(stream, move |data| {
-        if !h2 && !data.is_empty() {
+        if let Some(p) = preface.as_mut() {
+            let mut complete = false;
             reads.send_if_modified(|state| {
+                let changed = p.read(data, &mut state.header_deadline);
+                complete = state.header_deadline.is_none();
+                changed
+            });
+            if complete {
+                preface = None;
+            }
+        } else if !h2 && !data.is_empty() {
+            reads.send_if_modified(|state| {
+                state.headers.as_mut().unwrap().read(data);
                 if state.busy == 0 && state.header_deadline.is_none() {
                     state.header_deadline = Some(read_deadline());
                     true
@@ -387,18 +416,30 @@ pub async fn serve(
             });
         }
     });
-    let service = service_fn(move |req| {
+    let service = service_fn(move |req: Request<Incoming>| {
         let mut deadline = read_deadline();
+        let mut premature = false;
         active.send_modify(|state| {
             state.busy += 1;
-            if let Some(limit) = state.header_deadline.take() {
-                deadline = limit;
+            if let Some(headers) = &mut state.headers {
+                headers.request(req.body().size_hint().exact());
+                if let Some(limit) = state.header_deadline.take() {
+                    deadline = limit;
+                }
+            } else {
+                premature = state.header_deadline.is_some();
             }
         });
         let guard = Active(active.clone());
         let response = handle(req, deadline, listener.clone(), peer, meta.clone());
         async move {
             let _guard = guard;
+            if premature {
+                return Ok(Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .body(Full::default())
+                    .unwrap());
+            }
             Ok::<_, Infallible>(response.await.unwrap_or_else(|status| {
                 Response::builder()
                     .status(status)
@@ -422,7 +463,8 @@ pub async fn serve(
         } else {
             http1::Builder::new()
                 .timer(TokioTimer::new())
-                .header_read_timeout(idle)
+                // Activity tracks both partial headers and idle connections.
+                .header_read_timeout(None)
                 .max_buf_size(8192)
                 .serve_connection(stream, service)
                 .await
@@ -430,21 +472,21 @@ pub async fn serve(
     };
     let expiry = async move {
         loop {
-            let state = *rx.borrow_and_update();
-            if state.busy != 0 {
-                if rx.changed().await.is_err() {
-                    break;
-                }
-            } else if !matches!(
-                timeout_at(
+            let deadline = {
+                let state = rx.borrow_and_update();
+                if state.busy == 0 {
                     state
                         .header_deadline
-                        .unwrap_or_else(|| Instant::now() + idle),
-                    rx.changed()
-                )
-                .await,
-                Ok(Ok(()))
-            ) {
+                        .or_else(|| (!idle.is_zero()).then(|| Instant::now() + idle))
+                } else {
+                    None
+                }
+            };
+            if let Some(deadline) = deadline {
+                if !matches!(timeout_at(deadline, rx.changed()).await, Ok(Ok(()))) {
+                    break;
+                }
+            } else if rx.changed().await.is_err() {
                 break;
             }
         }
