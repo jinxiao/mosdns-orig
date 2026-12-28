@@ -185,10 +185,41 @@ fn expand_origin<'a>(line: &'a str, parser: &Zonefile) -> Result<std::borrow::Co
     Ok(Cow::Owned(out))
 }
 
+// TLSA, SMIMEA and ZONEMD have three header fields followed by a
+// hex string. Retain only uppercase positions for local debug output.
+fn hex_case(mut fields: &str) -> Option<super::Spelling> {
+    if next_field(&mut fields)? == r"\#" {
+        return None;
+    }
+    next_field(&mut fields)?;
+    next_field(&mut fields)?;
+    let mut mask = Vec::new();
+    for (i, digit) in fields
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .enumerate()
+    {
+        if !digit.is_ascii_hexdigit() || i >= 2 * usize::from(u16::MAX) {
+            return None;
+        }
+        if digit.is_ascii_uppercase() {
+            mask.resize(i / 8 + 1, 0);
+            mask[i / 8] |= 1 << (i % 8);
+        }
+    }
+    (!mask.is_empty()).then(|| super::Spelling::HexCase(mask.into_boxed_slice()))
+}
+
 // Go keeps zone tokens in their original spelling. Compute the difference
 // from the packed length once, including zero for unescaped UTF-8. RFC 3597
 // data, like upstream data, is unpacked from wire instead.
 fn string_spelling(kind: &str, mut fields: &str) -> Option<super::Spelling> {
+    if ["TLSA", "SMIMEA", "ZONEMD"]
+        .iter()
+        .any(|s| kind.eq_ignore_ascii_case(s))
+    {
+        return hex_case(fields);
+    }
     if kind.eq_ignore_ascii_case("SVCB") || kind.eq_ignore_ascii_case("HTTPS") {
         return super::extra::binding_order(fields);
     }

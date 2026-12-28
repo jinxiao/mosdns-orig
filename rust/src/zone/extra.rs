@@ -291,20 +291,7 @@ pub(super) fn encode(parser: &Zonefile, kind: &str, mut input: &str) -> Result<O
                 prefix(part, &mut data)?;
             }
         }
-        53 => {
-            data = equivalent(parser, "TLSA", input)?;
-            // Go preserves the spelling of the original certificate. Keep
-            // only checked hex digits, never unvalidated zone text.
-            if input.bytes().any(|b| b.is_ascii_uppercase()) {
-                for _ in 0..3 {
-                    field(&mut input)?;
-                }
-                let hex: String = input.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-                if hex.len() == (data.len() - 3) * 2 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    spelling = Some(super::Spelling::Smimea(hex.into_boxed_str()));
-                }
-            }
-        }
+        53 => data = equivalent(parser, "TLSA", input)?,
         16 | 56 | 99 | 100 | 258 | 261 => {
             data = character_strings(input)?;
             if code == 100 {

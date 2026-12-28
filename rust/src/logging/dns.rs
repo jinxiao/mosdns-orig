@@ -145,7 +145,7 @@ pub(super) fn message(
                 .ok()?;
                 // A redirect may prepend CNAMEs and drop records
                 // from the tail. Count only the original RRset.
-                let spelling = if label == answer && matches!(kind, 53 | 64 | 65 | 256) {
+                let spelling = if label == answer && matches!(kind, 52 | 53 | 63..=65 | 256) {
                     let hint = saved.next_if(|(i, _)| *i == ordinal);
                     ordinal += 1;
                     hint.map(|(_, text)| text)
@@ -472,9 +472,9 @@ fn truncated_redirect_keeps_original_rrset_indices() {
     let restored = redirect::restore(&packet, &q, &target, None).unwrap();
     assert!((3..4094).contains(&word(&restored, 6)));
     let spellings = vec![
-        (0, Spelling::Smimea("Aa".into())),
-        (1, Spelling::Smimea("bB".into())),
-        (4092, Spelling::Smimea("Cc".into())),
+        (0, Spelling::HexCase(Box::new([1]))),
+        (1, Spelling::HexCase(Box::new([2]))),
+        (4092, Spelling::HexCase(Box::new([1]))),
     ];
     let text = message(&restored, 1, Some(&spellings)).unwrap();
     let mut certs = text

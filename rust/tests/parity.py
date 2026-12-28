@@ -2306,8 +2306,39 @@ class Parity(unittest.TestCase):
             'target.test. 300 IN {kind} 2 . port=8443 alpn=h2 mandatory="port,alpn"',
             "target.test. 300 IN {kind} 3 . key65400=hi alpn=h2",
         ]
-        zone = dict(type="arbitrary", tag="zone", args=dict(rules=[
-            line.format(kind=kind) for kind in ("SVCB","HTTPS") for line in records]))
+        rules = [line.format(kind=kind) for kind in ("SVCB", "HTTPS") for line in records]
+        logs = self.compare_zone_redirect(rules, (64, 65))
+        for log in logs:
+            self.assertIn('2 . port="8443" alpn="h2" mandatory="port,alpn"', log)
+            self.assertIn('3 . key65400="hi" alpn="h2"', log)
+
+    def test_zone_hex_case(self):
+        for digit in range(8):
+            text = "a" * digit + "B" + "c" * (7 - digit)
+            with self.subTest(digit=digit):
+                self.compare_zone_samples({52: "tLsA 3 1 1 " + text * 8, 53: "SMIMEA 3 1 1 " + text * 8,
+                                           63: "ZONEMD 10 1 1 " + text * 12})
+        self.compare_zone_samples({52: "TLSA 3 1 1 ( aBCd ; comment\n " + "ef01" * 15 + " )",
+                                   53: "SMIMEA 3 1 1 ( 1234\n 5A6b )",
+                                   63: "ZoneMD 10 1 1 ( " + "aBCd" * 23 + "\n 012F )"})
+
+        # RFC 3597 describes wire bytes. Go renders these in lowercase.
+        for names in (("TLSA", "SMIMEA", "ZONEMD"), ("TYPE52", "TYPE53", "TYPE63")):
+            self.compare_zone_samples({52: names[0] + r" \# 35 030101" + "ABCD" * 16,
+                                       53: names[1] + r" \# 35 030101" + "ABCD" * 16,
+                                       63: names[2] + r" \# 54 0000000A0101" + "ABCD" * 24})
+
+    def test_zone_hex_after_redirect(self):
+        records = {52: "TLSA 3 1 1", 53: "SMIMEA 3 1 1", 63: "ZONEMD 10 1 1"}
+        rules = [f"target.test. 300 IN {header} " + text * (24 if kind == 63 else 16)
+                 for kind, header in records.items() for text in ("abcd", "BcDe", "cdef", "DEfa")]
+        logs = self.compare_zone_redirect(rules, records)
+        for log in logs:
+            for text in ("abcd", "BcDe", "cdef", "DEfa"):
+                self.assertIn(text * 16, log)
+
+    def compare_zone_redirect(self, rules, kinds):
+        zone = dict(type="arbitrary", tag="zone", args=dict(rules=rules))
         plugins = [
             zone, dict(type="cache", tag="store", args=dict(size=64)),
             dict(type="redirect", tag="alias", args=dict(rules=["start.test target.test"])),
@@ -2318,18 +2349,17 @@ class Parity(unittest.TestCase):
         def run(binary):
             with tempfile.TemporaryDirectory() as folder:
                 log = Path(folder) / "order.log"
-                resolve(binary, plugins, [("start.test",kind) for kind in (64,65)]*2, log=log)
+                resolve(binary, plugins, [("start.test",kind) for kind in kinds]*2, log=log)
                 events = [json.loads(line) for line in log.read_text().splitlines()]
-                self.assertEqual(sum("response" in v and v["msg"]=="hit" for v in events), 2)
+                self.assertEqual(sum("response" in v and v["msg"]=="hit" for v in events), len(kinds))
                 return [v["response"] for v in events if "response" in v and v["msg"]=="packet"]
         expected, actual = run(GO),run(RUST)
-        self.assertEqual(len(expected), 4)
+        self.assertEqual(len(expected), 2 * len(kinds))
         for i, (a,b) in enumerate(zip(expected,actual,strict=True)):
             with self.subTest(index=i):
                 self.assertIn("\tCNAME\t",a)
-                self.assertIn('2 . port="8443" alpn="h2" mandatory="port,alpn"',a)
-                self.assertIn('3 . key65400="hi" alpn="h2"',a)
                 self.assertEqual(a,b)
+        return expected
 
     def test_arbitrary_record_inventory(self):
         # Choose owners with no common suffix with RDATA names. This makes the

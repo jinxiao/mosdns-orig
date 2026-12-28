@@ -29,7 +29,8 @@ pub enum Spelling {
         keys: Box<[u16]>,
         mandatory: Box<[u16]>,
     },
-    Smimea(Box<str>),
+    // One bit per hex digit. Always render the value from the wire.
+    HexCase(Box<[u8]>),
     Uri(Box<str>),
 }
 // Sparse, ordered indices within a single arbitrary RRset.

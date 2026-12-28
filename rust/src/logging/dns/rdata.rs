@@ -8,13 +8,45 @@ use std::{
     net::{Ipv4Addr, Ipv6Addr},
 };
 
+const LOWER: &[u8; 16] = b"0123456789abcdef";
+const UPPER: &[u8; 16] = b"0123456789ABCDEF";
+
 pub(super) fn hex(out: &mut String, bytes: &[u8], upper: bool) {
-    for b in bytes {
-        if upper {
-            write!(out, "{b:02X}").unwrap();
-        } else {
-            write!(out, "{b:02x}").unwrap();
+    let table = if upper { UPPER } else { LOWER };
+    out.reserve(bytes.len() * 2);
+    for &b in bytes {
+        out.push(table[usize::from(b >> 4)] as char);
+        out.push(table[usize::from(b & 15)] as char);
+    }
+}
+
+fn zone_hex(out: &mut String, bytes: &[u8], spelling: Option<&Spelling>, split: bool) {
+    let mask = match spelling {
+        Some(Spelling::HexCase(bits)) => bits.as_ref(),
+        _ => &[],
+    };
+    for (i, chunk) in bytes.chunks(512).enumerate() {
+        if split {
+            out.push(' ');
         }
+        if i * 128 >= mask.len() {
+            hex(out, chunk, false);
+            continue;
+        }
+        for (j, block) in chunk.chunks(4).enumerate() {
+            let mut flags = mask.get(i * 128 + j).copied().unwrap_or(0);
+            for &b in block {
+                for digit in [b >> 4, b & 15] {
+                    let table = if flags & 1 == 0 { LOWER } else { UPPER };
+                    out.push(table[usize::from(digit)] as char);
+                    flags >>= 1;
+                }
+            }
+        }
+    }
+    // Go splitN keeps an empty final segment at exact multiples.
+    if split && bytes.len().is_multiple_of(512) {
+        out.push(' ');
     }
 }
 
@@ -232,7 +264,7 @@ pub(super) fn special(
         55 => hip(out, data)?,
         63 if data.len() >= 6 => {
             write!(out, "{} {} {} ", ttl(data, 0), data[4], data[5]).ok()?;
-            hex(out, &data[6..], false);
+            zone_hex(out, &data[6..], spelling, false);
         }
         128 if data.is_empty() => {}
         37 if data.len() >= 5 => {
@@ -256,23 +288,12 @@ pub(super) fn special(
         }
         42 => prefixes(out, data)?,
         49 | 61 => STANDARD.encode_string(data, out),
-        53 if data.len() >= 3 => {
+        52 | 53 if data.len() >= 3 => {
             write!(out, "{} {} {}", data[0], data[1], data[2]).ok()?;
-            if let Some(Spelling::Smimea(cert)) = spelling {
-                for chunk in cert.as_bytes().chunks(1024) {
-                    out.push(' ');
-                    out.push_str(std::str::from_utf8(chunk).ok()?);
-                }
-            } else {
-                for chunk in data[3..].chunks(512) {
-                    out.push(' ');
-                    hex(out, chunk, false);
-                }
-            }
-            // Go splitN keeps an empty final segment at exact multiples.
-            if data[3..].len().is_multiple_of(512) {
+            if kind == 52 {
                 out.push(' ');
             }
+            zone_hex(out, &data[3..], spelling, kind == 53);
         }
         62 if data.len() >= 6 => {
             write!(out, "{} {}", ttl(data, 0), word(data, 4)).ok()?;
@@ -298,10 +319,6 @@ pub(super) fn special(
         44 if data.len() >= 2 => {
             write!(out, "{} {} ", data[0], data[1]).ok()?;
             hex(out, &data[2..], true);
-        }
-        52 if data.len() >= 3 => {
-            write!(out, "{} {} {} ", data[0], data[1], data[2]).ok()?;
-            hex(out, &data[3..], false);
         }
         16 | 20 | 56 | 99 | 100 | 258 | 261 => {
             strings(out, data, false)?;
@@ -540,6 +557,43 @@ fn location(out: &mut String, data: &[u8]) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hex_tables_cover_every_octet() {
+        let data: Vec<_> = (0..=u8::MAX).collect();
+        let expected: String = data.iter().map(|b| format!("{b:02x}")).collect();
+        let mut rendered = String::new();
+        hex(&mut rendered, &data, false);
+        assert_eq!(rendered, expected);
+        rendered.clear();
+        hex(&mut rendered, &data, true);
+        assert_eq!(rendered, expected.to_ascii_uppercase());
+    }
+
+    #[test]
+    fn zone_hex_preserves_case_across_smimea_chunks() {
+        for size in [0, 1, 511, 512, 513, 1024, 1025] {
+            let bytes = vec![0xab; size];
+            let mut mask = vec![0; size.div_ceil(4)];
+            let mut expected = "ab".repeat(size);
+            for digit in [0, 7, 1023, 1024, 2049] {
+                if digit < expected.len() {
+                    mask[digit / 8] |= 1 << (digit % 8);
+                    expected[digit..=digit].make_ascii_uppercase();
+                }
+            }
+            let spelling = Spelling::HexCase(mask.into_boxed_slice());
+            let mut plain = String::new();
+            zone_hex(&mut plain, &bytes, Some(&spelling), false);
+            assert_eq!(plain, expected);
+            for i in (0..=size / 512).rev() {
+                expected.insert(i * 1024, ' ');
+            }
+            let mut split = String::new();
+            zone_hex(&mut split, &bytes, Some(&spelling), true);
+            assert_eq!(split, expected);
+        }
+    }
 
     #[test]
     fn legacy_log_fields_stay_in_the_record() {
