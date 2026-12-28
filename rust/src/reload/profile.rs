@@ -1,5 +1,6 @@
 //! Opt-in, loopback-only diagnostics. Hold the capture permit until
 //! collection stops, even if the client disconnects.
+mod go_trace;
 #[cfg(all(
     target_os = "linux",
     target_env = "gnu",
@@ -90,7 +91,7 @@ async fn index(mode: super::Profile) -> Html<String> {
         r#"<!doctype html><title>mosdns-rust profiles</title>
 <h1>mosdns-rust profiles</h1>
 <p>{profile}</p>{tasks}
-<p><a href="/debug/pprof/trace?seconds=1">Tokio worker trace</a> (Chrome trace JSON, 1 second)</p>
+<p>Tokio worker counters (1 second): <a href="/debug/pprof/trace?seconds=1">Go trace</a> · <a href="/debug/pprof/trace?format=chrome&amp;seconds=1">Chrome trace JSON</a></p>
 <p><a href="/debug/pprof/cmdline">Command line</a></p>"#
     ))
 }
@@ -138,30 +139,45 @@ async fn trace(
         .map(Duration::from_secs_f64)
         .filter(|d| !d.is_zero())
         .ok_or(StatusCode::BAD_REQUEST)?;
-    let bytes = capture(move |cancel| worker_trace(duration, cancel, workers)).await?;
+    let format = uri
+        .query()
+        .unwrap_or_default()
+        .split('&')
+        .find_map(|arg| arg.strip_prefix("format="));
+    let (go, content_type, disposition) = match format {
+        None | Some("go") => (
+            true,
+            "application/octet-stream",
+            "attachment; filename=\"trace\"",
+        ),
+        Some("chrome") => (
+            false,
+            "application/json",
+            "attachment; filename=\"trace.json\"",
+        ),
+        _ => return Err(StatusCode::BAD_REQUEST),
+    };
+    let bytes = capture(move |cancel| worker_trace(duration, cancel, workers, go)).await?;
     Ok((
         [
-            (header::CONTENT_TYPE, "application/json"),
-            (
-                header::CONTENT_DISPOSITION,
-                "attachment; filename=\"trace.json\"",
-            ),
+            (header::CONTENT_TYPE, content_type),
+            (header::CONTENT_DISPOSITION, disposition),
         ],
         bytes,
     )
         .into_response())
 }
 
-// Chrome counter events expose measured scheduling activity without
-// manufacturing task spans or installing hooks on every poll.
 fn worker_trace(
     duration: Duration,
     cancel: mpsc::Receiver<()>,
     workers: Workers,
+    go: bool,
 ) -> anyhow::Result<Vec<u8>> {
     use std::time::Instant;
     let mut bytes = br#"{"traceEvents":["#.to_vec();
     let start = Instant::now();
+    let mut trace = go.then(|| go_trace::Trace::new(start, workers.len()));
     let pid = std::process::id();
     // Limit output to about 24k samples even with 256 workers.
     let period = Duration::from_millis(50).max(duration * workers.len() as u32 / 24000);
@@ -172,12 +188,17 @@ fn worker_trace(
         for (tid, slot) in workers.iter().enumerate() {
             let Some(handle) = slot.get() else { continue };
             let m = handle.metrics();
-            for (name, value) in [
+            let values = [
                 ("alive_tasks", m.num_alive_tasks() as u128),
                 ("global_queue_depth", m.global_queue_depth() as u128),
                 ("busy_us", m.worker_total_busy_duration(0).as_micros()),
                 ("parks", m.worker_park_count(0) as u128),
-            ] {
+            ];
+            if let Some(t) = &mut trace {
+                t.sample(tid, &values);
+                continue;
+            }
+            for (name, value) in values {
                 if !first {
                     bytes.push(b',');
                 }
@@ -192,12 +213,21 @@ fn worker_trace(
             break;
         }
         let wait = period.min(duration - elapsed);
+        if let Some(t) = &mut trace {
+            t.pause();
+        }
         if !matches!(
             cancel.recv_timeout(wait),
             Err(mpsc::RecvTimeoutError::Timeout)
         ) {
             return Ok(Vec::new());
         }
+        if let Some(t) = &mut trace {
+            t.resume();
+        }
+    }
+    if let Some(t) = trace {
+        return Ok(t.finish());
     }
     bytes.extend_from_slice(b"]}");
     Ok(bytes)

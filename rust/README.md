@@ -161,7 +161,21 @@ go tool pprof -top 'http://127.0.0.1:9091/debug/pprof/profile?seconds=10'
 
 采样频率为 100 Hz，默认 30 秒，允许 1 到 60 秒。同一时间只接受一个请求。生成的 gzip 压缩文件含 Rust 符号，可用 pprof 离线分析。为降低信号处理期间死锁的风险，跳过 libc 等库内的采样，结果可能低估系统调用和分配器的开销。`/debug/pprof/symbol` 查询最近一次采样中的函数地址，`/debug/pprof/cmdline` 返回以零字节分隔的命令行。
 
-通过 `GET /debug/pprof/trace?seconds=1` 下载 Chrome Trace JSON，可用 Perfetto 查看各工作线程的活动任务数、全局队列长度、累计忙碌时间（微秒）和累计休眠次数。常规采样间隔至少 50 毫秒，结束时补采一次。长时间、多线程采集会降低频率。时长默认为 1 秒，允许正小数，最长 60 秒。该接口与 CPU 采样共用一个名额。它记录计数器变化，不包含单个任务的调用栈，不能用 `go tool trace` 打开。
+### 工作线程追踪
+
+`GET /debug/pprof/trace?seconds=1` 现在默认返回 Go 1.22 trace v2 二进制文件，也可显式指定 `format=go`。之前读取 Chrome Trace JSON 的脚本需要加上 `format=chrome`。两个格式采集同样的 Tokio 指标，包括活动任务数、全局队列长度、累计忙碌时间（微秒）和累计休眠次数。
+
+```sh
+curl -fsS 'http://127.0.0.1:9091/debug/pprof/trace?seconds=1' -o trace
+go tool trace -d=parsed trace
+curl -fsS 'http://127.0.0.1:9091/debug/pprof/trace?format=chrome&seconds=1' -o trace.json
+```
+
+可在 `go tool trace trace` 的用户任务列表选择 `Tokio worker N`，查阅对应工作线程的计数器日志。P0 和 G1 表示采样线程本身，等待区间对应两次采样之间的暂停。每个用户任务只用于归组一个工作线程的观测值。这个文件不能反映单个 Tokio 任务的调度、调用栈或 Go 运行时的垃圾回收。Chrome JSON 可直接用 Perfetto 查看计数器曲线。
+
+常规采样间隔至少 50 毫秒，结束时补采一次。长时间、多线程采集会降低频率。时长默认为 1 秒，允许正小数，最长 60 秒。两种格式与其他采样请求共用一个名额。
+
+### 异步任务与堆分析
 
 使用以下单独构建可在相同的本地访问限制下查看 Tokio 异步任务栈。此选项使用 Tokio 不稳定接口，默认构建未启用。保留调试信息有助于定位内联函数。
 

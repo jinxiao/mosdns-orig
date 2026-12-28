@@ -3302,10 +3302,49 @@ $GENERATE 1-2 new$ A (
                     get(endpoint, 404)
             for invalid in ("nan", "0", "-1", "60.1"):
                 get(path + "?seconds=" + invalid, 400)
+            get(path + "?format=unknown", 400)
+            self.assertTrue(get(path + "?format=go&seconds=.01", 200).startswith(b"go 1.22 trace\0\0\0"))
+            self.assertIn(b"format=chrome", root)
+            wire = bytes.fromhex("12340100000100000000000001610000010001")
             c = HTTPConnection("127.0.0.1", port, timeout=3)
             try:
-                c.request("GET", path + "?seconds=0.5")
-                wire = bytes.fromhex("12340100000100000000000001610000010001")
+                c.request("GET", path + "?seconds=0.3")
+                for _ in range(15):
+                    client.sendto(wire, addr)
+                    self.assertEqual(client.recv(512)[3] & 15, 3)
+                    time.sleep(.01)
+                r = c.getresponse()
+                self.assertEqual(r.status, 200)
+                self.assertEqual(r.getheader("Content-Type"), "application/octet-stream")
+                self.assertEqual(r.getheader("Content-Disposition"), 'attachment; filename="trace"')
+                self.assertEqual(r.getheader("Cache-Control"), "no-store")
+                with tempfile.TemporaryDirectory() as folder:
+                    trace = Path(folder) / "trace"
+                    trace.write_bytes(r.read())
+                    parsed = subprocess.check_output(["go", "tool", "trace", "-d=parsed", trace],
+                                                     text=True, timeout=120)
+            finally:
+                c.close()
+            self.assertIn('Label="MosDNS Tokio sampler"', parsed)
+            self.assertEqual(parsed.count(" TaskEnd "), 2)
+            self.assertIn('Reason="sampling interval"', parsed)
+            busy = 0
+            for worker in (0, 1):
+                task = worker + 1
+                self.assertRegex(parsed, rf'TaskBegin .* ID={task} .* Type="Tokio worker {worker}"')
+                pattern = (rf'Log Time=(\d+) Task={task} Category="tokio" Message="alive_tasks=(\d+) '
+                           r'global_queue_depth=(\d+) busy_us=(\d+) parks=(\d+)"')
+                rows = [tuple(map(int, fields)) for fields in re.findall(pattern, parsed)]
+                self.assertGreaterEqual(len(rows), 2)
+                self.assertGreaterEqual(rows[-1][0], 300_000_000)
+                for column in (0, 3, 4):
+                    values = [row[column] for row in rows]
+                    self.assertEqual(values, sorted(values))
+                busy += rows[-1][3] - rows[0][3]
+            self.assertGreater(busy, 0)
+            c = HTTPConnection("127.0.0.1", port, timeout=3)
+            try:
+                c.request("GET", path + "?format=chrome&seconds=0.5")
                 for _ in range(20):
                     client.sendto(wire, addr)
                     self.assertEqual(client.recv(512)[3] & 15, 3)
@@ -3341,6 +3380,7 @@ $GENERATE 1-2 new$ A (
                 c.request("GET", path + "?seconds=30")
                 time.sleep(.1)
                 get(path, 409)
+                get(path + "?format=chrome", 409)
             finally:
                 c.close()
             end = time.monotonic() + 3
