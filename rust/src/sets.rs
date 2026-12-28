@@ -1,5 +1,6 @@
 //! Compile domain and address lists once. Resolve nested set references at
 //! construction time, sharing each distinct index across all consumers.
+use crate::regexp::Patterns;
 use crate::{
     geo::Source,
     records,
@@ -10,7 +11,6 @@ use aho_corasick::AhoCorasick;
 use anyhow::{Context, Result, bail, ensure};
 use hickory_proto::rr::RData;
 use ipnet::IpNet;
-use regex::RegexSet;
 use serde::Deserialize;
 use std::{
     borrow::Cow,
@@ -123,7 +123,7 @@ struct Domains {
     full: HashSet<String>,
     domains: HashSet<String>,
     keywords: Option<AhoCorasick>,
-    regex: Option<RegexSet>,
+    regex: Patterns,
 }
 
 pub fn suffixes(name: &str) -> impl Iterator<Item = &str> {
@@ -143,8 +143,7 @@ impl Domains {
         {
             return true;
         }
-        self.keywords.as_ref().is_some_and(|m| m.is_match(name))
-            || self.regex.as_ref().is_some_and(|m| m.is_match(name))
+        self.keywords.as_ref().is_some_and(|m| m.is_match(name)) || self.regex.is_match(name)
     }
 }
 

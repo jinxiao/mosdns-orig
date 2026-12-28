@@ -1,11 +1,12 @@
 //! Domain-to-value lookup with the precedence used by Go's MixMatcher.
+use crate::regexp::Patterns;
 use crate::{
     sets::{domain_key, lines, normalized, suffixes},
     wire::Query,
 };
 use aho_corasick::AhoCorasick;
 use anyhow::{Result, bail, ensure};
-use regex::RegexSet;
+use indexmap::IndexMap;
 use serde::Deserialize;
 use std::{collections::HashMap, net::IpAddr};
 
@@ -19,7 +20,7 @@ pub struct Options {
 pub struct Table<T> {
     full: HashMap<String, T>,
     domains: HashMap<String, T>,
-    patterns: RegexSet,
+    patterns: Patterns,
     values: Vec<T>,
     keywords: Option<AhoCorasick>,
     keyword_values: Vec<T>,
@@ -35,7 +36,9 @@ impl<T> Table<T> {
     ) -> Result<Self> {
         let mut full = HashMap::new();
         let mut domains = HashMap::new();
-        let mut regex = HashMap::new();
+        // Keep compilation and shard boundaries stable across check, start
+        // and reload. Repeated keys replace the value at the first index.
+        let mut regex = IndexMap::new();
         let mut keywords = HashMap::new();
         let mut add = |line: &str| {
             let words: Vec<_> = line.split_whitespace().collect();
@@ -81,16 +84,8 @@ impl<T> Table<T> {
         {
             return Some(hit);
         }
-        if !self.values.is_empty() && self.patterns.is_match(name) {
-            if self.values.len() == 1 {
-                return self.values.first();
-            }
-            return self
-                .patterns
-                .matches(name)
-                .iter()
-                .next()
-                .map(|id| &self.values[id]);
+        if let Some(id) = self.patterns.first_match(name) {
+            return Some(&self.values[id]);
         }
         self.keywords
             .as_ref()?
@@ -123,5 +118,34 @@ impl Hosts {
             return None;
         }
         Some(q.addresses(ips, 10).unwrap_or_else(|| q.no_data()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn regexp_values_follow_first_insertion_with_last_value() {
+        let entries = [
+            r"regexp:^foo first",
+            r"regexp:[.]test$ suffix",
+            r"regexp:^foo updated",
+            r"full:foo.test exact",
+            r"domain:sub.test domain",
+            r"keyword:foo keyword",
+        ]
+        .map(String::from);
+        let table = Table::load(&entries, &[], |args| Ok(args[0].to_owned())).unwrap();
+        assert_eq!(table.values, ["updated", "suffix"]);
+        for (name, value) in [
+            ("fooz.test", "updated"),
+            ("foo.test", "exact"),
+            ("foo.sub.test", "domain"),
+            ("bar.test", "suffix"),
+            ("afoo", "keyword"),
+        ] {
+            assert_eq!(table.lookup(name).map(String::as_str), Some(value));
+        }
     }
 }

@@ -1,6 +1,6 @@
+use crate::regexp::Patterns;
 use crate::wire::Query;
 use anyhow::{Result, bail};
-use regex::RegexSet;
 use std::collections::HashSet;
 
 enum Source {
@@ -15,7 +15,7 @@ enum Operator {
     Prefix(Vec<String>),
     Suffix(Vec<String>),
     Contains(Vec<String>),
-    Regex(RegexSet),
+    Regex(Patterns),
 }
 
 pub struct Expression(Source, Operator);

@@ -2704,6 +2704,30 @@ $GENERATE 1-2 new$ A (
                 [(name, 1) for name in names])
             self.assertEqual([r[0] & 15 for r in results], [3] * 7 + [5] * 5)
 
+    def test_large_regexp_host_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "hosts.txt"
+            path.write_text("".join(
+                f"regexp:^name{i:05}[a-z][.]test$ 192.0.{i // 256}.{i % 256}\n"
+                for i in range(25000)))
+            hosts = dict(type="hosts", tag="h", args=dict(files=[str(path)]))
+            plugins = [hosts, sequence("main", "$h", dict(matches="has_resp", exec="accept"), "reject 3")]
+            ids = [0, 256, 12499, 12500, 17001, 24999]
+            names = [f"name{i:05}z.test" for i in ids] + ["name25000z.test", "name00000.test"]
+            results = self.compare(plugins, [(name, 1) for name in names])
+            self.assertEqual([r[-1][1] for r in results[:-2]],
+                             [bytes([192, 0, i // 256, i % 256]) for i in ids])
+            self.assertEqual([r[0] & 15 for r in results[-2:]], [3, 3])
+            with path.open("a") as f:
+                f.write("regexp:[ 192.0.2.1\n")
+            cfg = path.with_suffix(".json")
+            cfg.write_text(json.dumps(dict(plugins=[hosts])))
+            for binary in (GO, RUST):
+                check = subprocess.run([binary, "config", "check", "-c", cfg],
+                                       env=ENV, capture_output=True, timeout=10)
+                self.assertGreater(check.returncode, 0, binary)
+                self.assertNotIn(b"panic", check.stderr.lower(), binary)
+
     def test_go_regexp_escapes(self):
         plugins = [
             dict(type="domain_set", tag="sites", args=dict(exps=[

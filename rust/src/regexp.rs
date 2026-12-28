@@ -1,8 +1,8 @@
 //! Translate Go regexp escapes once, when a policy or rule file is loaded.
 //! Search and capture-free set matching still use Rust's regex automata.
 use anyhow::{Result, ensure};
-use regex::RegexSet;
-use regex_syntax::hir::{HirKind, Look};
+use regex_automata::{Input, MatchKind, PatternSet, meta::Regex, nfa::thompson::WhichCaptures};
+use regex_syntax::hir::{Hir, HirKind, Look};
 use std::collections::HashSet;
 mod prefix;
 #[cfg(test)]
@@ -13,39 +13,75 @@ mod unicode;
 // additional syntax before building any automata, across the entire set.
 const MAX_EXPANSION: usize = 4 << 20;
 
-pub fn compile(patterns: impl IntoIterator<Item = impl AsRef<str>>) -> Result<RegexSet> {
-    Ok(RegexSet::new(expressions(patterns)?)?)
-}
+// Match regex::RegexSet's per-automaton limits. Split only on size
+// errors, and bound the total number of automata (and lazy DFA caches).
+const NFA_LIMIT: usize = 10 << 20;
+const MAX_SETS: usize = 8;
 
-// Only boolean domain matchers can merge regexps into their full-name
-// index. For value lookups (hosts, redirect) this would change precedence.
-pub fn compile_domains(
-    patterns: Vec<String>,
-    full: &mut HashSet<String>,
-) -> Result<Option<RegexSet>> {
-    let mut remaining = expressions(patterns)?;
-    remaining.retain(|pattern| {
-        if let Some(name) = exact_name(pattern) {
-            full.insert(name);
-            false
-        } else {
-            true
+pub struct Patterns(Vec<Regex>);
+
+impl Patterns {
+    fn build(hirs: &[Hir], limit: usize) -> Result<Self> {
+        let mut result = Self(Vec::new());
+        if !hirs.is_empty() {
+            result.append(hirs, limit)?;
         }
-    });
-    Ok((!remaining.is_empty())
-        .then(|| RegexSet::new(remaining))
-        .transpose()?)
+        Ok(result)
+    }
+
+    fn append(&mut self, hirs: &[Hir], limit: usize) -> Result<()> {
+        ensure!(self.0.len() < MAX_SETS, "regexp set too large");
+        let config = Regex::config()
+            .match_kind(MatchKind::All)
+            .which_captures(WhichCaptures::None)
+            .hybrid_cache_capacity(2 << 20)
+            .nfa_size_limit(Some(limit));
+        match Regex::builder().configure(config).build_many_from_hir(hirs) {
+            Ok(re) => self.0.push(re),
+            Err(e) if e.size_limit().is_some() && hirs.len() > 1 => {
+                let (left, right) = hirs.split_at(hirs.len() / 2);
+                self.append(left, limit)?;
+                self.append(right, limit)?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+        Ok(())
+    }
+
+    pub fn is_match(&self, name: &str) -> bool {
+        self.0.iter().any(|re| re.is_match(name))
+    }
+
+    // The hosts and redirect tables index their values in pattern order.
+    // Keep that order both within an automaton and across split points.
+    pub fn first_match(&self, name: &str) -> Option<usize> {
+        let mut offset = 0;
+        for re in &self.0 {
+            if re.is_match(name) {
+                if re.pattern_len() == 1 {
+                    return Some(offset);
+                }
+                let mut hits = PatternSet::new(re.pattern_len());
+                re.which_overlapping_matches(&Input::new(name), &mut hits);
+                return hits.iter().next().map(|id| offset + id.as_usize());
+            }
+            offset += re.pattern_len();
+        }
+        None
+    }
 }
 
-fn exact_name(pattern: &str) -> Option<String> {
-    // A cheap prefilter only. HIR distinguishes text anchors from line
-    // anchors and checks escapes, alternatives and flags before indexing.
-    if !(pattern.starts_with('^') || pattern.starts_with(r"\A"))
-        || !(pattern.ends_with('$') || pattern.ends_with(r"\z"))
-    {
-        return None;
-    }
-    let hir = regex_syntax::parse(pattern).ok()?;
+pub fn compile(patterns: impl IntoIterator<Item = impl AsRef<str>>) -> Result<Patterns> {
+    compile_set(patterns, None)
+}
+
+pub fn compile_domains(patterns: Vec<String>, full: &mut HashSet<String>) -> Result<Patterns> {
+    compile_set(patterns, Some(full))
+}
+
+fn exact_name(hir: &Hir) -> Option<String> {
+    // HIR distinguishes text anchors from line anchors and resolves
+    // escapes, alternatives and flags before indexing.
     let HirKind::Concat(parts) = hir.kind() else {
         return None;
     };
@@ -61,7 +97,10 @@ fn exact_name(pattern: &str) -> Option<String> {
     }
 }
 
-fn expressions(patterns: impl IntoIterator<Item = impl AsRef<str>>) -> Result<Vec<String>> {
+fn compile_set(
+    patterns: impl IntoIterator<Item = impl AsRef<str>>,
+    mut full: Option<&mut HashSet<String>>,
+) -> Result<Patterns> {
     let mut budget = MAX_EXPANSION;
     let mut expressions = Vec::new();
     for s in patterns {
@@ -70,9 +109,18 @@ fn expressions(patterns: impl IntoIterator<Item = impl AsRef<str>>) -> Result<Ve
         budget = budget
             .checked_sub(pattern.len().saturating_sub(input.len()))
             .ok_or_else(|| anyhow::anyhow!("regexp expansion too large"))?;
-        expressions.push(pattern);
+        let hir = regex_syntax::parse(&pattern)?;
+        // Only boolean domain matchers can merge literals into full names.
+        // For value lookups (hosts, redirect) this would change precedence.
+        if let Some(full) = &mut full
+            && let Some(name) = exact_name(&hir)
+        {
+            full.insert(name);
+        } else {
+            expressions.push(hir);
+        }
     }
-    Ok(expressions)
+    Patterns::build(&expressions, NFA_LIMIT)
 }
 
 fn translate(pattern: &str, limit: usize) -> Result<String> {
@@ -596,6 +644,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn split_regexps_keep_the_original_value_indices() {
+        let mut exprs: Vec<_> = (0..128)
+            .map(|i| format!(r"^host{i:03}[a-z]\.test$"))
+            .collect();
+        exprs[31] = r"^host(064|065)".into();
+        exprs[127] = r"\.test$".into();
+        let parsed: Vec<_> = exprs
+            .iter()
+            .map(|s| regex_syntax::parse(s).unwrap())
+            .collect();
+        let sets = Patterns::build(&parsed, 32 << 10).unwrap();
+        assert!(sets.0.len() > 1);
+        let reference = regex::RegexSet::new(&exprs).unwrap();
+        for i in 0..=128 {
+            let name = format!("host{i:03}z.test");
+            assert_eq!(
+                sets.first_match(&name),
+                reference.matches(&name).iter().next(),
+                "{name}"
+            );
+            assert!(sets.is_match(&name));
+        }
+        assert_eq!(sets.first_match("miss"), None);
+        assert!(!sets.is_match("miss"));
+        assert!(Patterns::build(&parsed, 1).is_err());
+        assert!(compile(["^valid$", "["]).is_err());
+    }
+
+    #[test]
+    fn split_limit_is_enforced_across_the_entire_list() {
+        let mut sets = Patterns(Vec::new());
+        let hir = regex_syntax::parse("x{32}").unwrap();
+        for _ in 0..MAX_SETS {
+            sets.append(std::slice::from_ref(&hir), 4096).unwrap();
+        }
+        assert!(sets.append(&[hir], 4096).is_err());
+    }
+
+    #[test]
     fn exact_domains_preserve_regexp_semantics() {
         let patterns = [
             r"^A\.test$",
@@ -611,9 +698,7 @@ mod tests {
         ];
         let original = compile(patterns).unwrap();
         let mut full = HashSet::new();
-        let rest = compile_domains(patterns.map(String::from).into(), &mut full)
-            .unwrap()
-            .unwrap();
+        let rest = compile_domains(patterns.map(String::from).into(), &mut full).unwrap();
         assert_eq!(
             full,
             ["A.test", "q.test", "x+y.test", "end."]
