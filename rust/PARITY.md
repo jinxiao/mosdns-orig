@@ -55,7 +55,7 @@
 - 加密上游要求验证证书。私有信任根通过 `SSL_CERT_FILE` 配置。
 - Linux GNU 的 x86-64 和 AArch64 构建可在回环接口显式开启 pprof CPU 采样、启动参数和已采样符号查询。Rust 提供 Tokio 工作线程指标和 Chrome Trace 计数器时间线。可选 `heap-profile` 构建提供 jemalloc 在用堆快照和累计分配量，可用 Go pprof 读取。启用 `tokio_unstable` 的构建提供 Tokio 异步任务栈，采样单位为任务。Go 执行追踪的二进制格式和协程调度信息仍有差异。
 - DNS 已对照全部 16 个操作码的单问题报文，仅接受空应答区、空权威区和至多一条附加记录。QUERY、NOTIFY、UPDATE 的单问题请求分别对照普通 A、CNAME 和私有类型附加记录，重定向后保留原属主和目标。私有类型 65280 至 65534 允许空数据及任意字节，单测验证 16 个操作码。其他未识别类型、空数据或事务签名类附加记录不予转发。不支持携带更新记录的动态更新。Rust 对非 QUERY 或带普通附加记录的请求跳过缓存、双栈选择、地址反查和内核集合写入，避免影响普通查询。
-- 转义点的文本后缀、精确匹配、正则转义、分组和重复次数已有双端测试。Unicode 类另有字符范围对照，见下文。特殊编码、部分字面量的大小写折叠和完整正则语法仍有差异。
+- 转义点的文本后缀、精确匹配、正则转义、分组和重复次数已有双端测试。Unicode 类另有字符范围对照，见下文。孤立代理码位、特殊编码与复杂表达式的组合仍可能有差异。
 - 日志按查询摘要、规则追踪、上游超时和入口报错逐行对照。pretty 与 console 比较查询字段顺序、分隔和文本，忽略时间戳与耗时数值。console 额外检查 UTC 和上海时区的偏移格式。JSON 按字段顺序和解码后的值比较。debug_print 对照 A、AAAA、MX、TXT、CNAME 和 NOTIFY 的完整查询与应答文本，含 DO、ECS 和自定义选项。另验证本地与转发应答及缓存命中时的 ID 和 RA。启动与关闭事件、部分字符转义、特殊记录和少用 EDNS 选项的显示仍有差异。
 - 内核对照在 Linux 6.18.64 运行。Rust 会等待 ipset 内核确认。在两个隔离的网络命名空间之间通过两对 veth 实测 UDP 和 TCP。默认路由、全局 bind_to_device、单个上游向两个方向覆盖全局绑定的源地址依次为 192.0.2.1、192.0.2.5、192.0.2.1、192.0.2.5。
 - 服务管理在临时目录模拟 systemctl、procd 调用和 supervise-daemon 进程。用 /bin/sh、BusyBox 1.37.0 的 ash 执行生成的脚本，加载 OpenRC 0.56 的 supervise-daemon.sh，核对含空格、引号和特殊字符的参数。验证启动链接冲突、拒绝第三方覆盖配置和安装失败回滚。尚未在真实系统服务管理器下启动，其他服务管理器未验证。Bash 和 Zsh 脚本已做语法检查。在 Fish 4.0.2 和 PowerShell 7.7.1 中实际加载了两端生成的脚本，带说明和无说明两种模式均验证了 service、config check 及 start 参数的补全。
@@ -65,7 +65,11 @@
 
 Go 1.27.5 使用 Unicode 17.0，Rust regex-syntax 0.8.12 使用 Unicode 16.0。独立的[生成工具](examples/go_unicode.rs)比较两套字符范围，仅在表中保存名称与补充规则。运行时无需 Go。按 Go 的脚本全名、通用类别和别名解析正则，支持 Beria Erfe、Sidetic、Tai Yo 和 Tolong Siki。一个正则集合在转换时最多额外生成 4 MiB 语法文本。
 
-Go 参考程序返回 215 组字符范围，共 257 个规范化属性名和别名。在区分和忽略大小写、正向和反向、方括号内和外共 8 种组合下，对照 Rust 转换后的完整 Unicode 标量集合，2,056 组均一致。UTF-16 代理码位不属于 Rust 字符。范围检查不代表任意正则组合及字面量都等价。
+Go 参考程序返回 215 组字符范围，共 257 个规范化属性名和别名。在区分和忽略大小写、正向和反向、方括号内和外共 8 种组合下，对照 Rust 转换后的完整 Unicode 标量集合，2,056 组均一致。
+
+生成工具还遍历全部 Unicode 标量，比较 Go 的 SimpleFold 与 Rust 的简单大小写折叠，补入 56 个有向映射。对 Go 中参与折叠的 2,994 个字符，逐一核对直接字面量、十六进制转义、引用文本、单元素类、单点范围和否定类的匹配集合，17,964 组均一致。补充规则仅在加载正则时展开。
+
+UTF-16 代理码位无法直接出现在有效的 UTF-8 文本中。Go 在执行锚定的纯字面量正则时可能将它们编码成替换字符。测试同时检查有无锚点、转义括号、跨代理区间、多个代理项、真实替换字符和 Go 单遍匹配的指令数上限。包含分组或复杂分支时不模拟 Go 的前缀优化。
 
 在 rust 目录中使用 Go 官方最新稳定版复测。升级 Go 或 regex-syntax 后应重新比较生成表。
 
@@ -74,7 +78,7 @@ export CGO_ENABLED=0
 go version
 go env CGO_ENABLED
 cargo run --locked --quiet --example go_unicode | cmp - src/regexp/unicode.rs
-cargo test --locked unicode_ranges_against_go -- --ignored
+cargo test --locked unicode_ -- --ignored
 ```
 
 ## 性能复测方法

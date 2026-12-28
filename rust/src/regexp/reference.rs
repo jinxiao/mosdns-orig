@@ -36,8 +36,13 @@ pub fn parsed(pattern: &str, fold: bool) -> Option<ClassUnicode> {
 }
 
 pub fn oracle() -> serde_json::Value {
+    read(&[])
+}
+
+fn read<T: serde::de::DeserializeOwned>(args: &[&str]) -> T {
     let go = std::process::Command::new("go")
         .args(["run", "-mod=readonly", "./tests/testdata/unicode"])
+        .args(args)
         .output()
         .expect("run Go Unicode oracle");
     assert!(
@@ -46,4 +51,26 @@ pub fn oracle() -> serde_json::Value {
         String::from_utf8_lossy(&go.stderr)
     );
     serde_json::from_slice(&go.stdout).unwrap()
+}
+
+pub fn folds() -> std::collections::BTreeMap<char, ClassUnicode> {
+    let pairs: Vec<[u32; 2]> = read(&["-fold"]);
+    let edges: std::collections::BTreeMap<_, _> = pairs
+        .into_iter()
+        .map(|[a, b]| (char::from_u32(a).unwrap(), char::from_u32(b).unwrap()))
+        .collect();
+    let mut classes = std::collections::BTreeMap::new();
+    for &c in edges.keys() {
+        let mut set = ClassUnicode::empty();
+        let mut next = c;
+        loop {
+            set.push(ClassUnicodeRange::new(next, next));
+            next = edges[&next];
+            if next == c {
+                break;
+            }
+        }
+        classes.insert(c, set);
+    }
+    classes
 }

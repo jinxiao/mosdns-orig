@@ -4,7 +4,7 @@
 #[path = "../src/regexp/reference.rs"]
 mod reference;
 use reference::{parsed, ranges};
-use regex_syntax::hir::ClassUnicode;
+use regex_syntax::hir::{ClassUnicode, ClassUnicodeRange};
 use std::fmt::Write;
 
 fn chars(class: &ClassUnicode) -> String {
@@ -75,5 +75,28 @@ fn main() {
         writeln!(code, "        {keys} => (r\"{p}\", false),").unwrap();
     }
     code.push_str("        _ => return None,\n    })\n}\n");
+    // Only add missing pairs. Fail loudly if a future upgrade would
+    // require excluding an existing mapping in the regex engine.
+    code.push_str("\npub(super) const FOLDS: &[(u32, u32)] = &[\n");
+    let folds = reference::folds();
+    for c in char::MIN..=char::MAX {
+        let mut actual = ClassUnicode::new([ClassUnicodeRange::new(c, c)]);
+        actual.case_fold_simple();
+        let Some(expected) = folds.get(&c) else {
+            assert_eq!(actual.ranges(), &[ClassUnicodeRange::new(c, c)], "{c:?}");
+            continue;
+        };
+        let mut extra = actual.clone();
+        extra.difference(expected);
+        assert!(extra.ranges().is_empty(), "{c:?}");
+        let mut missing = expected.clone();
+        missing.difference(&actual);
+        for r in missing.iter() {
+            for target in r.start()..=r.end() {
+                writeln!(code, "    (0x{:x}, 0x{:x}),", c as u32, target as u32).unwrap();
+            }
+        }
+    }
+    code.push_str("];\n");
     print!("{code}");
 }

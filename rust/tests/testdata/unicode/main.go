@@ -35,6 +35,18 @@ func ranges(pattern string) []rune {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "-fold" {
+		var pairs [][2]rune
+		for c := rune(0); c <= unicode.MaxRune; c++ {
+			if next := unicode.SimpleFold(c); next != c {
+				pairs = append(pairs, [2]rune{c, next})
+			}
+		}
+		if err := json.NewEncoder(os.Stdout).Encode(pairs); err != nil {
+			panic(err)
+		}
+		return
+	}
 	names := map[string]class{}
 	add := func(name string) {
 		pat := "\\p{" + name + "}"

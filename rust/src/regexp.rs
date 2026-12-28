@@ -29,6 +29,7 @@ fn translate(pattern: &str, limit: usize) -> Result<String> {
     let mut chars = pattern.chars();
     let mut posix = true;
     let mut fold = false;
+    let mut has_group = false;
     // Track the largest product of counted repetitions in each group.
     // Siblings are independent. A zero-count subtree contributes nothing.
     let mut parents = Vec::new();
@@ -74,6 +75,7 @@ fn translate(pattern: &str, limit: usize) -> Result<String> {
             continue;
         }
         if ch == '(' {
+            has_group = true;
             let previous = fold;
             if group(&mut chars, &mut pending, &mut fold)? {
                 out.push_str(&pending);
@@ -116,16 +118,59 @@ fn translate(pattern: &str, limit: usize) -> Result<String> {
                 chars.next();
                 let rest = chars.as_str();
                 let (quoted, tail) = rest.split_once(r"\E").unwrap_or((rest, ""));
-                out.push_str(&regex::escape(quoted));
+                for c in quoted.chars() {
+                    literal(&mut out, c as u32, fold);
+                    ensure!(out.len() <= limit, "regexp expansion too large");
+                }
                 chars = tail.chars();
             }
             '\\' => {
-                escape(&mut chars, &mut out, false)?;
+                if let Some(value) = escape(&mut chars, &mut out, false)? {
+                    literal(&mut out, value, fold);
+                }
             }
+            _ if fold && !ch.is_ascii() => literal(&mut out, ch as u32, true),
             _ => out.push(ch),
         }
+        ensure!(out.len() <= limit, "regexp expansion too large");
     }
     out.push_str(&pending);
+    if (pattern.starts_with('^') || pattern.starts_with(r"\A"))
+        && !has_group
+        && out.contains(SURROGATE)
+    {
+        return anchored_prefix(out);
+    }
+    Ok(out)
+}
+
+// An empty class marks a single surrogate. This subtraction cannot be
+// supplied as-is by a Go pattern, because we quote class operators.
+const SURROGATE: &str = r"[\x{0}--\x{0}]";
+
+// Go's one-pass engine encodes an anchored literal prefix as UTF-8,
+// replacing surrogate literals with U+FFFD. Other instructions compare
+// code points directly. Restrict the exception to pure literal prefixes.
+fn anchored_prefix(out: String) -> Result<String> {
+    use regex_syntax::hir::{HirKind, Look};
+    // Go stops collecting the prefix at a real replacement character.
+    if let Some(stop) = out.find('\u{fffd}')
+        && out[stop..].contains(SURROGATE)
+    {
+        return Ok(out);
+    }
+    let candidate = out.replace(SURROGATE, r"\x{fffd}");
+    let parsed = regex_syntax::parse(&candidate)?;
+    if let HirKind::Concat(parts) = parsed.kind()
+        && (parts.len() == 2
+            || (parts.len() == 3 && matches!(parts[2].kind(), HirKind::Look(Look::End))))
+        && matches!(parts[0].kind(), HirKind::Look(Look::Start))
+        && let HirKind::Literal(text) = parts[1].kind()
+        // One instruction per rune, anchors, fail and match.
+        && std::str::from_utf8(&text.0)?.chars().count() + parts.len() + 1 < 1000
+    {
+        return Ok(candidate);
+    }
     Ok(out)
 }
 
@@ -313,6 +358,7 @@ fn class(
             out.push(']');
             return Ok(());
         }
+        let single = first && out.len() == start + 1;
         first = false;
         if *posix && let Some(group) = rest.strip_prefix("[:") {
             if let Some((name, tail)) = group.split_once(":]") {
@@ -357,34 +403,98 @@ fn class(
             );
             continue;
         }
-        if !class_char(chars, out)? {
+        let Some(lo) = class_char(chars, out)? else {
             continue;
-        }
+        };
         let rest = chars.as_str();
-        if rest.starts_with('-') && !rest.starts_with("-]") {
+        let hi = if rest.starts_with('-') && !rest.starts_with("-]") {
             chars.next();
-            out.push('-');
-            ensure!(class_char(chars, out)?, "expected a single range endpoint");
+            class_char(chars, out)?
+                .ok_or_else(|| anyhow::anyhow!("expected a single range endpoint"))?
+        } else {
+            lo
+        };
+        ensure!(lo <= hi, "invalid regexp range");
+        // Preserve ordering before clipping UTF-16 surrogate endpoints.
+        let low = char::from_u32(lo).unwrap_or('\u{e000}');
+        let high = char::from_u32(hi).unwrap_or('\u{d7ff}');
+        if low > high {
+            out.push_str(if single && lo == hi && chars.as_str().starts_with(']') {
+                SURROGATE
+            } else {
+                r"[^\p{Any}]"
+            });
+        } else {
+            class_literal(out, low);
+            if low != high {
+                out.push('-');
+                class_literal(out, high);
+            }
+            if fold {
+                for &(_, other) in extra_folds(lo, hi) {
+                    class_literal(out, char::from_u32(other).unwrap());
+                }
+            }
         }
+        ensure!(
+            out.len() + fixed.len() <= limit,
+            "regexp expansion too large"
+        );
     }
 }
 
-fn class_char(chars: &mut std::str::Chars<'_>, out: &mut String) -> Result<bool> {
-    let Some(ch) = chars.next() else {
-        anyhow::bail!("unterminated regexp class")
-    };
-    if ch == '\\' {
-        return escape(chars, out, true);
+fn class_char(chars: &mut std::str::Chars<'_>, out: &mut String) -> Result<Option<u32>> {
+    match chars.next() {
+        None => anyhow::bail!("unterminated regexp class"),
+        Some('\\') => escape(chars, out, true),
+        Some(c) => Ok(Some(c as u32)),
     }
-    if matches!(ch, '[' | ']' | '^' | '&' | '~' | '-') {
+}
+
+fn class_literal(out: &mut String, ch: char) {
+    if matches!(ch, '[' | ']' | '^' | '&' | '~' | '-' | '\\') {
         out.push('\\');
     }
     out.push(ch);
-    Ok(true)
 }
 
-// Return whether the escape denotes a single character.
-fn escape(chars: &mut std::str::Chars<'_>, out: &mut String, in_class: bool) -> Result<bool> {
+fn extra_folds(low: u32, high: u32) -> &'static [(u32, u32)] {
+    let pairs = unicode::FOLDS;
+    if pairs.first().is_none_or(|p| high < p.0) {
+        return &[];
+    }
+    let tail = &pairs[pairs.partition_point(|p| p.0 < low)..];
+    &tail[..tail.partition_point(|p| p.0 <= high)]
+}
+
+fn literal(out: &mut String, value: u32, fold: bool) {
+    let Some(c) = char::from_u32(value) else {
+        out.push_str(SURROGATE);
+        return;
+    };
+    let extra = if fold { extra_folds(value, value) } else { &[] };
+    if !extra.is_empty() {
+        out.push('[');
+        class_literal(out, c);
+        for &(_, other) in extra {
+            class_literal(out, char::from_u32(other).unwrap());
+        }
+        out.push(']');
+        return;
+    }
+    if regex_syntax::is_meta_character(c) {
+        out.push('\\');
+    }
+    out.push(c);
+}
+
+// Single-character escapes return a code point. Classes and assertions
+// emit their expression directly and cannot be range endpoints.
+fn escape(
+    chars: &mut std::str::Chars<'_>,
+    out: &mut String,
+    in_class: bool,
+) -> Result<Option<u32>> {
     use std::fmt::Write;
     let Some(code) = chars.next() else {
         anyhow::bail!("trailing backslash in regexp")
@@ -403,22 +513,25 @@ fn escape(chars: &mut std::str::Chars<'_>, out: &mut String, in_class: bool) -> 
                 chars.next();
                 value = value * 8 + next;
             }
-            write!(out, r"\x{{{value:x}}}").unwrap();
+            return Ok(Some(value));
         }
-        'p' | 'P' => anyhow::bail!("expected single range endpoint"),
         'x' => {
-            out.push('\\');
-            out.push(code);
             let rest = chars.as_str();
-            if rest.starts_with('{') {
-                let end = rest
-                    .find('}')
-                    .ok_or_else(|| anyhow::anyhow!("unterminated regexp escape"))?;
-                out.push_str(&rest[..=end]);
-                *chars = rest[end + 1..].chars();
+            let (digits, tail) = if let Some(rest) = rest.strip_prefix('{') {
+                rest.split_once('}')
+                    .ok_or_else(|| anyhow::anyhow!("unterminated regexp escape"))?
             } else {
-                out.extend(chars.take(2));
-            }
+                rest.split_at_checked(2)
+                    .ok_or_else(|| anyhow::anyhow!("invalid regexp escape"))?
+            };
+            ensure!(
+                digits.bytes().all(|b| b.is_ascii_hexdigit()),
+                "invalid hexadecimal escape"
+            );
+            let value = u32::from_str_radix(digits, 16)?;
+            ensure!(value <= char::MAX as u32, "regexp escape out of range");
+            *chars = tail.chars();
+            return Ok(Some(value));
         }
         // Go's Perl classes are ASCII. Its \s excludes vertical tab.
         'd' | 'D' | 'w' | 'W' | 's' | 'S' => {
@@ -430,16 +543,23 @@ fn escape(chars: &mut std::str::Chars<'_>, out: &mut String, in_class: bool) -> 
                 's' => r"[\t\n\f\r ]",
                 _ => r"[^\t\n\f\r ]",
             });
-            return Ok(false);
         }
         'b' | 'B' if !in_class => write!(out, r"(?-u:\{code})").unwrap(),
-        'u' | 'U' => anyhow::bail!("use a hexadecimal regexp escape"),
+        'A' | 'z' if !in_class => write!(out, r"\{code}").unwrap(),
         _ => {
-            out.push('\\');
-            out.push(code);
+            return Ok(Some(match code {
+                'a' => 7,
+                'f' => 12,
+                'n' => 10,
+                'r' => 13,
+                't' => 9,
+                'v' => 11,
+                _ if code.is_ascii() && !code.is_ascii_alphanumeric() => code as u32,
+                _ => anyhow::bail!("invalid regexp escape"),
+            }));
         }
     }
-    Ok(true)
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -506,6 +626,77 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the stable Go toolchain"]
+    fn unicode_literals_against_go() {
+        for (c, want) in reference::folds() {
+            for atom in [
+                c.to_string(),
+                format!(r"\x{{{:x}}}", c as u32),
+                format!(r"\Q{c}\E"),
+                format!("[{c}]"),
+                format!("[{c}-{c}]"),
+                format!("[^{c}]"),
+            ] {
+                let pattern = format!("(?i){atom}");
+                let translated = translate(&pattern, MAX_EXPANSION).unwrap();
+                let mut actual = reference::parsed(&translated, false).unwrap();
+                if atom.starts_with("[^") {
+                    actual.negate();
+                }
+                assert_eq!(actual, want, "{pattern}");
+            }
+        }
+    }
+
+    #[test]
+    fn go_scalar_ranges_and_escapes() {
+        let check = |pat: &str, s: &str| compile([pat]).unwrap().is_match(s);
+        assert!(!check(r"\x{d800}", "�"));
+        assert!(check(r"^\x{d800}$", "�"));
+        assert!(check(r"\A[\x{dfff}]\z", "�"));
+        assert!(check(r"^x\x{d800}x$", "x�x"));
+        assert!(!check(r"\x{d800}$", "�"));
+        assert!(!check(r"^[\x{d800}-\x{d801}]$", "�"));
+        assert!(!check(r"^[\x{d800}\x{d801}]$", "�"));
+        assert!(!check(r"^\x{fffd}\x{d800}$", "��"));
+        assert!(check(r"^\(\x{d800}$", "(�"));
+        for n in [994, 995] {
+            let x = "a".repeat(n);
+            assert_eq!(
+                check(&format!(r"^{x}\x{{d800}}$"), &format!("{x}�")),
+                n == 994
+            );
+        }
+        assert!(check(r"^\x{d800}?x$", "x"));
+        assert!(!check(r"[\x{d800}-\x{dfff}]", "x�"));
+        assert!(check(r"[^\x{d800}-\x{dfff}]", "�"));
+        assert!(check(r"[\x{d7ff}-\x{da00}]", "\u{d7ff}"));
+        assert!(check(r"[\x{db00}-\x{e000}]", "\u{e000}"));
+        assert!(check(r"[\x{0000000000d800}-\x{10FFFF}]", "😀"));
+        assert!(check(r"(?i)^[\x{16ea0}-\x{16eb0}]$", "\u{16ebb}"));
+        assert!(!check(r"(?i)^[^\x{16ea0}-\x{16eb0}]$", "\u{16ebb}"));
+        assert!(check(r"(?i)^\x{16ea0}{2}$", "\u{16ebb}\u{16ea0}"));
+        assert!(check("(?i)^\\Q[\u{16ea0}+\\E$", "[\u{16ebb}+"));
+        assert!(check(r"\A\_\?\!\\\v\a\z", "_?!\\\u{b}\u{7}"));
+        assert!(check(r"^[\\\]\[\^\-\&\~]+$", r"\[]^-&~"));
+        for bad in [
+            r"\x{110000}",
+            r"\x{}",
+            r"\x{+1}",
+            r"\x{ 1 }",
+            r"\x0",
+            r"\x",
+            r"\xFF\k",
+            r"[\x{dfff}-\x{d800}]",
+            r"[\b]",
+            r"[\A]",
+            r"\ü",
+        ] {
+            assert!(compile([bad]).is_err(), "{bad}");
         }
     }
 

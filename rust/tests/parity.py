@@ -44,7 +44,7 @@ def resolve(binary, plugins, queries, env=ENV, before=None, after=None, exchange
                 probe.bind(("127.0.0.1", 0))
                 port = probe.getsockname()[1]
             config["api"] = dict(http=f"127.0.0.1:{port}", **({"status": False} if api_options is None else api_options))
-        path.write_text(json.dumps(config))
+        path.write_text(json.dumps(config, ensure_ascii=False), encoding="utf-8")
         proc = subprocess.Popen([binary, "start", "-c", path], cwd=folder, env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         try:
@@ -1332,6 +1332,8 @@ $GENERATE 1-2 new$ A (
             path = Path(folder) / "regexp.yaml"
             for pattern in [r"\p{Emoji}", r"\p{IsLatin}", r"\p{sc=Greek}", r"\p{Latn}",
                             r"[a--b]", r"[[:bogus:]]", r"\u0061", r"[a-\d]", r"\1",
+                            r"\x{110000}", r"\x{}", r"\x{+1}", r"\x0", r"[\x{dfff}-\x{d800}]",
+                            r"[\b]", r"[\A]", r"\ü",
                             "(?x)foo", "(?<a.b>foo)", "x{1001}", "x**", "x{2}+", "(a{501}){2}", r"a{501}\Q\E{2}"]:
                 path.write_text(json.dumps(dict(plugins=[dict(
                     type="domain_set", args=dict(exps=["regexp:" + pattern]))])))
@@ -1354,6 +1356,34 @@ $GENERATE 1-2 new$ A (
             steps = [dict(matches=filters, exec="reject 3"), "reject 5"]
             answer = resolve(binary, [sequence("main", *steps)], [("local.test",1)],env=fields)
             self.assertEqual(answer[0][0] & 15,3,binary)
+
+    def test_unicode_regexp_literals(self):
+        fields = dict(ENV, LOWER="\U00016ebb", UPPER="\U00016ea0", LAST="\uE000",
+                      REPLACEMENT="\uFFFD", DOUBLE="��", PAREN="(�", PAIR="\U00016ebb\U00016ea0")
+        filters = [
+            "string_exp $LOWER regexp ^(?i:\U00016ea0)$",
+            "string_exp $LOWER regexp ^(?i:\\Q\U00016ea0\\E)$",
+            r"string_exp $LOWER regexp ^(?i:[\x{16ea0}-\x{16eb0}])$",
+            r"string_exp $UPPER regexp ^(?i:\x{16ebb})$",
+            r"string_exp $PAIR regexp ^(?i)\x{16ea0}{2}$",
+            r"string_exp $LAST regexp ^[\x{d800}-\x{e000}]$",
+            r"string_exp $PAREN regexp ^\(\x{d800}$",
+            r"string_exp $REPLACEMENT regexp ^\x{d800}$",
+            r"string_exp $REPLACEMENT regexp ^[\x{d800}]$",
+            r"string_exp $REPLACEMENT regexp ^\x{d800}?[^\x{d800}-\x{dfff}]$",
+        ]
+        misses = [
+            r"string_exp $LOWER regexp ^(?i)[^\x{16ea0}-\x{16eb0}]$",
+            r"string_exp $LOWER regexp ^(?i)(?-i:\x{16ea0})$",
+            r"string_exp $REPLACEMENT regexp \x{d800}$",
+            r"string_exp $REPLACEMENT regexp ^[\x{d800}\x{d801}]$",
+            r"string_exp $DOUBLE regexp ^\x{fffd}\x{d800}$",
+        ]
+        for binary in (GO, RUST):
+            steps = [dict(matches=f, exec="reject 1") for f in misses]
+            steps += [dict(matches=filters, exec="reject 3"), "reject 5"]
+            answer = resolve(binary, [sequence("main", *steps)], [("local.test", 1)], env=fields)
+            self.assertEqual(answer[0][0] & 15, 3, binary)
 
     def test_redirect_text_suffix(self):
         redirect = dict(type="redirect", tag="alias", args=dict(rules=[r"local.test foo\.bar.test"]))
