@@ -4809,6 +4809,24 @@ $GENERATE 1-2 new$ A (
         cases.append((r"^\x{d800}"+r"\pL"*210+"$", "�"+"a"*210))
         self.compare_surrogate_cases(cases)
 
+    def test_surrogate_alternative_paths(self):
+        # Check both orders of the empty arm and require disjoint choices
+        # after factoring adjacent literals or skipping an optional suffix.
+        cases = [(r"^\x{d800}(?:"+arms+")"+quant+end+"$", "�"+unit+end)
+                 for arms, unit in [("a|", ""), ("|ab", "ab"), ("|", ""),
+                                    ("a|b*", "bb"), ("a+|b?", "a"), ("a?|b?", "a"),
+                                    ("aa|ab|b", "ab"), ("aa|b|ab", "ab"),
+                                    ("b|a|ab", "ab"), ("ab|a|b", "ab"), ("b|a|a", "a"),
+                                    ("a{0}|", ""), ("a{0}|(?:)", ""), ("a|[ab]|", "a"),
+                                    ("a{0}|a{0}|b", ""), ("a{0}|b{0}|b", ""),
+                                    ("a{0}|a{0}?|b", ""), ("a{0}|a{0,0}|b", "b"),
+                                    ("aa|ab?", "a"), ("b|(a)", "a"), (r"\b|a", "a"),
+                                    (r"\x{d800}|\x{d800}", "�"),
+                                    (r"\x{d800}|\x{dc00}", "�")]
+                 for quant in ["", "?", "+", "*", "{2}"]
+                 for end in ["", "a", "b", "c"]]
+        self.compare_surrogate_cases(cases)
+
     def test_surrogate_group_repeats(self):
         # Both the decision to enter a group and any trailing optional
         # decisions in its body have to agree with the next character.
