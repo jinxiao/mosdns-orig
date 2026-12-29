@@ -138,7 +138,7 @@ async fn flush(cache: Arc<Cache>, api: Arc<Api>) -> Result<(), StatusCode> {
 
 async fn export(cache: Arc<Cache>, api: Arc<Api>) -> Result<Response, StatusCode> {
     let permit = api.permit()?;
-    let (file, size, permit) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
         let mut file = tempfile::tempfile()?;
         cache.write_dump(super::dump::Limited(&mut file, MAX_TRANSFER), MAX_DECODED)?;
         let size = file.stream_position()?;
@@ -146,8 +146,21 @@ async fn export(cache: Arc<Cache>, api: Arc<Api>) -> Result<Response, StatusCode
         Ok((file, size, permit))
     })
     .await
-    .map_err(|_| ERROR)?
     .map_err(|_| ERROR)?;
+    let (file, size, permit) = match result {
+        Ok(transfer) => transfer,
+        Err(e) => {
+            // Only expose a known packing error. Never leak temporary
+            // paths, filesystem errors or the configured address itself.
+            let err = e.downcast_ref::<super::dump::InvalidDump>().ok_or(ERROR)?;
+            return Ok((
+                ERROR,
+                [("x-content-type-options", "nosniff")],
+                format!("{}\n", err.0),
+            )
+                .into_response());
+        }
+    };
     let body = download(file, permit, Duration::from_secs(120));
     Ok((
         [

@@ -909,16 +909,12 @@ impl<'a> Query<'a> {
             }
             return Ok(short);
         }
-        if let Some((i, size)) = oversized
+        if let Some((i, reason)) = oversized
             && crate::records::retained_x25(&out, i)
         {
             return Err(PackError {
                 rcode: crate::records::rcode(&out),
-                reason: if size > 1025 {
-                    "dns: buffer size too small"
-                } else {
-                    "dns: string exceeded 255 bytes in txt"
-                },
+                reason,
             });
         }
         out[..2].copy_from_slice(&self.raw[..2]);

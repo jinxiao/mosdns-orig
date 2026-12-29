@@ -963,6 +963,42 @@ class Parity(unittest.TestCase):
                     self.assertEqual((e["level"], e["rcode"], e["error"]),
                                      ("error", 0, "dns: string exceeded 255 bytes in txt"))
 
+    def test_x25_cache_export(self):
+        for n in (255, 256, 478, 1025, 1026):
+            plugins = [dict(type="arbitrary", tag="zone", args=dict(rules=["test. 120 IN X25 " + "x"*n])),
+                       dict(type="cache", tag="store", args=dict(size=1024)),
+                       sequence("main", "$store", dict(matches="has_resp", exec="accept"), "$zone")]
+            def check(client, addr):
+                q = b"\x04test\0\0\x13\0\1"
+                client.sendto(struct.pack("!6H", 2, 256, 1, 0, 0, 0) + q, addr)
+                if n == 256:
+                    self.assertFalse(select.select([client], [], [], .2)[0])
+                else:
+                    r = client.recv(4096)
+                    self.assertEqual(r[:22], struct.pack("!6H", 2, 0x8180 if n == 255 else 0x8380,
+                                                        1, n == 255, 0, 0) + q)
+            def export(port):
+                conn = HTTPConnection("127.0.0.1", port, timeout=3)
+                try:
+                    conn.request("GET", "/plugins/store/dump")
+                    r = conn.getresponse()
+                    data = r.read()
+                    if n == 255:
+                        self.assertEqual(r.status, 200)
+                        self.assertEqual(r.getheader("Content-Type"), "application/octet-stream")
+                        self.assertIn(b"\xff" + b"x"*255, gzip.decompress(data))
+                    else:
+                        self.assertEqual(r.status, 500)
+                        self.assertEqual(r.getheader("Content-Type"), "text/plain; charset=utf-8")
+                        self.assertEqual(r.getheader("X-Content-Type-Options"), "nosniff")
+                        reason = b"buffer size too small" if n > 1025 else b"string exceeded 255 bytes in txt"
+                        self.assertEqual(data, b"failed to pack msg, dns: " + reason + b"\n")
+                finally:
+                    conn.close()
+            for binary in (GO, RUST):
+                with self.subTest(binary=binary, length=n):
+                    resolve(binary, plugins, [], exchange=check, after=export)
+
     def test_response_pack_error_logs(self):
         zone = dict(tag="zone", type="arbitrary", args=dict(rules=[
             "test. 120 IN X25 " + "x"*256, "huge. 120 IN X25 " + "x"*1026]))

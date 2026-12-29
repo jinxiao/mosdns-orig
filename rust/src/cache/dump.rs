@@ -379,10 +379,9 @@ impl Cache {
                 if age >= retain {
                     continue;
                 }
-                ensure!(
-                    crate::records::oversized_x25(spellings.as_deref()).is_none(),
-                    "failed to pack cached X25 address"
-                );
+                if let Some((_, reason)) = crate::records::oversized_x25(spellings.as_deref()) {
+                    return Err(InvalidDump(format!("failed to pack msg, {reason}")).into());
+                }
                 let stored = wall.saturating_sub(age);
                 let saved = stored.as_secs() as i64;
                 let key = dump_key(&key);

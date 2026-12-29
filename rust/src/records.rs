@@ -90,12 +90,22 @@ pub(crate) fn string_overhead(kind: u16, data: &[u8]) -> usize {
 
 // Each arbitrary RRset has one type. The only records added ahead
 // of it are aliases, and truncation can only remove a suffix.
-pub(crate) fn oversized_x25(spellings: Option<&crate::zone::Spellings>) -> Option<(u16, usize)> {
+pub(crate) fn oversized_x25(
+    spellings: Option<&crate::zone::Spellings>,
+) -> Option<(u16, &'static str)> {
     spellings?.iter().find_map(|(i, spelling)| match spelling {
         crate::zone::Spelling::X25 {
             address,
             oversized: true,
-        } => Some((*i, address.len())),
+        } => {
+            // miekg/dns checks its source buffer before the decoded length.
+            let reason = if address.len() > 1025 {
+                "dns: buffer size too small"
+            } else {
+                "dns: string exceeded 255 bytes in txt"
+            };
+            Some((*i, reason))
+        }
         _ => None,
     })
 }
