@@ -149,6 +149,10 @@ NXT、NSEC、NSEC3 和 CSYNC 按类型集合重新输出位图，删除全零窗
 
 `test_hip_rendezvous` 检查 HIP 的标识符、公钥和服务器名。记录可在完整头部结束，若后面还有数据，则必须能读完标识符和公钥，再逐个展开服务器名。域名按指针迭代展开，每个域名最多跟随 126 次指针。转发和缓存导入各测 126 和 127 两个边界。`test_hip_key_budget` 另核对 30 组 UDP 边界。估算时公钥长度向上取到三字节的整数倍，发送时保留实际字节数。
 
+`test_base64_udp_budget` 对照 SIG、RRSIG、KEY、CERT、IPSECKEY、DNSKEY、DHCID、RKEY、CDNSKEY、OPENPGPKEY。对这 10 种记录，Go 根据带填充的 Base64 文本估算解码长度，可能多预留一或两个字节。13 种前缀、3 种属主长度、带或不带 OPT、5 个临界长度合计 390 组。仅核对打包和截断，未验证签名。保留记录的原始载荷。
+
+`test_ipseckey_gateway_budget` 再对照 540 组。未知网关类型不占用额外网关字节。域名网关按转义后的绝对域名文本长度加一估算，覆盖根域、九种需要反斜杠的字符、四个不可打印字节和三个普通字符。两组测试均检查完整报文不超过 512 字节、TC 标志和保留的记录内容。允许等价的属主域名压缩。
+
 `test_short_additional_fields` 在 QUERY、NOTIFY 和 UPDATE 下各发送 147 条带单个附加记录的请求，共 441 次。比较重定向后发往上游的报文（忽略请求编号）、客户端应答头、问题和调试日志。NXT、NSEC、HIP、AFSDB、RT、NSAP-PTR、PX、KX、TALINK 与 LP 指向原问题的压缩域名在改写问题前展开。另测 PX 与 TALINK 省略第二个域名时日志中的空字段。
 
 HINFO 和 ISDN 复用单段文本拆分规则。引号内实际换行可分隔两个字段，十进制转义 `\010` 在拆分后才转成换行字节。`test_large_isdn_answer_budget` 通过 TCP 上游提供 4,500 条省略子地址的 ISDN 记录，核对 UDP 客户端 512 字节预算下的截断标志、保留的 32 条记录及每条尾部空子地址。回传客户端 EDNS 选项时同样补齐省略的 ISDN 子地址。
