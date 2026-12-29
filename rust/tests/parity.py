@@ -1479,7 +1479,8 @@ class Parity(unittest.TestCase):
         ]
         for binary, mode, ad, do in [(GO, "", False, False), (RUST, "", False, False),
                                      (RUST, "0", False, False), (RUST, "1", False, False),
-                                     (RUST, "1", True, False), (RUST, "1", False, True)]:
+                                     (RUST, "1", True, False), (GO, "", False, True),
+                                     (RUST, "1", False, True), (RUST, "1", True, True)]:
             with self.subTest(binary=binary, mode=mode, ad=ad, do=do), socket.socket(type=socket.SOCK_DGRAM) as up:
                 up.bind(("127.0.0.1", 0))
                 up.settimeout(2)
@@ -1520,12 +1521,111 @@ class Parity(unittest.TestCase):
                                 kind, cls, ttl, size = struct.unpack_from("!HHIH", response, pos)
                                 self.assertEqual((kind, cls), (257, 1))
                                 self.assertTrue(0 < ttl <= 120)
-                                repack = binary == GO or (mode == "1" and not ad and not do)
+                                repack = binary == GO or (mode == "1" and not ad)
                                 self.assertEqual(response[pos+10:pos+10+size], prefix + (decoded if repack else raw))
                                 pos += 10 + size
                             self.assertEqual(response[pos:], extra)
                     self.assertFalse(select.select([up], [], [], .05)[0])
                 resolve(binary, plugins, [], env=env, exchange=exchange)
+
+    def test_caa_mixed_sections(self):
+        from itertools import product
+        # The escape is part of the value, not the tag. The URI and CAA
+        # targets both shrink, but the UDP cutoff uses the original sizes.
+        tag = b"\x80\x04a\\20"
+        raw = tag + br"ca.test\097"
+        decoded = tag + b"ca.testa"
+        uri = b"\0\1\0\2" + br"urn:\\097"
+        custom = struct.pack("!HH", 65001, 3) + b"opt"
+        def run(binary, mode):
+            rows = []
+            with socket.socket(type=socket.SOCK_DGRAM) as up:
+                up.bind(("127.0.0.1", 0))
+                up.settimeout(2)
+                plugins = [sequence("main", "forward_edns0opt 65001", f"forward 127.0.0.1:{up.getsockname()[1]}")]
+                def check(client, addr):
+                    cases = product((0, 5), (1, 3), (0, 3, 0x123), range(3), (False, True), (1, 30))
+                    for op, klass, code, section, do, n in cases:
+                        seq = len(rows)
+                        q = b"\4test\0" + struct.pack("!HH", 255, klass)
+                        def opt(size, high):
+                            return struct.pack("!BHHIH", 0, 41, size, high << 24 | do << 15, len(custom)) + custom
+                        def rr(kind, data):
+                            return struct.pack("!HHHIH", 0xc00c, kind, klass, 120, len(data)) + data
+                        flags = 0x100 | op << 11
+                        client.sendto(struct.pack("!6H", seq, flags, 1, 0, 0, 1)+q+opt(512, 0), addr)
+                        query, peer = up.recvfrom(4096)
+                        self.assertEqual(query[12:22], q)
+                        counts = [0, 0, 1]
+                        counts[section] += n + 1
+                        flags |= 0x80c0 | (code & 15)
+                        header = struct.pack("!5H", flags, 1, *counts)
+                        tail = opt(1200, code >> 4)
+                        up.sendto(query[:2]+header+q+rr(256, uri)+rr(257, raw)*n+tail, peer)
+                        r = client.recv(4096)
+                        self.assertLessEqual(len(r), 512)
+                        kept = sum(struct.unpack_from("!HHH", r, 6)) - 2
+                        self.assertTrue(0 < kept <= n)
+                        if n > 1:
+                            self.assertLess(kept, n)
+                            flags |= 0x200
+                        counts[section] -= n - kept
+                        self.assertEqual(r[:22], struct.pack("!6H", seq, flags, 1, *counts) + q)
+                        pos = 22
+                        value = decoded if mode else raw
+                        for kind, body in [(256, b"\0\1\0\2"+br"urn:\097")] + [(257, value)]*kept:
+                            owner, pos = self.read_wire_name(r, pos)
+                            self.assertEqual(owner, [b"test"])
+                            expected = rr(kind, body)[2:]
+                            self.assertEqual(r[pos:pos+len(expected)], expected, (binary, seq, mode))
+                            pos += len(expected)
+                        self.assertEqual(r[pos:], tail)
+                        rows.append(kept)
+                resolve(binary, plugins, [], exchange=check, env=dict(ENV, MOSDNS_GO_CAA=str(int(mode))))
+            return rows
+        expected = run(GO, True)
+        for mode in (False, True):
+            with self.subTest(mode=mode):
+                self.assertEqual(run(RUST, mode), expected)
+
+    def test_caa_cache_policy(self):
+        # Switching off the compatibility setting on restart must restore
+        # the exact upstream policy, including literal backslashes.
+        prefix = b"\x80\5issue"
+        raw = prefix + br"ca.example; foo=\097"
+        decoded = prefix + b"ca.example; foo=a"
+        with tempfile.TemporaryDirectory() as folder, socket.socket(type=socket.SOCK_DGRAM) as up:
+            up.bind(("127.0.0.1", 0))
+            up.settimeout(2)
+            path = Path(folder) / "caa.dump"
+            def plugins(action):
+                return [dict(type="cache", tag="store", args=dict(dump_file=str(path))),
+                        dict(type="redirect", tag="alias", args=dict(rules=["alias.test dst.test"])),
+                        sequence("main", "$alias", "$store", dict(matches="has_resp", exec="accept"), action)]
+            def check(client, addr, restored, expected):
+                for seq, name in enumerate([b"\3dst", b"\5alias", b"\3dst"]):
+                    q = name + b"\4test\0\x01\x01\0\1"
+                    client.sendto(struct.pack("!6H", seq, 256, 1, 0, 0, 0) + q, addr)
+                    if not restored and not seq:
+                        query, peer = up.recvfrom(2048)
+                        self.assertEqual(query[12:12+len(q)], q)
+                        rr = struct.pack("!HHHIH", 0xc00c, 257, 1, 120, len(raw))
+                        up.sendto(query[:2]+struct.pack("!5H", 0x8180, 1, 1, 0, 0)+q+rr+raw, peer)
+                    r = client.recv(2048)
+                    header = struct.pack("!6H", seq, 0x8180, 1, 1 + (seq == 1), 0, 0)
+                    self.assertTrue(r.startswith(header + q), r)
+                    self.assertTrue(r.endswith(struct.pack("!H", len(expected)) + expected), r)
+                self.assertFalse(select.select([up], [], [], .02)[0])
+            forward = f"forward 127.0.0.1:{up.getsockname()[1]}"
+            resolve(RUST, plugins(forward), [], env=dict(ENV, MOSDNS_GO_CAA="1"),
+                    exchange=lambda c,a: check(c,a,False,decoded), dump_path=path)
+            saved = path.read_bytes()
+            self.assertIn(raw, gzip.decompress(saved))
+            for reader, mode, expected in [(RUST,"0",raw), (RUST,"1",decoded), (GO,"",decoded)]:
+                with self.subTest(reader=reader, mode=mode):
+                    path.write_bytes(saved)
+                    resolve(reader, plugins("reject 5"), [], env=dict(ENV, MOSDNS_GO_CAA=mode),
+                            exchange=lambda c,a: check(c,a,True,expected))
 
     def test_zone_octet_budget(self):
         for kind, fields, size in [(256, "URI 0 1", 4), (257, "CAA 0 issue", 7),

@@ -151,6 +151,49 @@ mod tests {
     }
 
     #[test]
+    fn never_rewrite_a_prefix_that_lost_a_signature_during_encoding() {
+        let mut raw = b"\0\x01\x01\0\0\x01\0\0\0\0\0\0\x3f".to_vec();
+        raw.extend([b'T'; 63]);
+        raw.extend_from_slice(b"\0\x01\x01\0\x01");
+        let caa = b"\xc0\x0c\x01\x01\0\x01\0\0\0\x3c\0\x0b\0\x05issue\\097";
+        // This test only needs a syntactically present signature record.
+        let sig = b"\xc0\x0c\0\x2e\0\x01\0\0\0\x3c\0\x14\x01\x01\x08\x01\0\0\0\x3c\0\0\0\0\0\0\0\0\0\0\0x";
+        let packet = |q: &Query<'_>, srv: bool, size: usize| {
+            let mut rr = caa.to_vec();
+            if srv {
+                rr.extend_from_slice(b"\xc0\x0c\0\x21\0\x01\0\0\0\x3c\0\x08\0\0\0\0\0\x35\xc0\x0c");
+            }
+            rr.extend_from_slice(b"\xc0\x0c\xff\0\0\x01\0\0\0\x3c");
+            let pad = size - q.records(0, &[]).len() - rr.len() - 2 - sig.len();
+            rr.extend_from_slice(&(pad as u16).to_be_bytes());
+            rr.resize(rr.len() + pad, 1);
+            rr.extend_from_slice(sig);
+            q.records(3 + u16::from(srv), &rr)
+        };
+        let q = Query::parse(&raw).unwrap();
+        // The compressed SRV target is expanded to its mixed-case name.
+        assert!(q.validate(&packet(&q, true, 65400), &raw).is_some());
+        assert!(q.validate(&packet(&q, true, 65520), &raw).is_none());
+        for edns in [false, true] {
+            if edns {
+                raw[11] = 1;
+                raw.extend_from_slice(b"\0\0\x29\x04\xb0\0\0\0\0\0\0");
+            }
+            let q = Query::parse(&raw).unwrap();
+            let x = q.renamed(b"\x01x\0").unwrap();
+            let full = restore(&packet(&x, false, 65400), &q, &x, None).unwrap();
+            assert!(
+                q.finish(full)
+                    .windows(caa.len() - 2)
+                    .any(|b| b == &caa[2..])
+            );
+            let long = packet(&x, false, 65520);
+            assert_eq!(long.len(), 65520);
+            assert!(restore(&long, &q, &x, None).is_none());
+        }
+    }
+
+    #[test]
     fn oversized_alias_preserves_udp_records_and_opt() {
         let raw=b"\0\x01\x01\0\0\x01\0\0\0\0\0\x01\x04from\x04test\0\0\x01\0\x01\0\0\x29\x04\xd0\0\0\0\0\0\0";
         let q = Query::parse(raw).unwrap();

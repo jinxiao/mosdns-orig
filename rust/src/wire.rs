@@ -48,6 +48,15 @@ pub struct Query<'a> {
     pub meta: Option<std::sync::Arc<Meta>>,
 }
 
+fn complete_reply(wire: &[u8], message: &Message) -> bool {
+    usize::from(word(wire, 6)) == message.answers().len()
+        && usize::from(word(wire, 8)) == message.name_servers().len()
+        && usize::from(word(wire, 10))
+            == message.additionals().len()
+                + usize::from(message.extensions().is_some())
+                + message.signature().len()
+}
+
 // A fresh encoder has no prior names to compress against. This keeps
 // SVCB and HTTPS targets literal (RFC 9460) and preserves the original
 // casing of SRV targets. Never copy pointers from the incoming wire.
@@ -89,6 +98,20 @@ pub(crate) fn encode_reply(
     } else {
         message.to_vec()?
     };
+    // Name expansion or an added CNAME can exceed the 16-bit frame.
+    // Never pass a shortened message to the ordinary record packer if
+    // the missing suffix could have carried a signature or transaction.
+    if !complete_reply(&wire, message)
+        && (!message.signature().is_empty()
+            || message
+                .answers()
+                .iter()
+                .chain(message.name_servers())
+                .chain(message.additionals())
+                .any(|rr| matches!(u16::from(rr.record_type()), 24 | 46 | 249 | 250)))
+    {
+        return Err("truncated signed or transaction response".into());
+    }
     // Hickory has no field for Z. Go retains it when re-encoding an
     // upstream response, even after a redirect or snapshot restore.
     wire[3] |= source[3] & 0x40;
@@ -512,11 +535,7 @@ impl<'a> Query<'a> {
         spellings: Option<&crate::zone::Spellings>,
     ) -> Option<Vec<u8>> {
         let data = encode_reply(&mut message, source).ok()?;
-        let has_opt = message.extensions().is_some();
-        if word(&data, 6) as usize == message.answers().len()
-            && word(&data, 8) as usize == message.name_servers().len()
-            && word(&data, 10) as usize == message.additionals().len() + usize::from(has_opt)
-        {
+        if complete_reply(&data, &message) {
             return Some(data);
         }
         // Adding an alias can exceed the DNS frame length. Do not send a
@@ -524,7 +543,7 @@ impl<'a> Query<'a> {
         if self.limit == usize::from(u16::MAX) {
             return None;
         }
-        if !has_opt {
+        if message.extensions().is_none() {
             return Some(data);
         }
         *message.extensions_mut() = None;
@@ -833,14 +852,7 @@ impl<'a> Query<'a> {
         spellings: Option<&crate::zone::Spellings>,
     ) -> Result<Vec<u8>, PackError> {
         if options.is_empty() || !self.edns {
-            let out = self.finish_limit(out, self.limit, spellings)?;
-            if self.qtype() == 257
-                && *octet_reply::GO_CAA
-                && let Some(repacked) = self.pack_caa(&out, self.limit, spellings)
-            {
-                return Ok(repacked);
-            }
-            return Ok(out);
+            return self.finish_limit(out, self.limit, spellings);
         }
         if self.limit == usize::from(u16::MAX) && out.len() + options.len() > self.limit {
             return Ok(self.error(2));
@@ -917,7 +929,9 @@ impl<'a> Query<'a> {
             }
         }
         out[3] |= 128;
-        if (spellings.is_none() || self.qtype() == 256)
+        if (spellings.is_none()
+            || self.qtype() == 256
+            || (self.qtype() == 257 && *octet_reply::GO_CAA))
             && self.may_need_defaults(&out)
             && let Some(packed) = self.pack_defaults(&out, limit, spellings)
         {

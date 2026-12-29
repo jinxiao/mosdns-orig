@@ -17,7 +17,9 @@ pub(crate) fn pack_snapshot(
         return None;
     }
     let start = crate::records::after_name(data, 12)? + 4;
-    let packed = pack_ordinary(data, start, &[], Destination::Snapshot, spellings)?;
+    // A dump can be read by a process with a different CAA policy.
+    // Keep the original CAA values on disk, even in compatibility mode.
+    let packed = pack_ordinary(data, start, &[], Destination::Snapshot, spellings, false)?;
     if packed.len() > limit {
         return None;
     }
@@ -74,6 +76,7 @@ impl Query<'_> {
             let size = usize::from(word(head, 10));
             return size <= 2
                 || matches!(kind, 13 | 20 | 27 | 30 | 33 | 35 | 45 | 47 | 50 | 62 | 256)
+                || (kind == 257 && *GO_CAA)
                 || super::extra::fixed_padding(kind, size).is_some();
         }
         let stride = match kind {
@@ -121,7 +124,7 @@ impl Query<'_> {
         } else {
             Destination::Udp(limit)
         };
-        pack_ordinary(data, self.end, tail, destination, spellings)
+        pack_ordinary(data, self.end, tail, destination, spellings, *GO_CAA)
     }
 }
 
@@ -138,6 +141,7 @@ fn pack_ordinary(
     tail: &[u8],
     destination: Destination,
     spellings: Option<&crate::zone::Spellings>,
+    go_caa: bool,
 ) -> Option<Vec<u8>> {
     let limit = match destination {
         Destination::Udp(n) | Destination::Stream(n) => n,
@@ -154,7 +158,7 @@ fn pack_ordinary(
     if !ordinary(qtype)
         || count == 0
         || word(data, 2) & 0x8020 != 0x8000
-        || (spellings.is_some() && qtype != 256)
+        || (spellings.is_some() && qtype != 256 && !(go_caa && qtype == 257))
     {
         return None;
     }
@@ -219,7 +223,14 @@ fn pack_ordinary(
             cost += padding;
         }
         if udp {
-            cost += crate::records::rdata_overhead(code, body);
+            // Local CAA tags and values are budgeted in source form.
+            // Wire tags instead use their escaped DNS presentation length.
+            cost += match (code, local) {
+                (257, Some((_, crate::zone::Spelling::LocalCaa { tag, value }))) => {
+                    (2 + tag.len() + value.len()).saturating_sub(body.len())
+                }
+                _ => crate::records::rdata_overhead(code, body),
+            };
             let extra = if missing.is_some() || code == 50 {
                 missing_overhead(code, body)
             } else if has_bitmap && type_bitmap(code, body)?.is_empty() {
@@ -231,23 +242,22 @@ fn pack_ordinary(
             cost += extra;
             special |= extra != 0;
         }
-        // The wire URI target is serialized once, AFTER charging the
-        // original length against the UDP limit. Local text was decoded
-        // already, and is budgeted according to its source spelling.
-        let target = if code == 256 && body.len() >= 4 {
-            if let Some((_, crate::zone::Spelling::Uri(source))) = local {
+        // Decode only the final octet field, after charging its original
+        // length. Zone text was decoded at load time. In particular, never
+        // unescape a CAA tag or the priority and weight of a URI.
+        let target = match (code, local) {
+            (256, Some((_, crate::zone::Spelling::Uri(source)))) if body.len() >= 4 => {
                 if udp {
                     cost += source.len().saturating_sub(body.len() - 4);
                 }
                 None
-            } else if body[4..].contains(&b'\\') {
-                Some(&body[4..])
-            } else {
-                None
             }
-        } else {
-            None
-        };
+            (256, _) => body.get(4..),
+            (257, Some((_, crate::zone::Spelling::LocalCaa { .. }))) => None,
+            (257, _) if go_caa && body.len() >= 2 => Some(super::extra::caa_fields(body)?.1),
+            _ => None,
+        }
+        .filter(|raw| raw.contains(&b'\\'));
         let rewrite = padding != 0 || matches!(compact, Cow::Owned(_)) || target.is_some();
         if i == keep && cost <= budget {
             budget -= cost;
@@ -256,7 +266,7 @@ fn pack_ordinary(
                 if raw.len() > 1025 {
                     return None;
                 }
-                let mut bytes = body[..4].to_vec();
+                let mut bytes = body[..body.len() - raw.len()].to_vec();
                 bytes.extend(escaped_octets(raw).map(|(byte, _)| byte));
                 edits.push((i, bytes));
             } else if rewrite {
@@ -322,74 +332,6 @@ fn pack_ordinary(
         && usize::from(word(&packed, 10)) == lengths[2] + usize::from(!tail.is_empty())
         && packed.ends_with(tail))
     .then_some(packed)
-}
-
-impl Query<'_> {
-    // Only rewrite complete unsigned IN RRsets with owners pointing at the
-    // question. Later records cannot depend on offsets in an earlier RDATA.
-    // Failure anywhere, including a mixed or signed answer, keeps all bytes.
-    #[cold]
-    pub(super) fn pack_caa(
-        &self,
-        data: &[u8],
-        limit: usize,
-        spellings: Option<&crate::zone::Spellings>,
-    ) -> Option<Vec<u8>> {
-        let kind = self.qtype();
-        if self.dnssec
-            || self.qclass() != 1
-            || word(data, 2) & 0x7a2f != 0
-            || word(data, 8) != 0
-            || word(data, 10) != u16::from(self.edns)
-            || kind != 257
-            || !data.contains(&b'\\')
-        {
-            return None;
-        }
-        let owner = &[192, 12][..];
-        let mut pos = self.end;
-        let mut out = Vec::new();
-        let mut copied = 0;
-        let mut saved = spellings.into_iter().flatten().peekable();
-        for ordinal in 0..word(data, 6) {
-            let header = data.get(pos..)?.strip_prefix(owner)?.get(..10)?;
-            if word(header, 0) != kind || word(header, 2) != 1 {
-                return None;
-            }
-            let size = usize::from(word(header, 8));
-            let offset = pos + owner.len() + 8;
-            pos = offset + 2 + size;
-            let body = data.get(offset + 2..pos)?;
-            let local = saved.next_if(|(i, _)| *i == ordinal);
-            if matches!(local, Some((_, crate::zone::Spelling::LocalCaa { .. }))) {
-                continue;
-            }
-            let (prefix, raw) = body.split_at_checked(2 + usize::from(*body.get(1)?))?;
-            if raw.len() > 1025 {
-                return None;
-            }
-            if !raw.contains(&b'\\') {
-                continue;
-            }
-            out.extend_from_slice(&data[copied..offset]);
-            let len_at = out.len();
-            out.extend_from_slice(&[0, 0]);
-            out.extend_from_slice(prefix);
-            out.extend(escaped_octets(raw).map(|(b, _)| b));
-            let len = (out.len() - len_at - 2) as u16;
-            out[len_at..len_at + 2].copy_from_slice(&len.to_be_bytes());
-            copied = pos;
-        }
-        let tail = data.get(pos..)?;
-        if copied == 0
-            || (self.edns && tail != b"\0\0\x29\x04\xb0\0\0\0\0\0\0")
-            || (!self.edns && !tail.is_empty())
-        {
-            return None;
-        }
-        out.extend_from_slice(&data[copied..]);
-        (out.len() <= limit).then_some(out)
-    }
 }
 
 #[cfg(test)]
@@ -564,6 +506,10 @@ mod tests {
         }
     }
 
+    fn pack_caa(data: &[u8], limit: usize) -> Option<Vec<u8>> {
+        pack_ordinary(data, 22, &[], Destination::Udp(limit), None, true)
+    }
+
     #[test]
     fn octet_limits_and_malformed_isdn() {
         let raw = b"\0\x01\x01\0\0\x01\0\0\0\0\0\0\x04test\0\x01\x01\0\x01";
@@ -574,7 +520,7 @@ mod tests {
             rr.extend_from_slice(b"\0\x05issue\\097");
             rr.resize(19 + usize::from(n), b'x');
             let reply = query.records(1, &rr);
-            assert_eq!(query.pack_caa(&reply, 1200, None).is_some(), n == 1025);
+            assert_eq!(pack_caa(&reply, 1200).is_some(), n == 1025);
         }
         let raw = b"\0\x01\x01\0\0\x01\0\0\0\0\0\0\x04test\0\0\x14\0\x01";
         let query = Query::parse(raw).unwrap();
@@ -615,27 +561,34 @@ mod tests {
     }
 
     #[test]
-    fn keep_entire_signed_or_mixed_rrset() {
+    fn keep_signed_caa_and_original_cache_values() {
         let raw = b"\0\x01\x01\0\0\x01\0\0\0\0\0\0\x04test\0\x01\x01\0\x01";
         let query = Query::parse(raw).unwrap();
         let rr = b"\xc0\x0c\x01\x01\0\x01\0\0\0\x3c\0\x0b\0\x05issue\\097";
         let single = query.records(1, rr);
-        assert!(
-            query
-                .pack_caa(&single, 512, None)
-                .unwrap()
-                .ends_with(b"issuea")
-        );
-        for kind in [1u16, 5, 24, 46, 250] {
+        assert!(pack_caa(&single, 512).unwrap().ends_with(b"issuea"));
+        assert!(pack_snapshot(&single, None, 16384).is_none());
+        for kind in [1u16, 5, 24, 46, 249, 250] {
             let mut records = rr.repeat(2);
             records[rr.len() + 2..rr.len() + 4].copy_from_slice(&kind.to_be_bytes());
             let reply = query.records(2, &records);
-            assert!(query.pack_caa(&reply, 512, None).is_none());
+            assert!(pack_caa(&reply, 512).is_none());
         }
-        for flag in [2, 0x20, 0x200, 0x800] {
+        for kind in [24u16, 46, 249, 250] {
+            let mut records = rr.repeat(32);
+            let offset = rr.len() * 31 + 2;
+            records[offset..offset + 2].copy_from_slice(&kind.to_be_bytes());
+            assert!(pack_caa(&query.records(32, &records), 512).is_none());
+        }
+        let mut ad = single.clone();
+        ad[3] |= 0x20;
+        assert!(pack_caa(&ad, 512).is_none());
+        for flag in [2, 0x200, 0x800] {
             let mut reply = single.clone();
             reply[2..4].copy_from_slice(&(word(&single, 2) | flag).to_be_bytes());
-            assert!(query.pack_caa(&reply, 512, None).is_none());
+            let packed = pack_caa(&reply, 512).unwrap();
+            assert_eq!(word(&packed, 2), word(&reply, 2));
+            assert!(packed.ends_with(b"issuea"));
         }
     }
 }
