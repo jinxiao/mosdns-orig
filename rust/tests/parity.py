@@ -5773,11 +5773,38 @@ Time = 2026-01-01T01:02:03-00:00
                         self.assertEqual(json.loads(back.read_bytes()), data)
             self.assertEqual(*outputs)
 
+    def test_yaml_mixed_break_output(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "in.json"
+            for sep in ("\u2028", "\u2029"):
+                texts = [f"a{sep}b\n", f"x\n{sep}", f"x\nz{sep}", f"x{sep}\n",
+                         f"a\n{sep} b", f"a{sep}\n\tb", f"x\n\n{sep}", f"z{sep}x\ny", "a\u2028b\n\u2029"]
+                for data in ({"a": texts, "b": [{v: v} for v in texts], "z": "end"},
+                             {v: v for v in [*texts, sep + "\n", sep + "\nx", "\n" + sep + "x",
+                                             " x\n" + sep, sep + "\tb\n", "\n" + sep + sep]},
+                             {"last": "a\nb" + sep}):
+                    src.write_text(json.dumps(data))
+                    outputs = []
+                    for i, writer in enumerate((GO, RUST)):
+                        out = src.with_name(f"out{i}.yaml")
+                        subprocess.run([writer, "config", "conv", "-i", src, "-o", out],
+                                       env=ENV, capture_output=True, timeout=5, check=True)
+                        outputs.append(out.read_bytes())
+                        for reader in (GO, RUST):
+                            with self.subTest(writer=writer, reader=reader, sep=repr(sep)):
+                                back = src.with_name("back.json")
+                                subprocess.run([reader, "config", "conv", "-i", out, "-o", back],
+                                               env=ENV, capture_output=True, timeout=5, check=True)
+                                self.assertEqual(json.loads(back.read_bytes()), data)
+                                back.unlink()
+                        out.unlink()
+                    self.assertEqual(*outputs)
+
     def test_yaml_output_string_roundtrip(self):
         # Some indentation indicators emitted by go-yaml in a sequence
         # make its own reader reject or change the original scalar.
         values = ["\ufeffxé中", "\ufeff\u00a0#é", "\n# text", "\nbar", "\n\nnext", "\t\nbar", " first\n second", "\n\tfirst",
-                  "x\u2028y", "x\u2029y", "a\r\nb", "a\n  ", "a \nb", "a\nb\n\n", "\n", "\n\n"]
+                  "x\u2028y", "x\u2029y", "a\r\nb", "a\n  ", "a \nb", "\u2028\nx", " x\u2029\ny", "a\nb\n\n", "\n", "\n\n"]
         with tempfile.TemporaryDirectory() as folder:
             src = Path(folder) / "in.json"
             data = {"data": values, "nested": [{"a": v, "b": [v]} for v in values]}

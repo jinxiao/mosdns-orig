@@ -239,6 +239,8 @@ X25 文本地址使用单个未加引号的字段。未转义的双引号和额�
 
 `test_json_input_decoding` 对照 18 组 JSON，包括相同字段覆盖、完整与孤立的 UTF-16 代理码位、无效 UTF-8、字面反斜杠、非法转义和溢出。解析失败后只替换孤立的代理码位及无效字节，再由 JSON 解析器检查语法。`test_json_literal_keys` 检查 4 组与解析库保留名同名的普通键，核对转换结果和未知配置字段拒绝。另在 `test_json_input_runtime` 通过 include 实测 hosts 规则，核对重复字段中的最后一个地址和插件名解码。
 
+`test_yaml_mixed_break_output` 对照 JSON 转 YAML 时同时含换行符和 Unicode 行分隔符或段落分隔符的键与值。比较块缩进、末尾换行保留标记和最终字节，交由 Go 与 Rust 分别读回。序列内的显式缩进可能导致内容丢失时，Rust 仍使用带转义的双引号。
+
 `test_yaml_output_bytes` 将 14 组 JSON、YAML、TOML、ENV、DOTENV 分别转换为 YAML 和 YML，逐字节核对键的数字排序、嵌套缩进、引号、转义、日期、长键、二进制和浮点数。`test_yaml_output_string_roundtrip` 另将多行值交给两个程序读回。Go 的四列缩进提示在部分序列内可能导致内容截断或读取失败。Rust 在这些位置、特殊换行符以及逐行缩进会使文本过度膨胀时改用转义字符串。`test_yaml_key_order` 逐字节对照 5,952 对键，含相同数字前缀、前导零、非 ASCII 数字、字母和标点。字符分类使用与 Go 一致的 Unicode 表，覆盖 U+088F 和 U+11DE0 等新增字符。与 Go 一样，从首个不同字符开始按有符号 64 位整数计算剩余数字，溢出时回绕。某些三键及以上的组合不存在唯一顺序，结果可能取决于映射遍历次序。
 
 `test_yaml_block_tab_indentation` 检查 YAML 块的首个非空行。如果缩进靠自动识别，空格后紧接制表符会报错。显式指定缩进位数后，满足缩进要求的制表符按正文读取。另对照正文中的制表符、标签、注释和多行键。`test_yaml_block_tab_continuations` 验证后续行缩进不足时，即使制表符后只有注释或空白，仍拒绝解析。

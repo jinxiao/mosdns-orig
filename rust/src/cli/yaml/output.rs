@@ -158,11 +158,20 @@ fn indent(out: &mut String, n: usize) {
     out.extend(std::iter::repeat_n(' ', n));
 }
 
+// A literal block can supply its own final line break, including LS or PS.
+const BREAKS: [char; 3] = ['\n', '\u{2028}', '\u{2029}'];
+
+fn end_line(out: &mut String) {
+    if !out.ends_with(BREAKS) {
+        out.push('\n');
+    }
+}
+
 fn string(out: &mut String, s: &str, depth: usize, step: usize) -> Result<()> {
-    if s.contains(['\u{2028}', '\u{2029}']) {
+    if !s.contains('\n') && s.contains(['\u{2028}', '\u{2029}']) {
         // Go writes layout spaces after a literal LS or PS. Quote with
         // escapes when the adjacent whitespace belongs to the value.
-        if s.contains(['\n', '\t'])
+        if s.contains('\t')
             || s.chars().any(|c| !printable(c))
             || [" \u{2028}", " \u{2029}", "\u{2028} ", "\u{2029} "]
                 .iter()
@@ -199,12 +208,15 @@ fn string(out: &mut String, s: &str, depth: usize, step: usize) -> Result<()> {
     if s.contains('\n') {
         // Go's fixed |4 indicator can eat characters after a sequence
         // marker, which adds only two columns. Never risk losing text.
-        let hint = s.starts_with([' ', '\n']);
-        if (hint && step != 4 && !s.trim_matches('\n').is_empty())
+        let hint = s.starts_with(' ') || s.starts_with(BREAKS);
+        if (hint && step != 4 && !s.trim_matches(BREAKS).is_empty())
             || s.starts_with('\t')
             || s.ends_with(' ')
-            || s.contains(" \n")
-            || s.lines().count().saturating_mul(depth) > s.len().saturating_mul(4).max(4096)
+            || [" \n", " \u{2028}", " \u{2029}"]
+                .iter()
+                .any(|p| s.contains(p))
+            || s.split_inclusive(BREAKS).count().saturating_mul(depth)
+                > s.len().saturating_mul(4).max(4096)
         {
             return escaped(out, s);
         }
@@ -212,17 +224,19 @@ fn string(out: &mut String, s: &str, depth: usize, step: usize) -> Result<()> {
         if hint {
             out.push('4');
         }
-        if !s.ends_with('\n') {
-            out.push('-');
-        } else if s == "\n" || s.ends_with("\n\n") {
-            out.push('+');
-        }
-        for line in s.split_terminator('\n') {
-            out.push('\n');
-            if !line.is_empty() {
-                indent(out, depth);
-                out.push_str(line);
+        if let Some(prefix) = s.strip_suffix(BREAKS) {
+            if prefix.is_empty() || prefix.ends_with(BREAKS) {
+                out.push('+');
             }
+        } else {
+            out.push('-');
+        }
+        out.push('\n');
+        for line in s.split_inclusive(BREAKS) {
+            if !line.starts_with(BREAKS) {
+                indent(out, depth);
+            }
+            out.push_str(line);
         }
     } else if s.contains('\t') || ambiguous(s) {
         return escaped(out, s);
@@ -275,7 +289,7 @@ fn node(out: &mut String, v: &Value, depth: usize, step: usize) -> Result<()> {
                 }
                 string(out, k, next, next - depth)?;
                 if explicit {
-                    out.push('\n');
+                    end_line(out);
                     indent(out, depth);
                 }
                 out.push(':');
@@ -337,7 +351,7 @@ fn node(out: &mut String, v: &Value, depth: usize, step: usize) -> Result<()> {
         }
         _ => anyhow::bail!("unexpected YAML tag"),
     }
-    out.push('\n');
+    end_line(out);
     Ok(())
 }
 
