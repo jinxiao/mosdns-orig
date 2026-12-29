@@ -70,15 +70,32 @@ pub(crate) fn pack_uri(data: &[u8], spellings: Option<&crate::zone::Spellings>) 
     (packed.len() <= data.len() && packed[4..12] == data[4..12]).then_some(packed)
 }
 
+// miekg/dns budgets a byte per absent domain, two per empty
+// type bitmap and two more for NSEC3 salt/hash.
+fn missing_overhead(kind: u16) -> usize {
+    match kind {
+        2..=5 | 7..=9 | 12 | 15 | 18 | 21 | 23 | 33 | 35 | 36 | 39 | 64 | 65 | 107 => 1,
+        6 | 14 | 17 | 26 | 58 | 62 => 2,
+        30 | 47 => 3,
+        50 => 4,
+        _ => 0,
+    }
+}
+
 impl Query<'_> {
     // Go emits zero-valued fixed fields for empty RDATA. Keep original
     // bytes for cache reads and redirects: the padded form may still lack
     // a mandatory name (MX or SOA). Validate the whole answer even when
     // only a prefix fits. No retained name can depend on moved offsets.
     #[cold]
-    pub(super) fn pack_defaults(&self, data: &[u8], limit: usize) -> Option<Vec<u8>> {
+    pub(super) fn pack_defaults(
+        &self,
+        data: &[u8],
+        limit: usize,
+        pad_isdn: bool,
+    ) -> Option<Vec<u8>> {
         let kind = self.qtype();
-        let width = super::extra::empty_len(kind)?;
+        super::extra::empty_len(kind)?;
         let count = usize::from(word(data, 6));
         if kind == 46
             || count == 0
@@ -100,73 +117,110 @@ impl Query<'_> {
         } else {
             &[]
         };
-        let owner = if self.end == 17 {
-            &[0][..]
-        } else {
-            &[192, 12][..]
-        };
-        let base = self.end + tail.len();
-        // miekg/dns estimates one byte per absent domain, two per empty
-        // type bitmap and two more for NSEC3's salt/hash length fields.
-        let overhead = match kind {
-            2..=5 | 7..=9 | 12 | 15 | 18 | 21 | 23 | 33 | 35 | 36 | 39 | 64 | 65 | 107 => 1,
-            6 | 14 | 17 | 26 | 58 | 62 => 2,
-            30 | 47 => 3,
-            50 => 4,
-            _ => 0,
-        };
         let udp = self.limit != usize::from(u16::MAX);
-        let mut budget = limit.checked_sub(base)?;
+        let mut budget = limit.checked_sub(self.end + tail.len())?;
+        let mut pos = self.end;
         let mut keep = 0;
-        let mut changed = false;
-        let mut packed = Vec::with_capacity((data.len() + width * count).min(limit));
-        packed.extend_from_slice(&data[..self.end]);
-        let mut records = &data[self.end..];
+        let mut edits = Vec::new();
+        let mut special = false;
+        let mut terminal = false;
         for i in 0..count {
-            let rest = records.strip_prefix(owner)?;
-            let (head, rest) = rest.split_at_checked(10)?;
-            let n = usize::from(word(head, 8));
-            if word(head, 0) != kind || word(head, 2) != 1 {
+            let start = pos;
+            let fields = crate::records::after_name(data, pos)?;
+            let head = data.get(fields..fields + 10)?;
+            let code = word(head, 0);
+            // The allowlist excludes SIG, TSIG, TKEY and opaque private
+            // types. Never trim a signed suffix before checking it.
+            super::extra::empty_len(code)?;
+            if code == 46 || word(head, 2) != 1 {
                 return None;
             }
-            let (body, rest) = rest.split_at_checked(n)?;
-            let padding = super::extra::missing_fields(kind, body)?;
-            let width = n + padding;
-            let mut cost = owner.len() + 10 + width;
+            let offset = fields + 10;
+            pos = offset + usize::from(word(head, 8));
+            let body = data.get(offset..pos)?;
+            if code == 5 && !body.is_empty() && !terminal {
+                // A redirect can prepend one or more aliases.
+                if crate::records::after_name(data, offset)? != pos {
+                    return None;
+                }
+            } else {
+                if kind != 255 && code != kind {
+                    return None;
+                }
+                terminal = true;
+            }
+            let missing = super::extra::missing_fields(code, body);
+            let mut padding = missing.unwrap_or(0);
+            let isdn = code == 20 && !body.is_empty();
+            if isdn {
+                if !super::extra::strings(20, body) {
+                    return None;
+                }
+                padding = usize::from(pad_isdn && usize::from(body[0]) + 1 == body.len());
+            }
+            let mut cost = pos - start;
+            // string_overhead already includes an absent ISDN length.
+            if !udp || !isdn {
+                cost += padding;
+            }
             if udp {
-                cost += overhead;
-                if matches!(kind, 13 | 27 | 35) {
-                    cost += crate::records::string_overhead(kind, body);
+                cost += crate::records::string_overhead(code, body);
+                if missing.is_some() {
+                    let extra = missing_overhead(code);
+                    cost += extra;
+                    special |= extra != 0;
                 }
             }
             if i == keep && cost <= budget {
                 budget -= cost;
                 keep += 1;
-                changed |= padding != 0;
-                packed.extend_from_slice(owner);
-                packed.extend_from_slice(&head[..8]);
-                packed.extend_from_slice(&(width as u16).to_be_bytes());
-                packed.extend_from_slice(body);
-                packed.resize(packed.len() + padding, 0);
+                if padding != 0 {
+                    edits.push((i, body, padding));
+                }
             }
-            records = rest;
+            special |= padding != 0;
         }
-        if records != tail || (keep < count && !udp) || (keep == count && !changed) {
+        if data.get(pos..)? != tail
+            || (keep < count && !udp)
+            || (edits.is_empty() && (keep == count || !special))
+        {
+            return None;
+        }
+
+        // The original is the validated output of our own writer. Re-emit
+        // all names if an earlier RDATA grows: pointers in later owners and
+        // in complete RRs (e.g. MX exchanges) may need new offsets.
+        use hickory_proto::rr::{RData, rdata::NULL};
+        let mut message = super::decode_message(data).ok()?;
+        if !message.signature().is_empty() || message.answers().len() != count {
             return None;
         }
         if keep < count {
-            packed[2] |= 2;
-            packed[6..8].copy_from_slice(&(keep as u16).to_be_bytes());
+            message.answers_mut().truncate(keep);
+            message.set_truncated(true);
         }
-        packed.extend_from_slice(tail);
-        Some(packed)
+        for (i, body, padding) in edits {
+            let rr = message.answers_mut().get_mut(i)?;
+            let mut bytes = body.to_vec();
+            bytes.resize(body.len() + padding, 0);
+            rr.set_data(RData::Unknown {
+                code: rr.record_type(),
+                rdata: NULL::with(bytes),
+            });
+        }
+        let packed = super::encode_reply(&mut message).ok()?;
+        (packed.len() <= limit
+            && usize::from(word(&packed, 6)) == keep
+            && packed[8..12] == data[8..12]
+            && packed.ends_with(tail))
+        .then_some(packed)
     }
 
     // Only rewrite complete unsigned IN RRsets with owners pointing at the
     // question. Later records cannot depend on offsets in an earlier RDATA.
     // Failure anywhere, including a mixed or signed answer, keeps all bytes.
     #[cold]
-    pub(super) fn pack_octets(
+    pub(super) fn pack_caa(
         &self,
         data: &[u8],
         limit: usize,
@@ -178,15 +232,12 @@ impl Query<'_> {
             || word(data, 2) & 0x7a6f != 0
             || word(data, 8) != 0
             || word(data, 10) != u16::from(self.edns)
-            || (kind == 257 && !data.contains(&b'\\'))
+            || kind != 257
+            || !data.contains(&b'\\')
         {
             return None;
         }
-        let owner = if self.end == 17 && kind == 20 {
-            &[0][..]
-        } else {
-            &[192, 12][..]
-        };
+        let owner = &[192, 12][..];
         let mut pos = self.end;
         let mut out = Vec::new();
         let mut copied = 0;
@@ -200,42 +251,24 @@ impl Query<'_> {
             let offset = pos + owner.len() + 8;
             pos = offset + 2 + size;
             let body = data.get(offset + 2..pos)?;
-            match kind {
-                20 => {
-                    let sub = body.get(1 + usize::from(*body.first()?)..)?;
-                    if let Some((&n, value)) = sub.split_first() {
-                        if value.len() != usize::from(n) {
-                            return None;
-                        }
-                        continue;
-                    }
-                    out.extend_from_slice(&data[copied..offset]);
-                    out.extend_from_slice(&((size + 1) as u16).to_be_bytes());
-                    out.extend_from_slice(body);
-                    out.push(0);
-                }
-                257 => {
-                    let local = saved.next_if(|(i, _)| *i == ordinal);
-                    if matches!(local, Some((_, crate::zone::Spelling::LocalCaa { .. }))) {
-                        continue;
-                    }
-                    let (prefix, raw) = body.split_at_checked(2 + usize::from(*body.get(1)?))?;
-                    if raw.len() > 1025 {
-                        return None;
-                    }
-                    if !raw.contains(&b'\\') {
-                        continue;
-                    }
-                    out.extend_from_slice(&data[copied..offset]);
-                    let len_at = out.len();
-                    out.extend_from_slice(&[0, 0]);
-                    out.extend_from_slice(prefix);
-                    out.extend(escaped_octets(raw).map(|(b, _)| b));
-                    let len = (out.len() - len_at - 2) as u16;
-                    out[len_at..len_at + 2].copy_from_slice(&len.to_be_bytes());
-                }
-                _ => continue,
+            let local = saved.next_if(|(i, _)| *i == ordinal);
+            if matches!(local, Some((_, crate::zone::Spelling::LocalCaa { .. }))) {
+                continue;
             }
+            let (prefix, raw) = body.split_at_checked(2 + usize::from(*body.get(1)?))?;
+            if raw.len() > 1025 {
+                return None;
+            }
+            if !raw.contains(&b'\\') {
+                continue;
+            }
+            out.extend_from_slice(&data[copied..offset]);
+            let len_at = out.len();
+            out.extend_from_slice(&[0, 0]);
+            out.extend_from_slice(prefix);
+            out.extend(escaped_octets(raw).map(|(b, _)| b));
+            let len = (out.len() - len_at - 2) as u16;
+            out[len_at..len_at + 2].copy_from_slice(&len.to_be_bytes());
             copied = pos;
         }
         let tail = data.get(pos..)?;
@@ -282,7 +315,11 @@ mod tests {
         client[11] = 1;
         client.extend_from_slice(b"\0\0\x29\x04\xb0\0\0\x80\0\0\0");
         let dnssec = Query::parse(&client).unwrap();
-        assert!(dnssec.pack_defaults(&dnssec.records(1, rr), 1200).is_none());
+        assert!(
+            dnssec
+                .pack_defaults(&dnssec.records(1, rr), 1200, true)
+                .is_none()
+        );
         client[29] = 0;
         let plain = Query::parse(&client).unwrap();
         assert_eq!(
@@ -333,7 +370,7 @@ mod tests {
             rr.extend_from_slice(b"\0\x05issue\\097");
             rr.resize(19 + usize::from(n), b'x');
             let reply = query.records(1, &rr);
-            assert_eq!(query.pack_octets(&reply, 1200, None).is_some(), n == 1025);
+            assert_eq!(query.pack_caa(&reply, 1200, None).is_some(), n == 1025);
         }
         let raw = b"\0\x01\x01\0\0\x01\0\0\0\0\0\0\x04test\0\0\x14\0\x01";
         let query = Query::parse(raw).unwrap();
@@ -342,7 +379,7 @@ mod tests {
             let mut records = rr.repeat(2);
             records[rr.len() + 12..].copy_from_slice(&invalid);
             let reply = query.records(2, &records);
-            assert!(query.pack_octets(&reply, 512, None).is_none());
+            assert!(query.pack_defaults(&reply, 512, true).is_none());
         }
     }
 
@@ -373,7 +410,7 @@ mod tests {
         let single = query.records(1, rr);
         assert!(
             query
-                .pack_octets(&single, 512, None)
+                .pack_caa(&single, 512, None)
                 .unwrap()
                 .ends_with(b"issuea")
         );
@@ -381,12 +418,12 @@ mod tests {
             let mut records = rr.repeat(2);
             records[rr.len() + 2..rr.len() + 4].copy_from_slice(&kind.to_be_bytes());
             let reply = query.records(2, &records);
-            assert!(query.pack_octets(&reply, 512, None).is_none());
+            assert!(query.pack_caa(&reply, 512, None).is_none());
         }
         for flag in [2, 0x20, 0x200, 0x800] {
             let mut reply = single.clone();
             reply[2..4].copy_from_slice(&(word(&single, 2) | flag).to_be_bytes());
-            assert!(query.pack_octets(&reply, 512, None).is_none());
+            assert!(query.pack_caa(&reply, 512, None).is_none());
         }
     }
 }

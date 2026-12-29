@@ -26,7 +26,19 @@ pub(crate) fn decode_message(data: &[u8]) -> Result<Message, ProtoError> {
     {
         return Err("invalid DNS message length".into());
     }
-    Message::from_vec(data).or_else(|err| retry(data).ok_or(err))
+    let msg = Message::from_vec(data).or_else(|err| retry(data).ok_or(err))?;
+    if msg.message_type() == MessageType::Response
+        && msg
+            .answers()
+            .iter()
+            .chain(msg.name_servers())
+            .chain(msg.additionals())
+            .any(super::legacy::legacy_name)
+    {
+        return super::legacy::expand_legacy(data, msg)
+            .ok_or_else(|| "invalid legacy DNS name".into());
+    }
+    Ok(msg)
 }
 
 #[cold]
@@ -241,6 +253,61 @@ fn read_naptr(src: &mut BinDecoder<'_>, size: usize) -> Option<RData> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_compression_preserves_full_stream_frames() {
+        let mut packet = b"\0\x01\x81\x80\0\x01\x0f\xa0\0\0\0\0\x04test\0\0\x0e\0\x01".to_vec();
+        packet.extend_from_slice(
+            &b"\xc0\x0c\0\x0e\0\x01\0\0\0\x3c\0\x04\xc0\x0c\xc0\x0c".repeat(4000),
+        );
+        let mut message = decode_message(&packet).unwrap();
+        // Fully expanded, the frame would exceed 65,535 bytes.
+        let wire = super::super::encode_reply(&mut message).unwrap();
+        assert_eq!(wire.len(), packet.len());
+        assert_eq!(wire, packet);
+    }
+
+    #[test]
+    fn legacy_pointers_are_expanded_in_the_original_packet() {
+        use hickory_proto::serialize::binary::BinEncodable;
+        let base = b"\0\x01\x81\x80\0\x01\0\x01\0\0\0\x01\x02Ns\x04test\0\0\xff\0\x01";
+        let target = b"\x02Ns\x04test\0";
+        let make = |kind: u16, body: &[u8]| {
+            let mut packet = base.to_vec();
+            packet.extend_from_slice(&[192, 12]);
+            packet.extend(kind.to_be_bytes());
+            packet.extend_from_slice(b"\0\x01\0\0\0\x3c");
+            packet.extend((body.len() as u16).to_be_bytes());
+            packet.extend_from_slice(body);
+            packet.extend_from_slice(b"\0\0\x29\x04\xb0\0\0\0\0\0\0");
+            packet
+        };
+        for kind in [3, 4, 7, 8, 9, 14, 17, 18, 21, 23, 26, 36, 39, 58, 107] {
+            let mut body = Vec::new();
+            if matches!(kind, 18 | 21 | 26 | 36 | 107) {
+                body.extend_from_slice(&[0, 7]);
+            }
+            let mut expected = body.clone();
+            body.extend_from_slice(&[192, 12]);
+            expected.extend_from_slice(target);
+            if matches!(kind, 14 | 17 | 26 | 58) {
+                body.extend_from_slice(&[192, 15]);
+                expected.extend_from_slice(&target[3..]);
+            }
+            let msg = decode_message(&make(kind, &body)).unwrap();
+            assert_eq!(
+                msg.answers()[0].data().to_bytes().unwrap(),
+                expected,
+                "{kind}"
+            );
+            // Do not consume the following OPT's owner as a pointer byte.
+            body.pop();
+            assert!(decode_message(&make(kind, &body)).is_err(), "{kind}");
+        }
+        for invalid in [&[192, 12, 0][..], &[192, 255], &[3, b'x'], &[192, 36]] {
+            assert!(decode_message(&make(3, invalid)).is_err());
+        }
+    }
 
     #[test]
     fn binding_retry_requires_binary_ids_and_complete_fields() {

@@ -2,6 +2,7 @@
 //! Validate simple answer sets in place. Decode other replies with Hickory.
 mod decode;
 pub(crate) mod extra;
+mod legacy;
 mod octet_reply;
 pub(crate) use decode::decode_message;
 use hickory_proto::op::{Edns, Message, MessageType, OpCode};
@@ -48,11 +49,16 @@ pub(crate) fn encode_reply(message: &mut Message) -> Result<Vec<u8>, hickory_pro
         rr::{RData, Record, RecordType, rdata::NULL},
         serialize::binary::BinEncodable,
     };
-    fn preserve(records: &mut [Record]) -> Result<(), hickory_proto::ProtoError> {
+    fn preserve(records: &mut [Record]) -> Result<bool, hickory_proto::ProtoError> {
+        let mut legacy = false;
         for record in records {
             let (code, bytes) = match record.data() {
                 RData::SRV(srv) if srv.target().iter().flatten().any(u8::is_ascii_uppercase) => {
                     (RecordType::SRV, srv.to_bytes()?)
+                }
+                RData::Unknown { code, .. } => {
+                    legacy |= legacy::compressible((*code).into());
+                    continue;
                 }
                 RData::HTTPS(v) => (RecordType::HTTPS, v.to_bytes()?),
                 RData::SVCB(v) => (RecordType::SVCB, v.to_bytes()?),
@@ -63,12 +69,16 @@ pub(crate) fn encode_reply(message: &mut Message) -> Result<Vec<u8>, hickory_pro
                 rdata: NULL::with(bytes),
             });
         }
-        Ok(())
+        Ok(legacy)
     }
-    preserve(message.answers_mut())?;
-    preserve(message.name_servers_mut())?;
-    preserve(message.additionals_mut())?;
-    message.to_vec()
+    let mut legacy = preserve(message.answers_mut())?;
+    legacy |= preserve(message.name_servers_mut())?;
+    legacy |= preserve(message.additionals_mut())?;
+    if legacy {
+        legacy::encode(message)
+    } else {
+        message.to_vec()
+    }
 }
 
 // Only accept complete, uncompressed RRsets pointing to the exact question.
@@ -479,7 +489,7 @@ impl<'a> Query<'a> {
         }
         *message.extensions_mut() = None;
         message.set_truncated(true);
-        let mut data = message.to_vec().ok()?;
+        let mut data = encode_reply(&mut message).ok()?;
         crate::records::truncate(&mut data, self.limit - 11, false, spellings)?;
         let count = word(&data, 10) + 1;
         opt(&mut data, self.dnssec);
@@ -783,25 +793,11 @@ impl<'a> Query<'a> {
         spellings: Option<&crate::zone::Spellings>,
     ) -> Vec<u8> {
         if options.is_empty() || !self.edns {
-            // Pad ISDN before budgeting so a TC response still includes
-            // the empty subaddress in each retained record.
-            let out = if self.qtype() == 20 {
-                // UDP can discard a suffix before writing the packet.
-                // At most one octet is added per validated answer.
-                let bound = if self.limit == usize::from(u16::MAX) {
-                    self.limit
-                } else {
-                    out.len() + usize::from(word(&out, 6))
-                };
-                self.pack_octets(&out, bound, spellings).unwrap_or(out)
-            } else {
-                out
-            };
-            let out = self.finish_limit(out, self.limit, spellings);
+            let out = self.finish_limit(out, self.limit, spellings, true);
             if self.qtype() == 257
                 && *octet_reply::GO_CAA
                 && !out.is_empty()
-                && let Some(repacked) = self.pack_octets(&out, self.limit, spellings)
+                && let Some(repacked) = self.pack_caa(&out, self.limit, spellings)
             {
                 return repacked;
             }
@@ -811,12 +807,12 @@ impl<'a> Query<'a> {
             return self.error(2);
         }
         if self.end + 11 + options.len() > self.limit {
-            let mut out = self.finish_limit(out, self.limit, spellings);
+            let mut out = self.finish_limit(out, self.limit, spellings, false);
             out[2] |= 2;
             return out;
         }
         // Reserve the client-facing options once, before walking any records.
-        let mut out = self.finish_limit(out, self.limit - options.len(), spellings);
+        let mut out = self.finish_limit(out, self.limit - options.len(), spellings, false);
         let end = out.len();
         if end < 11 || out[end - 11..end - 8] != [0, 0, 41] || word(&out, end - 2) != 0 {
             return self.error(2);
@@ -832,7 +828,7 @@ impl<'a> Query<'a> {
         spellings: Option<&crate::zone::Spellings>,
     ) -> Vec<u8> {
         if crate::records::rcode(&out) <= 15 {
-            return self.finish_limit(out, self.limit, spellings);
+            return self.finish_limit(out, self.limit, spellings, true);
         }
         // The diagnostic entry has no client OPT. Its synthetic 11-byte
         // OPT carries the in-memory extended rcode, outside the UDP budget.
@@ -852,7 +848,7 @@ impl<'a> Query<'a> {
 
     #[cfg(test)]
     pub fn finish(&self, out: Vec<u8>) -> Vec<u8> {
-        self.finish_limit(out, self.limit, None)
+        self.finish_limit(out, self.limit, None, true)
     }
 
     fn finish_limit(
@@ -860,6 +856,7 @@ impl<'a> Query<'a> {
         mut out: Vec<u8>,
         limit: usize,
         spellings: Option<&crate::zone::Spellings>,
+        pad_isdn: bool,
     ) -> Vec<u8> {
         // Match the Go entry handler: this server provides recursion even
         // when the selected upstream omits RA.
@@ -872,10 +869,11 @@ impl<'a> Query<'a> {
         out[3] |= 128;
         if out.len() >= self.end + 11
             && (self.end == 17
-                || matches!(self.qtype(), 13 | 27 | 33 | 35)
+                || matches!(self.qtype(), 13 | 20 | 27 | 33 | 35)
+                || (word(&out, 6) > 1 && !matches!(self.qtype(), 1 | 16 | 28))
                 || (out.len() >= self.end + 12 && word(&out, self.end + 10) <= 2))
             && spellings.is_none()
-            && let Some(packed) = self.pack_defaults(&out, limit)
+            && let Some(packed) = self.pack_defaults(&out, limit, pad_isdn)
         {
             out = packed;
         }

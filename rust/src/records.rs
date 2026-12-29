@@ -3,7 +3,7 @@
 use crate::wire::word;
 use anyhow::Result;
 
-fn after_name(data: &[u8], mut p: usize) -> Option<usize> {
+pub(crate) fn after_name(data: &[u8], mut p: usize) -> Option<usize> {
     loop {
         match *data.get(p)? {
             0 => return Some(p + 1),
