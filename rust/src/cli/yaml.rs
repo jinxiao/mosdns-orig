@@ -348,7 +348,7 @@ fn alias_keys<'a>(data: &'a str, budget: &serde_saphyr::Budget) -> Result<Cow<'a
         return Ok(data.into());
     };
     // A quoted continuation before an alias must not stop the probe.
-    let probe = breaks::mask_continuations(&probe);
+    let probe = breaks::block_comments(breaks::mask_continuations(&probe), budget);
     let mut candidates = KEY.find_iter(data).enumerate().peekable();
     let mut out = String::new();
     let mut last = 0;

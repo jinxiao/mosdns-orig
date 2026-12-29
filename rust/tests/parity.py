@@ -5606,6 +5606,36 @@ Time = 2026-01-01T01:02:03-00:00
                         if out.exists():
                             self.assertEqual(json.loads(out.read_bytes()), expected)
 
+    def test_yaml_block_comments(self):
+        cases = [
+            ("key: |2\n # note", {"key": ""}),
+            ("key: |\n  \n # note", {"key": ""}),
+            ("name: &k ok\nkey: |2\n # note\n*k: 2\n", {"name": "ok", "key": "", "ok": 2}),
+            ("name: &k ok\nkey: |2\n # note\nv: \"a\\\u2028  b\"\n*k: 2\n",
+             {"name": "ok", "key": "", "ok": 2, "v": "ab"}),
+            ("key: |2\n  # note", {"key": "# note"}),
+            ("key: |2+\n\n # note\nother: 1\n", {"key": "\n", "other": 1}),
+            ("key: >-3\n  # note\nother: 1\n", {"key": "", "other": 1}),
+            ("key: |2\n # note\n  text\n", None), ("key: >2\n text\n", None),
+            ("key: |2\u2028 # note\u2028other: true\n", {"key": "", "other": True}),
+            ("x: |2\n # first\ny: >+4\n   # second\n", {"x": "", "y": ""}),
+            ("nested:\n  key: |3\n    # note\n  second: ok\n", {"nested": {"key": "", "second": "ok"}}),
+            ("key: 'a |2\n # note'\n", {"key": "a |2 # note"}),
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "in.yml"
+            for i, (text, expected) in enumerate(cases):
+                src.write_text(text)
+                for n, binary in enumerate((GO, RUST)):
+                    with self.subTest(text=text, binary=binary):
+                        out = src.with_name(f"{i}-{n}.json")
+                        proc = subprocess.run([binary, "config", "conv", "-i", src, "-o", out],
+                                              timeout=5, capture_output=True, env=ENV)
+                        self.assertEqual(proc.returncode, int(expected is None), proc.stderr)
+                        self.assertEqual(out.exists(), expected is not None)
+                        if out.exists():
+                            self.assertEqual(json.loads(out.read_bytes()), expected)
+
     def test_yaml_block_end_of_file(self):
         with tempfile.TemporaryDirectory() as folder:
             src = Path(folder) / "input.yaml"

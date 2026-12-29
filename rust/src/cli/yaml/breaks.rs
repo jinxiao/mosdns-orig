@@ -103,7 +103,7 @@ pub(super) fn normalize<'a>(data: &'a str, budget: &serde_saphyr::Budget) -> Res
     if !data.contains(UNICODE) {
         return Ok(data.into());
     }
-    let input = mask_continuations(data);
+    let input = block_comments(mask_continuations(data), budget);
     let mut edits = Edits {
         data,
         output: String::new(),
@@ -148,6 +148,68 @@ pub(super) fn normalize<'a>(data: &'a str, budget: &serde_saphyr::Budget) -> Res
     Ok(edits.output.into())
 }
 
+// An explicit digit or leading blank line can set a minimum indent.
+// A shallower comment can terminate
+// an empty block in Go. Granit reports InvalidBlockScalarIndent before
+// checking the comment marker. Only correct that specific scanner error.
+pub(super) fn block_comments<'a>(
+    mut input: Cow<'a, str>,
+    budget: &serde_saphyr::Budget,
+) -> Cow<'a, str> {
+    if !input.contains(" #") || !input.contains(['|', '>']) {
+        return input;
+    }
+    use serde_saphyr::granit_parser::TokenType as T;
+    use serde_saphyr::granit_parser::{ErrorKind, Scanner, StrInput};
+    let mut left = budget.max_events.saturating_mul(4);
+    let mut started = false;
+    let mut offset = 0;
+    while offset < input.len() {
+        let source = &input[offset..];
+        let scanner = Scanner::with_options(StrInput::new(source), super::options());
+        let mut failure = None;
+        for item in scanner.take(left) {
+            left -= 1;
+            let token = match item {
+                Ok(token) => token,
+                Err(e) => {
+                    failure = Some(e);
+                    break;
+                }
+            };
+            match token.token_type() {
+                T::StreamStart { .. } | T::TagDirective { .. } | T::VersionDirective { .. } => (),
+                T::DocumentStart { .. } if started => break,
+                T::DocumentEnd { .. } => break,
+                _ => started = true,
+            }
+        }
+        let Some(err) = failure else { break };
+        if !matches!(err.kind(), ErrorKind::InvalidBlockScalarIndent) {
+            break;
+        }
+        let Some(pos) = err.marker().byte_offset() else {
+            break;
+        };
+        if source.as_bytes().get(pos) != Some(&b'#') {
+            break;
+        }
+        let start = source[..pos].rfind(['\r', '\n']).map_or(0, |i| i + 1);
+        if pos == start || !source[start..pos].bytes().all(|b| b == b' ') {
+            break;
+        }
+        // Preserve byte counts for the Unicode separator pass. Resume
+        // scanning after this comment so many short blocks stay linear.
+        let next = source[pos..]
+            .find(['\r', '\n'])
+            .map_or(source.len(), |i| pos + i + 1);
+        let at = offset + start;
+        input.to_mut().replace_range(at..at + 1, "#");
+        offset += next;
+    }
+    input
+}
+
 // Granit treats Unicode breaks as content even between keys. Locate tokens
 // on an LF copy, then recover the original breaks inside multiline scalars.
 // Alias normalization can insert blanks, so match breaks in order rather
@@ -157,7 +219,9 @@ pub(super) fn layout<'a>(data: &'a str, budget: &serde_saphyr::Budget) -> Result
     // Granit adds an implicit final line break to unterminated blocks.
     // Preserve the Go spelling by decoding just the affected final block.
     let no_break = !data.ends_with(line);
-    if !unicode && !((no_break || data.contains('\t')) && data.contains(['|', '>'])) {
+    let blocks = data.contains(['|', '>']);
+    let comments = blocks && data.contains(" #");
+    if !unicode && !comments && !((no_break || data.contains('\t')) && blocks) {
         return Ok(data.into());
     }
     // Tab-only checks can reuse the already normalized source. Only
@@ -168,6 +232,11 @@ pub(super) fn layout<'a>(data: &'a str, budget: &serde_saphyr::Budget) -> Result
         super::alias_keys(&lf, budget)?
     } else {
         Cow::Borrowed(data)
+    };
+    let input = if comments {
+        block_comments(input, budget)
+    } else {
+        input
     };
     let mut separators = input
         .match_indices('\n')
@@ -332,7 +401,10 @@ pub(super) fn layout<'a>(data: &'a str, budget: &serde_saphyr::Budget) -> Result
         last = range.end;
     }
     if !unicode && last == 0 {
-        return Ok(data.into());
+        return Ok(match input {
+            Cow::Borrowed(_) => data.into(),
+            Cow::Owned(text) => Cow::Owned(text),
+        });
     }
     output.push_str(&input[last..]);
     Ok(output.into())
