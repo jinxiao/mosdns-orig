@@ -199,6 +199,8 @@ X25 文本地址使用单个未加引号的字段。未转义的双引号和额�
 
 JSON、YAML 和 TOML 的配置键转为小写，列表以外的点分路径可以和嵌套映射合并。用混合大小写的 log 和 api 键实际启动两个服务，验证 DNS 应答和状态页开关。关闭状态页时，回环地址上的七个 GET 路径和 POST /status/trace 都与 Go 对照 HTTP 200 和纯文本接口目录，忽略按构建选项变化的 pprof 条目。另在 Rust 检查查询参数不回显、请求正文不进入追踪和非回环目录路由的 404。插件路径与错误方法另见[插件管理接口](#插件管理接口)。
 
+`test_yaml_document_boundary` 比较多个文档、空文档、文档结束标记、不完整的后续文档、CRLF 和标量内的分隔符。首个文档出错时仍拒绝。`test_yaml_document_controls` 检查后续原文中禁用的控制字符，与合法转义区分。另用 `test_yaml_document_runtime` 通过 include 加载含两条不同地址的两个文档，核对只返回第一个文档指定的地址。
+
 `test_yaml_merge_conversion` 用 18 组 YAML 对照直接继承、合并列表、显式覆盖、嵌套、点分键、列表内合并、带引号的字面键和无效输入。有效输入还检查 Rust 写出的 YML 经 Go 转为 JSON 的结果。`test_yaml_merge_runtime` 通过 include 加载三个 hosts 插件，检查显式覆盖的地址及继承的地址。合并前检查重复键，包括引号和转义写法。`test_yaml_alias_reuse` 对照一个锚点被复用 99、100、250 次的配置。读取时保留 serde-saphyr 的深度、别名数量、事件数和字节限制，使用传统八进制整数，布尔值只识别 true 与 false 的标准大小写形式。不同 YAML 实现对特殊标签、日期、数字拼写和超深结构的处理仍可能有差异。
 
 `test_yaml_numeric_scalars` 对照普通值和相同内容的引号字符串，覆盖传统八进制、含 8 或 9 的前导零数字、下划线、指数、超出整数范围的数、显式标签和块文本。核对 JSON 和由 Go 读回的 YAML。`test_yaml_numeric_keys` 还检查根键保留拼写、嵌套键按值转为字符串和别名作为键及值。`test_yaml_numeric_tags` 核对显式整数和浮点标签的范围限制。`test_yaml_numeric_blocks` 对照 LF 和 CRLF 下块文本后接同级字段和下一列表项。按 YAML 解析器给出的字节区间处理完整的普通标量和显式数字。标量别名跨根键和值复用时分别保留拼写和数值，并计入别名和字节限制。DNS 请求路径不参与。`test_nonfinite_config_json` 对照 YAML 和 TOML 输入，转换 JSON 时拒绝无穷大和 NaN。

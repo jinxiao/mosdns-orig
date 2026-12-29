@@ -199,6 +199,7 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
         bytes: budget.max_total_scalar_bytes,
         dates: Vec::new(),
     };
+    let mut end = data.len();
     let mut aliases = 0;
     let mut anchors: HashMap<usize, (bool, String)> = HashMap::new();
     let mut stack: Vec<Option<bool>> = Vec::new();
@@ -223,6 +224,16 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
             Role::Value
         };
         match event {
+            // Go's yaml.Unmarshal consumes a single document. Use its
+            // actual parser boundary so --- in a quoted or block scalar
+            // remains data and subsequent documents cannot affect settings.
+            Event::DocumentEnd { .. } => {
+                end = span
+                    .end
+                    .byte_offset()
+                    .context("missing YAML document boundary")?;
+                break;
+            }
             Event::MappingStart { .. } => stack.push(Some(false)),
             Event::SequenceStart { .. } => stack.push(None),
             Event::MappingEnd { .. } | Event::SequenceEnd { .. } => {
@@ -347,6 +358,17 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
             _ => {}
         }
     }
+    // The Go reader validates source characters even when later
+    // documents are skipped. Check raw characters, not decoded escapes.
+    let tail = data.get(end..).context("invalid YAML document boundary")?;
+    ensure!(
+        tail.chars()
+            .all(|c| matches!(c, '\t' | '\n' | '\r' | '\u{85}')
+                || !(c.is_control() || matches!(c, '\u{fffe}' | '\u{ffff}'))),
+        "invalid YAML source character"
+    );
+    let data = &data[..end];
+    ensure!(edits.last <= end, "YAML token exceeds document boundary");
     let input = if edits.last == 0 {
         data
     } else {

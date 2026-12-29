@@ -4688,6 +4688,71 @@ merged: {<<: *base, text: '2026-12-1'}
                         if binary == RUST:
                             self.assertFalse(out.exists())
 
+    def test_yaml_document_boundary(self):
+        for raw, expected in [
+            ("name: first\n---\nname: second\n", {"name": "first"}),
+            ("---\nname: first\n...\n---\nname: second\n", {"name": "first"}),
+            ("---\n---\nname: ignored\n", {}),
+            ("first: 08\r\n---\r\ninvalid: [\r\n", {"first": 8}),
+            ("date: 2026-1-1\n---\nvalue: !!timestamp invalid\n", {"date": "2026-01-01T00:00:00Z"}),
+            ("a: &b {n: 1_2}\nk: {<<: *b}\n...\nbad data", {"a": {"n": 12}, "k": {"n": 12}}),
+            ("text: |-\n  x\n  ---\n  ...\n---\nvalue: 2\n", {"text": "x\n---\n..."}),
+            ('text: "inside --- here ... 终"\n---\nvalue: 2\n', {"text": "inside --- here ... 终"}),
+            ("bad: [\n---\nok: 123", None),
+            ("bad: !!int not-a-number\n---\nok: 123", None),
+        ]:
+            for binary in (GO, RUST):
+                with self.subTest(binary=binary, raw=raw), tempfile.TemporaryDirectory() as folder:
+                    src, out = Path(folder) / "test.yml", Path(folder) / "out.json"
+                    src.write_bytes(raw.encode())
+                    p = subprocess.run([binary, "config", "conv", "-i", src, "-o", out],
+                                       capture_output=True, env=ENV, timeout=4)
+                    if expected is None:
+                        self.assertNotEqual(p.returncode, 0)
+                    else:
+                        self.assertEqual(p.returncode, 0, p.stderr)
+                        self.assertEqual(json.loads(out.read_bytes()), expected)
+
+    def test_yaml_document_controls(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "test.yml"
+            for suffix, ok in [
+                ("---\x00bad", False), ("---\nkey: \x01bad", False),
+                ("...\n# \x7f", False), ("...\n# \x9f", False),
+                ("---\n# \ufffe", False), ("---\n# \uffff", False),
+                ("---\n# \t\x85\xa0中文", True), ('---\nk: "\\x01"', True),
+                ("---\n#" + "x" * 200000 + "\x01", False),
+            ]:
+                path.write_bytes(("plugins: []\n" + suffix + "\n").encode())
+                for binary in (GO, RUST):
+                    with self.subTest(suffix=suffix[-20:], binary=binary):
+                        p = subprocess.run([binary, "config", "check", "-c", path],
+                                           capture_output=True, env=ENV, timeout=4)
+                        self.assertEqual(p.returncode == 0, ok, p.stderr)
+
+    def test_yaml_document_runtime(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "test.yaml"
+            src.write_text("""plugins:
+  - type: sequence
+    tag: main
+    args:
+      - exec: black_hole 192.0.2.1
+---
+plugins:
+  - type: sequence
+    tag: main
+    args:
+      - exec: black_hole 192.0.2.2
+""")
+            for binary in (GO, RUST):
+                with self.subTest(binary=binary):
+                    p = subprocess.run([binary, "config", "check", "-c", src],
+                                       capture_output=True, env=ENV, timeout=4)
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    result = resolve(binary, [], [("a.test", 1)], settings=dict(include=[str(src)]))
+                    self.assertEqual(result[0][-1][-1], socket.inet_aton("192.0.2.1"))
+
     def test_yaml_merge_conversion(self):
         samples = [
             ("base: &b {tag: base, type: hosts}\nmerged: {<<: *b, tag: actual}",
