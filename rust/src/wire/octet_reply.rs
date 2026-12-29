@@ -15,7 +15,7 @@ pub(super) static GO_CAA: LazyLock<bool> =
 pub(crate) fn pack_uri(data: &[u8], spellings: Option<&crate::zone::Spellings>) -> Option<Vec<u8>> {
     use hickory_proto::rr::{DNSClass, RData, rdata::NULL};
     if !data.contains(&b'\\')
-        || word(data, 2) & 0xfa6f != 0x8000
+        || word(data, 2) & 0xfa2f != 0x8000
         || word(data, 8) != 0
         || word(data, 10) > 1
         || (word(data, 10) == 1 && !data.ends_with(b"\0\0\x29\x04\xb0\0\0\0\0\0\0"))
@@ -67,7 +67,7 @@ pub(crate) fn pack_uri(data: &[u8], spellings: Option<&crate::zone::Spellings>) 
     if !changed {
         return None;
     }
-    let packed = super::encode_reply(&mut msg).ok()?;
+    let packed = super::encode_reply(&mut msg, data).ok()?;
     (packed.len() <= data.len() && packed[4..12] == data[4..12]).then_some(packed)
 }
 
@@ -152,7 +152,7 @@ impl Query<'_> {
             || self.raw[2] & 0x78 != 0
             // All four-bit response codes use the same record writer.
             // Leave truncated, authenticated and non-query packets intact.
-            || word(data, 2) & 0xfa60 != 0x8000
+            || word(data, 2) & 0xfa20 != 0x8000
             || !self.matches_question(data)
         {
             return None;
@@ -283,7 +283,7 @@ impl Query<'_> {
                 rdata: NULL::with(bytes),
             });
         }
-        let packed = super::encode_reply(&mut parts.into()).ok()?;
+        let packed = super::encode_reply(&mut parts.into(), data).ok()?;
         (packed.len() <= limit
             && usize::from(word(&packed, 6)) == lengths[0]
             && usize::from(word(&packed, 8)) == lengths[1]
@@ -305,7 +305,7 @@ impl Query<'_> {
         let kind = self.qtype();
         if self.dnssec
             || self.qclass() != 1
-            || word(data, 2) & 0x7a6f != 0
+            || word(data, 2) & 0x7a2f != 0
             || word(data, 8) != 0
             || word(data, 10) != u16::from(self.edns)
             || kind != 257
@@ -374,7 +374,12 @@ mod tests {
         assert_eq!(word(&packed, 6), 14);
         assert_eq!(word(&packed, query.end + 10), 20);
         assert_eq!(packed[2] & 2, 2);
-        for flag in [0x20, 0x40, 0x200, 0x800] {
+        let mut reserved = reply.clone();
+        reserved[3] |= 0x40;
+        let mut expected = packed.clone();
+        expected[3] |= 0x40;
+        assert_eq!(query.finish(reserved), expected);
+        for flag in [0x20, 0x200, 0x800] {
             let mut copy = reply.clone();
             copy[2..4].copy_from_slice(&(word(&reply, 2) | flag).to_be_bytes());
             assert_eq!(query.finish(copy.clone()), copy);

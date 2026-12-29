@@ -270,13 +270,13 @@ mod tests {
 
     #[test]
     fn legacy_compression_preserves_full_stream_frames() {
-        let mut packet = b"\0\x01\x81\x80\0\x01\x0f\xa0\0\0\0\0\x04test\0\0\x0e\0\x01".to_vec();
+        let mut packet = b"\0\x01\x81\xc0\0\x01\x0f\xa0\0\0\0\0\x04test\0\0\x0e\0\x01".to_vec();
         packet.extend_from_slice(
             &b"\xc0\x0c\0\x0e\0\x01\0\0\0\x3c\0\x04\xc0\x0c\xc0\x0c".repeat(4000),
         );
         let mut message = decode_message(&packet).unwrap();
         // Fully expanded, the frame would exceed 65,535 bytes.
-        let wire = super::super::encode_reply(&mut message).unwrap();
+        let wire = super::super::encode_reply(&mut message, &packet).unwrap();
         assert_eq!(wire.len(), packet.len());
         assert_eq!(wire, packet);
     }

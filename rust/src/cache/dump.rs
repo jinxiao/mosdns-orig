@@ -631,7 +631,7 @@ impl Cache {
         let saved = mono
             .checked_sub(Duration::from_secs((wall - e.saved) as u64))
             .context("invalid cache time")?;
-        let wire = crate::wire::encode_reply(&mut msg)?;
+        let wire = crate::wire::encode_reply(&mut msg, &e.msg)?;
         if wire.len() > MAX_WIRE || wire[2] & 2 != 0 {
             return Ok(None);
         }

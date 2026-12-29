@@ -51,7 +51,10 @@ pub struct Query<'a> {
 // A fresh encoder has no prior names to compress against. This keeps
 // SVCB and HTTPS targets literal (RFC 9460) and preserves the original
 // casing of SRV targets. Never copy pointers from the incoming wire.
-pub(crate) fn encode_reply(message: &mut Message) -> Result<Vec<u8>, hickory_proto::ProtoError> {
+pub(crate) fn encode_reply(
+    message: &mut Message,
+    source: &[u8],
+) -> Result<Vec<u8>, hickory_proto::ProtoError> {
     use hickory_proto::{
         rr::{RData, Record, RecordType, rdata::NULL},
         serialize::binary::BinEncodable,
@@ -81,11 +84,15 @@ pub(crate) fn encode_reply(message: &mut Message) -> Result<Vec<u8>, hickory_pro
     let mut legacy = preserve(message.answers_mut())?;
     legacy |= preserve(message.name_servers_mut())?;
     legacy |= preserve(message.additionals_mut())?;
-    if legacy {
-        legacy::encode(message)
+    let mut wire = if legacy {
+        legacy::encode(message)?
     } else {
-        message.to_vec()
-    }
+        message.to_vec()?
+    };
+    // Hickory has no field for Z. Go retains it when re-encoding an
+    // upstream response, even after a redirect or snapshot restore.
+    wire[3] |= source[3] & 0x40;
+    Ok(wire)
 }
 
 // Only accept complete, uncompressed RRsets pointing to the exact question.
@@ -500,10 +507,11 @@ impl<'a> Query<'a> {
 
     pub fn encode_restored(
         &self,
+        source: &[u8],
         mut message: Message,
         spellings: Option<&crate::zone::Spellings>,
     ) -> Option<Vec<u8>> {
-        let data = encode_reply(&mut message).ok()?;
+        let data = encode_reply(&mut message, source).ok()?;
         let has_opt = message.extensions().is_some();
         if word(&data, 6) as usize == message.answers().len()
             && word(&data, 8) as usize == message.name_servers().len()
@@ -521,7 +529,7 @@ impl<'a> Query<'a> {
         }
         *message.extensions_mut() = None;
         message.set_truncated(true);
-        let mut data = encode_reply(&mut message).ok()?;
+        let mut data = encode_reply(&mut message, source).ok()?;
         crate::records::truncate(&mut data, self.limit - 11, false, spellings)?;
         let count = word(&data, 10) + 1;
         opt(&mut data, self.dnssec);
@@ -973,7 +981,7 @@ impl<'a> Query<'a> {
             || self.end == 17
             || self.qclass() != 1
             || data[2] & 0x7a != 0
-            || data[3] & 0x4f != 0
+            || data[3] & 0x0f != 0
             || word(data, 8) != 0
             || word(data, 10) > 1
             || data.get(12..self.end)? != &sent[12..self.end]
@@ -1057,7 +1065,7 @@ impl<'a> Query<'a> {
             opt
         });
         Some(Reply {
-            data: encode_reply(&mut m).ok()?,
+            data: encode_reply(&mut m, data).ok()?,
             options,
             cacheable: m.op_code() == OpCode::Query && rcode <= 15,
             rcode,

@@ -2987,6 +2987,45 @@ class Parity(unittest.TestCase):
         result = resolve(RUST, [rules], [("a", 28)], exchange=warm)
         self.assertEqual(result[0][2:4], (1, 0))
 
+    def test_response_reserved_bit(self):
+        # The Z bit comes from the response, independently of the request.
+        question = b"\x04test\0\0\1\0\1"
+        address = b"\xc0\0\2\1"
+        for writer, reader in [(GO, RUST), (RUST, GO), (RUST, RUST)]:
+            with self.subTest(writer=writer, reader=reader), tempfile.TemporaryDirectory() as folder, \
+                    socket.socket(type=socket.SOCK_DGRAM) as up:
+                up.bind(("127.0.0.1", 0))
+                up.settimeout(2)
+                path = Path(folder) / "cache.dump"
+                log = Path(folder) / "query.log"
+                def plugins(action):
+                    return [dict(type="cache", tag="store", args=dict(size=1024, dump_file=str(path))),
+                            dict(type="redirect", tag="rewrite", args=dict(rules=["alias test"])),
+                            sequence("main", "$rewrite", "$store",
+                                     dict(matches="!has_resp", exec=action), "debug_print packet")]
+                def check(client, addr, cold):
+                    for seq, name in enumerate((b"\x04test", b"\x05alias", b"\x04test")):
+                        q = name + question[5:]
+                        client.sendto(struct.pack("!6H", seq, 0x100, 1, 0, 0, 0) + q, addr)
+                        if cold and seq == 0:
+                            req, peer = up.recvfrom(4096)
+                            self.assertEqual(req[12:22], question)
+                            header = struct.pack("!5H", 0x81c0, 1, 1, 0, 0)
+                            up.sendto(req[:2]+header+question+struct.pack("!HHHIH", 0xc00c, 1, 1, 120, 4)+address, peer)
+                        reply = client.recv(4096)
+                        self.assertEqual(reply[:12], struct.pack("!6H", seq, 0x81c0, 1, 1+(seq==1), 0, 0))
+                        self.assertEqual(reply[12:12+len(q)], q)
+                        self.assertEqual(reply[-4:], address)
+                    self.assertFalse(select.select([up], [], [], .02)[0])
+                resolve(writer, plugins(f"forward 127.0.0.1:{up.getsockname()[1]}"), [],
+                        exchange=lambda *args: check(*args, True), dump_path=path, log=log)
+                events = [json.loads(line) for line in log.read_bytes().splitlines()]
+                responses = [e["response"] for e in events if e.get("msg") == "packet" and "response" in e]
+                self.assertEqual(len(responses), 3)
+                for text in responses:
+                    self.assertIn(";; flags: qr rd ra z;", text)
+                resolve(reader, plugins("reject 5"), [], exchange=lambda *args: check(*args, False))
+
     def test_query_flags_and_edns_version(self):
         question = bytes.fromhex("04636173650000010001")
         cases = [(0x100, 0, 1, 0), (0x110, 3, 2, 0x8000),

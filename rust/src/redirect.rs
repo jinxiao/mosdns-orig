@@ -110,7 +110,7 @@ pub fn restore(
     message
         .answers_mut()
         .insert(0, Record::from_rdata(name, 1, RData::CNAME(CNAME(target))));
-    original.encode_restored(message, spellings)
+    original.encode_restored(reply, message, spellings)
 }
 
 #[cfg(test)]
