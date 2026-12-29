@@ -29,7 +29,7 @@ impl Flags {
 enum Rune {
     Literal(char),
     Surrogate(u32),
-    // Retain small ranges (including case folds) for disjointness.
+    // Retain sorted, disjoint ranges (including case folds).
     Set(usize),
     Unknown,
 }
@@ -46,11 +46,12 @@ enum Step {
 }
 
 struct Set {
-    ranges: Vec<(char, char)>,
+    ranges: Box<[(char, char)]>,
     surrogate: bool,
 }
 struct Program<'a> {
     sets: Vec<Set>,
+    ranges_left: usize,
     source: &'a str,
     markers: &'a [(usize, u32)],
     steps: Vec<Step>,
@@ -208,22 +209,17 @@ impl Program<'_> {
         if single && first.iter().all(|c| matches!(c, Rune::Literal(_))) {
             // A union of single characters is one class, not an alternation.
             self.size -= first.len();
-            let ranges = first
+            let mut ranges: Vec<_> = first
                 .iter()
                 .filter_map(|c| match *c {
                     Rune::Literal(c) => Some((c, c)),
                     _ => None,
                 })
                 .collect();
-            self.sets.push(Set {
-                ranges,
-                surrogate: false,
-            });
-            return self.emit(Step::Char(
-                Rune::Set(self.sets.len() - 1),
-                a.span.start.offset..a.span.end.offset,
-                1,
-            ));
+            ranges.sort_unstable();
+            ranges.dedup();
+            let rune = self.set(ranges.into_iter(), false);
+            return self.emit(Step::Char(rune, a.span.start.offset..a.span.end.offset, 1));
         }
         // N arms use N-1 alternation instructions, including the one
         // emitted below. An empty suffix also needs its own instruction.
@@ -319,23 +315,33 @@ impl Program<'_> {
                             .ranges()
                             .iter()
                             .any(|r| r.start() <= '\u{d7ff}' && r.end() >= '\u{e000}');
-                    // Large sets are only used to rule out a surrogate.
-                    let ranges = if class.ranges().len() <= 8 {
-                        class
-                            .ranges()
-                            .iter()
-                            .map(|r| (r.start(), r.end()))
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
-                    self.sets.push(Set { ranges, surrogate });
-                    Rune::Set(self.sets.len() - 1)
+                    self.set(
+                        class.ranges().iter().map(|r| (r.start(), r.end())),
+                        surrogate,
+                    )
                 }
                 _ => Rune::Unknown,
             }
         };
         self.emit(Step::Char(rune, pos, 1))
+    }
+
+    fn set(
+        &mut self,
+        ranges: impl ExactSizeIterator<Item = (char, char)>,
+        surrogate: bool,
+    ) -> Rune {
+        // Exhausting the budget only affects decisions involving this
+        // class. A long sequence with no choice still has a literal prefix.
+        let Some(left) = self.ranges_left.checked_sub(ranges.len()) else {
+            return Rune::Unknown;
+        };
+        self.ranges_left = left;
+        self.sets.push(Set {
+            ranges: ranges.collect(),
+            surrogate,
+        });
+        Rune::Set(self.sets.len() - 1)
     }
 
     fn overlap(&self, a: Rune, b: Rune) -> bool {
@@ -347,16 +353,28 @@ impl Program<'_> {
             (Surrogate(_), Set(i)) | (Set(i), Surrogate(_)) => self.sets[i].surrogate,
             (Literal(c), Set(i)) | (Set(i), Literal(c)) => {
                 let ranges = &self.sets[i].ranges;
-                ranges.is_empty() || ranges.iter().any(|&(l, h)| l <= c && c <= h)
+                ranges
+                    .get(ranges.partition_point(|&(_, h)| h < c))
+                    .is_some_and(|&(l, _)| l <= c)
             }
             (Set(i), Set(j)) => {
                 let (a, b) = (&self.sets[i], &self.sets[j]);
-                (a.surrogate && b.surrogate)
-                    || a.ranges.is_empty()
-                    || b.ranges.is_empty()
-                    || a.ranges
-                        .iter()
-                        .any(|&(l, h)| b.ranges.iter().any(|&(x, y)| l <= y && x <= h))
+                if a.surrogate && b.surrogate {
+                    return true;
+                }
+                // Unicode properties contain hundreds of ranges. Walk both
+                // lists in order instead of comparing their Cartesian product.
+                let (mut left, mut right) = (&a.ranges[..], &b.ranges[..]);
+                while let (Some(&(l, h)), Some(&(x, y))) = (left.first(), right.first()) {
+                    if h < x {
+                        left = &left[1..];
+                    } else if y < l {
+                        right = &right[1..];
+                    } else {
+                        return true;
+                    }
+                }
+                false
             }
             _ => false,
         }
@@ -417,6 +435,8 @@ fn rewrite(out: String, markers: &[(usize, u32)], ast: Ast) -> Result<String> {
     let mut program = Program {
         source: &out,
         sets: Vec::new(),
+        // Limit retained class data to one MiB per analysis.
+        ranges_left: (1 << 20) / std::mem::size_of::<(char, char)>(),
         markers,
         steps: Vec::new(),
         size: 2,

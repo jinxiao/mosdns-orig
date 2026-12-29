@@ -4791,6 +4791,24 @@ $GENERATE 1-2 new$ A (
             answer = resolve(binary, [sequence("main", *steps)], [("local.test",1)],env=fields)
             self.assertEqual(answer[0][0] & 15,3,binary)
 
+    def test_surrogate_unicode_choices(self):
+        # Large disjoint sets still permit a deterministic next character.
+        # The overlapping controls must not enable the surrogate prefix.
+        cases = [
+            (r"^\x{d800}a?\p{Greek}$", "�β"),
+            (r"^\x{d800}\p{Greek}*a$", "�βa"),
+            (r"^\x{d800}\p{Greek}?\p{Han}$", "�汉"),
+            (r"^\x{d800}\p{Greek}*\p{Han}$", "�β汉"),
+            (r"^\x{d800}\p{Greek}?β$", "�β"),
+            (r"^\x{d800}\pL*\p{Greek}$", "�β"),
+            (r"^\x{d800}(?:z|b|a)?\p{Greek}$", "�aβ"),
+            (r"^\x{d800}(?:z|β|a)?\p{Greek}$", "�β"),
+        ]
+        # Running out of stored class ranges must not invalidate a
+        # prefix when no disjointness decision depends on the class.
+        cases.append((r"^\x{d800}"+r"\pL"*210+"$", "�"+"a"*210))
+        self.compare_surrogate_cases(cases)
+
     def test_surrogate_regexp_prefix(self):
         # Python strings here contain escaped code points in patterns
         # and actual U+FFFD characters in the values matched by the rule.
@@ -4866,6 +4884,9 @@ $GENERATE 1-2 new$ A (
             (r"^\x{d800}(?i:[3]x|[3]b)$", "�3x"),
             (r"^\x{d800}(?:a{1}?x|a{1}?b)$", "�ax"),
         ]
+        self.compare_surrogate_cases(cases)
+
+    def compare_surrogate_cases(self, cases):
         # Limit per-process environment size and keep query names short.
         observed = set()
         for start in range(0, len(cases), 150):
