@@ -25,6 +25,9 @@ pub fn address(raw: &str) -> String {
     let scheme = scheme.to_ascii_lowercase();
     let scheme = scheme.as_str();
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let Ok(authority) = crate::forward::host_authority(authority) else {
+        return String::new();
+    };
     // Only called after the DNS dial target has passed host/port validation.
     if !matches!(
         scheme,

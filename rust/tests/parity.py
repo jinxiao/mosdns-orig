@@ -278,7 +278,7 @@ class Parity(unittest.TestCase):
                 dict(tag="domains", type="domain_set", args=dict(exps=["full:test.example","keyword:/private/file"])),
                 dict(tag="store", type="cache", args=dict(size=1024)),
                 dict(tag="remote", type="forward", args=dict(upstreams=[
-                    dict(addr="https://resolver.example/private?key=private", tag="dns"),
+                    dict(addr="https://private-user:private-pass@resolver.example/private?key=private", tag="dns"),
                     dict(addr="https://hidden.example", tag="other")])),
                 sequence("local", "black_hole 192.0.2.9 2001:db8::1"),
                 sequence("backup", "reject 3"),
@@ -7660,8 +7660,12 @@ $GENERATE 1-2 new$ A (
                 with ctx.wrap_socket(raw, server_side=True) as server, server.makefile("rb") as reader:
                     method, target, version = reader.readline().rstrip().split(b" ")
                     self.assertEqual((method, version), (b"GET", b"HTTP/1.1"))
-                    while reader.readline() not in (b"", b"\r\n"):
-                        pass
+                    for header in reader:
+                        if header == b"\r\n":
+                            break
+                        self.assertNotIn(b"private", header.lower())
+                        self.assertFalse(header.lower().startswith(b"authorization:"))
+                    self.assertNotIn(b"private", target)
                     prefix, encoded = target.split(b"dns=")
                     self.assertEqual(prefix, (expected if "?" in expected else expected + "?").encode())
                     packet = base64.urlsafe_b64decode(encoded + b"==")
@@ -7682,7 +7686,8 @@ $GENERATE 1-2 new$ A (
                         listener.bind(("127.0.0.1", 0))
                         listener.listen()
                         listener.settimeout(2)
-                        up = dict(addr=f"https://resolver.test{path}", dial_addr=f"127.0.0.1:{listener.getsockname()[1]}")
+                        info = "private-user:private%40pass@" if path == "/dns-query" else ""
+                        up = dict(addr=f"https://{info}resolver.test{path}", dial_addr=f"127.0.0.1:{listener.getsockname()[1]}")
                         plugins = [dict(type="forward", tag="up", args=dict(upstreams=[up])), sequence("main", "$up")]
                         resolve(binary, plugins, [], env=dict(ENV, SSL_CERT_FILE=str(cert)), exchange=exercise)
 
@@ -7804,6 +7809,33 @@ $GENERATE 1-2 new$ A (
             self.assertEqual(len(warnings), 1)
             self.assertEqual(warnings[0]["level"], "warn")
             self.assertNotIn("private-", log.read_text())
+
+    def test_upstream_userinfo(self):
+        # URL userinfo is never an authentication setting for forward.
+        # Parse it before host validation, without forwarding or logging it.
+        cases = [(scheme + "://private%40name:private%3apass@127.0.0.1", True)
+                 for scheme in ("udp", "tcp", "tcp+pipeline", "tls", "tls+pipeline",
+                                "https", "doq", "quic", "h3")]
+        cases += [(f"udp://{info}@127.0.0.1", ok) for info, ok in (
+            ("", True), ("private", True), (":", True), ("user:pass@domain", True),
+            ("private-._~!$&'()*+,;=:%40", True), ("private%ff", True),
+            ("private%", False), ("private%xy", False), ("pri vate", False),
+            ("私", False), ("private[", False), ("private|", False), ("private\\", False))]
+        cases += [("user@127.0.0.1", True), ("tcp://private@[::1]:5353", True),
+                  ("udp://private@", False), ("udp://private@127.0.0.1:70000", False),
+                  ("udp://private@not-an-ip", False), ("udp://private@[127.0.0.1]", False)]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "config.json"
+            for addr, ok in cases:
+                cfg = dict(plugins=[dict(type="forward", tag="up", args=dict(upstreams=[dict(addr=addr)]))])
+                path.write_text(json.dumps(cfg))
+                for binary in (GO, RUST):
+                    with self.subTest(addr=addr, binary=binary):
+                        p = subprocess.run([binary, "config", "check", "-c", path],
+                                           capture_output=True, env=ENV, timeout=4)
+                        self.assertEqual(p.returncode == 0, ok, p.stderr)
+                        if binary == RUST:
+                            self.assertNotIn(b"private", p.stdout + p.stderr)
 
     def test_upstream_address_parsing(self):
         cases = [dict(addr=v) for v in [

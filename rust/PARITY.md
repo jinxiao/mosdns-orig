@@ -71,6 +71,10 @@
 
 Rust 在所有工作线程就绪后才报告加载事件，保留独立的标准错误就绪提示。API 启动事件在普通配置中保留地址原文，包括大小写、方括号、空端口和端口 0。对照 IPv4、主机名和可用时的 IPv6。Rust 另通过就绪提示中 `api bound` 后的数值地址发起状态页请求，检查实际端口、状态页开关与响应内容。启动失败时的日志和 dotenv 脱敏仍与 Go 有差异。另用 Rust 测试检查嵌套 dotenv 展开的子文件名、监听器标签和抽象套接字名称不会出现在成功启动的日志里。dotenv 对应的 API 事件只显示已绑定的数值地址。
 
+### 上游地址中的用户信息
+
+`test_upstream_userinfo` 对照 28 个上游地址，覆盖协议别名、多个 `@`、转义、非法字符、缺失主机及端口越界。`test_doh_upstream_paths` 通过本地 TLS 服务验证路径、请求头和应答，确认客户端不发送 URL 中的用户信息或 Authorization 头。`test_status_graph_and_trace` 验证启用详情时仅展示协议与主机地址。
+
 ### TCP 和 TLS 探测命令
 
 `test_probe` 在 TCP 和 TLS 回环连接上对照 conn-reuse、pipeline 和 idle-timeout 的请求报文、标准错误流、时间格式和结果文本。idle-timeout 在有效应答后继续读取完整 DNS 帧，后续读帧失败即结束计时。测试让对端发送错误帧后仍保持连接，并检查首帧错误时命令失败。Rust 仍检查首个应答的方向与请求 ID，并拒绝将重复的流水线应答 ID 当作乱序成功。

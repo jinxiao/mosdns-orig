@@ -136,6 +136,23 @@ fn valid_escapes(text: &str) -> bool {
     })
 }
 
+// net/url separates userinfo at the final @. Forward uses the host and
+// does not authenticate HTTP requests from URL userinfo. Never retain
+// the prefix in a dial address, identity, status endpoint or request.
+pub(crate) fn host_authority(authority: &str) -> Result<&str> {
+    let Some((info, host)) = authority.rsplit_once('@') else {
+        return Ok(authority);
+    };
+    ensure!(
+        valid_escapes(info)
+            && info
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-._:~!$&'()*+,;=%@".contains(&b)),
+        "invalid upstream userinfo"
+    );
+    Ok(host)
+}
+
 // Match net/url.URL.EscapedPath: preserve a valid raw path (including
 // escaped slashes), otherwise re-encode the decoded path as a whole.
 // The caller validates percent escapes first. Never rewrite the query.
@@ -251,7 +268,7 @@ impl Target {
             valid_escapes(path.split('?').next().unwrap()) && valid_escapes(fragment),
             "invalid URL escape"
         );
-        let authority = decode_authority(authority)?;
+        let authority = decode_authority(host_authority(authority)?)?;
         let values = match addresses {
             Some(Addresses::Many(v)) => v,
             Some(Addresses::One(v)) => vec![v],
@@ -907,7 +924,10 @@ mod tests {
             ("tls://a+b", "127.0.0.1", false),
             ("udp://a", "a+b:53", false),
             ("udp://a: +1", "127.0.0.1", false),
-            ("udp://user@host", "127.0.0.1", false),
+            ("udp://user@host", "127.0.0.1", true),
+            ("udp://user@host", "", false),
+            ("udp://user@host", "user@127.0.0.1", false),
+            ("udp://bad%xx@host", "127.0.0.1", false),
         ] {
             let options = serde_yaml_ng::from_str(&format!(
                 "upstreams: [{{addr: '{name}', dial_addr: '{dial}'}}]"
