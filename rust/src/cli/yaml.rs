@@ -8,7 +8,7 @@ mod text;
 mod time;
 mod value;
 pub(super) use output::write;
-use serde_saphyr::granit_parser::{Event, Parser, ScalarStyle, Span};
+use serde_saphyr::granit_parser::{Event, Options, Parser, ScalarStyle, Span, StrInput};
 use serde_yaml_ng::Value;
 use std::{
     borrow::Cow,
@@ -30,6 +30,14 @@ pub(super) fn decode(data: Vec<u8>) -> Result<String> {
     char::decode_utf16(units)
         .collect::<Result<String, _>>()
         .map_err(|_| anyhow::anyhow!("invalid YAML UTF-16"))
+}
+
+// After the encoding prefix, Go treats a BOM at the start of a
+// scalar as data. Use the same rule for span discovery and deserialization.
+fn parser(data: &str) -> Parser<'_, StrInput<'_>> {
+    let mut options = Options::default();
+    options.bom_inside_document_as_content = true;
+    Parser::new_from_str_with_options(data, options)
 }
 
 enum Number {
@@ -277,6 +285,7 @@ fn read_yaml(data: &str, keys: &value::KeyInfo) -> Result<Value> {
         // assigns later entries when distinct spellings resolve identically.
         duplicate_keys: serde_saphyr::DuplicateKeyPolicy::PassThrough,
         merge_keys: serde_saphyr::MergeKeyPolicy::AsOrdinary,
+        bom_inside_document_as_content: true,
         strict_booleans: true,
         legacy_octal_numbers: true,
         with_snippet: false,
@@ -327,7 +336,7 @@ fn alias_keys<'a>(data: &'a str, budget: &serde_saphyr::Budget) -> Result<Cow<'a
     let mut last = 0;
     let mut depth = 0;
     let mut aliases = 0;
-    for item in Parser::new_from_str(&probe).take(budget.max_events) {
+    for item in parser(&probe).take(budget.max_events) {
         let Ok((event, span)) = item else { break };
         match event {
             Event::DocumentEnd { .. } => break,
@@ -362,9 +371,36 @@ fn alias_keys<'a>(data: &'a str, budget: &serde_saphyr::Budget) -> Result<Cow<'a
     Ok(out.into())
 }
 
+// Granit skips column-zero BOMs throughout the document prefix. Go
+// only strips the encoding marker at byte zero. End the implicit prefix
+// before a BOM that follows a blank or comment line, so it starts a scalar.
+fn document(data: &str) -> Cow<'_, str> {
+    let body = data.strip_prefix('\u{feff}').unwrap_or(data);
+    if body.contains('\u{feff}') {
+        let mut rest = body;
+        while let Some((i, sep)) = rest
+            .match_indices(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'])
+            .next()
+        {
+            let line = rest[..i].trim_start_matches([' ', '\t']);
+            if !line.is_empty() && !line.starts_with('#') {
+                break;
+            }
+            rest = &rest[i + sep.len()..];
+            if rest.starts_with('\u{feff}') {
+                let mut explicit = data.to_owned();
+                explicit.insert_str(data.len() - rest.len(), "---\n");
+                return explicit.into();
+            }
+        }
+    }
+    data.into()
+}
+
 pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
     let budget = serde_saphyr::Budget::default();
-    let normalized = alias_keys(data, &budget)?;
+    let source = document(data);
+    let normalized = alias_keys(&source, &budget)?;
     let quoted = breaks::normalize(&normalized, &budget)?;
     let layout = breaks::layout(&quoted, &budget)?;
     let data = layout.as_ref();
@@ -393,7 +429,7 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
             .max_reader_input_bytes
             .is_none_or(|n| data.len() <= n))
     .then(text::Text::default);
-    for (idx, item) in Parser::new_from_str(data).enumerate() {
+    for (idx, item) in parser(data).enumerate() {
         ensure!(idx < budget.max_events, "too many YAML events");
         let (event, span) = item.map_err(|_| anyhow::anyhow!("invalid YAML"))?;
         // Apply the same collection limit before recursive deserialization.

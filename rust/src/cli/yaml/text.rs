@@ -90,11 +90,11 @@ impl Text {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cli::yaml::{Parser, parse};
+    use crate::cli::yaml::{parse, parser};
 
     fn build(data: &str) -> Option<Value> {
         let mut tree = Text::default();
-        for event in Parser::new_from_str(data) {
+        for event in parser(data) {
             let (ev, _) = event.unwrap();
             if !tree.push(&ev) {
                 return None;

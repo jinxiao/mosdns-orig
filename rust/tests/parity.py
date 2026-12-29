@@ -6284,6 +6284,52 @@ merged: {<<: *base, text: '2026-12-1'}
                     if ok:
                         self.assertEqual(*outputs)
 
+    def test_yaml_interior_bom(self):
+        bom = "\ufeff"
+        data = ("first: 1\n\ufeffkey: \ufefftrue\narray: [\ufeff3, \ufeffnull]\n"
+                "map: {\ufeffx: \ufeff2026-12-01}\nsource: &s \ufefffoo\ncopy: *s\n"
+                "block: |\n  \ufefftext\nquote: '\ufeffword'\n")
+        expected = {"first": 1, bom + "key": bom + "true", "array": [bom + "3", bom + "null"],
+                    "map": {bom + "x": bom + "2026-12-01"}, "source": bom + "foo",
+                    "copy": bom + "foo", "block": bom + "text\n", "quote": bom + "word"}
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "input.yaml"
+            for enc in ("utf-8", "utf-8-sig", "utf-16-le", "utf-16-be"):
+                prefix = bom if enc.startswith("utf-16") else ""
+                original = (prefix + data).encode(enc)
+                src.write_bytes(original)
+                for idx, binary in enumerate((GO, RUST)):
+                    with self.subTest(encoding=enc, binary=binary):
+                        dst = Path(folder) / f"{enc}-{idx}.json"
+                        subprocess.run([binary, "config", "conv", "-i", src, "-o", dst],
+                                       check=True, env=ENV, timeout=5, capture_output=True)
+                        self.assertEqual(json.loads(dst.read_bytes()), expected)
+                        self.assertEqual(src.read_bytes(), original)
+            src.write_text("# comment\n\ufeffplugins: []\n")
+            for binary in (GO, RUST):
+                proc = subprocess.run([binary, "config", "check", "-c", src], env=ENV,
+                                      capture_output=True, timeout=5)
+                self.assertEqual(proc.returncode, 1, proc)
+            src.write_text("plugins:\n- type: sequence\n  tag: \ufefflocal\n  args:\n"
+                           "  - exec: black_hole 192.0.2.82\n- type: sequence\n  tag: main\n"
+                           "  args:\n  - exec: $\ufefflocal\n")
+            for binary in (GO, RUST):
+                answers = resolve(binary, [], [("example.test", 1)], settings=dict(include=[str(src)]))
+                self.assertEqual(answers[0][-1][-1], socket.inet_aton("192.0.2.82"))
+
+    def test_yaml_bom_after_comments(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "input.yaml"
+            for i, prefix in enumerate(("\n", "# comment\n", "\ufeff# note\r\n",
+                                        " # x\u2028", "\r", "\u0085", "\u2029", "#\ufeff\n")):
+                src.write_text(prefix + "\ufeffkey: v\nother: true\n", encoding="utf-8")
+                for idx, binary in enumerate((GO, RUST)):
+                    with self.subTest(prefix=prefix, binary=binary):
+                        dst = Path(folder) / f"{i}-{idx}.json"
+                        subprocess.run([binary, "config", "conv", "-i", src, "-o", dst],
+                                       check=True, env=ENV, timeout=5, capture_output=True)
+                        self.assertEqual(json.loads(dst.read_bytes()), {"\ufeffkey": "v", "other": True})
+
     def test_yaml_duplicate_bom(self):
         # go-yaml v3.0.6 tests the start of the buffer on each line,
         # losing the next key's first character. Never rename a setting.

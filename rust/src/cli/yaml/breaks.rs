@@ -1,7 +1,7 @@
 //! go-yaml treats raw NEL, LS and PS as line breaks inside quotes.
 //! Granit treats them as ordinary text. Normalize only quoted tokens, never
 //! ordinary backslash escapes, comments, or the contents of a block scalar.
-use super::{Edits, Event, Parser, ScalarStyle};
+use super::{Edits, Event, ScalarStyle, parser};
 use anyhow::{Result, ensure};
 use std::borrow::Cow;
 
@@ -112,7 +112,7 @@ pub(super) fn normalize<'a>(data: &'a str, budget: &serde_saphyr::Budget) -> Res
         markers: Vec::new(),
     };
     let mut depth = 0;
-    for item in Parser::new_from_str(&input).take(budget.max_events) {
+    for item in parser(&input).take(budget.max_events) {
         let Ok((event, span)) = item else { break };
         match event {
             Event::DocumentEnd { .. } => break,
@@ -176,7 +176,7 @@ pub(super) fn layout<'a>(data: &'a str, budget: &serde_saphyr::Budget) -> Result
     let mut previous_end = 0;
     let mut remaining = budget.max_total_scalar_bytes;
     let mut depth = 0;
-    for item in Parser::new_from_str(&input).take(budget.max_events) {
+    for item in parser(&input).take(budget.max_events) {
         let (event, span) = item.map_err(|_| anyhow::anyhow!("invalid YAML layout"))?;
         let style = match event {
             Event::DocumentEnd { .. } => break,
