@@ -2471,6 +2471,68 @@ class Parity(unittest.TestCase):
                   for kind in (29, 101, 102, 104, 105, 106, 108, 109)]
         self.compare_forwarded_fields(cases, range(len(cases)))
 
+    def test_short_additional_fields(self):
+        # Preserve the original owner and next name when redirecting the
+        # question. Compare the complete upstream packet except its ID.
+        cases = []
+        for kind, (_, ends) in self.fixed_prefixes().items():
+            for n in ends:
+                body = bytes(range(1, n+1))
+                if kind in (45, 50, 51, 55):
+                    body = bytes([kind != 55])+bytes(n-1)
+                cases.append((kind, body))
+        cases += [(k, b"\1x") for k in (13, 20, 27)] + [(27, b"\1x\1y")]
+        cases += [(k, b"\0\1") for k in (15, 18, 21, 26, 33, 35, 36, 64, 65, 107)]
+        cases += [(33, bytes(4)), (33, bytes(6))] + [(35, bytes(n)) for n in range(4, 8)]
+        cases += [(kind, prefix+bm) for kind, prefix in (
+            (30, b"\0"), (47, b"\0"), (30, b"\xc0\x0c"), (47, b"\xc0\x0c"),
+            (62, bytes(6)), (50, b"\1\0\0\1\0\0"))
+            for bm in (b"", b"\0\1\0", b"\0\2\x40\0", b"\0\1\x40")]
+        cases += [(45, bytes([1, t])+bytes(n)) for t in (0, 1, 2, 3, 7) for n in (0, 1)]
+        cases += [(50, b"\1\0\0\1\1"), (51, b"\1\0\0\1\1"), (55, b"\1"), (55, b"\1\2"),
+                  (55, b"\1\2\0\0"), (37, bytes(5)), (55, b"\1\2\xff\xff")]
+        cases += [(63, b"\1\2\3\4\1\1"+bytes(n)) for n in (0, 1, 2, 48)]
+        cases += [(50, b"\1\0\0\1"+bytes([len(salt)])+salt+bytes([n]))
+                  for salt in (b"", b"\xca\xfe") for n in (0, 1, 20)]
+        name = b"\1a\0"
+        fields = b"\0\1\0\1"
+        target = b"\x04long\x04test\0"+fields
+        def run(binary):
+            rows = []
+            with socket.socket(type=socket.SOCK_DGRAM) as up, tempfile.TemporaryDirectory() as tmp:
+                up.bind(("127.0.0.1", 0))
+                up.settimeout(2)
+                log = Path(tmp)/"events.log"
+                plugins = [dict(type="redirect", tag="alias", args=dict(rules=["a long.test"])),
+                           sequence("main", "debug_print packet", "$alias",
+                                    f"forward 127.0.0.1:{up.getsockname()[1]}")]
+                def check(client, addr):
+                    for opcode in (0, 4, 5):
+                        flags = 256 | opcode << 11
+                        reply_flags = 0x8183 if opcode == 0 else (opcode << 11) | 0x8083
+                        for i, (kind, body) in enumerate(cases):
+                            rr = struct.pack("!HHHIH", 0xc00c, kind, 1, 60, len(body))+body
+                            client.sendto(struct.pack("!6H", i, flags, 1, 0, 0, 1)+name+fields+rr, addr)
+                            p, peer = up.recvfrom(4096)
+                            prefix = struct.pack("!5H", flags, 1, 0, 0, 2)+target+name+rr[2:10]
+                            self.assertTrue(p[2:].startswith(prefix), (binary, opcode, kind, body))
+                            if kind in (30, 47) and body.startswith(b"\xc0\x0c"):
+                                self.assertTrue(p[4+len(prefix):].startswith(name))
+                            reply = struct.pack("!5H", reply_flags, 1, 0, 0, 0)+target
+                            up.sendto(p[:2]+reply, peer)
+                            answer = client.recv(4096)
+                            header = struct.pack("!6H", i, reply_flags, 1, 1, 0, 0)+name+fields
+                            self.assertTrue(answer.startswith(header))
+                            rows.append(p[2:])
+                resolve(binary, plugins, [], exchange=check, log=log)
+                events = [json.loads(s) for s in log.read_text().splitlines()]
+                logs = [v["query"] for v in events if v["msg"] == "packet" and "query" in v]
+                self.assertEqual(len(logs), 3*len(cases))
+                return list(zip(rows, logs, strict=True))
+        for i, (ref, actual) in enumerate(zip(run(GO), run(RUST), strict=True)):
+            self.assertIn(";; ADDITIONAL SECTION:", ref[1])
+            self.assertEqual(ref, actual, (i, cases[i % len(cases)]))
+
     def test_type_bitmap_windows(self):
         # DNS type windows encode a set. A window containing only zero
         # bits disappears, while internal zeroes before a set bit remain.

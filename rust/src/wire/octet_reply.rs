@@ -1,5 +1,6 @@
 //! Go's final packer supplies an omitted ISDN subaddress. Its legacy CAA
 //! value escaping is opt-in because it changes certificate policy text.
+use super::extra::{compact_bitmap, type_bitmap};
 use super::{Query, escaped_octets, word};
 use std::{borrow::Cow, sync::LazyLock};
 
@@ -68,40 +69,6 @@ pub(crate) fn pack_uri(data: &[u8], spellings: Option<&crate::zone::Spellings>) 
     }
     let packed = super::encode_reply(&mut msg).ok()?;
     (packed.len() <= data.len() && packed[4..12] == data[4..12]).then_some(packed)
-}
-
-// Go stores the set of types rather than each bitmap's wire width.
-// Return the bitmap after the fixed/literal prefix. Never move an
-// opaque name pointer when the surrounding packet is re-encoded.
-fn type_bitmap(kind: u16, body: &[u8]) -> Option<&[u8]> {
-    match kind {
-        30 | 47 => {
-            let mut src = octseq::parse::Parser::from_ref(body);
-            domain::base::Name::parse(&mut src).ok()?;
-            body.get(src.pos()..)
-        }
-        50 => Some(super::extra::nsec3_tail(body)?.1),
-        62 => body.get(6..),
-        _ => None,
-    }
-}
-
-// Allocate only after finding the first redundant octet. Invalid
-// windows do not produce partially rewritten record data.
-fn compact_bitmap<'a>(body: &'a [u8], bitmap: &[u8]) -> Option<Cow<'a, [u8]>> {
-    let mut start = body.len() - bitmap.len();
-    let mut out = None;
-    super::extra::windows(bitmap, |number, block| {
-        if out.is_some() || block.last() == Some(&0) {
-            let dst = out.get_or_insert_with(|| body[..start].to_vec());
-            if let Some(last) = block.iter().rposition(|&b| b != 0) {
-                dst.extend([number, (last + 1) as u8]);
-                dst.extend_from_slice(&block[..=last]);
-            }
-        }
-        start += 2 + block.len();
-    })?;
-    Some(out.map_or(Cow::Borrowed(body), Cow::Owned))
 }
 
 // miekg/dns budgets a byte per absent domain, two per empty

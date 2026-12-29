@@ -1,6 +1,7 @@
 //! Additional records that domain stores as Unknown. Only accept data that
 //! can move intact when a redirect changes the offsets in the DNS message.
-//! Parse embedded names from RDATA alone and reject compression pointers.
+//! Expand bitmap next names in the original packet. The other opaque
+//! formats below only support literal names.
 use super::word;
 use octseq::parse::Parser;
 use std::borrow::Cow;
@@ -170,12 +171,37 @@ pub(super) fn rrset_sig(data: &[u8]) -> bool {
     word(data, 0) != 0 && domain::base::Name::parse(&mut src).is_ok() && src.remaining() != 0
 }
 
+// A sole additional RR is repacked before forwarding or redirection.
+// An absent name emits no bytes. A present next name may use a pointer
+// into the original question and must be resolved before moving the RR.
+pub(super) fn additional_bitmap<'a>(
+    kind: u16,
+    packet: &[u8],
+    data: &'a [u8],
+) -> Option<Cow<'a, [u8]>> {
+    use hickory_proto::{
+        rr::Name,
+        serialize::binary::{BinDecodable, BinDecoder, BinEncodable},
+    };
+    if matches!(kind, 30 | 47) {
+        let start = u16::try_from(packet.len() - data.len()).ok()?;
+        let mut src = BinDecoder::new(packet).clone(start);
+        let mut body = Name::read(&mut src).ok()?.to_bytes().ok()?;
+        let bitmap = packet.get(src.index()..)?;
+        body.extend_from_slice(bitmap);
+        return Some(Cow::Owned(match compact_bitmap(&body, bitmap)? {
+            Cow::Borrowed(_) => body,
+            Cow::Owned(bytes) => bytes,
+        }));
+    }
+    compact_bitmap(data, type_bitmap(kind, data)?)
+}
+
 pub(super) fn normalize(kind: u16, data: &[u8]) -> Option<Cow<'_, [u8]>> {
     let valid = match kind {
         10 => true,
         31 | 32 | 49 => !data.is_empty(),
-        18 | 21 | 23 | 26 | 30 | 36 | 55 | 58 | 107 => names(kind, data).is_some(),
-        260 if data.len() == 1 => return Some(Cow::Owned(vec![data[0], 0])),
+        18 | 21 | 23 | 26 | 36 | 55 | 58 | 107 => names(kind, data).is_some(),
         260 => amtrelay_len(data)? == data.len(),
         19 | 20 | 27 | 56 | 99 | 100 | 258 | 261 => strings(kind, data),
         25 | 57 | 32768 | 32769 => data.len() >= 4,
@@ -183,7 +209,6 @@ pub(super) fn normalize(kind: u16, data: &[u8]) -> Option<Cow<'_, [u8]>> {
         37 => data.len() >= 5,
         42 => return prefixes(data),
         53 => data.len() >= 3,
-        62 => data.len() >= 6 && windows(&data[6..], |_, _| {}).is_some(),
         101 | 102 => data.len() == 4,
         104 | 106 => data.len() == 10,
         105 | 108 => data.len() == 6,
@@ -255,14 +280,12 @@ fn names(kind: u16, data: &[u8]) -> Option<()> {
             }
         }
         _ => {
-            if !matches!(kind, 23 | 30 | 58) {
+            if !matches!(kind, 23 | 58) {
                 src.advance(2).ok()?;
             }
             parse_name(&mut src)?;
             if matches!(kind, 26 | 58) {
                 parse_name(&mut src)?;
-            } else if kind == 30 {
-                return windows(src.peek_all(), |_, _| {});
             }
         }
     }
@@ -312,6 +335,40 @@ fn prefixes(input: &[u8]) -> Option<Cow<'_, [u8]>> {
         data = rest;
     }
     Some(out.map_or(Cow::Borrowed(input), Cow::Owned))
+}
+
+// Go stores the set of types rather than each bitmap's wire width.
+// Return the bitmap after the fixed/literal prefix. Never move an
+// opaque name pointer when the surrounding packet is re-encoded.
+pub(super) fn type_bitmap(kind: u16, body: &[u8]) -> Option<&[u8]> {
+    match kind {
+        30 | 47 => {
+            let mut src = octseq::parse::Parser::from_ref(body);
+            domain::base::Name::parse(&mut src).ok()?;
+            body.get(src.pos()..)
+        }
+        50 => Some(nsec3_tail(body)?.1),
+        62 => body.get(6..),
+        _ => None,
+    }
+}
+
+// Allocate only after finding the first redundant octet. Invalid
+// windows do not produce partially rewritten record data.
+pub(super) fn compact_bitmap<'a>(body: &'a [u8], bitmap: &[u8]) -> Option<Cow<'a, [u8]>> {
+    let mut start = body.len() - bitmap.len();
+    let mut out = None;
+    windows(bitmap, |number, block| {
+        if out.is_some() || block.last() == Some(&0) {
+            let dst = out.get_or_insert_with(|| body[..start].to_vec());
+            if let Some(last) = block.iter().rposition(|&b| b != 0) {
+                dst.extend([number, (last + 1) as u8]);
+                dst.extend_from_slice(&block[..=last]);
+            }
+        }
+        start += 2 + block.len();
+    })?;
+    Some(out.map_or(Cow::Borrowed(body), Cow::Owned))
 }
 
 // The same window framing is used by NSEC, NSEC3, NXT and CSYNC. A

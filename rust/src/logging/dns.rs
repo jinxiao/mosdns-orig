@@ -125,7 +125,7 @@ pub(super) fn message(
             // debug_print runs before client packing. Materialize missing
             // fixed fields in local storage only; cached bytes and original
             // compression offsets must remain unchanged.
-            let missing = response
+            let missing = (response || label == "ADDITIONAL")
                 .then(|| crate::wire::extra::missing_fields(kind, data))
                 .flatten();
             let mut padded = Vec::new();
@@ -164,8 +164,12 @@ pub(super) fn message(
             // The presentation parser requires a full ZONEMD digest
             // and payloads after nonzero length fields. A wire record
             // can end at the preceding field boundary in Go.
-            if response
-                && (kind == 63 && data.len() >= 6
+            // A five-byte NSEC3 additional has already acquired a zero
+            // HashLength octet. That octet is not the missing salt.
+            let no_salt = !response && kind == 50 && data.len() == 6 && data[4] != 0;
+            if (response || label == "ADDITIONAL")
+                && (no_salt
+                    || kind == 63 && data.len() >= 6
                     || kind == 45 && data.len() == 3
                     || kind == 55 && data.len() == 4
                     || matches!(kind, 50 | 51) && (missing.is_some() || data.len() == 5))
@@ -180,7 +184,7 @@ pub(super) fn message(
                 match kind {
                     50 | 51 => {
                         write!(out, "{} {} {} ", data[0], data[1], word(data, 2)).ok()?;
-                        if rr.rdlen() > 5 && data[4] != 0 {
+                        if !no_salt && rr.rdlen() > 5 && data[4] != 0 {
                             rdata::hex(&mut out, data.get(5..5 + usize::from(data[4]))?, true);
                         } else {
                             out.push('-');

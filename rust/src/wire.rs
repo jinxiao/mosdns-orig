@@ -304,10 +304,27 @@ fn ordinary_additional(packet: &[u8], end: usize) -> Option<Cow<'_, [u8]>> {
         out.resize(out.len() + len, 0);
         return Some(Cow::Owned(out));
     }
-    if matches!(kind, 256 | 257) {
-        // The zone parser restricts CAA tags to alphanumeric text. The
-        // DNS wire format carries a length-prefixed byte string instead.
-        let body = extra::octet_data(kind, data)?;
+    // Handle complete field boundaries before asking a zone parser
+    // that requires every field. A nonempty partial integer, name or
+    // string must still fail validation.
+    let replacement = if matches!(kind, 256 | 257) {
+        Some(extra::octet_data(kind, data)?)
+    } else if let Some(n) = extra::missing_fields(kind, data) {
+        let mut body = Cow::Borrowed(data);
+        if n != 0 {
+            body.to_mut().resize(data.len() + n, 0);
+        }
+        Some(body)
+    } else if matches!((kind, data.len()), (51, 5) | (55, 4) | (63, 6..)) {
+        // At the exact end of a length field, Go permits an absent
+        // payload. ZONEMD's digest has no length field on the wire.
+        Some(Cow::Borrowed(data))
+    } else if matches!(kind, 30 | 47 | 50 | 62) {
+        Some(extra::additional_bitmap(kind, packet, data)?)
+    } else {
+        None
+    };
+    if let Some(body) = replacement {
         let mut out = Vec::with_capacity(packet.len());
         out.extend_from_slice(&packet[..end]);
         rr.owner().compose(&mut out).ok()?;
@@ -1166,6 +1183,14 @@ mod tests {
         let original = b"\x01A\0";
         for (kind, raw, expected) in [
             (20u16, &b"\x01a"[..], &b"\x01a\0"[..]),
+            (21, &[0, 1], &[0, 1]),
+            (25, &[0; 3], &[0; 4]),
+            (27, &[0, 0], &[0; 3]),
+            (37, &[0; 4], &[0; 5]),
+            (53, &[0; 1], &[0; 3]),
+            (53, &[0; 2], &[0; 3]),
+            (55, &[1, 2, 255, 255], &[1, 2, 255, 255]),
+            (30, &[192, 12, 0, 2, 64, 0], &[1, b'A', 0, 0, 1, 64]),
             (260, &[42], &[42, 0]),
             (260, &[0, 4], &[0, 4]),
             (260, &[42, 129], &[42, 129]),
@@ -1205,24 +1230,29 @@ mod tests {
     }
 
     #[test]
-    fn flat_additional_requires_complete_fields() {
+    fn flat_additional_rejects_broken_fields() {
         for (kind, data) in [
             (18u16, &[0, 1, 192, 12][..]),
             (19, &[0, 0]),
             (20, &[0, 0, 0]),
-            (21, &[0, 1]),
+            (21, &[0]),
             (23, &[1, b'a', 0, 0]),
-            (25, &[0; 3]),
+            (25, &[0; 1]),
             (26, &[0, 1, 0, 192, 12]),
-            (27, &[0, 0]),
+            (27, &[0, 1]),
             (29, &[0; 15]),
             (30, &[0, 1, 1, 128, 1, 1, 128]),
-            (37, &[0; 4]),
+            (37, &[0; 3]),
             (42, &[0, 1, 33, 0]),
             (42, &[0, 2, 64, 0x82, 1]),
             (42, &[0, 1, 16, 2, 1, 0]),
-            (53, &[0; 2]),
-            (55, &[1, 2, 255, 255]),
+            (47, &[192, 31]),
+            (47, &[0, 0, 1]),
+            (50, &[1, 0, 0, 0, 2, 0]),
+            (50, &[1, 0, 0, 0, 0, 2, 0]),
+            (50, &[1, 0, 0, 0, 0, 0, 0, 0]),
+            (51, &[1, 0, 0, 0, 2, 0]),
+            (55, &[1, 2, 255, 255, 0]),
             (55, &[0, 2, 0, 0, 192, 12]),
             (58, &[0]),
             (62, &[0, 0, 0, 0, 0, 0, 0, 32, 1]),
