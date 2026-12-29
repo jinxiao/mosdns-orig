@@ -285,6 +285,24 @@ fn string_spelling(kind: &str, mut fields: &str) -> Option<super::Spelling> {
     Some(super::Spelling::StringOverhead(extra))
 }
 
+// Keep physical breaks in the source for string_spelling. Only escape
+// them at the scanner boundary, reusing an unmatched backslash if present.
+pub(super) fn escape_breaks(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut start = 0;
+    for (i, c) in input.match_indices(['\r', '\n']) {
+        let prefix = &input[start..i];
+        out.push_str(prefix);
+        if (prefix.len() - prefix.trim_end_matches('\\').len()).is_multiple_of(2) {
+            out.push('\\');
+        }
+        out.push_str(if c == "\r" { "013" } else { "010" });
+        start = i + 1;
+    }
+    out.push_str(&input[start..]);
+    out
+}
+
 fn header(line: &str, parser: &mut Zonefile) -> Result<(usize, Option<super::Spelling>)> {
     let original = line.len() + 1;
     let expanded = expand_origin(line, parser)?;
@@ -360,8 +378,8 @@ fn header(line: &str, parser: &mut Zonefile) -> Result<(usize, Option<super::Spe
         parser.extend_from_slice(&line.as_bytes()[written..pos]);
         length = length - fields.len() - kind.len() + text.len();
         parser.extend_from_slice(text.as_bytes());
-    } else if line[written..].contains('\n') {
-        let escaped = line[written..].replace('\n', r"\010");
+    } else if line[written..].contains(['\r', '\n']) {
+        let escaped = escape_breaks(&line[written..]);
         length += escaped.len() - line[written..].len();
         parser.extend_from_slice(escaped.as_bytes());
     } else {
@@ -376,6 +394,7 @@ struct LogicalLine {
     data: String,
     quoted: bool,
     depth: usize,
+    commented: bool,
 }
 
 impl LogicalLine {
@@ -385,13 +404,24 @@ impl LogicalLine {
             match c {
                 '\\' => {
                     self.data.push(c);
-                    if let Some(next) = chars.next() {
+                    if let Some(next) = chars.next()
+                        && (self.quoted || next != '\r')
+                    {
                         self.data.push(next);
                     }
                     continue;
                 }
                 '"' => self.quoted = !self.quoted,
-                ';' if !self.quoted => break,
+                ';' if !self.quoted => {
+                    self.commented = true;
+                    // The comment ends the preceding token even if its
+                    // newline is inside parentheses.
+                    if self.depth != 0 {
+                        self.data.push(' ');
+                    }
+                    break;
+                }
+                '\r' if !self.quoted => continue,
                 '(' if !self.quoted => {
                     self.depth += 1;
                     continue;
@@ -409,12 +439,9 @@ impl LogicalLine {
         }
         if self.quoted {
             self.data.push('\n');
-        } else if self.depth != 0 {
-            self.data.push(' ');
-        } else {
-            return Ok(true);
         }
-        Ok(false)
+        // A newline inside parentheses is ignored, not a token boundary.
+        Ok(!self.quoted && self.depth == 0)
     }
 }
 
@@ -425,17 +452,40 @@ fn zonefile() -> Zonefile {
 }
 
 pub(super) fn parse(
-    input: impl BufRead,
+    mut input: impl BufRead,
     mut load: impl FnMut(&mut Zonefile, Option<super::Spelling>) -> Result<()>,
 ) -> Result<()> {
     let mut parser = zonefile();
     let mut record = LogicalLine::default();
     let mut generated = 0usize;
-    for raw in input.lines() {
-        if !record.append(&raw?)? {
+    let mut raw = String::new();
+    loop {
+        raw.clear();
+        if input.read_line(&mut raw)? == 0 {
+            break;
+        }
+        let terminated = raw.ends_with('\n');
+        if terminated {
+            raw.pop();
+        }
+        if !record.append(&raw)? {
             continue;
         }
         let line = &record.data;
+        if !terminated && !record.commented {
+            // Go emits a final token as text at EOF, but identifies an
+            // unindented token followed by a space as an owner. A lone
+            // TTL is accepted without creating a record.
+            let token = if line.starts_with([' ', '\t']) {
+                line.trim_matches([' ', '\t'])
+            } else {
+                line
+            };
+            if !token.is_empty() && ttl(token).is_ok() {
+                record.data.clear();
+                break;
+            }
+        }
         if line
             .split_ascii_whitespace()
             .next()
@@ -484,8 +534,12 @@ pub(super) fn parse(
             }
         }
         record.data.clear();
+        record.commented = false;
     }
-    ensure!(record.data.is_empty(), "unterminated zone record");
+    ensure!(
+        record.depth == 0 && !record.quoted,
+        "unterminated zone record"
+    );
     load(&mut parser, None)
 }
 

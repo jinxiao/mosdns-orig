@@ -368,6 +368,8 @@ Rust 的 `pretty` 用 Go 正则字符表判断文本是否需要转义，`consol
 
 ## 本地记录的十六进制与 Base32 日志
 
+`test_arbitrary_null_and_final_ttl` 对照 arbitrary 的内联规则和区域文件。规则列表中的 null 按空字符串处理。文件末尾的独立 TTL 若未以换行或空格结尾，不会产生记录。带换行的同样输入会报错。另核对其余有效规则的地址和 TTL。`test_arbitrary_continued_text` 对照实际 TXT 应答。括号内换行不会自动插入空格，注释会分隔字段，引号内的 CR、LF 与 CRLF 保留原值。
+
 在 arbitrary 的 TLSA、SMIMEA 和 ZONEMD 记录及 HIP 的主机标识中，debug_print 按原始文本显示十六进制字母的大小写。NSEC3 的下一所有者哈希也保留 Base32hex 大小写，盐值按大写显示。仅在大小写与默认显示不同时保留位图，每个字符占一位，值从应答报文读取。对照多行记录、同一记录集的不同拼写、重定向和内存缓存命中。RFC 3597 格式的证书、摘要和 HIP 主机标识按报文字节输出小写十六进制，NSEC3 的下一所有者哈希输出大写 Base32hex。另用单测检查 SMIMEA 每 512 字节分段和恰好整段时的尾随空格。
 
 ## 状态页的条件请求与方法处理

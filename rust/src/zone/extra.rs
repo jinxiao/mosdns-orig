@@ -202,15 +202,15 @@ pub(super) struct Encoded {
 }
 
 pub(super) fn encode(parser: &Zonefile, kind: &str, mut input: &str) -> Result<Option<Encoded>> {
-    // Preserve literal LF for URI and CAA byte counts and for Go's
+    // Preserve literal CR and LF for URI and CAA byte counts and for Go's
     // whitespace split of a single HINFO or ISDN field.
-    if input.contains('\n')
+    if input.contains(['\r', '\n'])
         && !kind.eq_ignore_ascii_case("URI")
         && !kind.eq_ignore_ascii_case("CAA")
         && !kind.eq_ignore_ascii_case("HINFO")
         && !kind.eq_ignore_ascii_case("ISDN")
     {
-        return encode(parser, kind, &input.replace('\n', r"\010"));
+        return encode(parser, kind, &super::source::escape_breaks(input));
     }
     // Avoid allocating a temporary string for every ordinary A or AAAA.
     let mut buf = [0; 8];

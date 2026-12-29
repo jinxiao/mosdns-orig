@@ -16,7 +16,7 @@ use std::{collections::HashMap, fs::File, sync::Arc};
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Options {
-    #[serde(deserialize_with = "crate::config::string_list")]
+    #[serde(deserialize_with = "crate::config::strings_with_nulls")]
     rules: Vec<String>,
     #[serde(deserialize_with = "crate::config::string_list")]
     files: Vec<String>,

@@ -7650,6 +7650,65 @@ date: 2026-12-01
             self.assertEqual(len(expected), 4)
             self.assertEqual(check(RUST, rules, questions), expected)
 
+    def test_arbitrary_null_and_final_ttl(self):
+        record = "keep.example. 60 IN A 192.0.2.57"
+        with tempfile.TemporaryDirectory() as folder:
+            src, zone = Path(folder) / "cfg.json", Path(folder) / "data.zone"
+            for tail, ok in (("0", True), ("1h30m", True), ("  60", True), ("4294967295", True),
+                             ("4294967296", False), ("1.5", False), ("bad", False),
+                             ("0\n", False), ("1h\r\n", False), ("60;comment", False),
+                             ("0 ", False), ("0\t", False), ("60\r", True), ("1\rh30m", True),
+                             ("(60)", True), ("(\n60)", True), ("(60\n)", True), ("(6\n0)", True),
+                             ("(60", False), ("60)", False), ("(60)\n", False), ("(60);note", False),
+                             ("(", False), ("(\n", False), ("  60\t", True)):
+                text = record + "\n" + tail
+                zone.write_text(text)
+                for args in (dict(rules=text), dict(files=[str(zone)])):
+                    src.write_text(json.dumps(dict(plugins=[dict(type="arbitrary", args=args)])))
+                    for binary in (GO, RUST):
+                        with self.subTest(binary=binary, args=args, tail=tail):
+                            p = subprocess.run([binary, "config", "check", "-c", src], cwd=folder,
+                                               capture_output=True, env=ENV, timeout=5)
+                            self.assertEqual(p.returncode == 0, ok, p.stderr)
+            zone.write_text("other.example. 30 IN A 192.0.2.58\r\n1h30m")
+            plugins = [dict(type="arbitrary", tag="records", args=dict(
+                rules=[None, 0, False, record, True, None], files=[str(zone)])),
+                sequence("main", "$records", dict(matches="!has_resp", exec="reject 3"))]
+            answers = self.compare(plugins, [("keep.example", 1), ("other.example", 1), ("0", 1)])
+            self.assertEqual([(r[-1][0][2], r[-1][1]) for r in answers[:2]],
+                             [(60, socket.inet_aton("192.0.2.57")), (30, socket.inet_aton("192.0.2.58"))])
+            self.assertEqual(answers[2][0] & 15, 3)
+
+    def test_arbitrary_continued_text(self):
+        cases = [("(ab\ncd)", b"\x04abcd"), ("(ab\r\ncd)", b"\x04abcd"),
+                 ("(ab\n cd)", b"\x02ab\x02cd"), ("(ab;note\ncd)", b"\x02ab\x02cd")]
+        for sep in ("\n", "\r", "\r\n"):
+            # Decimal scanner escapes must not inflate the UDP size estimate.
+            data = sep.encode() * 120
+            cases.append(('"' + sep * 120 + '"', bytes([len(data)]) + data))
+            for n in range(4):
+                token = '"ab' + "\\" * n + sep + 'cd"'
+                joined = b"ab" + b"\\" * (n // 2) + b"cd"
+                cases.append(("(" + token[1:-1] + ")", bytes([len(joined)]) + joined))
+                if sep == "\r":
+                    cases.append((token[1:-1], bytes([len(joined)]) + joined))
+                data = b"ab" + b"\\" * (n // 2) + sep.encode() + b"cd"
+                cases.append((token, bytes([len(data)]) + data))
+        for token, expected in cases:
+            def exchange(client, addr):
+                question = b"\x04test\0\0\x10\0\x01"
+                client.sendto(struct.pack("!6H", 1, 256, 1, 0, 0, 0) + question, addr)
+                reply = client.recv(2048)
+                pos = 12 + len(question)
+                pos += 2 if reply[pos] == 192 else len(question) - 4
+                self.assertEqual(struct.unpack_from("!HHIH", reply, pos), (16, 1, 60, len(expected)))
+                self.assertEqual(reply[pos+10:], expected)
+            plugins = [dict(type="arbitrary", tag="zone", args=dict(rules=["test. 60 IN TXT " + token])),
+                       sequence("main", "$zone")]
+            for binary in (GO, RUST):
+                with self.subTest(binary=binary, token=token):
+                    resolve(binary, plugins, [], exchange=exchange)
+
     def test_arbitrary_zone(self):
         with tempfile.TemporaryDirectory() as folder:
             zone = Path(folder) / "data.zone"
