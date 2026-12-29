@@ -6439,18 +6439,59 @@ merged: {<<: *base, text: '2026-12-1'}
                         self.assertEqual(json.loads(dst.read_bytes()), {"\ufeffkey": "v", "other": True})
 
     def test_yaml_duplicate_bom(self):
-        # go-yaml v3.0.6 tests the start of the buffer on each line,
-        # losing the next key's first character. Never rename a setting.
+        # go-yaml v3.0.6 checks the start of its buffer at column zero.
+        # Never update the input file, even for these nonstandard documents.
+        cases = [
+            ("log: {level: info}\r\nnote: x\r\n", {"log": {"level": "info"}, "ote": "x"}),
+            ("first: 1\nsecond: 2", {"first": 1, "econd": 2}),
+            ("first: []\n中文: x\n😀ok: x", {"first": [], "文": "x", "ok": "x"}),
+            ("first: 1\n second: 2", {"first": 1, "second": 2}),
+            ("first: []\n\nsecond: x", {"first": [], "second": "x"}),
+            ("first: 1\n\nsecond: x", {"first": 1, "econd": "x"}),
+            ("a: 1\nb: 2", None), ("---\nfirst: x", None),
+            ("a: 1\n\x01b: x", None),
+            ("first: \"a\nbc\"\nsecond: d", {"first": "a bc", "econd": "d"}),
+            ("\ufefffirst: 1\nsecond: 2", {"\ufefffirst": 1, "econd": 2}),
+            ("# " + "x" * 512 + "\nsecond: 2", {"second": 2}),
+            ("# first\n#second\nthird: ok", {"hird": "ok"}),
+            ("first: \"a\"\n\nsecond: 2", {"first": "a", "second": 2}),
+            ("first: [abc\ndef]\nsecond: 2", {"first": ["abc def"], "econd": 2}),
+            ("first: |\n\n  body\nsecond: 2", {"first": "\nbody\n", "econd": 2}),
+            ("first: >+\n\nsecond: 2", {"first": "\n", "econd": 2}),
+            ("first: |2+\n\n second: 2", {"first": "\n", "second": 2}),
+            ("first: |\n  # text\n\n  body\nsecond: 2", {"first": "# text\n\nbody\n", "econd": 2}),
+            ("first: |2+\n\n  body\n", None), ("first: >2\n\n  body\n", None),
+            ("first: 1\nsecond: |2+\n\n third: 2", {"first": 1, "econd": "\n", "third": 2}),
+            ("first: |\n" + "\n" * 600 + "  body\n second: 2", {"first": "\n" * 600 + "body\n", "second": 2}),
+            ("first: 1\n\tsecond: 2", None), ("first: 1\n# note\nlast: 2", None),
+            ("first: 'a\nbc" + "x" * 600 + "'\n second: 2", {"first": "a bc" + "x" * 600, "second": 2}),
+        ]
         with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "test.yaml"
             for enc in ("utf-8", "utf-16-le", "utf-16-be"):
-                src = Path(folder) / "test.yaml"
-                src.write_bytes("\ufeff\ufefflog: {level: info}\r\nnote: x\r\n".encode(enc))
-                for binary, key in ((GO, "ote"), (RUST, "note")):
-                    with self.subTest(encoding=enc, binary=binary):
-                        dst = Path(folder) / f"{enc}-{key}.json"
-                        subprocess.run([binary, "config", "conv", "-i", src, "-o", dst],
-                                       check=True, env=ENV, timeout=5, capture_output=True)
-                        self.assertEqual(json.loads(dst.read_bytes()), {"log": {"level": "info"}, key: "x"})
+                for i, (text, expected) in enumerate(cases):
+                    raw = ("\ufeff\ufeff" + text).encode(enc)
+                    src.write_bytes(raw)
+                    for k, binary in enumerate((GO, RUST)):
+                        with self.subTest(encoding=enc, binary=binary, case=i):
+                            dst = Path(folder) / f"{enc}-{i}-{k}.json"
+                            result = subprocess.run([binary, "config", "conv", "-i", src, "-o", dst],
+                                                    env=ENV, timeout=5, capture_output=True)
+                            self.assertEqual(result.returncode, int(expected is None), result.stderr)
+                            self.assertEqual(dst.exists(), expected is not None)
+                            if dst.exists():
+                                self.assertEqual(json.loads(dst.read_bytes()), expected)
+                            self.assertEqual(src.read_bytes(), raw)
+
+    def test_yaml_duplicate_bom_runtime(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "include.yaml"
+            for enc in ("utf-8", "utf-16-le", "utf-16-be"):
+                src.write_bytes(("\ufeff\ufefflog: {level: info}\nXplugins:\n  - type: sequence\n"
+                                 "    tag: main\n    args:\n      - exec: black_hole 192.0.2.83\n").encode(enc))
+                for binary in (GO, RUST):
+                    answers = resolve(binary, [], [("example.test", 1)], settings=dict(include=[str(src)]))
+                    self.assertEqual(answers[0][-1][-1], socket.inet_aton("192.0.2.83"))
 
     def test_yaml_utf16_runtime(self):
         with tempfile.TemporaryDirectory() as folder:

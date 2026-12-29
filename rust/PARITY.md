@@ -345,9 +345,10 @@ Go 的帮助还列出 properties、props、prop、hcl、tfvars 和 ini。在本�
 
 `test_yaml_interior_bom` 对照 UTF-8 和两种端序的 UTF-16 输入。正文中标量开头的 U+FEFF 属于键名或字符串内容。另核对带标记的未知配置键被拒绝，并从 include 加载带标记的插件标签，核对本地应答。`test_yaml_bom_after_comments` 覆盖文首空行或注释后首个键名中的 U+FEFF。
 
+`test_yaml_duplicate_bom` 和 `test_yaml_duplicate_bom_runtime` 对照 UTF-8、UTF-16 LE 和 BE 开头的重复 BOM。go-yaml v3.0.6 会把读取缓冲区开头的第二个 BOM 误认为后续行的前缀。转换和加载都可能丢失键名首字符，例如第二行的 `note` 被读成 `ote`。测试检查源文件不变。请只写一个 BOM。
+
 ## 仍有差异或缺少实机验证的部分
 
-- `test_yaml_duplicate_bom` 对照 UTF-8、UTF-16 LE 和 BE 文件开头连续两个 BOM。go-yaml v3.0.6 在该样例中把第二行键名 `note` 读为 `ote`，Rust 保留完整键名。请只写一个 BOM。
 - 弱类型配置测试覆盖带引号的数值与布尔值、单项列表、日志、监听地址、代理和上游健康检查的空值、缓存非正参数及错误输入。64 位环境实测 sleep 的 duration 设为数字 -1 时不等待，字符串 "-1" 在检查阶段被拒绝。sleep 的命名插件、内联动作和 fallback 的阈值按 Go 的 64 位有符号纳秒计算，溢出后再判断是否采用默认值。测试对照主备选择和状态页，包括负数转正、正数转负、正值不足一毫秒和无符号整数字符串上界。另对照反查和延迟缓存的超长秒数，检查 A 记录 TTL、PTR 应答和命中次数。Rust 单测检查缓存文件中超过 32 位秒数的保留期、时间戳取整的上限和越界拒绝。设置了 dump_file 且正数 dump_interval 换算后非正时，Rust 在初始化阶段报错，以避免 Go 启动定时器时的 panic。未设置 dump_file 时两端都忽略间隔。qps 的十六进制浮点字符串已覆盖中点舍入、次正规数、下溢及溢出。
 - 加密上游要求验证证书。私有信任根通过 `SSL_CERT_FILE` 配置。
 - Linux GNU 的 x86-64 和 AArch64 构建可在回环接口显式开启 pprof CPU 采样、启动参数和已采样符号查询。另用 `go tool pprof -raw` 验证 threadcreate 的计数周期、创建位置、角色和增量采样时长。覆盖 DNS 工作线程、缓冲日志线程和 Tokio 阻塞池，未覆盖第三方库内部线程。CPU 采样期间请求指标并检查阻塞线程计数。Rust 提供 Tokio 工作线程指标，可导出 Go 1.22 trace v2 或 Chrome Trace JSON。使用 Go 1.27.5 的 `go tool trace -d=parsed` 检查双线程实测的用户任务和计数器日志，另用 256 组、每组 96 条合成观测验证跨批次读取。可选 `lock-profile` 构建提供 block 和 mutex 两份同步锁报告。单测用两个线程产生一次确定的锁竞争，核对等待者和前一持锁者的行号、计数与延迟。回环缓存负载的两份报告经 Go pprof 读取，覆盖 Rust 自身的部分同步锁，异步等待与运行时内部锁不计入。归因和采集成本见[锁竞争分析](README.md#锁竞争分析)。可选 `heap-profile` 构建提供 jemalloc 在用堆快照和累计分配量，可用 Go pprof 读取。启用 `tokio_unstable` 的构建提供 Tokio 异步任务栈，采样单位为任务。Go 查看器中的 P0、G1 只描述采样线程，各工作线程按用户任务归组。没有 Go 运行时调度和垃圾回收事件。

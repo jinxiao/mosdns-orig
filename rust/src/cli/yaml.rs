@@ -2,6 +2,7 @@
 //! Use the same parser as serde-saphyr to locate complete plain or explicitly
 //! tagged scalars. Only generate numeric literals and escaped strings.
 use anyhow::{Context, Result, ensure};
+mod bom;
 mod boundary;
 mod breaks;
 mod indent;
@@ -24,14 +25,25 @@ pub(super) fn decode(data: Vec<u8>) -> Result<String> {
     let decode = match data.get(..2) {
         Some([0xff, 0xfe]) => u16::from_le_bytes,
         Some([0xfe, 0xff]) => u16::from_be_bytes,
-        _ => return String::from_utf8(data).map_err(|_| anyhow::anyhow!("invalid YAML UTF-8")),
+        _ => {
+            let text =
+                String::from_utf8(data).map_err(|_| anyhow::anyhow!("invalid YAML UTF-8"))?;
+            return match text.strip_prefix("\u{feff}\u{feff}") {
+                Some(body) => bom::duplicate(body, false),
+                None => Ok(text),
+            };
+        }
     };
     let (pairs, rest) = data[2..].as_chunks::<2>();
     ensure!(rest.is_empty(), "truncated YAML UTF-16");
     let units = pairs.iter().copied().map(decode);
-    char::decode_utf16(units)
+    let text = char::decode_utf16(units)
         .collect::<Result<String, _>>()
-        .map_err(|_| anyhow::anyhow!("invalid YAML UTF-16"))
+        .map_err(|_| anyhow::anyhow!("invalid YAML UTF-16"))?;
+    match text.strip_prefix('\u{feff}') {
+        Some(body) => bom::duplicate(body, true),
+        None => Ok(text),
+    }
 }
 
 // After the encoding prefix, Go treats a BOM at the start of a
