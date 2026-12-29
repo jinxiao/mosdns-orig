@@ -4794,6 +4794,62 @@ other: [!!merge 012, !!seq 08, !!map true, !!str 123, !!binary YWJj]
                 self.assertEqual(item["aliases"], ["012", "012", "false", "false"])
                 self.assertEqual(item["other"], ["012", "08", "true", "123", "abc"])
 
+    def test_yaml_binary_conversion(self):
+        import tomllib
+        raw = r"""bad: &raw !!binary /w==
+copy: *raw
+mixed: [!!binary YWJj, !!binary 4oI=, !!binary /w==, !!binary YR==, "B/w==", "Y/w=="]
+block: !!binary |
+  AP8=
+multiline: !!binary |
+  YWJj
+  ZGVm
+linebreaks: !!binary "Y\r\nQ=="
+nest: &base {value: *raw, valid: !!binary YQ==}
+merge: {<<: *base, valid: *raw}
+empty: !!binary ""
+date: 2026-12-01
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "in.yaml"
+            src.write_text(raw)
+            def convert(program, source, name):
+                out = src.with_name(name)
+                p = subprocess.run([program, "config", "conv", "-i", source, "-o", out],
+                                   capture_output=True, env=dict(ENV, TZ="UTC"), timeout=4)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                return out
+            for ext in ("json", "toml", "yaml", "env", "dotenv"):
+                def result(binary, name):
+                    out = convert(binary, src, f"{name}.{ext}")
+                    if ext == "yaml":
+                        out = convert(GO, out, f"again-{name}.env")
+                    if ext == "json":
+                        return json.loads(out.read_bytes())
+                    if ext == "toml":
+                        return tomllib.loads(out.read_text())
+                    return sorted(out.read_bytes().splitlines())
+                with self.subTest(ext=ext):
+                    reference = result(GO, "go")
+                    self.assertEqual(result(RUST, "rs"), reference)
+                    if ext == "json":
+                        self.assertEqual(reference["mixed"], ["abc", "��", "�", "a", "B/w==", "Y/w=="])
+                    if ext == "env":
+                        self.assertIn(b"BLOCK=\x00\xff", reference)
+                        self.assertIn(b"MERGE_VALID=\xff", reference)
+
+    def test_yaml_binary_base64(self):
+        for raw, ok in [('YQ==', True), ('YR==', True), ('YQ', False), ('YQ===', False),
+                        ('"Y Q=="', False), ('"YQ== "', False), ('"YQ==\\t"', False),
+                        ('"YQ==\\r\\n"', True), ('"YQ==\\nYQ=="', False)]:
+            for binary in (GO, RUST):
+                with self.subTest(binary=binary, raw=raw), tempfile.TemporaryDirectory() as folder:
+                    src = Path(folder) / "in.yml"
+                    src.write_text(f"plugins: [{{type: hosts, tag: !!binary {raw}}}]\n")
+                    p = subprocess.run([binary, "config", "check", "-c", src],
+                                       capture_output=True, env=ENV, timeout=4)
+                    self.assertEqual(p.returncode == 0, ok, p.stderr)
+
     def test_yaml_merge_conversion(self):
         samples = [
             ("base: &b {tag: base, type: hosts}\nmerged: {<<: *b, tag: actual}",

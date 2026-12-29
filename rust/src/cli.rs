@@ -70,7 +70,7 @@ fn write(path: &str, mut value: Value, source: Option<&str>) -> Result<()> {
         "yaml" | "yml" => serde_yaml_ng::to_string(&value)?,
         "toml" => toml_time::write(&mut value)?,
         "json" => serde_json::to_string_pretty(&value)?,
-        "env" | "dotenv" => dotenv::encode(&value, json)?,
+        "env" | "dotenv" => return save(path, &dotenv::encode(&value, json)?, source),
         _ => bail!("expected a YAML, TOML, JSON or dotenv output file"),
     };
     save(path, data.as_bytes(), source)

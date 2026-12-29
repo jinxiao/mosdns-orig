@@ -101,13 +101,57 @@ struct Edits<'a> {
     output: String,
     last: usize,
     bytes: usize,
-    dates: Vec<usize>,
+    markers: Vec<usize>,
 }
 
 impl Edits<'_> {
     fn charge(&mut self, count: usize) -> Result<()> {
         ensure!(count <= self.bytes, "YAML scalar budget exceeded");
         self.bytes -= count;
+        Ok(())
+    }
+
+    fn binary(&mut self, span: Span, value: &str, target: &str, key: bool) -> Result<()> {
+        use base64::{
+            Engine, alphabet,
+            engine::general_purpose::{GeneralPurpose, PAD, STANDARD},
+        };
+        // encoding/base64 accepts nonzero discarded pad bits and ignores
+        // only CR/LF. Spaces and tabs inside the input remain errors.
+        const GO: GeneralPurpose = GeneralPurpose::new(
+            &alphabet::STANDARD,
+            PAD.with_decode_allow_trailing_bits(true),
+        );
+        let raw = GO
+            .decode(value.replace(['\r', '\n'], ""))
+            .context("invalid YAML binary data")?;
+        if raw.is_empty() {
+            return Ok(());
+        }
+        let new = if std::str::from_utf8(&raw).is_ok() {
+            STANDARD.encode(raw)
+        } else if matches!(target, "json" | "toml") {
+            let decoded = super::dotenv::scalar(raw, target)?;
+            STANDARD.encode(decoded.as_str().context("invalid binary conversion")?)
+        } else {
+            ensure!(
+                !key && matches!(target, "env" | "dotenv" | "yaml" | "yml"),
+                "invalid UTF-8 in YAML binary field"
+            );
+            // Keep the octets in a tagged value for byte-preserving output.
+            // Only generated markers change in the comparison document.
+            let tag = "!<tag:yaml.org,2002:str>";
+            self.charge(tag.len() + 1)?;
+            self.replace(span.tag_span().context("missing YAML binary tag")?, tag)?;
+            let marked = format!("B{}", STANDARD.encode(raw));
+            self.replace(span, &marked)?;
+            self.markers.push(self.output.len() - marked.len());
+            return Ok(());
+        };
+        if new != value {
+            self.charge(new.len().saturating_sub(value.len()))?;
+            self.replace(span, &new)?;
+        }
         Ok(())
     }
 
@@ -132,7 +176,7 @@ impl Edits<'_> {
         self.charge(new.len())?;
         self.replace(span, &new)?;
         if role == Role::Value {
-            self.dates
+            self.markers
                 .push(self.output.len() - new.len() + usize::from(!block));
         }
         Ok(())
@@ -204,7 +248,7 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
         output: String::new(),
         last: 0,
         bytes: budget.max_total_scalar_bytes,
-        dates: Vec::new(),
+        markers: Vec::new(),
     };
     let mut end = data.len();
     let mut aliases = 0;
@@ -295,9 +339,11 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
                             edits.replace(token, "")?;
                             tag = None;
                         }
-                        Some(
-                            "int" | "float" | "bool" | "null" | "str" | "binary" | "timestamp",
-                        ) => {}
+                        Some("binary") => {
+                            edits.binary(span, &value, target, key)?;
+                            continue;
+                        }
+                        Some("int" | "float" | "bool" | "null" | "str" | "timestamp") => {}
                         Some("merge") if key && value == "<<" => {}
                         _ => {
                             let token = "!<tag:yaml.org,2002:str>";
@@ -424,14 +470,14 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
         &edits.output
     };
     let mut value = read_yaml(input)?;
-    if !edits.dates.is_empty() {
+    if !edits.markers.is_empty() {
         let mut mask = edits.output.into_bytes();
-        for offset in edits.dates {
-            ensure!(
-                mask.get(offset).is_some_and(u8::is_ascii_digit),
-                "invalid timestamp location"
-            );
-            mask[offset] = b'X';
+        for offset in edits.markers {
+            mask[offset] = match mask[offset] {
+                b'0'..=b'9' => b'X',
+                b'B' => b'Y',
+                _ => anyhow::bail!("invalid scalar marker location"),
+            };
         }
         let shadow = read_yaml(std::str::from_utf8(&mask)?)?;
         time::resolve(&mut value, &shadow, target)?;

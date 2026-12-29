@@ -3,6 +3,7 @@
 use anyhow::{Context, Result, ensure};
 use regex::bytes::Regex;
 use serde_yaml_ng::{Mapping, Value};
+use std::io::Write as _;
 use std::{borrow::Cow, collections::BTreeMap, fmt::Write, sync::LazyLock};
 
 const MAX_BYTES: usize = 16 << 20;
@@ -276,7 +277,7 @@ fn settings(env: Fields, mut leaf: impl FnMut(&str, Vec<u8>) -> Result<Value>) -
 
 // A BOM-less dotenv value is a Go byte string. Let the destination
 // format decide how to represent invalid bytes, after interpolation.
-fn scalar(raw: Vec<u8>, target: &str) -> Result<Value> {
+pub(super) fn scalar(raw: Vec<u8>, target: &str) -> Result<Value> {
     let err = match String::from_utf8(raw) {
         Ok(text) => return Ok(Value::String(text)),
         Err(err) => err,
@@ -472,42 +473,57 @@ fn float(out: &mut String, value: f64) {
 
 // Viper formats sequences as a single Go-style string. This format is
 // lossy and should not be used for round trips with structured data.
-fn display(out: &mut String, value: &Value, depth: usize, json: bool) -> Result<()> {
+fn display(
+    out: &mut Vec<u8>,
+    value: &Value,
+    depth: usize,
+    json: bool,
+    scratch: &mut String,
+) -> Result<()> {
     ensure!(depth <= MAX_DEPTH, "dotenv nesting too deep");
     match value {
-        Value::Null => out.push_str("<nil>"),
+        Value::Null => out.extend_from_slice(b"<nil>"),
         Value::Bool(b) => write!(out, "{b}")?,
         // Go decodes all JSON numbers into float64 for config conversion.
-        Value::Number(n) if json || n.is_f64() => float(out, n.as_f64().unwrap()),
+        Value::Number(n) if json || n.is_f64() => {
+            scratch.clear();
+            float(scratch, n.as_f64().unwrap());
+            out.extend_from_slice(scratch.as_bytes());
+        }
         Value::Number(n) => write!(out, "{n}")?,
-        Value::String(s) => out.push_str(s),
+        Value::String(s) => out.extend_from_slice(s.as_bytes()),
         Value::Sequence(seq) => {
-            out.push('[');
+            out.push(b'[');
             for (i, part) in seq.iter().enumerate() {
                 if i > 0 {
-                    out.push(' ')
+                    out.push(b' ')
                 }
-                display(out, part, depth + 1, json)?;
+                display(out, part, depth + 1, json, scratch)?;
             }
-            out.push(']');
+            out.push(b']');
         }
         Value::Mapping(map) => {
-            out.push_str("map[");
+            out.extend_from_slice(b"map[");
             for (i, (name, part)) in sorted(map)?.into_iter().enumerate() {
                 if i > 0 {
-                    out.push(' ')
+                    out.push(b' ')
                 }
                 write!(out, "{name}:")?;
-                display(out, part, depth + 1, json)?;
+                display(out, part, depth + 1, json, scratch)?;
             }
-            out.push(']');
+            out.push(b']');
+        }
+        Value::Tagged(tagged) if tagged.tag == "binary" => {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            let encoded = tagged.value.as_str().context("invalid binary data")?;
+            STANDARD.decode_vec(encoded, out)?;
         }
         Value::Tagged(_) => anyhow::bail!("unsupported YAML tag in dotenv output"),
     }
     Ok(())
 }
 
-pub(super) fn encode(value: &Value, json: bool) -> Result<String> {
+pub(super) fn encode(value: &Value, json: bool) -> Result<Vec<u8>> {
     fn flatten<'a>(
         dest: &mut BTreeMap<String, &'a Value>,
         prefix: &str,
@@ -541,9 +557,10 @@ pub(super) fn encode(value: &Value, json: bool) -> Result<String> {
         0,
         &mut budget,
     )?;
-    let mut out = String::new();
+    let mut out = Vec::new();
     // Unicode uppercasing can merge distinct lowercase keys, e.g. ß and ss.
     let mut emitted = std::collections::HashSet::with_capacity(fields.len());
+    let mut scratch = String::new();
     for (name, val) in fields {
         let uppercase = name.to_uppercase();
         write!(out, "{uppercase}=")?;
@@ -551,8 +568,8 @@ pub(super) fn encode(value: &Value, json: bool) -> Result<String> {
             emitted.insert(uppercase),
             "conflicting uppercase dotenv keys"
         );
-        display(&mut out, val, 0, json)?;
-        out.push('\n');
+        display(&mut out, val, 0, json, &mut scratch)?;
+        out.push(b'\n');
     }
     Ok(out)
 }

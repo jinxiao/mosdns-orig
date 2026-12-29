@@ -79,7 +79,7 @@ pub(in crate::cli) fn display(text: &str) -> String {
     format!("{time} {offset} {offset}")
 }
 
-// The second parse changes one digit only in generated timestamp tokens.
+// The second parse changes a byte only in generated time or binary tokens.
 // This keeps alias and merge handling in the YAML parser, without a reserved
 // marker that could collide with ordinary text. Compare before folding keys.
 pub(super) fn resolve(value: &mut Value, mask: &Value, target: &str) -> Result<()> {
@@ -104,6 +104,16 @@ pub(super) fn resolve(value: &mut Value, mask: &Value, target: &str) -> Result<(
         }
         (item @ Value::String(_), Value::String(check)) if item.as_str() != Some(check) => {
             let text = item.as_str().unwrap();
+            if let Some(encoded) = text.strip_prefix('B')
+                && check.strip_prefix('Y') == Some(encoded)
+            {
+                // Literal blocks can retain their final line break.
+                *item = Value::Tagged(Box::new(TaggedValue {
+                    tag: Tag::new("binary"),
+                    value: encoded.trim_end_matches(['\r', '\n']).into(),
+                }));
+                return Ok(());
+            }
             ensure!(
                 text.len() >= 20
                     && text.as_bytes()[0].is_ascii_digit()
@@ -140,6 +150,14 @@ impl<const TOML: bool> Serialize for Output<'_, TOML> {
                 serializer.collect_map(m.iter().map(|(k, v)| (k, Output::<TOML>(v))))
             }
             Value::Sequence(seq) => serializer.collect_seq(seq.iter().map(Output::<TOML>)),
+            Value::Tagged(t) if !TOML && t.tag == "binary" => {
+                let text = t
+                    .value
+                    .as_str()
+                    .ok_or_else(|| S::Error::custom("invalid binary data"))?;
+                serde_saphyr::Tagged(text, Some("tag:yaml.org,2002:binary".into()))
+                    .serialize(serializer)
+            }
             Value::Tagged(t) if t.tag == "timestamp" => {
                 let text = t
                     .value
