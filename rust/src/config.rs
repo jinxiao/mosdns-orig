@@ -635,11 +635,7 @@ pub fn load(path: &str, check: bool) -> Result<Plan> {
 
 #[cfg(test)]
 pub fn compile(yaml: &str) -> Result<Plan> {
-    build(
-        decode::decode(serde_yaml_ng::from_str(yaml)?)?,
-        &mut false,
-        false,
-    )
+    build(decode::decode(crate::cli::yaml(yaml)?)?, &mut false, false)
 }
 
 fn build(mut cfg: Config, sensitive: &mut bool, check: bool) -> Result<Plan> {

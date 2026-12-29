@@ -37,8 +37,32 @@ fn read_for(path: &str, target: &str) -> Result<Value> {
         "toml" => toml::from_str(&data).with_context(|| format!("parse TOML {path}")),
         "json" => serde_json::from_str(&data).with_context(|| format!("parse JSON {path}")),
         // Preserve support for explicit YAML configuration paths without an extension.
-        _ => serde_yaml_ng::from_str(&data).with_context(|| format!("parse YAML {path}")),
+        _ => yaml(&data).with_context(|| format!("parse YAML {path}")),
     }
+}
+
+// Resolve merges at parse time, while a plain << key can still be
+// distinguished from quoted text. Keep Go's booleans and octal integers.
+// Do not include a configuration excerpt in parser diagnostics.
+pub(crate) fn yaml(data: &str) -> Result<Value> {
+    let options = serde_saphyr::options! {
+        // Long sequences can legitimately reuse the same scalar hundreds
+        // of times. Keep the absolute alias, replay, byte and depth limits.
+        budget: serde_saphyr::budget! { enforce_alias_anchor_ratio: false },
+        strict_booleans: true,
+        legacy_octal_numbers: true,
+        with_snippet: false,
+        non_finite_float_policy: serde_saphyr::NonFiniteFloatPolicy::PassThrough,
+    };
+    // Go checks duplicate keys before expanding merges, including quoted
+    // or escaped spellings of the same key. Expansion consumes the << key.
+    // An explicit !!merge tag can also mark an escaped quoted scalar.
+    if data.contains("<<") || (data.contains('!') && data.contains('\\')) {
+        let mut literal = options.clone();
+        literal.merge_keys = serde_saphyr::MergeKeyPolicy::AsOrdinary;
+        serde_saphyr::from_str_with_options::<Value>(data, literal)?;
+    }
+    Ok(serde_saphyr::from_str_with_options(data, options)?)
 }
 
 fn write(path: &str, mut value: Value, source: Option<&str>) -> Result<()> {
@@ -57,6 +81,8 @@ fn write(path: &str, mut value: Value, source: Option<&str>) -> Result<()> {
     let data = match ext.as_str() {
         "" if replace => serde_yaml_ng::to_string(&value)?,
         "yaml" | "yml" if source.is_some_and(is_dotenv) => dotenv::yaml(&value)?,
+        // Literal << keys must stay quoted when the output is read back.
+        "yaml" | "yml" if !replace => serde_saphyr::to_string(&value)?,
         "yaml" | "yml" => serde_yaml_ng::to_string(&value)?,
         "toml" => toml::to_string_pretty(&value)?,
         "json" => serde_json::to_string_pretty(&value)?,

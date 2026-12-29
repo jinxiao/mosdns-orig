@@ -16,6 +16,8 @@ hashbrown = { version = "0.17", default-features = false, features = ["inline-mo
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_yaml_ng = "0.10"
+# Resolve plain YAML merge keys before deserializing to the settings tree.
+serde-saphyr = { version = "3.2", default-features = false, features = ["deserialize", "serialize"] }
 ryu = "1"
 serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
 jiff = { version="1", default-features=false, features=["std","tz-system","tzdb-zoneinfo"] }

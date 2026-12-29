@@ -4406,6 +4406,99 @@ class Parity(unittest.TestCase):
                     values = json.loads(convert(reader, converted, "json"), parse_int=float)
                     self.assertEqual(values["numbers"], [float(2**53),float(2**64),"9007199254740993"])
 
+    def test_yaml_merge_conversion(self):
+        samples = [
+            ("base: &b {tag: base, type: hosts}\nmerged: {<<: *b, tag: actual}",
+             {"tag": "actual", "type": "hosts"}),
+            ("a: &a {left: 1, k: a}\nb: &b {right: 2, k: b}\nmerged: {<<: [*a, *b]}",
+             {"left": 1, "right": 2, "k": "a"}),
+            ("merged: {tag: local, <<: {tag: old, args: {entries: [a, b]}}}",
+             {"tag": "local", "args": {"entries": ["a", "b"]}}),
+            ("a: &a {Arg.X: 1}\nb: &b {<<: *a, Arg.Y: 2}\nmerged:\n  <<: *b\n  Arg.X: 3",
+             {"arg": {"x": 3, "y": 2}}),
+            ("a: &a {name: abc, id: 22}\nmerged: [{<<: *a}, {id: 3, <<: *a}]",
+             [{"name": "abc", "id": 22}, {"name": "abc", "id": 3}]),
+            ("merged: {'<<': text, other: 'x << y'}", {"<<": "text", "other": "x << y"}),
+            ('merged: {"<<": {tag: unchanged}}', {"<<": {"tag": "unchanged"}}),
+            ("merged: {<<: [{a: 1}, {a: 2, b: 3}], b: 5}", {"a": 1, "b": 5}),
+            ("merged: {<<: {mode: off, number: 012, literal: '012', count: 1_024}}",
+             {"mode": "off", "number": 10, "literal": "012", "count": 1024}),
+            ("merged: {<<: {type: hosts}, <<: {type: bogus}}", None),
+            ("merged: {'<<': abc, <<: {k: v}}", None),
+            ('merged: {<<: {k: v}, "\\x3c\\x3c": abc}', None),
+            (r'merged: {!!merge "\x3c\x3c": {type: hosts}, !!merge "\u003c\u003c": {type: bogus}}', None),
+            ("merged: {<<: 1}", None), ("merged: {<<: [{name: ok}, bogus]}", None),
+            ("merged: {<<: *missing}", None), ("merged: &m {<<: *m}", None),
+            ("k: &k value\nmerged: {<<: *k}", None),
+        ]
+        for raw, expected in samples:
+            for binary in (GO, RUST):
+                with self.subTest(binary=binary, raw=raw), tempfile.TemporaryDirectory() as folder:
+                    root = Path(folder)
+                    src = root / "test.yaml"
+                    src.write_text(raw + "\n")
+                    def convert(program, path, out):
+                        return subprocess.run([program, "config", "conv", "-i", path, "-o", out],
+                                              capture_output=True, env=ENV, timeout=4)
+                    out = root / "answer.json"
+                    p = convert(binary, src, out)
+                    if expected is None:
+                        self.assertNotEqual(p.returncode, 0)
+                        self.assertFalse(out.exists())
+                        continue
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    self.assertEqual(json.loads(out.read_bytes())["merged"], expected)
+                    if binary == RUST:
+                        # Preserve a literal quoted << key when emitting YAML.
+                        saved, restored = root / "copy.yml", root / "restored.json"
+                        self.assertEqual(convert(RUST, src, saved).returncode, 0)
+                        self.assertEqual(convert(GO, saved, restored).returncode, 0)
+                        self.assertEqual(json.loads(restored.read_bytes())["merged"], expected)
+
+    def test_yaml_alias_reuse(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "test.yaml"
+            for count in (99, 100, 250):
+                src.write_text("plugins:\n - type: sequence\n   tag: main\n"
+                               "   args:\n   - exec: &ok accept\n" + "   - exec: *ok\n" * count)
+                for binary in (GO, RUST):
+                    with self.subTest(binary=binary, count=count):
+                        p = subprocess.run([binary, "config", "check", "-c", src],
+                                           capture_output=True, env=ENV, timeout=4)
+                        self.assertEqual(p.returncode, 0, p.stderr)
+
+    def test_yaml_merge_runtime(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "shared.yaml"
+            source.write_text("""plugins:
+  - &base
+    type: hosts
+    tag: base
+    args: &args
+      entries: ["a.test 192.0.2.1", "b.test 192.0.2.3"]
+  - <<: *base
+    tag: inherited
+  - tag: active
+    <<: *base
+    args:
+      <<: *args
+      entries: ["a.test 192.0.2.2"]
+  - type: sequence
+    tag: main
+    args:
+      - exec: $active
+      - matches: "!has_resp"
+        exec: $inherited
+""")
+            for binary in (GO, RUST):
+                with self.subTest(binary=binary):
+                    p = subprocess.run([binary, "config", "check", "-c", source],
+                                       capture_output=True, env=ENV, timeout=4)
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    result = resolve(binary, [], [("a.test", 1), ("b.test", 1)], settings=dict(include=[str(source)]))
+                    self.assertEqual(result[0][-1][-1], socket.inet_aton("192.0.2.2"))
+                    self.assertEqual(result[1][-1][-1], socket.inet_aton("192.0.2.3"))
+
     def test_config_formats_and_includes(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
