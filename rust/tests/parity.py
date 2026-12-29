@@ -5833,6 +5833,68 @@ $GENERATE 1-2 new$ A (
                         results.append((r.status, [r.getheader(k) for k in keys], r.read()))
                     finally:
                         c.close()
+                # Split the headers and body to exercise the case where
+                # routing completes before the POST body has arrived.
+                for path, expected in [("/dir", 307), ("/missing", 404), ("/endpoint", 405)]:
+                    c = HTTPConnection("127.0.0.1", port, timeout=3)
+                    try:
+                        c.putrequest("POST", path)
+                        c.putheader("Content-Length", "23")
+                        c.endheaders()
+                        sock = c.sock
+                        time.sleep(.02)
+                        c.send(b"X" * 23)
+                        first = c.getresponse()
+                        self.assertEqual(first.status, expected)
+                        first.read()
+                        c.request("GET", "/missing")
+                        second = c.getresponse()
+                        self.assertEqual(second.status, 404)
+                        self.assertEqual(second.read(), b"404 page not found\n")
+                        self.assertIs(c.sock, sock)
+                    finally:
+                        c.close()
+                for path, expect, close, code in [
+                    ("/dir", "bogus", False, 417), ("/dns", "unsupported", False, 417),
+                    ("/dir", "", False, 307), ("/dir", "100-Continue", False, 307),
+                    ("/missing", "100-continue", False, 404), ("/endpoint", "", True, 405),
+                ]:
+                    c = HTTPConnection("127.0.0.1", port, timeout=2)
+                    try:
+                        c.putrequest("POST", path)
+                        c.putheader("Content-Length", "23")
+                        c.putheader("Expect", expect)
+                        if close:
+                            c.putheader("Connection", "close")
+                        c.endheaders()
+                        if not expect and not close:
+                            c.send(b"X" * 23)
+                        r = c.getresponse()
+                        self.assertEqual((r.status, r.will_close), (code, bool(expect or close)))
+                        r.read()
+                    finally:
+                        c.close()
+                for method, path, code in [
+                    ("OPTIONS", "*", 417), ("CONNECT", "/missing", 404),
+                    ("CONNECT", "/dns", 400), ("POST", "/missing", 404),
+                ]:
+                    c = HTTPConnection("127.0.0.1", port, timeout=2)
+                    try:
+                        c.putrequest(method, path)
+                        if method == "OPTIONS":
+                            c.putheader("Expect", "bogus")
+                        if method == "POST":
+                            c.putheader("Connection", "keep-alive")
+                            c.putheader("Connection", "close")
+                            c.putheader("Content-Length", "23")
+                        c.endheaders()
+                        if method == "POST":
+                            self.assertTrue(select.select([c.sock], [], [], .8)[0])
+                        r = c.getresponse()
+                        self.assertEqual((r.status, r.will_close), (code, True))
+                        r.read()
+                    finally:
+                        c.close()
                 with socket.create_connection(("127.0.0.1", port), timeout=2) as stream:
                     stream.sendall("GET /dir?x=é&y=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".encode())
                     with HTTPResponse(stream) as r:

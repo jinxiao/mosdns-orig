@@ -334,6 +334,59 @@ fn route_error(method: &Method, allow: String) -> Result<Response<Full<Bytes>>, 
         .map_err(|_| StatusCode::BAD_REQUEST)
 }
 
+fn has_token(value: &hyper::header::HeaderValue, token: &[u8]) -> bool {
+    value
+        .as_bytes()
+        .split(|b| matches!(b, b',' | b' ' | b'\t'))
+        .any(|v| v.eq_ignore_ascii_case(token))
+}
+
+// For an HTTP/1 route miss or redirect the handler never reads the
+// request. Drain small uploads like net/http before reusing the socket.
+// Consume frames without retaining their contents, under the same read
+// deadline. HTTP/2 streams do not share the HTTP/1 framing constraint.
+async fn finish_route(
+    mut req: Request<Incoming>,
+    deadline: Instant,
+    mut reply: Response<Full<Bytes>>,
+) -> Response<Full<Bytes>> {
+    const LIMIT: u64 = 256 << 10;
+    if req.version() != hyper::Version::HTTP_11 || req.body().is_end_stream() {
+        return reply;
+    }
+    let skip = req.body().size_hint().lower() >= LIMIT
+        || req.method() == Method::CONNECT
+        || req
+            .headers()
+            .get_all(hyper::header::CONNECTION)
+            .iter()
+            .any(|v| has_token(v, b"close"))
+        || req
+            .headers()
+            .get(hyper::header::EXPECT)
+            .is_some_and(|v| !v.is_empty());
+    let drain = async {
+        let mut total = 0;
+        while let Some(frame) = req.body_mut().frame().await {
+            let Ok(frame) = frame else { return false };
+            if let Some(data) = frame.data_ref() {
+                total += data.len() as u64;
+                if total > LIMIT {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+    if skip || !timeout_at(deadline, drain).await.unwrap_or(false) {
+        reply.headers_mut().insert(
+            hyper::header::CONNECTION,
+            hyper::header::HeaderValue::from_static("close"),
+        );
+    }
+    reply
+}
+
 async fn handle(
     req: Request<Incoming>,
     deadline: Instant,
@@ -345,15 +398,6 @@ async fn handle(
     let routes = listener.http.as_ref().unwrap();
     let host = route_host(&req)?;
     let raw = req.uri().path();
-    if raw == "*" {
-        if req.method() == Method::OPTIONS {
-            return Response::builder()
-                .header("content-length", "0")
-                .body(Full::default())
-                .map_err(|_| BAD);
-        }
-        return Err(BAD);
-    }
     if req.version() != hyper::Version::HTTP_2 && !valid_encoding(raw) {
         let mut builder = Response::builder()
             .status(BAD)
@@ -368,6 +412,27 @@ async fn handle(
                 Full::new(Bytes::from_static(b"400 Bad Request"))
             })
             .map_err(|_| BAD);
+    }
+    if req.version() != hyper::Version::HTTP_2
+        && req
+            .headers()
+            .get(hyper::header::EXPECT)
+            .is_some_and(|v| !v.is_empty() && !has_token(v, b"100-continue"))
+    {
+        return Response::builder()
+            .status(StatusCode::EXPECTATION_FAILED)
+            .header("connection", "close")
+            .body(Full::default())
+            .map_err(|_| BAD);
+    }
+    if raw == "*" {
+        if req.method() == Method::OPTIONS {
+            return Response::builder()
+                .header("content-length", "0")
+                .body(Full::default())
+                .map_err(|_| BAD);
+        }
+        return Err(BAD);
     }
     let cleaned = if req.method() == Method::CONNECT {
         raw.into()
@@ -396,11 +461,15 @@ async fn handle(
             location.push('?');
             location.push_str(query);
         }
-        return redirect(req.method(), location);
+        let reply = redirect(req.method(), location)?;
+        return Ok(finish_route(req, deadline, reply).await);
     }
     let rules = match choice {
         Choice::Rules(rules) => rules,
-        Choice::Missing(allow) => return route_error(req.method(), allow),
+        Choice::Missing(allow) => {
+            let reply = route_error(req.method(), allow)?;
+            return Ok(finish_route(req, deadline, reply).await);
+        }
         Choice::Redirect => unreachable!("handled above"),
     };
     let path = std::borrow::Cow::<[u8]>::from(percent_decode_str(raw)).into_owned();
@@ -545,6 +614,7 @@ pub async fn serve(
         });
         let guard = Active(active.clone());
         let head = req.method() == Method::HEAD;
+        let close_connect = !h2 && req.method() == Method::CONNECT;
         let invalid_path = h2 && !valid_encoding(req.uri().path());
         let response = handle(req, deadline, listener.clone(), peer, meta.clone());
         async move {
@@ -566,6 +636,12 @@ pub async fn serve(
                     .body(Full::default())
                     .unwrap()
             });
+            if close_connect {
+                reply.headers_mut().insert(
+                    hyper::header::CONNECTION,
+                    hyper::header::HeaderValue::from_static("close"),
+                );
+            }
             if h2 && !head && reply.body().is_end_stream() {
                 reply
                     .headers_mut()
