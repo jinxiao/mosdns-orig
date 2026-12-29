@@ -2,16 +2,18 @@
 //! Use the same parser as serde-saphyr to locate complete plain or explicitly
 //! tagged scalars. Only generate numeric literals and escaped strings.
 use anyhow::{Context, Result, ensure};
+mod output;
 mod text;
 mod time;
 mod value;
+pub(super) use output::write;
 use serde_saphyr::granit_parser::{Event, Parser, ScalarStyle, Span};
 use serde_yaml_ng::Value;
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
 };
-pub(super) use time::{Output, display};
+pub(super) use time::display;
 
 // go-yaml selects UTF-16 only from a leading BOM. Unlike dotenv, YAML
 // rejects malformed pairs and odd trailing bytes instead of replacing them.

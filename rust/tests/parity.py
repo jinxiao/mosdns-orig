@@ -4933,6 +4933,65 @@ Time = 2026-01-01T01:02:03-00:00
                         self.assertEqual(reference["when"], "2024-02-29T01:02:03.04+05:30")
                         self.assertEqual(reference["mixed"]["$__toml_private_datetime"], "not a date")
 
+    def test_yaml_output_bytes(self):
+        samples = [
+            ("json", json.dumps({"z": 0, "X2": "yes", "x10": "Yes", "x01": "NO", "X1": "off",
+                                 "x1a": "on", "x1_": "key", "x_a": "quoted: text", "x": "é"})),
+            ("json", json.dumps({"x٣": 1, "x11": 2, "x9223372036854775808": 3,
+                                 "x2": 4, "x０": 1, "x10": 2, "x8m": 5})),
+            ("json", json.dumps({"text": ["", "True", "null", "~", "<<", "01", "09", "0o12",
+                                          "1_0", "1:32:19", "12:70", "1e4", "2026-1-1", "!ref",
+                                          "- arg", "---x", "a: b", "a #b", "'hi'", "a:b", "a#b"]})),
+            ("json", json.dumps({"items": ["\0\a\b\t\n\v\f\r\x1b\x1f\x7f\u0085\u00a0\u2028\u2029",
+                                           "quote\"\\\t", "你好😀", "\ufeffx", "\ufeffé中", "\ufeff\u00a0#é", "\n", "\n\n", "a\nb", "a\nb\n", "a\nb\n\n"]})),
+            ("json", '{"x":[null, 1, -0.0, 1e-6, 1e-5, 1e-4, 999999.5, 1000000, 1e20, 5e-324]}'),
+            ("json", json.dumps({"x": [[1, 2], [{"a": [1, {"b": True, "a": None}], "b": "ok"}],
+                                       {"nested": {"a": []}, "b": [[], {}, None]}, [[[1], 2], 3]]})),
+            ("json", json.dumps({"k" * 128: "short", "长" * 43: "long", "a\nb": "key", "": "empty"})),
+            ("yaml", "plugins:\n  - type: sequence\n    tag: main\n    args:\n"
+                     "      - matches: [qtype 1, '!has_resp']\n        exec: black_hole 192.0.2.17\n"),
+            ("yaml", "a: &v !!binary /w==\nb: [*v, !!binary QQ==]\ntext: !!str 08\n"
+                     "when: 2026-12-29\nmore: [.nan, .inf, -.inf, 18446744073709551615]\n"),
+            ("yaml", "long: !!binary " + base64.b64encode(b'\xff' * 125).decode()),
+            ("toml", "t=2026-12-29T12:34:56.550Z\na=2026-12-29\nb=12:34:56\n"
+                     "c=2026-12-29T12:34:56.550\n[[child]]\nx=[1.25, 1e9]"),
+            ("env", b"B=hi\nA.key=off\nA.val=007\nC=\xff\n"),
+            ("dotenv", 'P.list="one\\ntwo"\nP.name="a: b"\nother=foo\n'),
+            ("yaml", "{}"),
+        ]
+        for i, (source, value) in enumerate(samples):
+            with tempfile.TemporaryDirectory() as folder:
+                src = Path(folder) / ("in." + source)
+                src.write_bytes(value if isinstance(value, bytes) else value.encode())
+                for target in ("yaml", "yml"):
+                    with self.subTest(i=i, source=source, target=target):
+                        outputs = []
+                        for j, binary in enumerate((GO, RUST)):
+                            dest = src.with_name(f"out{j}.{target}")
+                            subprocess.run([binary, "config", "conv", "-i", src, "-o", dest],
+                                           env=ENV, capture_output=True, timeout=5, check=True)
+                            outputs.append(dest.read_bytes())
+                        self.assertEqual(*outputs)
+
+    def test_yaml_output_string_roundtrip(self):
+        # Some indentation indicators emitted by go-yaml in a sequence
+        # make its own reader reject or change the original scalar.
+        values = ["\ufeffxé中", "\ufeff\u00a0#é", "\n# text", "\nbar", "\n\nnext", "\t\nbar", " first\n second", "\n\tfirst",
+                  "x\u2028y", "x\u2029y", "a\r\nb", "a\n  ", "a \nb", "a\nb\n\n", "\n", "\n\n"]
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "in.json"
+            data = {"data": values, "nested": [{"a": v, "b": [v]} for v in values]}
+            src.write_text(json.dumps(data))
+            out = src.with_name("out.yaml")
+            subprocess.run([RUST, "config", "conv", "-i", src, "-o", out],
+                           env=ENV, capture_output=True, timeout=5, check=True)
+            for j, binary in enumerate((GO, RUST)):
+                with self.subTest(binary=binary):
+                    back = src.with_name(f"back{j}.json")
+                    subprocess.run([binary, "config", "conv", "-i", out, "-o", back],
+                                   env=ENV, capture_output=True, timeout=5, check=True)
+                    self.assertEqual(json.loads(back.read_bytes()), data)
+
     def test_toml_output_bytes(self):
         cases = [
             ("json", b'{"z": [1, 1e-10, 1e20, 5e-324, -0.0], "b":true, "a": "text"}'),

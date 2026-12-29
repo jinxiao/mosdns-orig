@@ -316,70 +316,6 @@ pub(super) fn read(path: &str, target: &str) -> Result<Value> {
     settings(read_fields(path)?, target)
 }
 
-// serde_yaml_ng only emits local tags (!binary). Write the standard
-// !!binary tag at the relevant leaves, never by replacing user text.
-pub(super) fn yaml(value: &Value) -> Result<String> {
-    fn contains_binary(v: &Value) -> bool {
-        match v {
-            Value::Tagged(_) => true,
-            Value::Mapping(map) => map.values().any(contains_binary),
-            _ => false,
-        }
-    }
-    fn emit(out: &mut String, map: &Mapping, indent: &str) -> Result<()> {
-        for (key, value) in map {
-            let key = serde_yaml_ng::to_string(key)?;
-            let key = key.trim_end();
-            if key.len() > 1024 {
-                writeln!(out, "{indent}? {key}")?;
-                write!(out, "{indent}:")?;
-            } else {
-                write!(out, "{indent}{key}:")?;
-            }
-            match value {
-                Value::Mapping(child) => {
-                    out.push('\n');
-                    emit(out, child, &format!("{indent}  "))?;
-                }
-                // Keep text on one line. Indenting every embedded
-                // newline can multiply an expanded value by the depth.
-                Value::String(text) => {
-                    out.push_str(" \"");
-                    for c in text.chars() {
-                        match c {
-                            '"' | '\\' => {
-                                out.push('\\');
-                                out.push(c);
-                            }
-                            '\n' => out.push_str("\\n"),
-                            '\r' => out.push_str("\\r"),
-                            '\t' => out.push_str("\\t"),
-                            '\u{2028}' | '\u{2029}' | '\u{feff}' | '\u{fffe}' | '\u{ffff}' => {
-                                write!(out, "\\u{:04X}", c as u32)?;
-                            }
-                            c if c.is_control() => write!(out, "\\u{:04X}", c as u32)?,
-                            c => out.push(c),
-                        }
-                    }
-                    out.push_str("\"\n");
-                }
-                Value::Tagged(binary) => {
-                    let data = binary.value.as_str().context("invalid binary value")?;
-                    writeln!(out, " !!binary {data}")?;
-                }
-                _ => anyhow::bail!("invalid dotenv value"),
-            }
-        }
-        Ok(())
-    }
-    if !contains_binary(value) {
-        return Ok(serde_yaml_ng::to_string(value)?);
-    }
-    let mut out = String::new();
-    emit(&mut out, value.as_mapping().context("expected a map")?, "")?;
-    Ok(out)
-}
-
 // Rewriting a dotenv file keeps the expanded bytes. Validate the same
 // path hierarchy and flattened key collisions as for text-only inputs.
 pub(super) fn transcode(path: &str) -> Result<Vec<u8>> {
@@ -430,7 +366,7 @@ fn sorted(map: &Mapping) -> Result<BTreeMap<String, &Value>> {
 // Go's default %v for float64 uses shortest, round-to-even digits and
 // switches to scientific notation outside decimal exponents -4..=5.
 // Reuse Ryū's digits rather than rounding the mantissa a second time.
-fn float(out: &mut String, value: f64) {
+pub(super) fn float(out: &mut String, value: f64) {
     if value.is_nan() {
         out.push_str("NaN");
         return;
@@ -625,7 +561,7 @@ mod tests {
         raw.push(b'"');
         let mut value = settings(parse(&raw).unwrap(), "yaml").unwrap();
         prepare(&mut value, Target::Yaml).unwrap();
-        let output = yaml(&value).unwrap();
+        let output = crate::cli::yaml::write(&value).unwrap();
         assert!(output.contains("b: !!binary /w=="));
         assert!(output.len() < 50_000);
         assert!(output.contains(&format!("m: \"{}\"", "\\n".repeat(16_384))));

@@ -88,9 +88,7 @@ fn write(path: &str, mut value: Value, source: Option<&str>) -> Result<()> {
     let data = match ext {
         "yaml" | "yml" if replace => return save(path, DEFAULT_YAML.as_bytes(), None),
         "toml" if replace => return save(path, DEFAULT_TOML.as_bytes(), None),
-        "yaml" | "yml" if source.is_some_and(is_dotenv) => dotenv::yaml(&value)?,
-        // Literal << keys must stay quoted when the output is read back.
-        "yaml" | "yml" => serde_saphyr::to_string(&yaml::Output(&value))?,
+        "yaml" | "yml" => yaml::write(&value)?,
         "toml" => toml_output::write(&value)?,
         "json" => json::write(&value)?,
         "env" | "dotenv" => return save(path, &dotenv::encode(&value)?, source),

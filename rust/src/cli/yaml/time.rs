@@ -2,7 +2,6 @@
 //! plugin fields. Quoted dates remain strings unless explicitly tagged.
 use anyhow::{Context, Result, ensure};
 use regex::Regex;
-use serde::{Serialize, Serializer, ser::Error};
 use serde_yaml_ng::{
     Value,
     value::{Tag, TaggedValue},
@@ -138,44 +137,4 @@ pub(super) fn resolve(value: &mut Value, mask: &Value, target: &str) -> Result<(
         _ => {}
     }
     Ok(())
-}
-
-// Serialize globally tagged YAML dates, retaining
-// the distinction from a string with exactly the same RFC3339 spelling.
-pub(in crate::cli) struct Output<'a>(pub(in crate::cli) &'a Value);
-impl Serialize for Output<'_> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self.0 {
-            Value::Mapping(m) => serializer.collect_map(m.iter().map(|(k, v)| (k, Output(v)))),
-            Value::Sequence(seq) => serializer.collect_seq(seq.iter().map(Output)),
-            Value::Tagged(t) if t.tag == "binary" => {
-                let text = t
-                    .value
-                    .as_str()
-                    .ok_or_else(|| S::Error::custom("invalid binary data"))?;
-                serde_saphyr::Tagged(text, Some("tag:yaml.org,2002:binary".into()))
-                    .serialize(serializer)
-            }
-            Value::Tagged(t) if t.tag == "timestamp" => {
-                let text = t
-                    .value
-                    .as_str()
-                    .ok_or_else(|| S::Error::custom("invalid timestamp"))?;
-                serde_saphyr::Tagged(text, Some("tag:yaml.org,2002:timestamp".into()))
-                    .serialize(serializer)
-            }
-            // Go formats YAML floats with the shortest %g spelling.
-            // Below 1e6 an integral float is read back as an integer
-            // (including -0). Keep the original type until this point.
-            Value::Number(n) if n.is_f64() => {
-                let f = n.as_f64().unwrap();
-                if f.abs() < 1e6 && f.fract() == 0.0 {
-                    serializer.serialize_i64(f as i64)
-                } else {
-                    serializer.serialize_f64(f)
-                }
-            }
-            other => other.serialize(serializer),
-        }
-    }
 }
