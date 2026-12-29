@@ -559,17 +559,17 @@ impl Drop for Active {
     }
 }
 
-// A malformed percent escape is a transport parse error in net/http,
+// Malformed request targets and excess leading lines fail in net/http
 // before a request (including its method) reaches the handler.
 #[derive(Debug)]
-struct InvalidPath(Option<h2::Error>);
+struct InvalidTarget(Option<h2::Error>);
 
-impl std::fmt::Display for InvalidPath {
+impl std::fmt::Display for InvalidTarget {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("invalid URL escape")
+        f.write_str("invalid HTTP request line")
     }
 }
-impl std::error::Error for InvalidPath {
+impl std::error::Error for InvalidTarget {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         self.0.as_ref().map(|err| err as &dyn std::error::Error)
     }
@@ -630,7 +630,11 @@ pub async fn serve(
             state.busy += 1;
             if let Some(headers) = &mut state.headers {
                 let uri = req.uri().path_and_query().map_or("", |v| v.as_str());
-                original = headers.start(req.body().size_hint().exact(), uri);
+                original = headers.start(
+                    req.body().size_hint().exact(),
+                    uri,
+                    req.method() == Method::POST,
+                );
                 if let Some(limit) = state.header_deadline.take() {
                     deadline = limit;
                 }
@@ -656,17 +660,13 @@ pub async fn serve(
             // Go rejects invalid percent escapes before dispatching the
             // HTTP/2 stream. Hyper propagates the reason as RST_STREAM.
             if invalid_path {
-                return Err(InvalidPath(
+                return Err(InvalidTarget(
                     h2.then(|| h2::Error::from(h2::Reason::PROTOCOL_ERROR)),
                 ));
             }
             let mut consumed = false;
-            let response = match original {
-                Ok(target) => {
-                    handle(req, target, deadline, listener, peer, meta, &mut consumed).await
-                }
-                Err(()) => Err(StatusCode::BAD_REQUEST),
-            };
+            let target = original.map_err(|_| InvalidTarget(None))?;
+            let response = handle(req, target, deadline, listener, peer, meta, &mut consumed).await;
             if chunked && consumed {
                 _guard.0.send_modify(|state| {
                     if let Some(headers) = &mut state.headers {
@@ -725,7 +725,7 @@ pub async fn serve(
                 // HEAD. Never append a response on other service or I/O errors.
                 Err(ref e)
                     if std::error::Error::source(e)
-                        .is_some_and(|cause| cause.is::<InvalidPath>()) =>
+                        .is_some_and(|cause| cause.is::<InvalidTarget>()) =>
                 {
                     stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n400 Bad Request").await?;
                     stream.shutdown().await

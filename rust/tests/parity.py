@@ -5865,6 +5865,37 @@ $GENERATE 1-2 new$ A (
             with self.subTest(method=methods[i//len(paths)], path=paths[i%len(paths)]):
                 self.assertEqual(go, rust)
 
+    def test_serve_mux_leading_lines(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        plugins = [sequence("main", "reject 3"), dict(type="http_server",
+                   args=dict(listen=f"127.0.0.1:{port}", entries=[dict(path="/dns", exec="main")]))]
+        def check(*_):
+            for previous in ("first", "GET", "POST", "chunked", "trailers"):
+                for prefix in (b"", b"\n", b"\r", b"\n\r", b"\r\r\n", b"\r"*4,
+                               b"\r\n\r\n", b"\n\r\r\n", b"\n"*5, b"\r\n\r\r\n"):
+                    start = b""
+                    if previous in ("chunked", "trailers"):
+                        last = b"X-Last: hi\r\n" if previous == "trailers" else b""
+                        start = (b"POST /missing HTTP/1.1\r\nHost: localhost\r\n"
+                                 b"Transfer-Encoding: chunked\r\n\r\n5\r\n /#<>\r\n0\r\n" + last + b"\r\n")
+                    elif previous != "first":
+                        start = previous.encode() + b" /missing HTTP/1.1\r\nHost: localhost\r\n\r\n"
+                    with socket.create_connection(("127.0.0.1", port), timeout=3) as stream:
+                        stream.sendall(start + prefix + b"GET /missing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                        with stream.makefile("rb") as reader:
+                            if start:
+                                self.assertTrue(reader.readline().startswith(b"HTTP/1.1 404 "))
+                                while reader.readline().strip():
+                                    pass
+                                self.assertEqual(reader.read(19), b"404 page not found\n")
+                            allowed = 4 if previous in ("POST", "chunked", "trailers") else 0
+                            code = 404 if len(prefix) <= allowed else 400
+                            self.assertEqual(int(reader.readline().split()[1]), code, (previous, prefix))
+        for binary in (GO, RUST):
+            resolve(binary, plugins, [], exchange=check)
+
     def test_serve_mux_responses(self):
         paths = [
             "/missing", "/endpoint", "/dns", "/dns//foo", "/dir?a=1&bob=2", "/dir/",

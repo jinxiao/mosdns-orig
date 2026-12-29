@@ -7,6 +7,8 @@ pub(super) struct Headers {
     line: super::line::Line,
     remaining: u64,
     started: bool,
+    leading: usize,
+    after_post: bool,
     newline: bool,
     chunked: bool,
     buffered: bool,
@@ -19,11 +21,22 @@ impl Headers {
         let skip = self.remaining.min(data.len() as u64) as usize;
         self.remaining -= skip as u64;
         let mut n = data.len();
-        for (i, &b) in data[skip..].iter().enumerate() {
+        // In a chunked upload a previous delimiter could have been
+        // payload. Only the run after the final delimiter counts.
+        if self.chunked && n != 0 {
+            self.leading = 0;
+        }
+        for (i, byte) in data[skip..].iter_mut().enumerate() {
+            let b = *byte;
             // Hyper skips leading empty lines. Send them together without
             // repeatedly rescanning a growing prefix or crossing a body.
             if !self.started && !self.chunked {
                 if matches!(b, b'\r' | b'\n') {
+                    // net/http counts standalone CR too. Hyper only
+                    // accepts CRLF or LF. Normalize known prefix bytes,
+                    // never header, body or chunk framing bytes.
+                    *byte = b'\n';
+                    self.leading = self.leading.saturating_add(1);
                     continue;
                 }
                 self.started = true;
@@ -31,12 +44,11 @@ impl Headers {
             if b == b'\n' && self.newline {
                 n = skip + i + 1;
                 // A chunked payload can contain arbitrary runs of CR/LF.
-                // Pass them together, stopping before any next request.
+                // Only coalesce LF. A standalone CR following the
+                // final delimiter needs handling after body_complete.
                 if self.chunked {
-                    n += data[n..]
-                        .iter()
-                        .take_while(|&&b| matches!(b, b'\n' | b'\r'))
-                        .count();
+                    self.leading = data[n..].iter().take_while(|&&b| b == b'\n').count();
+                    n += self.leading;
                 }
                 break;
             }
@@ -52,13 +64,27 @@ impl Headers {
     }
 
     // Called only after Hyper has parsed and validated a complete header.
-    pub fn start(&mut self, length: Option<u64>, target: &str) -> Result<Option<String>, ()> {
+    pub fn start(
+        &mut self,
+        length: Option<u64>,
+        target: &str,
+        post: bool,
+    ) -> Result<Option<String>, ()> {
+        // Like net/http, tolerate up to four extra CR or LF bytes
+        // immediately after a POST, including across fragmented reads.
+        let allowed = if self.after_post { 4 } else { 0 };
+        let leading = std::mem::take(&mut self.leading);
+        self.after_post = post;
         self.remaining = length.unwrap_or_default();
         self.chunked = length.is_none();
         self.buffered = false;
         self.started = false;
         self.newline = false;
-        self.line.finish(target)
+        let original = self.line.finish(target)?;
+        if leading > allowed {
+            return Err(());
+        }
+        Ok(original)
     }
 
     pub fn body_complete(&mut self) {
@@ -158,7 +184,7 @@ mod tests {
                 &mut h,
                 &mut b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec(),
             );
-            h.start(None, "/").unwrap();
+            h.start(None, "/", true).unwrap();
             let mut body = *b"5\r\n /#<>\r\n0\r\n\r\n";
             consume(&mut h, &mut body);
             assert_eq!(&body, b"5\r\n /#<>\r\n0\r\n\r\n");
@@ -167,7 +193,7 @@ mod tests {
         consume(&mut h, &mut b"GET /dns-".to_vec());
         assert!(h.buffered());
         consume(&mut h, &mut b"query HTTP/1.1\r\n\r\n".to_vec());
-        assert!(h.start(Some(0), "/dns-query").unwrap().is_none());
+        assert!(h.start(Some(0), "/dns-query", false).unwrap().is_none());
         assert!(!h.buffered());
     }
 
@@ -177,7 +203,7 @@ mod tests {
         let mut bytes = vec![b'\n'; 8000];
         bytes.extend_from_slice(b"POST / HTTP/1.1\r\nContent-Length: 4\r\n\r\n\r\n\r\n");
         assert_eq!(h.receive(&mut bytes), bytes.len() - 4);
-        h.start(Some(4), "/").unwrap();
+        assert!(h.start(Some(4), "/", true).is_err());
         let tail = bytes.len() - 4;
         assert_eq!(h.receive(&mut bytes[tail..]), 4);
         assert!(!h.buffered());
@@ -186,9 +212,35 @@ mod tests {
     #[test]
     fn chunked_newlines_are_consumed_in_one_read() {
         let mut h = Headers::default();
-        h.start(None, "/").unwrap();
+        h.start(None, "/", true).unwrap();
         let mut data = [b'\n'; 8192];
         assert_eq!(h.receive(&mut data), data.len());
+    }
+
+    #[test]
+    fn post_prefix_after_chunked_body() {
+        let data = b"4\r\n\r\r\n\n\r\n0\r\nX-Last: x\r\n\r\n";
+        for split in 0..=data.len() {
+            let mut h = Headers::default();
+            h.start(None, "/", true).unwrap();
+            let mut before = data[..split].to_vec();
+            consume(&mut h, &mut before);
+            assert_eq!(&before, &data[..split]);
+            let mut rest = data[split..].to_vec();
+            rest.extend_from_slice(b"\n\r\r\nGET / HTTP/1.1\r\n\r\n");
+            let mut used = 0;
+            while used < data.len() - split {
+                used += h.receive(&mut rest[used..]);
+            }
+            assert_eq!(&rest[..data.len() - split], &data[split..]);
+            h.body_complete();
+            consume(&mut h, &mut rest[used..]);
+            assert_eq!(
+                &rest[data.len() - split..],
+                b"\n\n\n\nGET / HTTP/1.1\r\n\r\n"
+            );
+            assert!(h.start(Some(0), "/", false).unwrap().is_none());
+        }
     }
 
     #[test]
@@ -198,13 +250,13 @@ mod tests {
             let mut h = Headers::default();
             consume(&mut h, &mut data[..split].to_vec());
             consume(&mut h, &mut data[split..].to_vec());
-            h.start(Some(9), "/").unwrap();
+            assert!(h.start(Some(9), "/", true).is_err());
             let mut buffer = *b"X /#<\r\n\r\nGET /<b>?x=# HTTP/1.1\r\n\r\n";
             consume(&mut h, &mut buffer);
             assert_eq!(&buffer[..9], b"X /#<\r\n\r\n");
             assert!(h.buffered());
             assert_eq!(
-                h.start(Some(0), "/~b~?x=~").unwrap().as_deref(),
+                h.start(Some(0), "/~b~?x=~", false).unwrap().as_deref(),
                 Some("/<b>?x=#")
             );
             assert!(!h.buffered());
