@@ -22,7 +22,7 @@ pub(crate) fn prepare(root: &mut Value, target: Target) -> Result<()> {
     if root.is_null() {
         *root = Value::Mapping(Mapping::new());
     }
-    if target != Target::Load && needs_selection(root, 0) {
+    if needs_selection(root, 0) {
         select_maps(root)?;
     }
     let mut remaining = MAX_PARENTS;
@@ -405,7 +405,9 @@ fn visit(
     };
     ensure!(within_limit, "configuration nesting too deep");
     match value {
-        Value::Tagged(t) if t.tag == WHOLE_MAP && target != Target::Load => {
+        Value::Tagged(t) if t.tag == WHOLE_MAP => {
+            // A selected map is a literal value, just like a list item.
+            // Expand no internal dots before unknown-field validation.
             visit(&mut t.value, target, false, depth, remaining)?;
         }
         Value::Mapping(map) => {
@@ -554,8 +556,11 @@ fn whole_map(value: Value) -> Value {
 fn merge(dst: &mut Mapping, key: Value, item: Value, target: Target) -> Result<()> {
     if let Some(existing) = dst.get_mut(&key) {
         match (existing, item) {
-            (Value::Tagged(t), _) if target != Target::Load && t.tag == WHOLE_MAP => {}
-            (left, Value::Tagged(t)) if target != Target::Load && t.tag == WHOLE_MAP => {
+            (Value::Tagged(t), right)
+                if t.tag == WHOLE_MAP && (target != Target::Load || right.is_null()) => {}
+            (left, Value::Tagged(t))
+                if t.tag == WHOLE_MAP && (target != Target::Load || !left.is_mapping()) =>
+            {
                 *left = Value::Tagged(t);
             }
             (Value::Mapping(parent), Value::Mapping(children)) => {

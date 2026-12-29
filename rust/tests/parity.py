@@ -6889,6 +6889,58 @@ date: 2026-12-01
                              settings={"unused": {"a": None, "b": {}}, "log.level": {}})
             self.assertEqual(result[0][-1][-1], socket.inet_aton("192.0.2.9"))
 
+    def test_config_dotted_map_over_leaf(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            src, inc = root / "entry.json", root / "include.yaml"
+            inc.write_text("include: [entry.json]\n")
+            for value in ("bad", False, 3, [], ["entry"]):
+                for name, mapping, ok in (
+                    ("sampling", {}, True), ("sampling", {"initial": 3}, True),
+                    ("sampling", {"unknown": None}, False), ("sampling", {"enabled": "bad"}, False),
+                    ("buffer", {"enabled": False}, True), ("rotation", {"max_size": 1}, True),
+                    ("level", {}, False), ("args", {"duration": 1}, True),
+                    ("args", {"duration": "bad"}, False),
+                ):
+                    nested = {name: value}
+                    if name == "args":
+                        nested["type"] = "sleep"
+                    parent = "plugins" if name == "args" else "log"
+                    config = {parent: nested, parent.upper() + "." + name: mapping}
+                    for data in (config, dict(reversed(config.items()))):
+                        src.write_text(json.dumps(data))
+                        for path in (src, inc):
+                            for binary in (GO, RUST):
+                                with self.subTest(binary=binary, config=data, path=path):
+                                    p = subprocess.run([binary, "config", "check", "-c", path],
+                                                       cwd=root, capture_output=True, env=ENV, timeout=5)
+                                    self.assertEqual(p.returncode == 0, ok, p.stderr)
+            for binary in (GO, RUST):
+                answer = resolve(binary, [sequence("main", "black_hole 192.0.2.71")],
+                                 [("sampling.test", 1)], log=root / f"sampling-{binary == RUST}.log",
+                                 log_options={"sampling": False},
+                                 settings={"log.sampling": {"enabled": True, "initial": 5}})
+                self.assertEqual(answer[0][-1][1], socket.inet_aton("192.0.2.71"))
+
+    def test_config_selected_literal_fields(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            src, inc = root / "entry.json", root / "include.yaml"
+            inc.write_text("include: [entry.json]\n")
+            for field, ok in (({"health_check.enabled": True}, False),
+                              ({"health_check": {"enabled": True}}, True)):
+                args = {"upstreams": [{"addr": "127.0.0.1:53"}], **field}
+                for flat, nested in ((args, False), (args, []), (args, None), (None, args)):
+                    doc = {"plugins": {"type": "forward", "args": nested}, "plugins.args": flat}
+                    for data in (doc, dict(reversed(doc.items()))):
+                        src.write_text(json.dumps(data))
+                        for path in (src, inc):
+                            for binary in (GO, RUST):
+                                with self.subTest(binary=binary, config=data, path=path):
+                                    p = subprocess.run([binary, "config", "check", "-c", path],
+                                                       cwd=root, capture_output=True, env=ENV, timeout=5)
+                                    self.assertEqual(p.returncode == 0, ok, p.stderr)
+
     def test_config_dotted_null_mappings(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "entry.yml"
