@@ -4976,6 +4976,51 @@ Time = 2026-01-01T01:02:03-00:00
                             outputs.append(dest.read_bytes())
                         self.assertEqual(*outputs)
 
+    def test_yaml_unicode_layout(self):
+        lines = [
+            "a: hi\nb: 2\n", "a:\n  b: hi\n", "a: one # note\nb: two\n",
+            "a: [one,\n  two]\n", "a: 'abc\n  foo'\nb: two\n",
+            "a: 2026-01-02\n  03:04:05\n", "a: &t 2026-01-02\n  03:04:05\nb: *t\n",
+            "a: hello\r\n  world\nb: |-\n  hello\r\n  world\n",
+            "a: plain\n  more\n", "name: &k hello\n*k: world\nv: one\n  two\n",
+            "a: |\n  hello\n  world\n", "a: >-\n  hello\n  world\n",
+            "a: >+ # text\n  hello\n\n  world\n\nb: two\n",
+            "'a| # key': |- # |\n  abc\nb: ok\n", "'a> # key': >\n  abc\nb: ok\n",
+            "a: |+\n\nb: ok\n", "a: |\n  x\n  y",
+            "a: |2-\n   indented\n  world\nb: two\n",
+            "a: |+\n\n  hello\n   extra\n  text\n\n",
+            "a: &x >-\n  中文\n  text\nb: *x\n",
+            "a: |\n  a # text\n  b\n---\nb: next\n",
+            "rows:\n  - tag: x\n    value: >\n      hello\n      world\n    other: ok\n",
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "in.yaml"
+            for sep in ("\x85", "\u2028", "\u2029"):
+                for i, text in enumerate(lines):
+                    with self.subTest(sep=ord(sep), case=i):
+                        src.write_text(text.replace("\n", sep))
+                        outputs = []
+                        for j, exe in enumerate((GO, RUST)):
+                            out = src.with_name(f"out{j}-{i}-{ord(sep)}.json")
+                            subprocess.run([exe, "config", "conv", "-i", src, "-o", out],
+                                           env=ENV, capture_output=True, timeout=5, check=True)
+                            outputs.append(out.read_bytes())
+                        self.assertEqual(*outputs)
+
+    def test_yaml_unicode_layout_runtime(self):
+        source = ("# local rule\nplugins:\n  - tag: main\n    type: sequence\n"
+                  "    args:\n      - exec: |-\n          black_hole 192.0.2.12\n")
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "include.yml"
+            for sep in ("\x85", "\u2028", "\u2029"):
+                src.write_text(source.replace("\n", sep))
+                for exe in (GO, RUST):
+                    with self.subTest(sep=ord(sep), exe=exe):
+                        subprocess.run([exe, "config", "check", "-c", src], env=ENV,
+                                       capture_output=True, timeout=5, check=True)
+                        result = resolve(exe, [], [("a.test", 1)], settings=dict(include=[str(src)]))
+                        self.assertEqual(result[0][-1][-1], socket.inet_aton("192.0.2.12"))
+
     def test_yaml_quoted_line_breaks(self):
         # Raw NEL folds like LF. LS and PS survive, but the indentation
         # added by the Go emitter is layout. Escapes always stay literal.

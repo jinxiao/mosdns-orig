@@ -147,3 +147,161 @@ pub(super) fn normalize<'a>(data: &'a str, budget: &serde_saphyr::Budget) -> Res
     edits.output.push_str(&data[edits.last..]);
     Ok(edits.output.into())
 }
+
+// Granit treats Unicode breaks as content even between keys. Locate tokens
+// on an LF copy, then recover the original breaks inside multiline scalars.
+// Alias normalization can insert blanks, so match breaks in order rather
+// than using offsets from the unmodified file.
+pub(super) fn layout<'a>(data: &'a str, budget: &serde_saphyr::Budget) -> Result<Cow<'a, str>> {
+    if !data.contains(UNICODE) {
+        return Ok(data.into());
+    }
+    let lf = data.replace(UNICODE, "\n");
+    let input = super::alias_keys(&lf, budget)?;
+    let mut separators = input
+        .match_indices('\n')
+        .zip(data.matches(['\n', '\u{85}', '\u{2028}', '\u{2029}']))
+        .filter_map(|((i, _), s)| (s != "\n").then_some((i, s)))
+        .peekable();
+    let mut output = String::new();
+    let mut last = 0;
+    let mut previous_end = 0;
+    let mut remaining = budget.max_total_scalar_bytes;
+    let mut depth = 0;
+    for item in Parser::new_from_str(&input).take(budget.max_events) {
+        let (event, span) = item.map_err(|_| anyhow::anyhow!("invalid YAML layout"))?;
+        let style = match event {
+            Event::DocumentEnd { .. } => break,
+            Event::MappingStart { .. } | Event::SequenceStart { .. } => {
+                depth += 1;
+                ensure!(depth <= budget.max_depth, "YAML nesting too deep");
+                continue;
+            }
+            Event::MappingEnd { .. } | Event::SequenceEnd { .. } => {
+                depth -= 1;
+                continue;
+            }
+            Event::Scalar { style, .. } => style,
+            _ => continue,
+        };
+        let Some(mut range) = span.byte_range() else {
+            continue;
+        };
+        // A quoted key on this line can itself contain "| #". Its
+        // bytes cannot be part of the following scalar's header.
+        let lower = previous_end.max(last);
+        previous_end = range.end;
+        ensure!(range.start >= lower, "overlapping YAML tokens");
+        let block = matches!(
+            style,
+            ScalarStyle::Literal { .. } | ScalarStyle::Folded { .. }
+        );
+        if block {
+            // Block spans start at the first content character. Include
+            // the header and any preceding empty lines in the replacement.
+            let prefix = input[lower..range.start].trim_end_matches([' ', '\t', '\r', '\n']);
+            let line = prefix.rsplit(['\n', '\r']).next().unwrap_or_default();
+            let marker = if matches!(style, ScalarStyle::Literal { .. }) {
+                '|'
+            } else {
+                '>'
+            };
+            let Some(pos) = line.match_indices(marker).find_map(|(pos, _)| {
+                let tail = line[pos + 1..]
+                    .trim_start_matches(|ch: char| matches!(ch, '+' | '-' | '1'..='9'));
+                (tail.is_empty() || tail.trim_start_matches([' ', '\t']).starts_with('#'))
+                    .then_some(pos)
+            }) else {
+                continue;
+            };
+            range.start = lower + prefix.len() - line.len() + pos;
+        }
+        while separators.next_if(|&(i, _)| i < range.start).is_some() {}
+        if separators.peek().is_none_or(|&(i, _)| i >= range.end) {
+            continue;
+        }
+        ensure!(range.len() <= remaining, "YAML scalar budget exceeded");
+        let mut raw = String::new();
+        let mut pos = range.start;
+        while let Some((i, s)) = separators.next_if(|&(i, _)| i < range.end) {
+            raw.push_str(&input[pos..i]);
+            raw.push_str(s);
+            pos = i + 1;
+        }
+        raw.push_str(&input[pos..range.end]);
+        // Except after CR (two line breaks, not CRLF), NEL folds like LF.
+        // Preserve the plain spelling to keep
+        // its implicit type, e.g. a date and time on separate lines.
+        if matches!(style, ScalarStyle::Plain { .. })
+            && !raw.contains(['\u{2028}', '\u{2029}'])
+            && !raw.contains("\r\u{85}")
+        {
+            continue;
+        }
+        let replacement = match style {
+            ScalarStyle::Plain { .. } => quoted(&raw.replace('\'', "''"), false),
+            ScalarStyle::SingleQuoted { .. } | ScalarStyle::DoubleQuoted { .. } => {
+                let double = matches!(style, ScalarStyle::DoubleQuoted { .. });
+                let quote = if double { '"' } else { '\'' };
+                let body = raw
+                    .strip_prefix(quote)
+                    .and_then(|s| s.strip_suffix(quote))
+                    .ok_or_else(|| anyhow::anyhow!("invalid quoted YAML scalar"))?;
+                quoted(body, double)
+            }
+            _ => {
+                // Leave the following key and its indentation on a new line.
+                let body = block_value(&raw, span.indent.unwrap_or(span.start.col()))?;
+                if let Some(i) = input[range.clone()].rfind(['\r', '\n']) {
+                    let end = range.start + i;
+                    if input[end..range.end].trim().is_empty() {
+                        range.end = end;
+                    }
+                }
+                serde_json::to_string(&body)?
+                    .replace('\u{2028}', r"\L")
+                    .replace('\u{2029}', r"\P")
+            }
+        };
+        ensure!(
+            replacement.len() <= remaining,
+            "YAML scalar budget exceeded"
+        );
+        remaining -= replacement.len();
+        output.push_str(&input[last..range.start]);
+        output.push_str(&replacement);
+        last = range.end;
+    }
+    output.push_str(&input[last..]);
+    Ok(output.into())
+}
+
+// Only pass an isolated block to the YAML 1.1 scalar decoder. Fix its
+// indent to one column, so the entire body stays literal text even when
+// the original block belonged to a deeply nested mapping.
+fn block_value(raw: &str, indent: usize) -> Result<String> {
+    let raw = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let header = raw.split(line).next().unwrap_or_default();
+    let mut block = String::new();
+    block.push(if raw.starts_with('|') { '|' } else { '>' });
+    block.push('1');
+    if let Some(c) = header
+        .split_whitespace()
+        .next()
+        .and_then(|h| h.chars().find(|&c| matches!(c, '+' | '-')))
+    {
+        block.push(c);
+    }
+    block.push('\n');
+    for part in raw[header.len()..]
+        .strip_prefix(line)
+        .unwrap_or_default()
+        .split_inclusive(line)
+    {
+        let n = part.bytes().take(indent).take_while(|&b| b == b' ').count();
+        block.push(' ');
+        block.push_str(&part[n..]);
+    }
+    serde_yaml_ng::from_str::<String>(&block)
+        .map_err(|_| anyhow::anyhow!("invalid YAML block scalar"))
+}

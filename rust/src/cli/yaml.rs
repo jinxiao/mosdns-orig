@@ -366,7 +366,8 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
     let budget = serde_saphyr::Budget::default();
     let normalized = alias_keys(data, &budget)?;
     let quoted = breaks::normalize(&normalized, &budget)?;
-    let data = quoted.as_ref();
+    let layout = breaks::layout(&quoted, &budget)?;
+    let data = layout.as_ref();
     let mut edits = Edits {
         data,
         output: String::new(),
