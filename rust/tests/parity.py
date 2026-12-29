@@ -1356,6 +1356,7 @@ class Parity(unittest.TestCase):
         # Go stores original targets in memory but packs them on both output
         # and dump. Restoring a dump therefore consumes one escape layer.
         opt = bytes.fromhex("00002904b0000000000000")
+        dnssec = bytes.fromhex("00002904b0000080000000")
         prefix = b"\x00\x5c\x01\x02"
         cases = [
             (br"https://h.test/\097", b"https://h.test/a", b"https://h.test/a"),
@@ -1363,6 +1364,7 @@ class Parity(unittest.TestCase):
             (br"urn:a\000\255\z", b"urn:a\0\xffz", b"urn:a\0\xffz"),
             (b"urn:a\\", b"urn:a", b"urn:a"), (b"urn:a", b"urn:a", b"urn:a"),
             (br"urn:a\\097", br"urn:a\097", b"urn:aa"),  # mixed ANY answer
+            (br"urn:a\\097", br"urn:a\097", b"urn:aa"),  # unsigned answer to DO
         ]
         for writer, reader in [(GO, GO), (RUST, GO), (GO, RUST), (RUST, RUST)]:
             with self.subTest(writer=writer, reader=reader), tempfile.TemporaryDirectory() as folder, \
@@ -1372,13 +1374,15 @@ class Parity(unittest.TestCase):
                 path = str(Path(folder) / "uri.dump")
                 def plugins(last):
                     return [dict(type="cache", tag="store", args=dict(dump_file=path)),
-                            dict(type="redirect", tag="alias", args=dict(rules=[f"{c}.src.test {c}.dst.test" for c in "abcdef"])),
+                            dict(type="redirect", tag="alias", args=dict(rules=[f"{c}.src.test {c}.dst.test" for c in "abcdefg"])),
                             sequence("main", "$alias", "$store", dict(matches="has_resp", exec="accept"), last)]
                 def check(client, addr, restored):
                     for i, (raw, once, twice) in enumerate(cases):
-                        for seq, (host, extra) in enumerate([(b"dst", b""), (b"dst", opt), (b"src", b"")]):
+                        mixed = i == len(cases) - 2
+                        do = i == len(cases) - 1
+                        for seq, host in enumerate([b"dst", b"dst", b"src"]):
+                            extra = dnssec if do else (opt if seq == 1 else b"")
                             name = b"\x01" + bytes([97+i]) + b"\x03" + host + b"\x04test\0"
-                            mixed = i == len(cases) - 1
                             question = name + struct.pack("!HH", 255 if mixed else 256, 1)
                             packet = struct.pack("!6H", seq, 256, 1, 0, 0, bool(extra)) + question + extra
                             client.sendto(packet, addr)

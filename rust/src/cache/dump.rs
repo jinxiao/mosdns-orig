@@ -478,12 +478,7 @@ impl Cache {
                 let key = dump_key(&key);
                 let lifetime = msg.lifetime;
                 let room = super::wire_budget(scope.as_deref());
-                let packed = crate::wire::pack_snapshot(
-                    msg.message(),
-                    spellings.as_deref(),
-                    key[0] & 4 != 0,
-                    room,
-                );
+                let packed = crate::wire::pack_snapshot(msg.message(), spellings.as_deref(), room);
                 let mut msg = packed.unwrap_or_else(|| msg.message().to_vec());
                 if let Some(scope) = scope {
                     let count = word(&msg, 10) + 1;

@@ -7,25 +7,17 @@ use std::{borrow::Cow, sync::LazyLock};
 pub(super) static GO_CAA: LazyLock<bool> =
     LazyLock::new(|| std::env::var_os("MOSDNS_GO_CAA").is_some_and(|v| v == "1"));
 
-// Cache entries carry the original DO bit in the key, without an OPT.
 // A snapshot must fit with its optional ECS record and remain readable.
 pub(crate) fn pack_snapshot(
     data: &[u8],
     spellings: Option<&crate::zone::Spellings>,
-    dnssec: bool,
     limit: usize,
 ) -> Option<Vec<u8>> {
     if data.len() < 17 || word(data, 4) != 1 {
         return None;
     }
     let start = crate::records::after_name(data, 12)? + 4;
-    let packed = pack_ordinary(
-        data,
-        start,
-        &[],
-        Destination::Snapshot { dnssec },
-        spellings,
-    )?;
+    let packed = pack_ordinary(data, start, &[], Destination::Snapshot, spellings)?;
     if packed.len() > limit {
         return None;
     }
@@ -136,7 +128,7 @@ impl Query<'_> {
 enum Destination {
     Udp(usize),
     Stream(usize),
-    Snapshot { dnssec: bool },
+    Snapshot,
 }
 
 #[cold]
@@ -149,7 +141,7 @@ fn pack_ordinary(
 ) -> Option<Vec<u8>> {
     let limit = match destination {
         Destination::Udp(n) | Destination::Stream(n) => n,
-        Destination::Snapshot { .. } => usize::from(u16::MAX),
+        Destination::Snapshot => usize::from(u16::MAX),
     };
     let udp = matches!(destination, Destination::Udp(_));
     let ordinary =
@@ -166,10 +158,6 @@ fn pack_ordinary(
     {
         return None;
     }
-    let dnssec = match destination {
-        Destination::Snapshot { dnssec } => dnssec,
-        _ => tail.get(7).is_some_and(|flags| flags & 0x80 != 0),
-    };
     let mut budget = limit.checked_sub(start + tail.len())?;
     let mut pos = start;
     let mut keep = 0;
@@ -212,14 +200,12 @@ fn pack_ordinary(
         let missing = super::extra::missing_fields(code, body);
         // The empty SOA's 20 default bytes cannot be unpacked as two
         // names followed by five integers. Retain its readable wire form.
-        let mut padding = if matches!(destination, Destination::Snapshot { .. })
-            && code == 6
-            && body.is_empty()
-        {
-            0
-        } else {
-            missing.unwrap_or(0)
-        };
+        let mut padding =
+            if matches!(destination, Destination::Snapshot) && code == 6 && body.is_empty() {
+                0
+            } else {
+                missing.unwrap_or(0)
+            };
         let isdn = code == 20 && !body.is_empty();
         if isdn {
             if !super::extra::strings(20, body) {
@@ -254,7 +240,7 @@ fn pack_ordinary(
                     cost += source.len().saturating_sub(body.len() - 4);
                 }
                 None
-            } else if !dnssec && body[4..].contains(&b'\\') {
+            } else if body[4..].contains(&b'\\') {
                 Some(&body[4..])
             } else {
                 None
@@ -521,7 +507,7 @@ mod tests {
         let q = Query::parse(raw).unwrap();
         let rr = b"\xc0\x0c\x01\0\0\x01\0\0\0\x3c\0\x08\0\x5c\0\x01\\097";
         let reply = q.records(1, rr);
-        let snapshot = |packet: &[u8]| pack_snapshot(packet, None, false, 16384);
+        let snapshot = |packet: &[u8]| pack_snapshot(packet, None, 16384);
         assert!(snapshot(&reply).unwrap().ends_with(b"\0\x05\0\x5c\0\x01a"));
         // An oversized suffix outside the UDP budget does not prevent
         // the retained target from being decoded.
@@ -539,26 +525,25 @@ mod tests {
         client[11] = 1;
         client.extend_from_slice(b"\0\0\x29\x04\xb0\0\0\x80\0\0\0");
         let dnssec = Query::parse(&client).unwrap();
-        let original = dnssec.records(1, rr);
+        let mut original = dnssec.records(1, rr);
         assert!(
             dnssec
-                .finish(original)
-                .ends_with(&[rr.as_slice(), &client[22..]].concat())
+                .finish(original.clone())
+                .ends_with(&[b"\0\x05\0\x5c\0\x01a".as_slice(), &client[22..]].concat())
         );
+        original[3] |= 0x20;
+        assert_eq!(dnssec.finish(original.clone()), original);
         assert!(snapshot(&dnssec.records(1, rr)).is_none());
         // Padding is independent of backslashes in non-string fields.
         let short = b"\xc0\x0c\0\x14\0\x01\0\0\0\x5c\0\x02\x01x";
         let padded = b"\xc0\x0c\0\x14\0\x01\0\0\0\x5c\0\x03\x01x\0";
         let one = q.records(1, short);
-        assert!(pack_snapshot(&one, None, false, one.len()).is_none());
+        assert!(pack_snapshot(&one, None, one.len()).is_none());
         assert!(snapshot(&one).unwrap().ends_with(padded));
         let mixed = q.records(2, &[short.as_slice(), rr].concat());
         let packed = snapshot(&mixed).unwrap();
         assert!(packed[22..].starts_with(padded));
         assert!(packed.ends_with(b"\0\x05\0\x5c\0\x01a"));
-        let secure = pack_snapshot(&mixed, None, true, 16384).unwrap();
-        assert!(secure[22..].starts_with(padded));
-        assert!(secure.ends_with(rr));
         let soa = b"\xc0\x0c\0\x06\0\x01\0\0\0\x5c\0\0";
         let mixed = q.records(2, &[soa.as_slice(), short].concat());
         let packed = snapshot(&mixed).unwrap();
@@ -568,7 +553,9 @@ mod tests {
             let mut records = rr.repeat(32);
             let offset = rr.len() * 31 + 2;
             records[offset..offset + 2].copy_from_slice(&kind.to_be_bytes());
-            assert!(q.finish(q.records(32, &records))[22..].starts_with(rr));
+            for query in [&q, &dnssec] {
+                assert!(query.finish(query.records(32, &records))[22..].starts_with(rr));
+            }
         }
         for kind in [1u16, 24, 46, 250, 257] {
             let mut records = rr.repeat(2);
