@@ -701,11 +701,11 @@ mod tests {
         for len in [0, 4, 512] {
             assert!(
                 q.finish_with_options(hit.data.clone(), &vec![0; len], spelling)
-                    .is_empty()
+                    .is_err()
             );
         }
         let options = vec![0; 256];
-        let truncated = q.finish_with_options(hit.data, &options, spelling);
+        let truncated = q.finish_with_options(hit.data, &options, spelling).unwrap();
         assert_eq!(truncated[2] & 2, 2);
         assert_eq!(&truncated[6..12], &[0, 0, 0, 0, 0, 1]);
         assert_eq!(truncated.len(), packet.len() + options.len());

@@ -512,7 +512,10 @@ pub fn resolve_at(
                 after_entry_cache(listener, rules)
                     .refresh(listener, &query, cache, ticket, partition);
             }
-            return Break(query.finish_with_options(hit.data, &[], hit.spellings.as_deref()));
+            let packet = query
+                .finish_with_options(hit.data, &[], hit.spellings.as_deref())
+                .unwrap_or_else(|err| pack_failure(listener, &query, None, deadline, err));
+            return Break(packet);
         }
         // Resume *after* the lookup. Repeating it can double-count metrics
         // or race a concurrent insertion.
@@ -528,6 +531,37 @@ pub fn resolve_at(
         request(listener, rules)
     };
     drive(listener, query, req, false, deadline)
+}
+
+// Transports drop an unencodable response. Keep diagnostics at the
+// entry boundary so cache hits and full rule execution report it once.
+#[cold]
+fn pack_failure(
+    listener: &Listener,
+    q: &Query,
+    log: Option<&Context>,
+    deadline: Instant,
+    error: crate::wire::PackError,
+) -> Vec<u8> {
+    listener.logger.event(
+        Level::Error,
+        &listener.tag,
+        "internal err: failed to pack resp msg",
+        || {
+            let fresh;
+            let context = match log {
+                Some(log) => log,
+                None => {
+                    fresh = Context::new(&listener.logger, deadline - Duration::from_secs(5));
+                    &fresh
+                }
+            };
+            let mut fields = context.summary(q, None, Some(error.reason));
+            fields["rcode"] = json!(error.rcode);
+            fields
+        },
+    );
+    Vec::new()
 }
 
 fn read_cache(
@@ -712,11 +746,19 @@ impl Request {
             );
         }
         match result {
-            Ok(()) => q.finish_with_options(
-                self.answer.unwrap_or_else(|| q.error(5)),
-                self.edns.response(),
-                self.spellings.as_deref(),
-            ),
+            Ok(()) => q
+                .finish_with_options(
+                    self.answer.unwrap_or_else(|| q.error(5)),
+                    self.edns.response(),
+                    self.spellings.as_deref(),
+                )
+                .unwrap_or_else(|err| {
+                    if background {
+                        Vec::new()
+                    } else {
+                        pack_failure(listener, q, self.log.as_deref(), deadline, err)
+                    }
+                }),
             Err(()) => q.error(2),
         }
     }

@@ -884,7 +884,7 @@ class Parity(unittest.TestCase):
                            sequence("main", "cache 1024", dict(matches="has_resp", exec="debug_print hit"),
                                     dict(matches="!has_resp", exec="$child"), "debug_print packet"),
                            dict(type="tcp_server", args=dict(listen=f"127.0.0.1:{port}", entry="main"))]
-                seen, hits = [], []
+                seen, hits, failed = [], [], []
 
                 def request(name, extra=b""):
                     if name in seen:
@@ -930,6 +930,7 @@ class Parity(unittest.TestCase):
                     for name, extra in [("orig", opt), ("bad1", b""), ("edge", b""),
                                         ("over", opt), ("escp", opt)]:
                         client.sendto(request(name, extra), addr)
+                        failed.append(len(seen) - 1)
                         self.assertFalse(select.select([client], [], [], .2)[0], (name, binary))
                     for name in ("over", "wide"):
                         with socket.create_connection(("127.0.0.1", port), timeout=2) as tcp:
@@ -938,6 +939,7 @@ class Parity(unittest.TestCase):
                             with tcp.makefile("rb") as stream:
                                 prefix = stream.read(2)
                                 if name == "over":
+                                    failed.append(len(seen) - 1)
                                     self.assertEqual(prefix, b"")
                                 else:
                                     self.assertEqual(len(prefix), 2)
@@ -951,6 +953,48 @@ class Parity(unittest.TestCase):
                         fields = [line.split("\t")[-1] for line in event["response"].splitlines()
                                   if "\tX25\t" in line]
                         self.assertEqual(fields, values[name])
+
+                # The transport error must retain the ID of the query
+                # already seen by debug_print, including on an alias hit.
+                packets = [e for e in events if e["msg"] == "packet" and "response" in e]
+                errors = [e for e in events if e["msg"] == "internal err: failed to pack resp msg"]
+                self.assertEqual([e["uqid"] for e in errors], [packets[i]["uqid"] for i in failed])
+                for e in errors:
+                    self.assertEqual((e["level"], e["rcode"], e["error"]),
+                                     ("error", 0, "dns: string exceeded 255 bytes in txt"))
+
+    def test_response_pack_error_logs(self):
+        zone = dict(tag="zone", type="arbitrary", args=dict(rules=[
+            "test. 120 IN X25 " + "x"*256, "huge. 120 IN X25 " + "x"*1026]))
+        opt = bytes.fromhex("00002904b0000000000000")
+        for reject in (False, True):
+            action = "reject 4095" if reject else "$zone"
+            plugins = [zone, sequence("main", "cache 1024", dict(matches="has_resp", exec="accept"), action)]
+            def check(client, addr):
+                for i, (name, extra) in enumerate([(b"test", b""), (b"test", b""), (b"huge", opt)]):
+                    q = b"\x04" + name + b"\0\0\x13\0\x01"
+                    client.sendto(struct.pack("!6H", i, 256, 1, 0, 0, bool(extra)) + q + extra, addr)
+                    if reject and extra:
+                        self.assertEqual(client.recv(512), struct.pack("!6H", i, 0x818f, 1, 0, 0, 1) + q
+                                         + bytes.fromhex("00002904b0ff0000000000"))
+                    else:
+                        self.assertFalse(select.select([client], [], [], .15)[0])
+            for binary in (GO, RUST):
+                with self.subTest(binary=binary, reject=reject), tempfile.TemporaryDirectory() as folder:
+                    log = Path(folder) / "packing.log"
+                    resolve(binary, plugins, [], exchange=check, log=log)
+                    events = [json.loads(line) for line in log.read_text().splitlines()]
+                    errors = [e for e in events if e["msg"] == "internal err: failed to pack resp msg"]
+                    expected = (["dns: bad extended rcode"]*2 if reject else
+                                ["dns: string exceeded 255 bytes in txt"]*2 + ["dns: buffer size too small"])
+                    self.assertEqual([e["error"] for e in errors], expected)
+                    self.assertEqual(len({e["uqid"] for e in errors}), len(expected))
+                    for i, e in enumerate(errors):
+                        self.assertEqual((e["level"], e["logger"], e["qclass"], e["qtype"], e["client"]),
+                                         ("error", "anonymouse_udp_server_3", 1, 19, "127.0.0.1"))
+                        self.assertEqual(e["qname"], "huge." if i == 2 else "test.")
+                        self.assertEqual(e["rcode"], 4095 if reject else 0)
+                        self.assertGreaterEqual(e["elapsed"], 0)
 
     def test_x25_text_and_wire_escapes(self):
         raw = [b"\x01" + bytes([ch]) for ch in (34, 92)]

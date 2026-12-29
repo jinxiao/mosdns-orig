@@ -90,16 +90,13 @@ pub(crate) fn string_overhead(kind: u16, data: &[u8]) -> usize {
 
 // Each arbitrary RRset has one type. The only records added ahead
 // of it are aliases, and truncation can only remove a suffix.
-pub(crate) fn oversized_x25(spellings: Option<&crate::zone::Spellings>) -> Option<u16> {
-    spellings?.iter().find_map(|(i, spelling)| {
-        matches!(
-            spelling,
-            crate::zone::Spelling::X25 {
-                oversized: true,
-                ..
-            }
-        )
-        .then_some(*i)
+pub(crate) fn oversized_x25(spellings: Option<&crate::zone::Spellings>) -> Option<(u16, usize)> {
+    spellings?.iter().find_map(|(i, spelling)| match spelling {
+        crate::zone::Spelling::X25 {
+            address,
+            oversized: true,
+        } => Some((*i, address.len())),
+        _ => None,
     })
 }
 

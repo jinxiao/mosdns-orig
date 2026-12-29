@@ -457,13 +457,15 @@ mod tests {
         let query = Query::parse(raw).unwrap();
         let rr = b"\xc0\x0c\0\x14\0\x01\0\0\0\x3c\0\x02\x01a";
         let reply = query.records(1, rr);
-        let plain = query.finish_with_options(reply.clone(), &[], None);
+        let plain = query.finish_with_options(reply.clone(), &[], None).unwrap();
         assert_eq!(plain.len(), reply.len() + 1);
         for n in [1u16, 500] {
             let mut opt = vec![0, 12];
             opt.extend(n.to_be_bytes());
             opt.resize(4 + usize::from(n), 0);
-            let out = query.finish_with_options(reply.clone(), &opt, None);
+            let out = query
+                .finish_with_options(reply.clone(), &opt, None)
+                .unwrap();
             assert_eq!(out[2] & 2 != 0, n == 500);
             assert_eq!(&out[query.end..query.end + rr.len()], rr);
         }

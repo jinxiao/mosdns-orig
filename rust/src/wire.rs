@@ -21,6 +21,12 @@ pub struct Reply {
     pub rcode: u16,
 }
 
+#[derive(Debug)]
+pub struct PackError {
+    pub rcode: u16,
+    pub reason: &'static str,
+}
+
 pub struct Meta {
     pub server_name: String,
     pub url_path: Vec<u8>,
@@ -791,40 +797,34 @@ impl<'a> Query<'a> {
         out: Vec<u8>,
         options: &[u8],
         spellings: Option<&crate::zone::Spellings>,
-    ) -> Vec<u8> {
+    ) -> Result<Vec<u8>, PackError> {
         if options.is_empty() || !self.edns {
-            let out = self.finish_limit(out, self.limit, spellings, true);
+            let out = self.finish_limit(out, self.limit, spellings, true)?;
             if self.qtype() == 257
                 && *octet_reply::GO_CAA
-                && !out.is_empty()
                 && let Some(repacked) = self.pack_caa(&out, self.limit, spellings)
             {
-                return repacked;
+                return Ok(repacked);
             }
-            return out;
+            return Ok(out);
         }
         if self.limit == usize::from(u16::MAX) && out.len() + options.len() > self.limit {
-            return self.error(2);
+            return Ok(self.error(2));
         }
         if self.end + 11 + options.len() > self.limit {
-            let mut out = self.finish_limit(out, self.limit, spellings, false);
-            if !out.is_empty() {
-                out[2] |= 2;
-            }
-            return out;
+            let mut out = self.finish_limit(out, self.limit, spellings, false)?;
+            out[2] |= 2;
+            return Ok(out);
         }
         // Reserve the client-facing options once, before walking any records.
-        let mut out = self.finish_limit(out, self.limit - options.len(), spellings, false);
-        if out.is_empty() {
-            return out;
-        }
+        let mut out = self.finish_limit(out, self.limit - options.len(), spellings, false)?;
         let end = out.len();
         if end < 11 || out[end - 11..end - 8] != [0, 0, 41] || word(&out, end - 2) != 0 {
-            return self.error(2);
+            return Ok(self.error(2));
         }
         out[end - 2..].copy_from_slice(&(options.len() as u16).to_be_bytes());
         out.extend_from_slice(options);
-        out
+        Ok(out)
     }
 
     pub fn finish_diagnostic(
@@ -833,7 +833,9 @@ impl<'a> Query<'a> {
         spellings: Option<&crate::zone::Spellings>,
     ) -> Vec<u8> {
         if crate::records::rcode(&out) <= 15 {
-            return self.finish_limit(out, self.limit, spellings, true);
+            return self
+                .finish_limit(out, self.limit, spellings, true)
+                .unwrap_or_default();
         }
         // The diagnostic entry has no client OPT. Its synthetic 11-byte
         // OPT carries the in-memory extended rcode, outside the UDP budget.
@@ -854,6 +856,7 @@ impl<'a> Query<'a> {
     #[cfg(test)]
     pub fn finish(&self, out: Vec<u8>) -> Vec<u8> {
         self.finish_limit(out, self.limit, None, true)
+            .unwrap_or_default()
     }
 
     fn finish_limit(
@@ -862,14 +865,19 @@ impl<'a> Query<'a> {
         limit: usize,
         spellings: Option<&crate::zone::Spellings>,
         pad_isdn: bool,
-    ) -> Vec<u8> {
+    ) -> Result<Vec<u8>, PackError> {
         // Match the Go entry handler: this server provides recursion even
         // when the selected upstream omits RA.
         // Keep extended errors available to matchers and health checks.
-        // Go cannot pack the final response without a client OPT. An empty
-        // result signals a packing failure to the transport.
-        if !self.edns && word(&out, 10) != 0 && crate::records::rcode(&out) > 15 {
-            return Vec::new();
+        // Go cannot pack an extended rcode without a client OPT.
+        if !self.edns && word(&out, 10) != 0 {
+            let rcode = crate::records::rcode(&out);
+            if rcode > 15 {
+                return Err(PackError {
+                    rcode,
+                    reason: "dns: bad extended rcode",
+                });
+            }
         }
         out[3] |= 128;
         if out.len() >= self.end + 11
@@ -899,19 +907,28 @@ impl<'a> Query<'a> {
                 let ext = short.len() - 6;
                 short[ext] = (crate::records::rcode(&out) >> 4) as u8;
             }
-            return short;
+            return Ok(short);
         }
-        if oversized.is_some_and(|i| crate::records::retained_x25(&out, i)) {
-            return Vec::new();
+        if let Some((i, size)) = oversized
+            && crate::records::retained_x25(&out, i)
+        {
+            return Err(PackError {
+                rcode: crate::records::rcode(&out),
+                reason: if size > 1025 {
+                    "dns: buffer size too small"
+                } else {
+                    "dns: string exceeded 255 bytes in txt"
+                },
+            });
         }
         out[..2].copy_from_slice(&self.raw[..2]);
         if self.qtype() == 256
             && !self.dnssec
             && let Some(packed) = pack_uri(&out, spellings)
         {
-            return packed;
+            return Ok(packed);
         }
-        out
+        Ok(out)
     }
     pub fn validate(&self, data: &[u8], sent: &[u8]) -> Option<Reply> {
         if data.len() < 12 || sent[..2] != data[..2] || word(data, 4) != 1 || data[2] & 128 == 0 {
@@ -1368,7 +1385,9 @@ mod tests {
             (&[0, 12, 0, 2, 0, 0][..], 1),
             (&[0, 12, 0, 3, 0, 0, 0][..], 0),
         ] {
-            let reply = query.finish_with_options(answer.clone(), option, None);
+            let reply = query
+                .finish_with_options(answer.clone(), option, None)
+                .unwrap();
             assert_eq!(word(&reply, 6), count);
             assert_eq!(reply[2] & 2 != 0, count == 0);
             assert_eq!(&reply[crate::records::options(&reply).unwrap()], option);
@@ -1376,7 +1395,9 @@ mod tests {
         let stream = Query::parse_stream(&raw).unwrap();
         assert_eq!(
             word(
-                &stream.finish_with_options(answer, &[0, 12, 0, 3, 0, 0, 0], None),
+                &stream
+                    .finish_with_options(answer, &[0, 12, 0, 3, 0, 0, 0], None)
+                    .unwrap(),
                 6
             ),
             1
