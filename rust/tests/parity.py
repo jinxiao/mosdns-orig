@@ -4488,6 +4488,40 @@ class Parity(unittest.TestCase):
                         self.assertEqual(p.returncode, 0, p.stderr)
                         self.assertEqual(json.loads(dest.read_bytes()), expected)
 
+    def test_equivalent_configuration_keys(self):
+        for ext, raw in [
+            ("json", '{"log":{"level":"info","Level":"info","LEVEL":"info"}}'),
+            ("toml", '[log]\nLeVeL="info"\nLEVEL="info"'),
+            ("yaml", "LOG: {Level: info, production: true}\nlog: {PRODUCTION: true, level: info}"),
+            ("yaml", "LOG: {file: test.log, buffer.enabled: true}\n"
+                     "log: {file: test.log, buffer: {enabled: true}}"),
+            ("yaml", "log: {level: info}\nLOG.Level: info"),
+            ("yaml", "LOG.Level: info\nlog: {level: info}"),
+            ("yaml", "plugins: [{type: sleep, TYPE: sleep, args: {duration: 1, Duration: 1}}]"),
+            ("yaml", "Plugins: [{type: sleep, args: {duration: 1}}]\n"
+                     "plugins: [{TYPE: sleep, args: {Duration: 1}}]"),
+        ]:
+            with self.subTest(ext=ext, raw=raw), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                source = root / ("example." + ext)
+                source.write_text(raw + "\n")
+                launcher = root / "include.yaml"
+                launcher.write_text("include: [" + source.name + "]\n")
+                results = []
+                for binary in (GO, RUST):
+                    for path in (source, launcher):
+                        proc = subprocess.run([binary, "config", "check", "-c", path],
+                                              env=ENV, capture_output=True, cwd=root, timeout=4)
+                        self.assertEqual(proc.returncode, 0, (binary, path, proc.stderr))
+                    dest = root / (str(len(results)) + ".json")
+                    subprocess.run([binary, "config", "conv", "-i", source, "-o", dest],
+                                   env=ENV, capture_output=True, check=True, timeout=4)
+                    results.append(json.loads(dest.read_bytes()))
+                self.assertEqual(*results)
+        main = sequence("main", "black_hole 192.0.2.16")
+        main.update(TYPE="sequence", Args=[{"Exec": "black_hole 192.0.2.16"}])
+        self.assertEqual(self.compare([main])[0][-1][1], socket.inet_aton("192.0.2.16"))
+
     def test_dotted_configuration(self):
         for enabled in (True, False):
             def check(port):

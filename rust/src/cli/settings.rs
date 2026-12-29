@@ -23,16 +23,45 @@ pub(crate) fn prepare(root: &mut Value, target: Target, json: bool) -> Result<()
         *root = Value::Mapping(Mapping::new());
     }
     let mut remaining = MAX_PARENTS;
-    visit(root, target, json, true, 0, &mut remaining)
+    visit(root, target, true, 0, &mut remaining)?;
+    // Output coercions can erase differences such as the sign of zero.
+    // Perform them only once all collisions have been checked.
+    if target == Target::Yaml || (target == Target::Toml && json) {
+        output_numbers(root, target)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn lowercase(map: &mut Mapping) -> Result<()> {
+    lowercase_at(map, 0)
+}
+
+fn lowercase_at(map: &mut Mapping, depth: usize) -> Result<()> {
+    for (key, mut value) in fold_keys(map)? {
+        check_duplicate(map, &key, &mut value, depth + 1)?;
+    }
+    Ok(())
+}
+
+fn check_duplicate(map: &mut Mapping, key: &str, value: &mut Value, depth: usize) -> Result<()> {
+    let original = map.get_mut(key).context("duplicate configuration key")?;
+    ensure!(
+        equivalent(original, value, depth)?,
+        "duplicate configuration key"
+    );
+    Ok(())
+}
+
+// Keep duplicates until both subtrees have been normalized. Ordinary
+// maps allocate no side storage and retain the fast path below.
+fn fold_keys(map: &mut Mapping) -> Result<Vec<(String, Value)>> {
+    let mut duplicates = Vec::new();
     // Avoid rebuilding maps of ordinary lowercase plugin options.
     if map.keys().all(|k| {
         matches!(k, Value::String(key)
         if key.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()))
     }) {
-        return Ok(());
+        return Ok(duplicates);
     }
     let mut normalized = Mapping::with_capacity(map.len());
     for (key, value) in std::mem::take(map) {
@@ -52,13 +81,64 @@ pub(crate) fn lowercase(map: &mut Mapping) -> Result<()> {
         } else {
             key = crate::sets::lower(&key).into_owned();
         }
-        ensure!(
-            normalized.insert(Value::String(key), value).is_none(),
-            "duplicate configuration key"
-        );
+        match normalized.entry(Value::String(key)) {
+            Entry::Vacant(entry) => {
+                entry.insert(value);
+            }
+            Entry::Occupied(entry) => {
+                let key = entry
+                    .key()
+                    .as_str()
+                    .context("expected a configuration key")?;
+                duplicates.push((key.to_owned(), value));
+            }
+        }
     }
     *map = normalized;
-    Ok(())
+    Ok(duplicates)
+}
+
+// Case folding may expose a repeated setting. Viper can pick either value
+// when more than one spelling folds onto the same key. Only collapse values
+// that agree, including their types, list order and floating-point sign.
+fn equivalent(left: &mut Value, right: &mut Value, depth: usize) -> Result<bool> {
+    ensure!(depth <= MAX_DEPTH, "configuration nesting too deep");
+    match (left, right) {
+        (Value::Mapping(a), Value::Mapping(b)) => {
+            lowercase_at(a, depth)?;
+            lowercase_at(b, depth)?;
+            if a.len() != b.len() {
+                return Ok(false);
+            }
+            for (key, x) in a {
+                let Some(y) = b.get_mut(key) else {
+                    return Ok(false);
+                };
+                if !equivalent(x, y, depth + 1)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        (Value::Sequence(a), Value::Sequence(b)) => {
+            if a.len() != b.len() {
+                return Ok(false);
+            }
+            for (x, y) in a.iter_mut().zip(b) {
+                if !equivalent(x, y, depth + 1)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        (Value::Number(a), Value::Number(b)) if a.is_f64() && b.is_f64() => {
+            Ok(a.as_f64().map(f64::to_bits) == b.as_f64().map(f64::to_bits))
+        }
+        (Value::Tagged(a), Value::Tagged(b)) => {
+            Ok(a.tag == b.tag && equivalent(&mut a.value, &mut b.value, depth + 1)?)
+        }
+        (a, b) => Ok(a == b),
+    }
 }
 
 // Viper flattens a map under "" without adding a separator. An ordinary
@@ -83,7 +163,7 @@ fn select_empty_root(
     } else {
         Target::Other
     };
-    visit(&mut source, check, false, false, 1, remaining)?;
+    visit(&mut source, check, false, 1, remaining)?;
 
     fn charge(budget: &mut usize, len: usize) -> Result<()> {
         *budget = budget
@@ -190,7 +270,6 @@ fn select_empty_root(
 fn visit(
     value: &mut Value,
     target: Target,
-    json: bool,
     settings: bool,
     depth: usize,
     remaining: &mut usize,
@@ -203,7 +282,7 @@ fn visit(
     ensure!(within_limit, "configuration nesting too deep");
     match value {
         Value::Mapping(map) => {
-            lowercase(map)?;
+            let duplicates = fold_keys(map)?;
             let mut dotted = false;
             let selected = if depth == 0 {
                 select_empty_root(
@@ -215,15 +294,22 @@ fn visit(
             } else {
                 Default::default()
             };
-            for (key, child) in map.iter_mut() {
+            let mut normalize = |key: &str, child: &mut Value| -> Result<usize> {
                 let mut levels = 1;
                 if settings {
-                    let key = key.as_str().context("expected a configuration key")?;
                     levels = key.split('.').count();
                     dotted |= levels > 1;
                 }
-                let expand = settings && !selected.contains(key.as_str().unwrap_or_default());
-                visit(child, target, json, expand, depth + levels, remaining)?;
+                let expand = settings && !selected.contains(key);
+                visit(child, target, expand, depth + levels, remaining)?;
+                Ok(depth + levels)
+            };
+            for (key, child) in map.iter_mut() {
+                normalize(key.as_str().context("expected a configuration key")?, child)?;
+            }
+            for (key, mut child) in duplicates {
+                let level = normalize(&key, &mut child)?;
+                check_duplicate(map, &key, &mut child, level)?;
             }
             // Leave validation of unknown fields and null defaults to
             // the configuration decoder when starting a server.
@@ -267,7 +353,7 @@ fn visit(
         // Only standalone format conversion needs a separate list walk.
         Value::Sequence(seq) if target != Target::Load => {
             for child in seq {
-                visit(child, target, json, false, depth + 1, remaining)?;
+                visit(child, target, false, depth + 1, remaining)?;
             }
         }
         Value::Number(n) if target == Target::Json && n.is_f64() => {
@@ -276,6 +362,23 @@ fn visit(
                 "non-finite JSON number"
             );
         }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn output_numbers(value: &mut Value, target: Target) -> Result<()> {
+    match value {
+        Value::Mapping(map) => {
+            for child in map.values_mut() {
+                output_numbers(child, target)?;
+            }
+        }
+        Value::Sequence(items) => {
+            for child in items {
+                output_numbers(child, target)?;
+            }
+        }
         Value::Number(n) if target == Target::Yaml && n.is_f64() => {
             // Go writes -0 as an integer in YAML. Both decoders read
             // that token as 0. Never rewrite quoted text or block scalars.
@@ -283,7 +386,7 @@ fn visit(
                 *value = 0.into();
             }
         }
-        Value::Number(n) if target == Target::Toml && json && !n.is_f64() => {
+        Value::Number(n) if target == Target::Toml && !n.is_f64() => {
             *value = Value::from(n.as_f64().context("invalid JSON number")?);
         }
         _ => {}
@@ -291,15 +394,22 @@ fn visit(
     Ok(())
 }
 
-// Only disjoint leaves may share a parent. Do not silently overwrite a
+// Disjoint or equivalent leaves may share a parent. Do not silently overwrite a
 // setting based on the iteration order of a source mapping.
 fn merge(dst: &mut Mapping, key: Value, item: Value) -> Result<()> {
     if let Some(existing) = dst.get_mut(&key) {
-        let (Value::Mapping(parent), Value::Mapping(children)) = (existing, item) else {
-            anyhow::bail!("conflicting configuration paths");
-        };
-        for (k, v) in children {
-            merge(parent, k, v)?;
+        match (existing, item) {
+            (Value::Mapping(parent), Value::Mapping(children)) => {
+                for (k, v) in children {
+                    merge(parent, k, v)?;
+                }
+            }
+            (left, mut right) => {
+                ensure!(
+                    equivalent(left, &mut right, 0)?,
+                    "conflicting configuration paths"
+                );
+            }
         }
     } else {
         dst.insert(key, item);
@@ -332,7 +442,56 @@ mod tests {
             "log.level: info\nlog: true",
             "log: {level: warn, LEVEL: info}",
         ] {
-            for mode in [Target::Load, Target::Other] {
+            for mode in [
+                Target::Load,
+                Target::Other,
+                Target::Yaml,
+                Target::Json,
+                Target::Toml,
+            ] {
+                assert!(prepare(&mut yaml(raw), mode, false).is_err(), "{raw}");
+            }
+        }
+    }
+
+    #[test]
+    fn equivalent_keys_require_the_same_typed_values() {
+        for raw in [
+            "Ä: [{x: 1, y: true}]\nä: [{Y: true, X: 1}]",
+            "api: {status: true}\nAPI.STATUS: true",
+            "plugins: [{TYPE: sleep, type: sleep}]",
+            "LOG: {buffer.enabled: true}\nlog: {buffer: {enabled: true}}",
+        ] {
+            for mode in [
+                Target::Load,
+                Target::Other,
+                Target::Yaml,
+                Target::Json,
+                Target::Toml,
+            ] {
+                let mut value = yaml(raw);
+                prepare(&mut value, mode, false).unwrap();
+                assert_eq!(value.as_mapping().unwrap().len(), 1);
+            }
+        }
+        for raw in [
+            "a: [{x.y: 1}]\nA: [{x: {y: 1}}]",
+            "a: [0.0]\nA: [-0.0]",
+            "a: {b: 0.0}\nA.B: -0.0",
+            "a: 1\nA: 1.0",
+            "a: 1\nA: '1'",
+            "a: [1, 2]\nA: [2, 1]",
+            "a: {b: 1}\nA: {c: 1}",
+            "a: {b: 1, B: 2}\nA: {b: 1}",
+            "a: {b: 1}\nA: {b: 1, c: 2}",
+        ] {
+            for mode in [
+                Target::Load,
+                Target::Other,
+                Target::Yaml,
+                Target::Json,
+                Target::Toml,
+            ] {
                 assert!(prepare(&mut yaml(raw), mode, false).is_err(), "{raw}");
             }
         }
@@ -344,9 +503,9 @@ mod tests {
         assert!(prepare(&mut value, Target::Load, false).is_err());
         for target in [Target::Other, Target::Json, Target::Yaml, Target::Toml] {
             let mut v = yaml("a..b: x");
-            assert!(visit(&mut v, target, false, true, 0, &mut 1).is_err());
+            assert!(visit(&mut v, target, true, 0, &mut 1).is_err());
             let mut v = yaml("a..b: x");
-            visit(&mut v, target, false, true, 0, &mut 2).unwrap();
+            visit(&mut v, target, true, 0, &mut 2).unwrap();
             assert_eq!(v, yaml("a: {'': {b: x}}"));
         }
     }
@@ -374,14 +533,14 @@ mod tests {
     fn only_new_parents_use_the_dotted_key_budget() {
         let mut value = yaml("a.b.c: 1\na.b.d: 2\nlist: [{a.b.c: null},{}]");
         let mut remaining = 2;
-        visit(&mut value, Target::Other, false, true, 0, &mut remaining).unwrap();
+        visit(&mut value, Target::Other, true, 0, &mut remaining).unwrap();
         assert_eq!(remaining, 0);
         assert_eq!(
             value,
             yaml("a: {b: {c: 1, d: 2}}\nlist: [{a.b.c: null},{}]")
         );
         let mut value = yaml("a.b: 1\nc.d: 2");
-        assert!(visit(&mut value, Target::Load, false, true, 0, &mut 1).is_err());
+        assert!(visit(&mut value, Target::Load, true, 0, &mut 1).is_err());
         for (mode, limit) in [(Target::Load, LOAD_DEPTH - 1), (Target::Yaml, MAX_DEPTH)] {
             for n in [limit, limit + 1] {
                 let mut raw = yaml(&format!("{}k: 1", "x.".repeat(n - 1)));
