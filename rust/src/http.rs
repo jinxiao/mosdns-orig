@@ -1,6 +1,7 @@
 //! RFC 8484 service. Use the same resolver, concurrency budget and cache
 //! as the DNS listeners, and keep path and client metadata per request.
 mod deadlines;
+mod line;
 mod pattern;
 use crate::{
     config::{Listener, Rule},
@@ -247,19 +248,26 @@ fn route_host(req: &Request<Incoming>) -> Result<&str, StatusCode> {
     })
 }
 
-// Keep escaped separators in the same segment when building a redirect.
-// In particular, a raw backslash must not become a URL authority separator.
-fn redirect_path(path: &str) -> String {
+// Go net/url preserves existing escapes when the entire RawPath is
+// valid. Otherwise it recomputes EscapedPath from the decoded bytes,
+// including percent-encoded octets next to a raw special character.
+fn escaped_path(path: &str) -> std::borrow::Cow<'_, str> {
     use std::fmt::Write;
+    if path
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"/-._~%:@!$&'()*+,;=[]".contains(&b))
+    {
+        return path.into();
+    }
     let mut out = String::with_capacity(path.len());
-    for c in path.bytes() {
-        if c.is_ascii_alphanumeric() || b"/-._~%:@!$&'()*+,;=[]".contains(&c) {
+    for c in percent_decode_str(path) {
+        if c.is_ascii_alphanumeric() || b"/-._~:@$&+,;=".contains(&c) {
             out.push(char::from(c));
         } else {
             write!(&mut out, "%{c:02X}").unwrap();
         }
     }
-    out
+    out.into()
 }
 
 // ServeMux writes an HTML link for GET only. The raw query in Location
@@ -349,6 +357,7 @@ async fn finish_route(
     mut req: Request<Incoming>,
     deadline: Instant,
     mut reply: Response<Full<Bytes>>,
+    consumed: &mut bool,
 ) -> Response<Full<Bytes>> {
     const LIMIT: u64 = 256 << 10;
     if req.version() != hyper::Version::HTTP_11 || req.body().is_end_stream() {
@@ -378,7 +387,8 @@ async fn finish_route(
         }
         true
     };
-    if skip || !timeout_at(deadline, drain).await.unwrap_or(false) {
+    *consumed = !skip && timeout_at(deadline, drain).await.unwrap_or(false);
+    if !*consumed {
         reply.headers_mut().insert(
             hyper::header::CONNECTION,
             hyper::header::HeaderValue::from_static("close"),
@@ -389,15 +399,23 @@ async fn finish_route(
 
 async fn handle(
     req: Request<Incoming>,
+    original: Option<String>,
     deadline: Instant,
     listener: Arc<Listener>,
     peer: Option<IpAddr>,
     meta: Option<Arc<Meta>>,
+    consumed: &mut bool,
 ) -> Result<Response<Full<Bytes>>, StatusCode> {
     const BAD: StatusCode = StatusCode::BAD_REQUEST;
     let routes = listener.http.as_ref().unwrap();
     let host = route_host(&req)?;
-    let raw = req.uri().path();
+    let (raw, query) = if let Some(target) = original.as_deref() {
+        target
+            .split_once('?')
+            .map_or((target, None), |(p, q)| (p, Some(q)))
+    } else {
+        (req.uri().path(), req.uri().query())
+    };
     if req.version() != hyper::Version::HTTP_2 && !valid_encoding(raw) {
         let mut builder = Response::builder()
             .status(BAD)
@@ -434,10 +452,11 @@ async fn handle(
         }
         return Err(BAD);
     }
+    let escaped = escaped_path(raw);
     let cleaned = if req.method() == Method::CONNECT {
-        raw.into()
+        std::borrow::Cow::Borrowed(escaped.as_ref())
     } else {
-        clean(raw)
+        clean(&escaped)
     };
     let choice = if routes.patterns.is_empty() {
         let key = route_key(&cleaned);
@@ -452,23 +471,24 @@ async fn handle(
         pattern::select(&routes.patterns, req.method(), host, &cleaned)?
     };
     let slash = matches!(choice, Choice::Redirect);
-    if slash || cleaned != raw {
-        let mut location = redirect_path(&cleaned);
-        if slash {
+    if slash || cleaned != escaped {
+        // Never emit a scheme-relative Location, even for CONNECT.
+        let mut location = clean(&cleaned).into_owned();
+        if slash && !location.ends_with('/') {
             location.push('/');
         }
-        if let Some(query) = req.uri().query().filter(|q| !q.is_empty()) {
+        if let Some(query) = query.filter(|q| !q.is_empty()) {
             location.push('?');
             location.push_str(query);
         }
         let reply = redirect(req.method(), location)?;
-        return Ok(finish_route(req, deadline, reply).await);
+        return Ok(finish_route(req, deadline, reply, consumed).await);
     }
     let rules = match choice {
         Choice::Rules(rules) => rules,
         Choice::Missing(allow) => {
             let reply = route_error(req.method(), allow)?;
-            return Ok(finish_route(req, deadline, reply).await);
+            return Ok(finish_route(req, deadline, reply, consumed).await);
         }
         Choice::Redirect => unreachable!("handled above"),
     };
@@ -483,7 +503,7 @@ async fn handle(
     }
     let data = match *req.method() {
         Method::GET if req.headers().get(ACCEPT).is_some_and(|v| v == MEDIA) => {
-            Bytes::from(get_wire(req.uri().query().unwrap_or_default()).ok_or(BAD)?)
+            Bytes::from(get_wire(query.unwrap_or_default()).ok_or(BAD)?)
         }
         Method::POST => {
             // Read even a rejected small POST before replying. Otherwise a
@@ -498,6 +518,7 @@ async fn handle(
                 .map_err(|_| BAD)?
                 .map_err(|_| BAD)?
                 .to_bytes();
+            *consumed = true;
             if !valid {
                 return Err(BAD);
             }
@@ -575,7 +596,8 @@ pub async fn serve(
     let reads = active.clone();
     let read_deadline = || Instant::now() + Duration::from_secs(1);
     let mut preface = h2.then(deadlines::Preface::default);
-    let stream = tokio_util::io::InspectReader::new(stream, move |data| {
+    let stream = line::Inspect::new(stream, move |data: &mut [u8]| {
+        let mut accepted = data.len();
         if let Some(p) = preface.as_mut() {
             let mut complete = false;
             reads.send_if_modified(|state| {
@@ -588,7 +610,7 @@ pub async fn serve(
             }
         } else if !h2 && !data.is_empty() {
             reads.send_if_modified(|state| {
-                state.headers.as_mut().unwrap().read(data);
+                accepted = state.headers.as_mut().unwrap().receive(data);
                 if state.busy == 0 && state.header_deadline.is_none() {
                     state.header_deadline = Some(read_deadline());
                     true
@@ -597,14 +619,17 @@ pub async fn serve(
                 }
             });
         }
+        accepted
     });
     let service = service_fn(move |req: Request<Incoming>| {
         let mut deadline = read_deadline();
         let mut premature = false;
+        let mut original = Ok(None);
         active.send_modify(|state| {
             state.busy += 1;
             if let Some(headers) = &mut state.headers {
-                headers.request(req.body().size_hint().exact());
+                let uri = req.uri().path_and_query().map_or("", |v| v.as_str());
+                original = headers.start(req.body().size_hint().exact(), uri);
                 if let Some(limit) = state.header_deadline.take() {
                     deadline = limit;
                 }
@@ -616,7 +641,9 @@ pub async fn serve(
         let head = req.method() == Method::HEAD;
         let close_connect = !h2 && req.method() == Method::CONNECT;
         let invalid_path = h2 && !valid_encoding(req.uri().path());
-        let response = handle(req, deadline, listener.clone(), peer, meta.clone());
+        let listener = listener.clone();
+        let meta = meta.clone();
+        let chunked = !h2 && req.body().size_hint().exact().is_none();
         async move {
             let _guard = guard;
             if premature {
@@ -630,13 +657,27 @@ pub async fn serve(
             if invalid_path {
                 return Err(h2::Error::from(h2::Reason::PROTOCOL_ERROR));
             }
-            let mut reply = response.await.unwrap_or_else(|status| {
+            let mut consumed = false;
+            let response = match original {
+                Ok(target) => {
+                    handle(req, target, deadline, listener, peer, meta, &mut consumed).await
+                }
+                Err(()) => Err(StatusCode::BAD_REQUEST),
+            };
+            if chunked && consumed {
+                _guard.0.send_modify(|state| {
+                    if let Some(headers) = &mut state.headers {
+                        headers.body_complete();
+                    }
+                });
+            }
+            let mut reply = response.unwrap_or_else(|status| {
                 Response::builder()
                     .status(status)
                     .body(Full::default())
                     .unwrap()
             });
-            if close_connect {
+            if close_connect || chunked && !consumed {
                 reply.headers_mut().insert(
                     hyper::header::CONNECTION,
                     hyper::header::HeaderValue::from_static("close"),
@@ -665,6 +706,9 @@ pub async fn serve(
                 .await
         } else {
             http1::Builder::new()
+                // No speculative read of the next request while the service
+                // is still completing a chunked upload.
+                .half_close(true)
                 .timer(TokioTimer::new())
                 // Activity tracks both partial headers and idle connections.
                 .header_read_timeout(None)

@@ -5806,6 +5806,65 @@ $GENERATE 1-2 new$ A (
             with self.subTest(query=query):
                 self.assertEqual(go, rust)
 
+    def test_serve_mux_special_targets(self):
+        paths = ["/x/./<hello>", "/dir?q=<a>&n=2", "/dir?q=<a>#x", "/dir//%2F<a>",
+                 "/dir//%a0<a>", "/dir//a\\b", "/dir?q=\"hello\"", "/dns#suffix", "/dns",
+                 "/%2Fexample.test//<a>", "/dir//~%2f#hi", "/dir//%2e%2e/<a>"]
+        methods = ["GET", "HEAD", "POST", "PUT", "OPTIONS"]
+        def run(binary):
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = probe.getsockname()[1]
+            plugins = [sequence("main", "reject 3"),
+                       dict(type="http_server", args=dict(listen=f"127.0.0.1:{port}",
+                            entries=[dict(path=p, exec="main") for p in ("/dir/", "/dns", "CONNECT /../", "CONNECT /./")]))]
+            results = []
+            def check(*_):
+                client = HTTPConnection("127.0.0.1", port, timeout=3)
+                try:
+                    for method in methods:
+                        for path in paths:
+                            client.request(method, path)
+                            r = client.getresponse()
+                            location = r.getheader("Location")
+                            self.assertFalse(location and location.startswith("//"))
+                            results.append((r.status, location, r.getheader("Content-Type"), r.read()))
+                finally:
+                    client.close()
+                for root in ("/.", "/.."):
+                    client = HTTPConnection("127.0.0.1", port, timeout=3)
+                    try:
+                        client.request("CONNECT", root)
+                        r = client.getresponse()
+                        self.assertEqual((r.status, r.getheader("Location"), r.read()), (307, "/", b""))
+                    finally:
+                        client.close()
+                # Reuse the same connection after uploads with target-like bytes.
+                for framing, body in [(b"Content-Length: 5", b" /#<>"),
+                                      (b"Transfer-Encoding: chunked", b"5\r\n /#<>\r\n0\r\n\r\n")]:
+                    with socket.create_connection(("127.0.0.1", port), timeout=3) as stream:
+                        stream.sendall(b"POST /missing HTTP/1.1\r\nHost: localhost\r\n" + framing +
+                                       b"\r\n\r\n" + body + b"GET /dir?x=<a> HTTP/1.1\r\n"
+                                       b"Host: localhost\r\nConnection: close\r\n\r\n")
+                        with stream.makefile("rb") as reader:
+                            for code in [404, 307]:
+                                self.assertEqual(int(reader.readline().split()[1]), code)
+                                fields = {}
+                                while (line := reader.readline().rstrip(b"\r\n")):
+                                    k, v = line.split(b":", 1)
+                                    fields[k.lower()] = v.strip()
+                                length = int(fields[b"content-length"])
+                                content = reader.read(length)
+                                self.assertEqual(len(content), length)
+                                if code == 307:
+                                    self.assertEqual(fields[b"location"], b"/dir/?x=<a>")
+                                    self.assertIn(b"?x=&lt;a&gt;", content)
+            resolve(binary, plugins, [], exchange=check)
+            return results
+        for i, (go, rust) in enumerate(zip(run(GO), run(RUST), strict=True)):
+            with self.subTest(method=methods[i//len(paths)], path=paths[i%len(paths)]):
+                self.assertEqual(go, rust)
+
     def test_serve_mux_responses(self):
         paths = [
             "/missing", "/endpoint", "/dns", "/dns//foo", "/dir?a=1&bob=2", "/dir/",
