@@ -69,7 +69,7 @@ pub(super) fn canonical(raw: &str) -> Option<String> {
     Some(out)
 }
 
-pub(super) fn display(text: &str) -> String {
+pub(in crate::cli) fn display(text: &str) -> String {
     let local = text.replacen('T', " ", 1);
     if let Some(t) = local.strip_suffix('Z') {
         return format!("{t} +0000 UTC");

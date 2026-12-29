@@ -24,6 +24,7 @@ jiff = { version="1", default-features=false, features=["std","tz-system","tzdb-
 rustix = { version="1", features=["fs", "net", "thread"] }
 smallvec = "1"
 toml = "1"
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 tokio = {version="1",features=["rt","net","time","sync","macros","io-util","signal","fs"]}
 socket2 = {version="0.6",features=["all"]}
 hickory-proto = {version="0.25.2",default-features=false,features=["std"]}

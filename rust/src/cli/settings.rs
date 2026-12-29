@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use serde_yaml_ng::{Mapping, Value, mapping::Entry};
 
 pub(crate) const LOAD_DEPTH: usize = 32;
-const MAX_DEPTH: usize = 64;
+pub(super) const MAX_DEPTH: usize = 64;
 // Count only newly allocated path components, not existing mappings,
 // ordinary field names, or the elements of potentially large rule lists.
 const MAX_PARENTS: usize = 100_000;

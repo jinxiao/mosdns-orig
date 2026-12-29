@@ -4406,6 +4406,82 @@ class Parity(unittest.TestCase):
                     values = json.loads(convert(reader, converted, "json"), parse_int=float)
                     self.assertEqual(values["numbers"], [float(2**53),float(2**64),"9007199254740993"])
 
+    def test_toml_datetime_conversion(self):
+        import tomllib
+        raw = """Date = 2026-01-01
+Clock = 12:34
+Local = 2026-01-01 01:02:03.123000
+When = 2024-02-29T01:02:03.0400+05:30
+Quoted = "2026-01-01"
+List = [01:02:03.700, 2026-01-01T03:04, 2026-02-01, "01:02:03.700"]
+[Mixed]
+"$__toml_private_datetime" = "not a date"
+item = {time = 12:34:56.000, flag = true}
+[[Rows]]
+Time = 2026-01-01t01:02:03.003000z
+[[Rows]]
+Time = 2026-01-01T01:02:03-00:00
+"""
+        with tempfile.TemporaryDirectory() as d:
+            src = Path(d) / "in.toml"
+            src.write_text(raw)
+            def convert(program, source, name):
+                out = src.with_name(name)
+                p = subprocess.run([program, "config", "conv", "-i", source, "-o", out],
+                                   capture_output=True, env=dict(ENV, TZ="UTC"), timeout=4)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                return out
+            for ext in ("json", "toml", "yaml", "env"):
+                with self.subTest(ext=ext):
+                    def result(program, name):
+                        out = convert(program, src, f"{name}.{ext}")
+                        if ext == "env":
+                            return sorted(out.read_text().splitlines())
+                        if ext == "toml":
+                            return tomllib.loads(out.read_text()), json.loads(convert(
+                                GO, out, f"roundtrip-{name}.json").read_bytes())
+                        if ext == "yaml":
+                            out = convert(GO, out, f"read-{name}.env")
+                            return sorted(out.read_text().splitlines())
+                        return json.loads(out.read_bytes())
+                    reference = result(GO, "go")
+                    self.assertEqual(result(RUST, "rs"), reference)
+                    if ext == "json":
+                        self.assertEqual(reference["local"], "2026-01-01T01:02:03.123000")
+                        self.assertEqual(reference["when"], "2024-02-29T01:02:03.04+05:30")
+                        self.assertEqual(reference["mixed"]["$__toml_private_datetime"], "not a date")
+
+    def test_toml_numeric_bounds(self):
+        samples = ["9223372036854775807", "-9223372036854775808", "9223372036854775808",
+                   "-9223372036854775809", "0x7fffffffffffffff", "0x8000000000000000"]
+        for raw in samples:
+            for extra in ("", 'endpoint="127.0.0.1:53"\n', 'clock=12:34:56.00\n'):
+                for binary in (GO, RUST):
+                    with self.subTest(binary=binary, raw=raw, extra=extra), tempfile.TemporaryDirectory() as d:
+                        path, out = Path(d) / "in.toml", Path(d) / "out.json"
+                        path.write_text(extra + f"n={raw}\n")
+                        p = subprocess.run([binary, "config", "conv", "-i", path, "-o", out],
+                                           capture_output=True, env=ENV, timeout=4)
+                        n = int(raw, 0)
+                        if -(2**63) <= n < 2**63:
+                            self.assertEqual(p.returncode, 0, p.stderr)
+                            self.assertEqual(json.loads(out.read_bytes())["n"], n)
+                        else:
+                            self.assertNotEqual(p.returncode, 0)
+
+    def test_toml_datetime_load(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "in.toml"
+            for value in ("2026-01-01", "03:04:05", "2026-01-01T01:02:03", "2026-01-01T01:02:03Z"):
+                for quoted in (True, False):
+                    token = json.dumps(value) if quoted else value
+                    path.write_text(f'[[plugins]]\ntype="hosts"\ntag={token}\n')
+                    for binary in (GO, RUST):
+                        with self.subTest(binary=binary, token=token):
+                            p = subprocess.run([binary, "config", "check", "-c", path],
+                                               capture_output=True, env=ENV, timeout=4)
+                            self.assertEqual(p.returncode == 0, quoted, p.stderr)
+
     def test_yaml_timestamp_load(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "in.yaml"

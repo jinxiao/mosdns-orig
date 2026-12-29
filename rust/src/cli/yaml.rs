@@ -6,7 +6,7 @@ mod time;
 use serde_saphyr::granit_parser::{Event, Parser, ScalarStyle, Span};
 use serde_yaml_ng::Value;
 use std::{borrow::Cow, collections::HashMap};
-pub(super) use time::Output;
+pub(super) use time::{Output, display};
 
 enum Number {
     Integer(i128),

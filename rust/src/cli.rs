@@ -6,6 +6,7 @@ use std::{fs, io::Write, path::Path};
 mod dotenv;
 mod service;
 pub(crate) mod settings;
+mod toml_time;
 mod yaml;
 use clap::{Arg, ArgMatches, Command, ValueHint};
 
@@ -35,7 +36,7 @@ fn read_for(path: &str, target: &str) -> Result<Value> {
     }
     let data = fs::read_to_string(path).with_context(|| format!("read {path}"))?;
     match ext.as_str() {
-        "toml" => toml::from_str(&data).with_context(|| format!("parse TOML {path}")),
+        "toml" => toml_time::read(&data, target).with_context(|| format!("parse TOML {path}")),
         "json" => serde_json::from_str(&data).with_context(|| format!("parse JSON {path}")),
         // Preserve support for explicit YAML configuration paths without an extension.
         _ => yaml::parse(&data, target).with_context(|| format!("parse YAML {path}")),
@@ -67,7 +68,7 @@ fn write(path: &str, mut value: Value, source: Option<&str>) -> Result<()> {
         // Literal << keys must stay quoted when the output is read back.
         "yaml" | "yml" if !replace => serde_saphyr::to_string(&yaml::Output::<false>(&value))?,
         "yaml" | "yml" => serde_yaml_ng::to_string(&value)?,
-        "toml" => toml::to_string_pretty(&yaml::Output::<true>(&value))?,
+        "toml" => toml_time::write(&mut value)?,
         "json" => serde_json::to_string_pretty(&value)?,
         "env" | "dotenv" => dotenv::encode(&value, json)?,
         _ => bail!("expected a YAML, TOML, JSON or dotenv output file"),
