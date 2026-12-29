@@ -3,6 +3,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_yaml_ng::Value;
 use std::{fs, io::Write, path::Path};
 
+mod complete;
 mod dotenv;
 mod json;
 mod service;
@@ -156,17 +157,27 @@ impl Options {
     }
 }
 
+fn switch(name: &'static str) -> Arg {
+    Arg::new(name)
+        .long(name)
+        .num_args(0..=1)
+        .require_equals(true)
+        .default_missing_value("true")
+        .default_value("false")
+        .value_parser(|s: &str| crate::scalar::boolean(s).ok_or("expected a boolean"))
+}
+
 // Keep help, completion and the actual command parser on one definition.
 fn commands(descriptions: bool) -> Command {
     let help = |text: &'static str| if descriptions { text } else { "" };
     let cmd = |name: &'static str, text: &'static str| Command::new(name).about(help(text));
-    let file = || {
+    let file = |description: &'static str| {
         Arg::new("config")
             .short('c')
             .long("config")
             .value_name("FILE")
             .value_hint(ValueHint::FilePath)
-            .help(help("Configuration file"))
+            .help(help(description))
     };
     let directory = || {
         Arg::new("dir")
@@ -174,22 +185,19 @@ fn commands(descriptions: bool) -> Command {
             .long("dir")
             .value_name("DIR")
             .value_hint(ValueHint::DirPath)
-            .help(help("Working directory"))
+            .help(help("working dir"))
     };
-    let switch = |name: &'static str| {
-        Arg::new(name)
-            .long(name)
-            .num_args(0..=1)
-            .require_equals(true)
-            .default_missing_value("true")
-            .default_value("false")
-            .value_parser(|s: &str| crate::scalar::boolean(s).ok_or("expected a boolean"))
-    };
-    let mut probe = cmd("probe", "Test a TCP or TLS DNS server");
+    let mut probe = cmd("probe", "Run some server tests.");
     for (name, about) in [
-        ("conn-reuse", "Check connection reuse"),
-        ("pipeline", "Check query pipelining"),
-        ("idle-timeout", "Measure server idle timeout"),
+        (
+            "conn-reuse",
+            "Check whether this server supports RFC 1035 connection reuse.",
+        ),
+        (
+            "pipeline",
+            "Check whether this server supports RFC 7766 query pipelining.",
+        ),
+        ("idle-timeout", "Probe server's idle timeout."),
     ] {
         probe = probe.subcommand(
             cmd(name, about).arg(
@@ -199,32 +207,43 @@ fn commands(descriptions: bool) -> Command {
             ),
         );
     }
-    let mut completion = cmd("completion", "Generate a shell completion script");
-    for shell in ["bash", "zsh", "fish", "powershell"] {
+    let mut completion = cmd(
+        "completion",
+        "Generate the autocompletion script for the specified shell",
+    );
+    for (shell, about) in [
+        ("bash", "Generate the autocompletion script for bash"),
+        ("zsh", "Generate the autocompletion script for zsh"),
+        ("fish", "Generate the autocompletion script for fish"),
+        (
+            "powershell",
+            "Generate the autocompletion script for powershell",
+        ),
+    ] {
         completion = completion.subcommand(
-            Command::new(shell)
-                .arg(switch("no-descriptions").help(help("Omit completion descriptions"))),
+            cmd(shell, about)
+                .arg(switch("no-descriptions").help(help("disable completion descriptions"))),
         );
     }
-    let mut service = cmd("service", "Manage the mosdns system service").subcommand(
-        cmd("install", "Install and enable the service")
-            .arg(file())
+    let mut service = cmd("service", "Manage mosdns as a system service.").subcommand(
+        cmd("install", "Install mosdns as a system service.")
+            .arg(file("config path"))
             .arg(directory()),
     );
     for (name, about) in [
-        ("start", "Start the service"),
-        ("stop", "Stop the service"),
-        ("restart", "Restart the service"),
-        ("status", "Print the service status"),
-        ("uninstall", "Disable and remove the service"),
+        ("start", "Start mosdns system service."),
+        ("stop", "Stop mosdns system service."),
+        ("restart", "Restart mosdns system service."),
+        ("status", "Status of mosdns system service."),
+        ("uninstall", "Uninstall mosdns from system service."),
     ] {
         service = service.subcommand(cmd(name, about));
     }
     Command::new("mosdns-rust")
         .args_override_self(true)
         .subcommand(
-            cmd("start", "Start the DNS server")
-                .arg(file())
+            cmd("start", "Start mosdns main program.")
+                .arg(file("config file"))
                 .arg(directory())
                 .arg(
                     Arg::new("cpu")
@@ -241,37 +260,50 @@ fn commands(descriptions: bool) -> Command {
                 .arg(switch("as-service").hide(true)),
         )
         .subcommand(
-            cmd("config", "Manage configurations")
-                .subcommand(cmd("check", "Validate the configuration").arg(file()))
-                .subcommand(
-                    cmd("gen", "Write the default configuration").arg(
-                        Arg::new("file")
-                            .value_hint(ValueHint::FilePath)
-                            .required(true),
-                    ),
+            cmd(
+                "config",
+                "Generate, convert or check a mosdns configuration.",
+            )
+            .subcommand(
+                cmd(
+                    "check",
+                    "Check a configuration offline without starting mosdns.",
                 )
-                .subcommand(
-                    cmd("conv", "Convert between YAML, JSON, TOML and dotenv")
-                        .arg(
-                            Arg::new("in")
-                                .short('i')
-                                .long("in")
-                                .required(true)
-                                .value_hint(ValueHint::FilePath),
-                        )
-                        .arg(
-                            Arg::new("out")
-                                .short('o')
-                                .long("out")
-                                .required(true)
-                                .value_hint(ValueHint::FilePath),
-                        ),
+                .arg(file(
+                    "configuration file (default: config in current directory)",
+                )),
+            )
+            .subcommand(
+                cmd("gen", "Write the default configuration").arg(
+                    Arg::new("file")
+                        .value_hint(ValueHint::FilePath)
+                        .required(true),
                 ),
+            )
+            .subcommand(
+                cmd("conv", "Convert between YAML, JSON, TOML and dotenv")
+                    .arg(
+                        Arg::new("in")
+                            .short('i')
+                            .long("in")
+                            .help(help("input config"))
+                            .required(true)
+                            .value_hint(ValueHint::FilePath),
+                    )
+                    .arg(
+                        Arg::new("out")
+                            .short('o')
+                            .long("out")
+                            .help(help("output config"))
+                            .required(true)
+                            .value_hint(ValueHint::FilePath),
+                    ),
+            ),
         )
         .subcommand(probe)
         .subcommand(service)
         .subcommand(completion)
-        .subcommand(cmd("version", "Print version information"))
+        .subcommand(cmd("version", "Print out version info and exit."))
 }
 
 fn value<'a>(matches: &'a ArgMatches, key: &str) -> &'a str {
@@ -279,6 +311,12 @@ fn value<'a>(matches: &'a ArgMatches, key: &str) -> &'a str {
 }
 
 pub fn parse(args: &[String]) -> Result<Option<Options>> {
+    if let Some((request, words)) = args.split_first()
+        && matches!(request.as_str(), "__complete" | "__completeNoDesc")
+    {
+        complete::run(words, request == "__complete")?;
+        return Ok(None);
+    }
     let matches = match commands(true)
         .try_get_matches_from(std::iter::once("mosdns-rust").chain(args.iter().map(String::as_str)))
     {

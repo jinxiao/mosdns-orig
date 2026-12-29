@@ -3804,6 +3804,61 @@ class Parity(unittest.TestCase):
                                      env=ENV, capture_output=True, timeout=3)
             self.assertNotEqual(invalid.returncode, 0)
 
+    def test_cli_cobra_protocol(self):
+        # Existing Cobra shell scripts use these hidden commands even when the
+        # installed executable has since been replaced with the Rust build.
+        env = dict(ENV, MOSDNS_COMPLETION_DESCRIPTIONS="", COBRA_COMPLETION_DESCRIPTIONS="")
+        def query(binary, mode, args, **settings):
+            proc = subprocess.run([binary, mode, *args], env=dict(env, **settings),
+                                  capture_output=True, text=True, timeout=4)
+            self.assertEqual(proc.returncode, 0, (binary, mode, args, proc.stderr))
+            *entries, directive = proc.stdout.splitlines()
+            self.assertIn(directive, (":0", ":4"))
+            expected = "NoFileComp" if directive == ":4" else "Default"
+            self.assertEqual(proc.stderr.splitlines()[-1],
+                             "Completion ended with directive: ShellCompDirective" + expected)
+            if binary == RUST:
+                self.assertNotIn("secret-input", proc.stderr + proc.stdout)
+            # The Rust worker model and available config formats have their
+            # own help text. Check description presence for every candidate.
+            def normalize(entry):
+                name, _, text = entry.partition("\t")
+                return name, bool(text) if name in ("--cpu", "gen", "conv") else text
+            return list(map(normalize, entries)), directive
+
+        for mode in ("__complete", "__completeNoDesc"):
+            for binary in (GO, RUST):
+                proc = subprocess.run([binary, mode], capture_output=True, timeout=4, env=env)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertFalse(proc.stdout)
+            for words in ["", "s", "unknown", "-", "--", "help ", "help config c", "help start ",
+                          "help unknown ", "help service -", "help -- config ", "help config -- check ",
+                          "help -- config --help=c", "completion bash -- --no-descriptions=",
+
+                          "start --help -c ", "start -h --cpu ", "start -h -c -", "completion ", "completion bash ", "completion fish -",
+                          "completion bash --no-descriptions=1 -", "probe ", "probe pipeline ",
+                          "service ", "service install -", "service install -c a --", "config ",
+                          "config --", "config invalid ", "config check -", "config conv ",
+                          "config conv -", "config conv --h", "config conv --in ",
+                          "config conv -i a ", "config conv -ia -", "config conv -ia ", "config conv --in=a --",
+                          "config conv -i a -o b -", "config conv -- -", "config conv --out=",
+                          "start ", "start -", "start -c", "start -c -", "start -c a -",
+                          "start -d -- -", "start --help --unknown=", "start --dir=a -", "start --as-service -", "start --cpu=3 --",
+                          "start --cpu secret-input -", "start --bad=secret-input ",
+                          "start -h ", "start --help=false -", "start -- -", "unknown -"]:
+                with self.subTest(mode=mode, words=words):
+                    args = words.split(" ")
+                    self.assertEqual(query(GO, mode, args), query(RUST, mode, args))
+            for local, global_ in [("", "0"), ("t", "0"), ("false", "1"), ("invalid", "0")]:
+                settings = dict(MOSDNS_COMPLETION_DESCRIPTIONS=local,
+                                COBRA_COMPLETION_DESCRIPTIONS=global_)
+                self.assertEqual(query(GO, mode, [""], **settings),
+                                 query(RUST, mode, [""], **settings))
+            with tempfile.TemporaryDirectory() as folder:
+                output = Path(folder) / "unused.yaml"
+                query(RUST, mode, ["config", "gen", output, ""])
+                self.assertFalse(output.exists())
+
     def test_cli_scalar_flags(self):
         for binary in (GO, RUST):
             def run(*args, ok=True):
@@ -3829,11 +3884,14 @@ class Parity(unittest.TestCase):
         if not (fish or pwsh):
             self.skipTest("requires fish or pwsh")
         with tempfile.TemporaryDirectory() as folder:
-            env = dict(ENV, PATH=folder + os.pathsep + ENV["PATH"],
-                       POWERSHELL_TELEMETRY_OPTOUT="1", POWERSHELL_UPDATECHECK="Off")
-            for name, binary in [("mosdns", GO), ("mosdns-rust", RUST)]:
-                (Path(folder) / name).symlink_to(binary)
-                env["TEST_CMD"] = name
+            for name, binary, installed in [("mosdns", GO, GO), ("mosdns-rust", RUST, RUST),
+                                            ("mosdns", GO, RUST)]:
+                # Also load an existing Go script with Rust installed as mosdns.
+                bindir = Path(folder) / ("legacy" if installed != binary else name)
+                bindir.mkdir()
+                (bindir / name).symlink_to(installed)
+                env = dict(ENV, PATH=str(bindir) + os.pathsep + ENV["PATH"], TEST_CMD=name,
+                           POWERSHELL_TELEMETRY_OPTOUT="1", POWERSHELL_UPDATECHECK="Off")
                 for shell, program in [("fish", fish), ("powershell", pwsh)]:
                     if not program:
                         continue
@@ -3868,7 +3926,7 @@ class Parity(unittest.TestCase):
                             }
                         """]
                     for flags in [[], ["--no-descriptions"]]:
-                        with self.subTest(name=name, shell=shell, flags=flags):
+                        with self.subTest(name=name, shell=shell, flags=flags, installed=installed):
                             script.write_bytes(subprocess.check_output(
                                 [binary, "completion", shell, *flags], env=env, timeout=4))
                             proc = subprocess.run(command, capture_output=True, text=True,
