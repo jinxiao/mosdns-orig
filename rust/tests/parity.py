@@ -1,5 +1,5 @@
 """Differential tests against the Go CLI. No network access beyond loopback."""
-from http.client import HTTPConnection, HTTPSConnection
+from http.client import HTTPConnection, HTTPSConnection, HTTPResponse
 import base64
 import gzip
 import errno
@@ -5806,6 +5806,46 @@ $GENERATE 1-2 new$ A (
             with self.subTest(query=query):
                 self.assertEqual(go, rust)
 
+    def test_serve_mux_responses(self):
+        paths = [
+            "/missing", "/endpoint", "/dns", "/dns//foo", "/dir?a=1&bob=2", "/dir/",
+            "/dir?", "/dir?p=%7C", "/dir//path%20a?x=%2F", "/bad%zz", "/a/../dns",
+            "/no//exist", "/a%7Cb//dns?k=%2F", "/dns/..", "/a//x&y", "/dir?a='q'&b=a",
+        ]
+        cases = [(m, p) for m in ("GET", "HEAD", "POST", "PUT", "OPTIONS") for p in paths]
+        def run(binary):
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = probe.getsockname()[1]
+            entries = [dict(path=path, exec="main") for path in ("/dir/", "/dns", "GET /endpoint")]
+            plugins = [sequence("main", "reject 3"), dict(type="http_server",
+                       args=dict(listen=f"127.0.0.1:{port}", entries=entries))]
+            results = []
+            def check(*_):
+                for method, path in cases:
+                    c = HTTPConnection("127.0.0.1", port, timeout=3)
+                    try:
+                        c.request(method, path)
+                        r = c.getresponse()
+                        keys = ["Allow", "Content-Type", "X-Content-Type-Options", "Location"]
+                        if path != "/bad%zz":
+                            keys.append("Content-Length")
+                        results.append((r.status, [r.getheader(k) for k in keys], r.read()))
+                    finally:
+                        c.close()
+                with socket.create_connection(("127.0.0.1", port), timeout=2) as stream:
+                    stream.sendall("GET /dir?x=é&y=1 HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".encode())
+                    with HTTPResponse(stream) as r:
+                        r.begin()
+                        self.assertEqual(r.status, 307)
+                        self.assertEqual(r.getheader("Location"), "/dir/?x=%c3%a9&y=1")
+                        self.assertIn('href="/dir/?x=é&amp;y=1"'.encode(), r.read())
+            resolve(binary, plugins, [], exchange=check)
+            return results
+        for case, expected, actual in zip(cases, run(GO), run(RUST), strict=True):
+            with self.subTest(case=case):
+                self.assertEqual(expected, actual)
+
     def test_serve_mux(self):
         wire = struct.pack("!6H", 13, 256, 1, 0, 0, 0) + b"\4test\0\0\1\0\1"
         def check(_, __):
@@ -5964,6 +6004,40 @@ $GENERATE 1-2 new$ A (
                             self.assertLess(time.monotonic() - start, 4)
                         self.assertGreater(time.monotonic() - start, 1.5)
                         self.assertEqual(frames[3:4], b"\x04")
+                # Minimal HTTP/2 client using uncompressed HPACK literals.
+                # A malformed escaped path resets only its own stream.
+                with socket.create_connection(("127.0.0.1", doh), 2) as raw:
+                    with ctx.wrap_socket(raw, server_hostname="resolver.test") as sock:
+                        self.assertEqual(sock.selected_alpn_protocol(), "h2")
+                        def frame(kind, flags, stream, payload=b""):
+                            return len(payload).to_bytes(3, "big") + struct.pack("!BBI", kind, flags, stream) + payload
+                        def get(stream, path):
+                            block = b"\x82\x87\x01\x0dresolver.test\x04" + bytes([len(path)]) + path
+                            sock.sendall(frame(1, 5, stream, block))
+                        sock.sendall(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + frame(4, 0, 0))
+                        with sock.makefile("rb") as reader:
+                            def reply(stream):
+                                data = bytearray()
+                                while True:
+                                    header = reader.read(9)
+                                    self.assertEqual(len(header), 9)
+                                    kind, flags, sid = struct.unpack("!BBI", header[3:])
+                                    body = reader.read(int.from_bytes(header[:3], "big"))
+                                    if kind == 4 and not flags & 1:
+                                        sock.sendall(frame(4, 1, 0))
+                                    self.assertNotEqual(kind, 7, "unexpected GOAWAY")
+                                    if sid != stream:
+                                        continue
+                                    if kind == 3:
+                                        return ("reset", int.from_bytes(body, "big"))
+                                    if kind == 0:
+                                        data.extend(body)
+                                    if kind in (0, 1) and flags & 1:
+                                        return ("data", bytes(data))
+                            get(1, b"/bad%zz")
+                            self.assertEqual(reply(1), ("reset", 1))
+                            get(3, b"/missing")
+                            self.assertEqual(reply(3), ("data", b"404 page not found\n"))
                 # Connect to the loopback socket using a trusted IP subject name.
                 ctx.set_alpn_protocols(["http/1.1"])
                 c = HTTPSConnection("127.0.0.1", doh, context=ctx, timeout=2)

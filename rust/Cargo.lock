@@ -1229,6 +1229,7 @@ dependencies = [
  "clap_complete",
  "domain",
  "flate2",
+ "h2",
  "h3",
  "h3-quinn",
  "hashbrown 0.17.2",

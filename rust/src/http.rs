@@ -21,10 +21,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use pattern::Choice;
 use percent_encoding::percent_decode_str;
 use serde::Deserialize;
-use std::{
-    collections::HashMap, convert::Infallible, io, net::IpAddr, ops::ControlFlow, sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashMap, io, net::IpAddr, ops::ControlFlow, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::watch,
@@ -268,6 +265,78 @@ fn redirect_path(path: &str) -> String {
     out
 }
 
+// ServeMux writes an HTML link for GET only. The raw query in Location
+// must be escaped in the HTML attribute even when the path is already encoded.
+fn redirect(method: &Method, location: String) -> Result<Response<Full<Bytes>>, StatusCode> {
+    let mut response = Response::builder().status(StatusCode::TEMPORARY_REDIRECT);
+    if matches!(*method, Method::GET | Method::HEAD) {
+        response = response.header(CONTENT_TYPE, "text/html; charset=utf-8");
+    }
+    let body = if *method == Method::GET {
+        let mut html = String::from("<a href=\"");
+        for c in location.chars() {
+            match c {
+                '&' => html.push_str("&amp;"),
+                '"' => html.push_str("&#34;"),
+                '\'' => html.push_str("&#39;"),
+                '<' => html.push_str("&lt;"),
+                '>' => html.push_str("&gt;"),
+                _ => html.push(c),
+            }
+        }
+        html.push_str("\">Temporary Redirect</a>.\n\n");
+        Full::new(Bytes::from(html))
+    } else {
+        Full::default()
+    };
+    // net/http percent-encodes raw UTF-8 in the header only. The path
+    // was already escaped above, but the query may contain non-ASCII.
+    let location = if location.is_ascii() {
+        location
+    } else {
+        use std::fmt::Write;
+        let mut escaped = String::with_capacity(location.len());
+        for byte in location.bytes() {
+            if byte.is_ascii() {
+                escaped.push(char::from(byte));
+            } else {
+                write!(&mut escaped, "%{byte:02x}").unwrap();
+            }
+        }
+        escaped
+    };
+    response
+        .header("location", location)
+        .body(body)
+        .map_err(|_| StatusCode::BAD_REQUEST)
+}
+
+fn route_error(method: &Method, allow: String) -> Result<Response<Full<Bytes>>, StatusCode> {
+    let (builder, message) = if allow.is_empty() {
+        (
+            Response::builder().status(StatusCode::NOT_FOUND),
+            "404 page not found\n",
+        )
+    } else {
+        (
+            Response::builder()
+                .status(StatusCode::METHOD_NOT_ALLOWED)
+                .header("allow", allow),
+            "Method Not Allowed\n",
+        )
+    };
+    builder
+        .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header("x-content-type-options", "nosniff")
+        .header("content-length", message.len())
+        .body(if *method == Method::HEAD {
+            Full::default()
+        } else {
+            Full::new(Bytes::from_static(message.as_bytes()))
+        })
+        .map_err(|_| StatusCode::BAD_REQUEST)
+}
+
 async fn handle(
     req: Request<Incoming>,
     deadline: Instant,
@@ -288,8 +357,20 @@ async fn handle(
         }
         return Err(BAD);
     }
-    if !valid_encoding(raw) {
-        return Err(BAD);
+    if req.version() != hyper::Version::HTTP_2 && !valid_encoding(raw) {
+        let mut builder = Response::builder()
+            .status(BAD)
+            .header(CONTENT_TYPE, "text/plain; charset=utf-8");
+        if req.version() == hyper::Version::HTTP_11 {
+            builder = builder.header("connection", "close");
+        }
+        return builder
+            .body(if *req.method() == Method::HEAD {
+                Full::default()
+            } else {
+                Full::new(Bytes::from_static(b"400 Bad Request"))
+            })
+            .map_err(|_| BAD);
     }
     let cleaned = if req.method() == Method::CONNECT {
         raw.into()
@@ -314,26 +395,16 @@ async fn handle(
         if slash {
             location.push('/');
         }
-        if let Some(query) = req.uri().query() {
+        if let Some(query) = req.uri().query().filter(|q| !q.is_empty()) {
             location.push('?');
             location.push_str(query);
         }
-        return Response::builder()
-            .status(StatusCode::TEMPORARY_REDIRECT)
-            .header("location", location)
-            .body(Full::default())
-            .map_err(|_| BAD);
+        return redirect(req.method(), location);
     }
     let rules = match choice {
         Choice::Rules(rules) => rules,
-        Choice::Missing(allow) if !allow.is_empty() => {
-            return Response::builder()
-                .status(StatusCode::METHOD_NOT_ALLOWED)
-                .header("allow", allow)
-                .body(Full::default())
-                .map_err(|_| BAD);
-        }
-        _ => return Err(StatusCode::NOT_FOUND),
+        Choice::Missing(allow) => return route_error(req.method(), allow),
+        Choice::Redirect => unreachable!("handled above"),
     };
     let path = percent_decode_str(raw)
         .decode_utf8()
@@ -479,6 +550,8 @@ pub async fn serve(
             }
         });
         let guard = Active(active.clone());
+        let head = req.method() == Method::HEAD;
+        let invalid_path = h2 && !valid_encoding(req.uri().path());
         let response = handle(req, deadline, listener.clone(), peer, meta.clone());
         async move {
             let _guard = guard;
@@ -488,12 +561,24 @@ pub async fn serve(
                     .body(Full::default())
                     .unwrap());
             }
-            Ok::<_, Infallible>(response.await.unwrap_or_else(|status| {
+            // Go rejects invalid percent escapes before dispatching the
+            // HTTP/2 stream. Hyper propagates the reason as RST_STREAM.
+            if invalid_path {
+                return Err(h2::Error::from(h2::Reason::PROTOCOL_ERROR));
+            }
+            let mut reply = response.await.unwrap_or_else(|status| {
                 Response::builder()
                     .status(status)
                     .body(Full::default())
                     .unwrap()
-            }))
+            });
+            if h2 && !head && reply.body().is_end_stream() {
+                reply
+                    .headers_mut()
+                    .entry(hyper::header::CONTENT_LENGTH)
+                    .or_insert(hyper::header::HeaderValue::from_static("0"));
+            }
+            Ok(reply)
         }
     });
     let stream = TokioIo::new(stream);
