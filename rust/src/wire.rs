@@ -808,11 +808,16 @@ impl<'a> Query<'a> {
         }
         if self.end + 11 + options.len() > self.limit {
             let mut out = self.finish_limit(out, self.limit, spellings, false);
-            out[2] |= 2;
+            if !out.is_empty() {
+                out[2] |= 2;
+            }
             return out;
         }
         // Reserve the client-facing options once, before walking any records.
         let mut out = self.finish_limit(out, self.limit - options.len(), spellings, false);
+        if out.is_empty() {
+            return out;
+        }
         let end = out.len();
         if end < 11 || out[end - 11..end - 8] != [0, 0, 41] || word(&out, end - 2) != 0 {
             return self.error(2);
@@ -879,7 +884,12 @@ impl<'a> Query<'a> {
         {
             out = packed;
         }
-        if self.needs_budget(out.len(), limit)
+        // Oversized local X25 values are kept outside the wire buffer.
+        // Charge their source length even for a tiny UDP packet. Stream
+        // transports pack every answer and never truncate to a UDP budget.
+        let oversized = crate::records::oversized_x25(spellings);
+        if (self.needs_budget(out.len(), limit)
+            || (oversized.is_some() && self.limit != usize::from(u16::MAX)))
             && crate::records::truncate(&mut out, limit, self.edns, spellings).is_none()
         {
             let mut short = self.error((out[3] & 15).into());
@@ -890,6 +900,9 @@ impl<'a> Query<'a> {
                 short[ext] = (crate::records::rcode(&out) >> 4) as u8;
             }
             return short;
+        }
+        if oversized.is_some_and(|i| crate::records::retained_x25(&out, i)) {
+            return Vec::new();
         }
         out[..2].copy_from_slice(&self.raw[..2]);
         if self.qtype() == 256

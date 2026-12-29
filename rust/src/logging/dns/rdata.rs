@@ -263,7 +263,7 @@ pub(super) fn special(
                 }
                 let len = src.parse_u8().ok()?;
                 let field = src.parse_octets(usize::from(len)).ok()?;
-                if let (19, Some(Spelling::X25(address))) = (kind, spelling) {
+                if let (19, Some(Spelling::X25 { address, .. })) = (kind, spelling) {
                     out.push_str(address);
                 } else {
                     escaped(out, field, Quoting::Text);

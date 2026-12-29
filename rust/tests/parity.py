@@ -848,6 +848,110 @@ class Parity(unittest.TestCase):
                     self.assertIn(";; ANSWER SECTION:", expected[i*2+1])
                     self.assertEqual(actual[i*2:i*2+2], expected[i*2:i*2+2])
 
+    def test_x25_token_boundaries(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "x25.json"
+            for n in (1, 255, 256, 1026):
+                for suffix, ok in [('"b"', False), (r'\"b\"', True), (r'\034', True),
+                                   (r'\\"b"', False), (r'\\\"b\"', True), ('\\', True),
+                                   (r'\ ', True), (r'\(', True), (' x', False), ('""', False)]:
+                    rule = "test. 120 IN X25 " + "x"*n + suffix
+                    path.write_text(json.dumps(dict(plugins=[dict(type="arbitrary", args=dict(rules=[rule]))])))
+                    for binary in (GO, RUST):
+                        with self.subTest(binary=binary, n=n, suffix=suffix):
+                            proc = subprocess.run([binary, "config", "check", "-c", path], env=ENV,
+                                                  capture_output=True, timeout=5)
+                            self.assertEqual(proc.returncode, 0 if ok else 1)
+
+    def test_x25_packing_limits(self):
+        # DNS character strings have a one-octet length, but Go budgets
+        # local X25 records using the source text before unescaping.
+        values = {"good": ["x"*255], "bad1": ["x"*256], "edge": ["x"*477],
+                  "over": ["x"*478], "huge": ["x"*1026], "wide": [r"\097"*255],
+                  "escp": [r"\097"*256], "pair": ["ok", "x"*478, "end"], "tail": ["a\\"]}
+        rules = [f"{name}. 120 IN X25 {value}" for name, fields in values.items() for value in fields]
+        values["orig"] = values["pair"]
+        opt = bytes.fromhex("00002904b0000000000000")
+        for binary in (GO, RUST):
+            with self.subTest(binary=binary), tempfile.TemporaryDirectory() as folder:
+                log = Path(folder) / "x25.log"
+                with socket.socket() as probe:
+                    probe.bind(("127.0.0.1", 0))
+                    port = probe.getsockname()[1]
+                plugins = [dict(tag="zone", type="arbitrary", args=dict(rules=rules)),
+                           dict(tag="alias", type="redirect", args=dict(rules=["orig pair"])),
+                           sequence("child", "$alias", "$zone"),
+                           sequence("main", "cache 1024", dict(matches="has_resp", exec="debug_print hit"),
+                                    dict(matches="!has_resp", exec="$child"), "debug_print packet"),
+                           dict(type="tcp_server", args=dict(listen=f"127.0.0.1:{port}", entry="main"))]
+                seen, hits = [], []
+
+                def request(name, extra=b""):
+                    if name in seen:
+                        hits.append(name)
+                    seen.append(name)
+                    q = b"\x04" + name.encode() + b"\0\0\x13\0\x01"
+                    return struct.pack("!6H", len(seen), 256, 1, 0, 0, bool(extra)) + q + extra
+
+                def check(r, name, extra, truncated, body):
+                    alias = name == "orig"
+                    count = int(alias) + int(body is not None)
+                    flags = 0x8380 if truncated else 0x8180
+                    self.assertEqual(r[:12], struct.pack("!6H", len(seen), flags, 1, count, 0, bool(extra)))
+                    self.assertEqual(r[12:22], b"\x04" + name.encode() + b"\0\0\x13\0\x01")
+                    pos = 22
+                    for i in range(count):
+                        cname = alias and i == 0
+                        owner, pos = self.read_wire_name(r, pos)
+                        self.assertEqual(owner, [b"pair" if alias and not cname else name.encode()])
+                        kind, cls, ttl, n = struct.unpack_from("!HHIH", r, pos)
+                        self.assertEqual((kind, cls), (5 if cname else 19, 1))
+                        self.assertTrue(0 < ttl <= 120)
+                        pos += 10
+                        if cname:
+                            self.assertEqual(self.read_wire_name(r, pos), ([b"pair"], pos+n))
+                        else:
+                            self.assertEqual(r[pos:pos+n], bytes([len(body)]) + body)
+                        pos += n
+                    self.assertEqual(r[pos:], extra)
+
+                def exchange(client, addr):
+                    for name, extra, truncated, body in [
+                            ("tail", b"", False, b"a"), ("good", b"", False, b"x"*255), ("wide", b"", True, None),
+                            ("wide", opt, False, b"a"*255), ("escp", b"", True, None),
+                            ("over", b"", True, None), ("huge", b"", True, None),
+                            ("pair", b"", True, b"ok"), ("orig", b"", True, b"ok"),
+                            ("orig", b"", True, b"ok")]:
+                        client.sendto(request(name, extra), addr)
+                        check(client.recv(4096), name, extra, truncated, body)
+                    # A retained oversized value fails packing. Confirm the
+                    # query reached debug_print below, even on a cache hit.
+                    # Exercise the one-second alias before the other waits.
+                    for name, extra in [("orig", opt), ("bad1", b""), ("edge", b""),
+                                        ("over", opt), ("escp", opt)]:
+                        client.sendto(request(name, extra), addr)
+                        self.assertFalse(select.select([client], [], [], .2)[0], (name, binary))
+                    for name in ("over", "wide"):
+                        with socket.create_connection(("127.0.0.1", port), timeout=2) as tcp:
+                            packet = request(name)
+                            tcp.sendall(struct.pack("!H", len(packet)) + packet)
+                            with tcp.makefile("rb") as stream:
+                                prefix = stream.read(2)
+                                if name == "over":
+                                    self.assertEqual(prefix, b"")
+                                else:
+                                    self.assertEqual(len(prefix), 2)
+                                    check(stream.read(int.from_bytes(prefix, "big")), name, b"", False, b"a"*255)
+                resolve(binary, plugins, [], log=log, exchange=exchange)
+                events = [json.loads(line) for line in log.read_text().splitlines()]
+                for msg, expected in [("packet", seen), ("hit", hits)]:
+                    logged = [e for e in events if e["msg"] == msg and "response" in e]
+                    self.assertEqual([e["qname"] for e in logged], [name+"." for name in expected])
+                    for event, name in zip(logged, expected, strict=True):
+                        fields = [line.split("\t")[-1] for line in event["response"].splitlines()
+                                  if "\tX25\t" in line]
+                        self.assertEqual(fields, values[name])
+
     def test_x25_text_and_wire_escapes(self):
         raw = [b"\x01" + bytes([ch]) for ch in (34, 92)]
         cases = [(19, item) for item in raw]

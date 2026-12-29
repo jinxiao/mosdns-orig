@@ -96,16 +96,6 @@ fn precision(text: &str) -> Result<u8> {
 pub(super) fn encode(parser: &Zonefile, code: u16, mut input: &str) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     match code {
-        19 => {
-            let addr = field(&mut input)?;
-            ensure!(!addr.starts_with('"'), "expected an unquoted X25 address");
-            let bytes = super::character_strings(addr)?;
-            ensure!(
-                usize::from(bytes[0]) + 1 == bytes.len(),
-                "X25 address too long"
-            );
-            out = bytes;
-        }
         23 => name(parser, field(&mut input)?, &mut out)?,
         27 => {
             for _ in 0..3 {

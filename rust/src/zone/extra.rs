@@ -250,7 +250,40 @@ pub(super) fn encode(parser: &Zonefile, kind: &str, mut input: &str) -> Result<O
     let mut data = Vec::new();
     let mut spelling = None;
     match code {
-        19 | 23 | 27 | 29 | 31 | 32 | 55 => data = legacy::encode(parser, code, input)?,
+        19 => {
+            let addr = field(&mut input)?;
+            ensure!(next_field(&mut input).is_none(), "unexpected X25 field");
+            // Go accepts one unquoted token. Check the entire spelling,
+            // including bytes after an oversized prefix. A trailing escape
+            // contributes to the source length but emits no octet.
+            let mut raw = addr.as_bytes();
+            data.push(0);
+            while !raw.is_empty() {
+                ensure!(raw[0] != b'"', "expected an unquoted X25 address");
+                let Some((byte, _)) = crate::wire::next_octet(&mut raw) else {
+                    break;
+                };
+                if data.len() <= 256 {
+                    data.push(byte);
+                }
+            }
+            // Only the packer imposes the limit after unescaping. Keep
+            // the length octet in memory so the UDP budget can remove
+            // this record. A retained oversized field fails packing.
+            let oversized = data.len() > 256;
+            if oversized {
+                data.truncate(1);
+            } else {
+                data[0] = (data.len() - 1) as u8;
+            }
+            if oversized || addr.bytes().any(|b| b == b'\\' || !(32..=126).contains(&b)) {
+                spelling = Some(super::Spelling::X25 {
+                    address: addr.into(),
+                    oversized,
+                });
+            }
+        }
+        23 | 27 | 29 | 31 | 32 | 55 => data = legacy::encode(parser, code, input)?,
         260 => {
             data = legacy::encode(parser, code, input)?;
             // Match main's AMTRELAY packer, which switches on the whole

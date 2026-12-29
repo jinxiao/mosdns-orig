@@ -88,6 +88,39 @@ pub(crate) fn string_overhead(kind: u16, data: &[u8]) -> usize {
     extra
 }
 
+// Each arbitrary RRset has one type. The only records added ahead
+// of it are aliases, and truncation can only remove a suffix.
+pub(crate) fn oversized_x25(spellings: Option<&crate::zone::Spellings>) -> Option<u16> {
+    spellings?.iter().find_map(|(i, spelling)| {
+        matches!(
+            spelling,
+            crate::zone::Spelling::X25 {
+                oversized: true,
+                ..
+            }
+        )
+        .then_some(*i)
+    })
+}
+
+pub(crate) fn retained_x25(data: &[u8], mut ordinal: u16) -> bool {
+    let Some(mut cursor) = Cursor::new(data, true) else {
+        return true;
+    };
+    while cursor.remaining != 0 {
+        let Some(rr) = cursor.next(data) else {
+            return true;
+        };
+        if rr.kind == 19 {
+            if ordinal == 0 {
+                return true;
+            }
+            ordinal -= 1;
+        }
+    }
+    false
+}
+
 // The native writer and Hickory only emit backward compression pointers.
 // Keep a prefix of complete records and the final response OPT, if present.
 pub fn truncate(
@@ -126,7 +159,7 @@ pub fn truncate(
                 Some((_, crate::zone::Spelling::LocalCaa { tag, value })) if rr.kind == 257 => {
                     (2 + tag.len() + value.len()).saturating_sub(cursor.pos - (rr.ttl + 6))
                 }
-                Some((_, crate::zone::Spelling::X25(address))) if rr.kind == 19 => {
+                Some((_, crate::zone::Spelling::X25 { address, .. })) if rr.kind == 19 => {
                     (1 + address.len()).saturating_sub(cursor.pos - (rr.ttl + 6))
                 }
                 Some((_, crate::zone::Spelling::Uri(target))) if rr.kind == 256 => {

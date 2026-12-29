@@ -379,6 +379,10 @@ impl Cache {
                 if age >= retain {
                     continue;
                 }
+                ensure!(
+                    crate::records::oversized_x25(spellings.as_deref()).is_none(),
+                    "failed to pack cached X25 address"
+                );
                 let stored = wall.saturating_sub(age);
                 let saved = stored.as_secs() as i64;
                 let key = dump_key(&key);
@@ -654,6 +658,58 @@ mod tests {
         plain.key[0] &= !16;
         plain.key.drain(5..11);
         assert!(parse(plain).is_none());
+    }
+
+    #[test]
+    fn oversized_x25_cannot_replace_a_valid_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.gz");
+        let cache = Cache::new(Options {
+            dump_file: path.to_str().unwrap().into(),
+            ..Options::default()
+        })
+        .unwrap();
+        let packet =
+            b"\0\x01\x01\0\0\x01\0\0\0\0\0\x01\x04test\0\0\x13\0\x01\0\0\x29\x02\0\0\0\0\0\0\0";
+        let q = Query::parse(packet).unwrap();
+        for n in [255, 256] {
+            let opts = serde_json::from_value(serde_json::json!({
+                "rules": [format!("test. 120 IN X25 {}", "x".repeat(n))]
+            }))
+            .unwrap();
+            let zone = crate::zone::Zone::new(opts).unwrap();
+            let (data, spelling) = zone.answer(&q).unwrap();
+            cache.store(
+                &q,
+                &data,
+                None,
+                Partition::default(),
+                &[],
+                spelling.as_ref(),
+            );
+            if n == 255 {
+                cache.save().unwrap();
+            }
+        }
+        let before = std::fs::read(&path).unwrap();
+        assert!(cache.save().is_err());
+        assert_eq!(std::fs::read(path).unwrap(), before);
+        let hit = cache.get(&q).unwrap();
+        let spelling = hit.spellings.as_deref();
+        // A retained value fails packing with or without options. If
+        // options leave too little room, drop the X25 and retain OPT.
+        for len in [0, 4, 512] {
+            assert!(
+                q.finish_with_options(hit.data.clone(), &vec![0; len], spelling)
+                    .is_empty()
+            );
+        }
+        let options = vec![0; 256];
+        let truncated = q.finish_with_options(hit.data, &options, spelling);
+        assert_eq!(truncated[2] & 2, 2);
+        assert_eq!(&truncated[6..12], &[0, 0, 0, 0, 0, 1]);
+        assert_eq!(truncated.len(), packet.len() + options.len());
+        assert!(truncated.ends_with(&options));
     }
 
     #[test]

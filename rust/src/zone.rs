@@ -38,7 +38,12 @@ pub enum Spelling {
     // One bit per hex or base32 digit. Always render the value from the wire.
     CaseMask(Box<[u8]>),
     Uri(Box<str>),
-    X25(Box<str>),
+    // A local X25 field can exceed the one-octet wire length. Keep the
+    // text for logging and UDP budgeting, even if it cannot be packed.
+    X25 {
+        address: Box<str>,
+        oversized: bool,
+    },
 }
 // Sparse, ordered indices within a single arbitrary RRset.
 pub type Spellings = Vec<(u16, Spelling)>;
