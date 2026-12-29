@@ -136,22 +136,10 @@ fn candidates(
         return Ok(completion_group);
     }
     let root_level = std::ptr::eq(command, root);
-    let mut children: Vec<_> = command
-        .get_subcommands()
-        .filter(|s| !s.is_hide_set() && (s.get_name() != "help" || root_level))
-        .collect();
-    children.sort_by_key(|s| s.get_name());
+    let children = super::help::children(command, root_level);
     for child in &children {
         if child.get_name().starts_with(prefix) {
-            if child.get_name() == "help" {
-                emit("help", "Help about any command")?;
-                continue;
-            }
-            let about = child
-                .get_about()
-                .map(ToString::to_string)
-                .unwrap_or_default();
-            emit(child.get_name(), &about)?;
+            emit(child.get_name(), &super::help::about(child))?;
         }
     }
     Ok(help || !children.is_empty())

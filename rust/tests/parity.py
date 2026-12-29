@@ -3879,15 +3879,17 @@ class Parity(unittest.TestCase):
                     self.assertEqual(result.returncode == 0, valid, (binary, rule, result.stderr))
 
     def test_cli_inventory(self):
-        # Cobra and clap give the sections different names. Compare public
-        # command paths and option spellings, independent of descriptions.
-        def inventory(binary):
+        # Check every public command path, synopsis and option spelling.
+        def inventory(binary, synopses):
             todo = [()]
             catalog = {}
             while todo:
                 path = todo.pop()
                 output = subprocess.check_output([binary, *path, "--help"], text=True,
                                                  timeout=5, env=ENV)
+                usage = output.split("Usage:\n  ", 1)[1].splitlines()[0]
+                self.assertIn("-h, --help[=true|false]", output)
+                self.assertNotIn("--as-service", output)
                 section = ""
                 flags = set()
                 for line in output.splitlines():
@@ -3904,11 +3906,14 @@ class Parity(unittest.TestCase):
                         if match and match[2] != "--help":
                             flags.add((match[1] or "", match[2]))
                 catalog[path] = flags
+                synopses[path] = usage.partition(' ')[2]
             return catalog
-        expected = inventory(GO)
+        usage, synopses = {}, {}
+        expected = inventory(GO, usage)
         self.assertEqual(len(expected) - 1, 22)
         self.assertEqual(sum(map(len, expected.values())), 12)
-        self.assertEqual(inventory(RUST), expected)
+        self.assertEqual(inventory(RUST, synopses), expected)
+        self.assertEqual(sorted(synopses.items()), sorted(usage.items()))
 
     def test_cli_help_completion(self):
         for binary in (GO,RUST):
@@ -3916,6 +3921,11 @@ class Parity(unittest.TestCase):
                 proc = subprocess.run([binary, *args], capture_output=True, timeout=4, env=ENV)
                 self.assertEqual(proc.returncode, 0, (binary, args, proc.stderr))
                 return proc.stdout.decode()
+            topic = run("help", "help")
+            self.assertEqual(topic, run("help", "--help"))
+            self.assertNotIn("Available Commands:", topic)
+            self.assertIn("help [command] [flags]", topic)
+            self.assertIn("  idle-timeout Probe server", run("help", "probe"))
             help_text = run("--help")
             for command in ("start", "config", "service", "completion", "probe", "version"):
                 self.assertIn(command, help_text)
@@ -3923,6 +3933,12 @@ class Parity(unittest.TestCase):
                 self.assertIn(command, run("help","service"))
             self.assertIn("--dir", run("service","install","--help"))
             for shell in ("bash","zsh","fish","powershell"):
+                topic = run("help", "completion", shell)
+                self.assertEqual(topic, run("completion", shell, "--help"))
+                setup = {"bash": "source <(", "zsh": "compinit", "fish": " | source",
+                         "powershell": " | Out-String | Invoke-Expression"}
+                self.assertIn(setup[shell], topic)
+                self.assertIn(f"completion {shell}", topic)
                 for args in [(), ("--no-descriptions",)]:
                     script = run("completion", shell, *args)
                     self.assertIn("__completeNoDesc" if args else "__complete", script)

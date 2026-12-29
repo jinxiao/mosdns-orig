@@ -146,7 +146,7 @@ pub(super) fn parse<'a>(
     {
         let preview = partial(&flags).try_get_matches_from(&words)?;
         if preview.get_flag("help") {
-            command.clone().print_help()?;
+            super::help::write(std::io::stdout().lock(), &path, command)?;
             return Ok(None);
         }
         if topic {
@@ -156,16 +156,17 @@ pub(super) fn parse<'a>(
                 .flatten()
                 .map(String::as_str)
                 .collect();
-            if let Some((_, target)) = select(root, &mut names) {
-                target.clone().print_help()?;
+            if let Some((topic, target)) = select(root, &mut names) {
+                super::help::write(std::io::stdout().lock(), &topic, target)?;
             } else {
                 // Keep user-supplied arguments out of diagnostic output.
-                eprintln!("Unknown help topic\n{}", root.clone().render_help());
+                eprintln!("Unknown help topic");
+                super::help::write(std::io::stderr().lock(), &[], root)?;
             }
             return Ok(None);
         }
         if group {
-            command.clone().print_help()?;
+            super::help::write(std::io::stdout().lock(), &path, command)?;
             return Ok(None);
         }
     }

@@ -6,6 +6,7 @@ use std::{fs, io::Write, path::Path};
 mod arguments;
 mod complete;
 mod dotenv;
+mod help;
 mod json;
 mod service;
 pub(crate) mod settings;
