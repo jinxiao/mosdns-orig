@@ -4773,6 +4773,118 @@ merged: {<<: *base, text: '2026-12-1'}
                             self.assertEqual([v["tag"] for v in plugins], [expected, 3, "last"])
                             self.assertEqual(plugins[0]["args"], {})
 
+    def test_json_output_bytes(self):
+        cases = [
+            ("json", r'{"z":[1.0,-0,-0.0,1e-6,1e-7,1e16,1e20,1e21,1.23e19,5e-324],"a": { "y": 1,"b":2 }}'),
+            ("json", r'{"n":[9007199254740993,-9007199254740993,9223372036854775807,18446744073709551615]}'),
+            ("json", r'{"html":"<&> \u2028\u2029", "k<>&": ["\\u003c", "\u0001", "é", "字"]}'),
+            ("json", r'{"n":["x",{"z":"<>","t":[[],{},null],"a":0.0000009999999999999997}]}'),
+            ("yaml", 'n: [1.0, -0.0, 1e-6, 1e-7, 1e20, 1e21, 18446744073709551615]\na: "&"'),
+            ("toml", 'z = [1.0, -0.0, 1e-6, 1e-7, 1e20, 1e21, 9223372036854775807]\na = "<"'),
+            ("env", 'z.key=hello\na="<&>"\n'),
+        ]
+        for ext, raw in cases:
+            with self.subTest(ext=ext, raw=raw), tempfile.TemporaryDirectory() as folder:
+                src = Path(folder) / f"in.{ext}"
+                src.write_text(raw + "\n")
+                actual = []
+                for n, binary in enumerate((GO, RUST)):
+                    out = src.with_name(f"{n}.json")
+                    p = subprocess.run([binary, "config", "conv", "-i", src, "-o", out],
+                                       env=ENV, capture_output=True, timeout=5)
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    actual.append(out.read_bytes())
+                self.assertEqual(*actual)
+        with tempfile.TemporaryDirectory() as folder:
+            templates = []
+            for n, binary in enumerate((GO, RUST)):
+                path = Path(folder) / f"{n}.json"
+                subprocess.run([binary, "config", "gen", path], check=True, env=ENV,
+                               capture_output=True, timeout=5)
+                templates.append(path.read_bytes())
+            self.assertEqual(*templates)
+
+    @unittest.skipUnless(sys.maxsize > 2**32, "64-bit Go int and uint")
+    def test_json_integer_limits(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "limits.json"
+            for n in (2**53 + 1, 2**63 - 1024, 2**63 - 1, 2**63, 2**63 + 2048,
+                      2**64 - 2048, 2**64 - 1, 2**64, -(2**63), -(2**63) - 2048, 1e30, -1e30):
+                plugins = [
+                    dict(type="sleep", args=dict(duration=n)),
+                    dict(type="forward", args=dict(upstreams=[dict(addr="127.0.0.1", idle_timeout=n)])),
+                    dict(type="cache", args=dict(size=1, lazy_cache_ttl=n)),
+                ]
+                for plugin in plugins:
+                    src.write_text(json.dumps({"plugins": [plugin]}))
+                    for binary in (GO, RUST):
+                        with self.subTest(binary=binary, n=n, kind=plugin["type"]):
+                            p = subprocess.run([binary, "config", "check", "-c", src],
+                                               capture_output=True, env=ENV, timeout=5)
+                            self.assertEqual(p.returncode, 0, p.stderr)
+
+    @unittest.skipUnless(platform.machine() in ("amd64", "x86_64"), "Go amd64 float conversion")
+    def test_json_duration_runtime(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "limits.json"
+            for n, expected in [(2**63 - 1, 1), (2**63 + 2048, 3), (2**64 - 1, 1)]:
+                plugins = [
+                    dict(type="sleep", tag="delay", args=dict(duration=n)),
+                    sequence("primary", "$delay", "reject 1"),
+                    sequence("secondary", "reject 3"),
+                    dict(type="fallback", tag="choose", args=dict(
+                        primary="primary", secondary="secondary", threshold=150)),
+                    sequence("main", "$choose"),
+                ]
+                src.write_text(json.dumps({"plugins": plugins}))
+                for binary in (GO, RUST):
+                    with self.subTest(binary=binary, n=n):
+                        result = resolve(binary, [], [("timing.test", 1)], settings={"include": [str(src)]})
+                        self.assertEqual(result[0][0] & 15, expected)
+
+    @unittest.skipUnless(platform.machine() in ("amd64", "x86_64"), "Go amd64 float conversion")
+    def test_json_flush_interval(self):
+        for n, expected in [
+            (0, True), (1, False), (-1, False), (0.5, True), (-0.1, True),
+            (999999.9, False), (1000000.0, True), (1000000.1, True),
+            (2**53 + 1, True), (2**63 - 1024, True), (2**63 - 1, False),
+            (2**63, False), (2**64 - 1, False), (1e30, False),
+        ]:
+            with self.subTest(n=n), tempfile.TemporaryDirectory() as folder:
+                src = Path(folder) / "config.json"
+                src.write_text(json.dumps({"log": {"buffer": {"flush_interval": n}}}))
+                for binary in (GO, RUST):
+                    p = subprocess.run([binary, "config", "check", "-c", src],
+                                       capture_output=True, env=ENV, timeout=5)
+                    self.assertEqual(p.returncode == 0, expected, (binary, p.stderr))
+
+    def test_json_large_numeric_tag(self):
+        for raw, resolved in [
+            ("9007199254740993", "9007199254740992"),
+            ("-9007199254740993", "-9007199254740992"),
+            ("9223372036854775807", "9223372036854776000"),
+            ("18446744073709551615", "18446744073709552000"),
+            ("-9223372036854775808", "-9223372036854776000"),
+        ]:
+            for binary in (GO, RUST):
+                with self.subTest(binary=binary, raw=raw), tempfile.TemporaryDirectory() as folder:
+                    src = Path(folder) / "input.json"
+                    for tag in (raw, resolved):
+                        src.write_text(json.dumps({"plugins": [
+                            {"type": "hosts", "tag": int(raw)}, sequence("main", "$" + tag)]}))
+                        p = subprocess.run([binary, "config", "check", "-c", src],
+                                           env=ENV, capture_output=True, timeout=5)
+                        self.assertEqual(p.returncode == 0, tag == resolved, p.stderr)
+                    for suffix in ("json", "yaml"):
+                        out = src.with_name("output." + suffix)
+                        subprocess.run([binary, "config", "conv", "-i", src, "-o", out],
+                                       env=ENV, check=True, capture_output=True, timeout=5)
+                        back = src.with_name(suffix + ".json")
+                        subprocess.run([GO, "config", "conv", "-i", out, "-o", back],
+                                       env=ENV, check=True, capture_output=True, timeout=5)
+                        value = json.loads(back.read_bytes())["plugins"][0]["tag"]
+                        self.assertEqual(value, int(resolved))
+
     def test_json_input_decoding(self):
         cases = [
             (br'{"s":"x\ud800y"}', {"s": "x�y"}),

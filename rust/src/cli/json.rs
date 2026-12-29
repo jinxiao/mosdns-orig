@@ -45,11 +45,21 @@ impl<'de> Visitor<'de> for Reader {
     fn visit_bool<E>(self, b: bool) -> Result<Value, E> {
         Ok(b.into())
     }
+    // Go decodes JSON numbers as float64. Within its exact integer
+    // range keep the integer representation for typed settings.
     fn visit_i64<E>(self, n: i64) -> Result<Value, E> {
-        Ok(n.into())
+        Ok(if n.unsigned_abs() > 1 << 53 {
+            (n as f64).into()
+        } else {
+            n.into()
+        })
     }
     fn visit_u64<E>(self, n: u64) -> Result<Value, E> {
-        Ok(n.into())
+        Ok(if n > 1 << 53 {
+            (n as f64).into()
+        } else {
+            n.into()
+        })
     }
     fn visit_f64<E>(self, n: f64) -> Result<Value, E> {
         Ok(n.into())
@@ -119,4 +129,98 @@ fn repair_unicode(data: &mut Vec<u8>) -> bool {
         changed = true;
     }
     changed
+}
+
+// encoding/json uses the shortest round-tripping digits, with fixed-point
+// notation for 1e-6 <= |x| < 1e21. Ryū uses different cutoffs, so shift
+// its decimal point without rounding the significand a second time.
+fn number(value: f64) -> String {
+    let mut buffer = ryu::Buffer::new();
+    let text = buffer.format_finite(value);
+    let Some((mantissa, exp)) = text.split_once('e') else {
+        return text.strip_suffix(".0").unwrap_or(text).to_owned();
+    };
+    let exponent: i32 = exp.parse().expect("Ryū exponent");
+    if !(-6..21).contains(&exponent) {
+        return format!("{mantissa}e{exponent:+}");
+    }
+    let digits = mantissa.trim_start_matches('-').replace('.', "");
+    let mut fixed = String::new();
+    if value.is_sign_negative() {
+        fixed.push('-');
+    }
+    if exponent < 0 {
+        fixed.push_str("0.");
+        fixed.extend(std::iter::repeat_n('0', (-exponent - 1) as usize));
+        fixed.push_str(&digits);
+    } else {
+        let point = exponent as usize + 1;
+        if point < digits.len() {
+            fixed.push_str(&digits[..point]);
+            fixed.push('.');
+            fixed.push_str(&digits[point..]);
+        } else {
+            fixed.push_str(&digits);
+            fixed.extend(std::iter::repeat_n('0', point - digits.len()));
+        }
+    }
+    fixed
+}
+
+struct Output<'a>(&'a Value);
+
+impl serde::Serialize for Output<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error;
+        match self.0 {
+            Value::Mapping(map) => {
+                let mut sorted = Vec::with_capacity(map.len());
+                for (key, value) in map {
+                    sorted.push((
+                        key.as_str()
+                            .ok_or_else(|| S::Error::custom("non-string key"))?,
+                        Output(value),
+                    ));
+                }
+                sorted.sort_unstable_by_key(|(name, _)| *name);
+                s.collect_map(sorted)
+            }
+            Value::Sequence(seq) => s.collect_seq(seq.iter().map(Output)),
+            Value::Number(n) if n.is_f64() => {
+                let f = n
+                    .as_f64()
+                    .filter(|v| v.is_finite())
+                    .ok_or_else(|| S::Error::custom("non-finite JSON number"))?;
+                // Only pass a generated, finite number through RawValue.
+                let token = serde_json::value::RawValue::from_string(number(f))
+                    .map_err(S::Error::custom)?;
+                token.serialize(s)
+            }
+            v => v.serialize(s),
+        }
+    }
+}
+
+pub(super) fn write(value: &Value) -> Result<String> {
+    let text = serde_json::to_string_pretty(&Output(value))?;
+    // Every occurrence is inside a JSON string. Literal backslash
+    // escapes in the input have already been escaped by the serializer.
+    let mut out = String::new();
+    let mut start = 0;
+    for (pos, ch) in text.match_indices(['<', '>', '&', '\u{2028}', '\u{2029}']) {
+        out.push_str(&text[start..pos]);
+        out.push_str(match ch {
+            "<" => "\\u003c",
+            ">" => "\\u003e",
+            "&" => "\\u0026",
+            "\u{2028}" => "\\u2028",
+            _ => "\\u2029",
+        });
+        start = pos + ch.len();
+    }
+    if start == 0 {
+        return Ok(text);
+    }
+    out.push_str(&text[start..]);
+    Ok(out)
 }

@@ -20,6 +20,28 @@ fn singleton(value: &mut Value) {
     }
 }
 
+// mapstructure converts float64 through the destination's signedness.
+// On amd64 the Go compiler uses CVTTSD2SQ, which produces the signed
+// minimum on overflow. For uint64 it subtracts 2^63 and sets the high
+// bit in the upper half of the range. Arm64 uses saturating conversions.
+fn float_integer(field: &str, f: f64) -> Result<Value> {
+    ensure!(f.is_finite(), "invalid integer for {field}");
+    let unsigned = field == "duration";
+    let upper = -(i64::MIN as f64);
+    if unsigned && (f >= upper || cfg!(target_arch = "aarch64")) {
+        let n = if cfg!(target_arch = "x86_64") && f >= u64::MAX as f64 {
+            1_u64 << 63
+        } else {
+            f as u64
+        };
+        Ok(n.into())
+    } else if cfg!(target_arch = "x86_64") && f >= upper {
+        Ok(i64::MIN.into())
+    } else {
+        Ok((f as i64).into())
+    }
+}
+
 fn coerce(field: &str, value: &mut Value) -> Result<()> {
     match field {
         "matches" | "dial_addr" if value.is_null() => {}
@@ -88,21 +110,16 @@ fn coerce(field: &str, value: &mut Value) -> Result<()> {
             }
             Value::Bool(b) => *value = Value::from(u8::from(*b)),
             Value::Number(n) if field != "qps" && n.is_f64() => {
-                let f = n.as_f64().unwrap();
-                ensure!(
-                    f >= i64::MIN as f64 && f < -(i64::MIN as f64),
-                    "invalid integer for {field}"
-                );
-                *value = Value::from(f as i64);
+                *value = float_integer(field, n.as_f64().unwrap())?;
             }
             _ => {}
         },
         // The logger interprets a bare number as nanoseconds.
-        "flush_interval" => {
-            if let Value::Bool(b) = value {
-                *value = Value::from(u8::from(*b));
-            }
-        }
+        "flush_interval" => match value {
+            Value::Bool(b) => *value = Value::from(u8::from(*b)),
+            Value::Number(n) if n.is_f64() => *value = float_integer(field, n.as_f64().unwrap())?,
+            _ => {}
+        },
         _ => match value {
             Value::Number(n) => {
                 *value = Value::String(
@@ -252,6 +269,33 @@ mod tests {
                 .to_string()
                 .contains("nesting too deep")
         );
+    }
+
+    #[test]
+    fn float_integer_limits() {
+        let high = 1_u64 << 63;
+        for n in [high, high + 2048, u64::MAX - 2047] {
+            let mut duration = Value::from(n as f64);
+            super::coerce("duration", &mut duration).unwrap();
+            assert_eq!(duration.as_u64(), Some(n));
+        }
+        if cfg!(target_arch = "x86_64") {
+            assert_eq!(
+                super::float_integer("duration", u64::MAX as f64)
+                    .unwrap()
+                    .as_u64(),
+                Some(high)
+            );
+            assert_eq!(
+                super::float_integer("idle_timeout", high as f64)
+                    .unwrap()
+                    .as_i64(),
+                Some(i64::MIN)
+            );
+        }
+        for f in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(super::float_integer("duration", f).is_err());
+        }
     }
 
     #[test]

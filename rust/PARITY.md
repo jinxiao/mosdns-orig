@@ -201,6 +201,8 @@ X25 文本地址使用单个未加引号的字段。未转义的双引号和额�
 
 ## 配置文件格式
 
+`test_json_output_bytes` 用 7 组 JSON、YAML、TOML、dotenv 输入逐字节比较 JSON 输出，另比较生成的 JSON 模板。验证键排序、嵌套缩进、HTML 特殊字符、行分隔符、正负零、科学计数法和大整数。非零浮点数绝对值小于 1e-6 或大于等于 1e21 时使用科学计数法。`test_json_large_numeric_tag` 核对 5 个超出双精度连续整数范围的数字标签、原值和舍入值引用，以及 JSON 和 YAML 的 Go 回读。YAML 和 TOML 输入的整数保持原有精度。`test_json_integer_limits` 对照 12 个边界值下 sleep、forward 和 cache 的 36 组加载检查。sleep 的 duration 用无符号整数，其余两个字段用有符号整数。Go 浮点数转整数时的越界结果与平台有关，x86-64 另在 `test_json_duration_runtime` 验证 3 组实际主备选择。`test_json_flush_interval` 对照 14 个日志刷新间隔，包含纳秒取整、最小值和有符号上限。
+
 `test_json_input_decoding` 对照 18 组 JSON，包括相同字段覆盖、完整与孤立的 UTF-16 代理码位、无效 UTF-8、字面反斜杠、非法转义和溢出。解析失败后只替换孤立的代理码位及无效字节，再由 JSON 解析器检查语法。`test_json_literal_keys` 检查 4 组与解析库保留名同名的普通键，核对转换结果和未知配置字段拒绝。另在 `test_json_input_runtime` 通过 include 实测 hosts 规则，核对重复字段中的最后一个地址和插件名解码。
 
 `test_config_filename_reading` 对照 23 组输入文件名和内容，含隐藏文件、点号目录、大小写和不支持的后缀。`test_config_filename_writing` 对照 12 种文件名下的模板生成、YAML 与 dotenv 转换。`test_config_discovery_order` 检查 8 个候选名称与 config.yaml、config.env 共存时的优先级及显式 include。模板生成允许无扩展名，检查和启动时需要支持的扩展名。Go 写未注册编码器的格式时可能留下空文件，Rust 在打开文件前拒绝。
@@ -227,7 +229,7 @@ JSON、YAML 和 TOML 的配置键转为小写，列表以外的点分路径可�
 
 `test_yaml_binary_conversion` 用 UTF-8 文本、单字节错误、残缺的多字节序列、块文本、别名和继承值对照 YAML 的 `!!binary`。JSON 每个无效字节写出一个替换字符，TOML 使用对应码位，dotenv 保留原始字节。用 Go 读回 Rust 生成的 YAML，检查无效字节不会与相同内容的普通字符串混淆。`test_yaml_binary_base64` 检查 Base64 的填充、未使用的尾位和换行。`test_yaml_binary_overridden` 和实际 UDP 查询检查被覆盖的默认值不会阻止启动。Rust 加载实际使用的配置值时仍要求合法 UTF-8，包括在其他位置引用的别名。转换保留原始字节的逻辑只用于值，二进制键和别名组合尚未完全覆盖。
 
-config conv 转换时省略列表以外的空映射和 null 字段，保留空列表。列表中的映射保留字面点号，转 TOML 时省略映射中的 null。JSON 转 TOML 的大整数按双精度浮点数舍入。YAML 输出的数值零读回为整数零，包括负零，字符串中的负号不变。配置加载保留未知字段检查，忽略根级空 include。Rust 拒绝大小写归一化后重复的字段。展开时会检查保留的字段，拒绝冲突路径。加载服务配置时仍拒绝带空分段的点分键。单次处理最多为点分键增加 100,000 个父节点，转换时深度上限为 64 层，加载时包含根节点最多 32 层。
+config conv 转换时省略列表以外的空映射和 null 字段，保留空列表。列表中的映射保留字面点号，转 TOML 时省略映射中的 null。JSON 输入的大整数按双精度浮点数舍入。YAML 输出的数值零读回为整数零，包括负零，字符串中的负号不变。配置加载保留未知字段检查，忽略根级空 include。Rust 拒绝大小写归一化后重复的字段。展开时会检查保留的字段，拒绝冲突路径。加载服务配置时仍拒绝带空分段的点分键。单次处理最多为点分键增加 100,000 个父节点，转换时深度上限为 64 层，加载时包含根节点最多 32 层。
 
 `test_empty_dotted_components` 用 19 组 YAML 对照 JSON、TOML、dotenv 和由 Go 读回的 YAML，另核对 7 组启动配置检查。转换时 `a..b` 生成两层父映射，第二层的键为空字符串。Go 枚举原始空根键下的字段时不增加路径分隔符，因此 `'': {x: y}` 会消失。全空路径能找到叶子时仍保留，例如 `'': {'': 'v'}`。点号展开生成的空键在本次转换中仍保留。非有限数作根键时保留拼写，再按点号展开。`test_empty_root_selection` 另对照 22 组空根路径回查、列表下标、嵌套 null 键及非有限值。回查先匹配最长的键，遇到 null 再试较短前缀。列表下标允许带符号的零，复制列表元素等选中值时检查展开预算。JSON 转换失败时 Go 可能留下空文件，Rust 在创建目标文件前检查非有限数。
 
