@@ -726,6 +726,28 @@ class Parity(unittest.TestCase):
                 with self.subTest(sig=sig):
                     self.assertEqual(run(GO, sig, explicit), run(RUST, sig, explicit))
 
+    def test_log_limits(self):
+        counts = [2**63 - 1, 2**63, 2**64 - 1, str(2**63 - 1), str(2**63), str(2**64 - 1)]
+        logs = [dict(level=text) for text in ("warning", "Warnİng", "İNFO", "unknown")]
+        for section, key in [("rotation", "max_backups"), ("sampling", "initial"), ("sampling", "thereafter")]:
+            logs.extend({section: {key: n}} for n in counts)
+        logs.extend(dict(buffer=dict(flush_interval=text)) for text in [
+            ".9999999999999999999ms", ".0000000009999999999999999999s",
+            "999999.99999999999999999999ns", "9223372036854775807.999999999999999999ns",
+            "9223372036854775808ns9223372036854775808ns", "9223372036854775808ns1ns",
+            "2562047h47m16.854775807s", "2562047h47m16.854775808s",
+        ])
+        with tempfile.TemporaryDirectory() as folder:
+            for ext in ["json", "yaml"]:
+                path = Path(folder) / f"config.{ext}"
+                for options in logs:
+                    with self.subTest(options=options, ext=ext):
+                        path.write_text(json.dumps({"log": options}))
+                        results = [subprocess.run([exe, "config", "check", "-c", path], cwd=folder,
+                                   env=ENV, capture_output=True, timeout=5).returncode for exe in (GO, RUST)]
+                        self.assertIn(results[0], (0, 1))
+                        self.assertEqual(*results)
+
     def test_log_paths(self):
         paths = [
             "", "stdout", "%73tderr", "file:", "file:relative", "FiLE:/example", "file://localhost",

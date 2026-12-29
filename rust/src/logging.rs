@@ -76,11 +76,10 @@ impl Default for Sampling {
 
 impl Config {
     pub fn prepare(mut self) -> Result<Logger> {
-        self.level.make_ascii_lowercase();
-        let minimum = match self.level.as_str() {
+        let minimum = match crate::case::lower(&self.level).as_ref() {
             "debug" => Level::Debug,
             "info" | "" => Level::Info,
-            "warn" => Level::Warn,
+            "warn" | "warning" => Level::Warn,
             "error" => Level::Error,
             "dpanic" | "panic" | "fatal" => Level::Off,
             _ => anyhow::bail!("invalid log.level"),
@@ -97,6 +96,10 @@ impl Config {
             _ => anyhow::bail!("invalid log.format"),
         };
         let sampling = &mut self.sampling;
+        ensure!(
+            sampling.initial <= isize::MAX as usize && sampling.thereafter <= isize::MAX as usize,
+            "invalid log.sampling"
+        );
         if sampling.initial == 0 {
             sampling.initial = 10;
         }
@@ -106,7 +109,7 @@ impl Config {
         let r = &mut self.rotation;
         let b = &mut self.buffer;
         ensure!(
-            r.max_size <= 1 << 20 && r.max_age <= 36500,
+            r.max_size <= 1 << 20 && r.max_age <= 36500 && r.max_backups <= isize::MAX as usize,
             "invalid log.rotation"
         );
         if r.max_size == 0 {
@@ -169,7 +172,8 @@ fn duration(text: &str) -> Result<Duration> {
     }
     ensure!(!rest.is_empty(), "missing duration");
     let part = regex::Regex::new(r"^([0-9]*)(?:\.([0-9]*))?(ms|us|µs|μs|ns|s|m|h)")?;
-    let mut nanos = 0u128;
+    const LIMIT: u64 = 1 << 63;
+    let mut nanos = 0u64;
     while !rest.is_empty() {
         let c = part
             .captures(rest)
@@ -180,7 +184,7 @@ fn duration(text: &str) -> Result<Duration> {
             !whole.is_empty() || !fraction.is_empty(),
             "missing duration digits"
         );
-        let unit: u128 = match &c[3] {
+        let unit: u64 = match &c[3] {
             "h" => 3_600_000_000_000,
             "m" => 60_000_000_000,
             "s" => 1_000_000_000,
@@ -188,20 +192,39 @@ fn duration(text: &str) -> Result<Duration> {
             "ns" => 1,
             _ => 1_000,
         };
-        if !whole.is_empty() {
-            nanos += u128::from(whole.parse::<u64>()?) * unit;
+        let count = if whole.is_empty() {
+            0
+        } else {
+            whole.parse::<u64>()?
+        };
+        ensure!(count <= LIMIT / unit, "duration overflow");
+        // time.ParseDuration retains a bounded decimal prefix, then multiplies
+        // by a floating-point factor. Rounding can cross the 1 ms minimum.
+        let mut digits = 0u64;
+        let mut scale = 1.0;
+        for digit in fraction.bytes() {
+            let Some(next) = digits
+                .checked_mul(10)
+                .and_then(|v| v.checked_add(u64::from(digit - b'0')))
+            else {
+                break;
+            };
+            if next > LIMIT {
+                break;
+            }
+            digits = next;
+            scale *= 10.0;
         }
-        // Compute floor(unit * 0.fraction) without overflowing on long inputs.
-        let mut value = 0;
-        for digit in fraction.bytes().rev() {
-            value = (value + u128::from(digit - b'0') * unit) / 10;
-        }
-        nanos += value;
-        ensure!(nanos <= i64::MAX as u128, "duration overflow");
+        let segment = count * unit + (digits as f64 * (unit as f64 / scale)) as u64;
+        ensure!(segment <= LIMIT, "duration overflow");
+        // The Go accumulator is unsigned. Two exact 2^63 segments sum to zero.
+        nanos = nanos.wrapping_add(segment);
+        ensure!(nanos <= LIMIT, "duration overflow");
         rest = &rest[c[0].len()..];
     }
     ensure!(!negative || nanos == 0, "negative log flush interval");
-    Ok(Duration::from_nanos(nanos as u64))
+    ensure!(nanos < LIMIT, "duration overflow");
+    Ok(Duration::from_nanos(nanos))
 }
 
 enum Format {
@@ -370,6 +393,55 @@ impl Logger {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn duration_rounding_and_limit() {
+        for input in [
+            "0.0009999999999999999999s",
+            ".9999999999999999999ms",
+            "999999.99999999999999999999ns",
+        ] {
+            assert_eq!(
+                duration(input).unwrap(),
+                Duration::from_millis(1),
+                "{input}"
+            );
+        }
+        assert_eq!(
+            duration(".0000000009999999999999999999s").unwrap(),
+            Duration::from_nanos(1)
+        );
+        assert_eq!(
+            duration("9223372036854775808ns9223372036854775808ns").unwrap(),
+            Duration::ZERO
+        );
+        assert_eq!(
+            duration("2562047h47m16.854775807s").unwrap(),
+            Duration::from_nanos(i64::MAX as u64)
+        );
+        for input in [
+            "9223372036854775807.999999999999999999ns",
+            "9223372036854775809ns",
+            "9223372036854775808ns1ns",
+        ] {
+            assert!(duration(input).is_err(), "{input}");
+        }
+    }
+
+    #[test]
+    fn level_aliases() {
+        for (name, expected) in [
+            ("WARNING", Level::Warn),
+            ("Warnİng", Level::Warn),
+            ("İNFO", Level::Info),
+        ] {
+            let config = Config {
+                level: name.to_owned(),
+                ..Config::default()
+            };
+            assert!(config.prepare().unwrap().minimum == expected);
+        }
+    }
 
     #[test]
     fn file_config_validation_and_sampling() {
