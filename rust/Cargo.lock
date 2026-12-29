@@ -1289,6 +1289,7 @@ dependencies = [
  "percent-encoding",
  "pprof",
  "pprof_util",
+ "procfs",
  "prometheus",
  "prost 0.14.6",
  "protobuf",
@@ -1684,10 +1685,8 @@ dependencies = [
  "cfg-if",
  "fnv",
  "lazy_static",
- "libc",
  "memchr",
  "parking_lot",
- "procfs",
  "protobuf",
  "thiserror 2.0.24",
 ]

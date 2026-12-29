@@ -2,6 +2,8 @@
 //! counters, with no label lookups or assembly of exposition text.
 mod created;
 mod exposition;
+#[cfg(target_os = "linux")]
+mod process;
 use crate::{cache::api::Caches, forward::Fault};
 use anyhow::{Result, ensure};
 use axum::{
@@ -365,12 +367,6 @@ pub struct Scraper {
 }
 impl Scraper {
     pub fn new(registry: Registry, caches: Caches, workers: Workers) -> Self {
-        #[cfg(target_os = "linux")]
-        registry
-            .register(Box::new(
-                prometheus::process_collector::ProcessCollector::for_self(),
-            ))
-            .expect("unique process metrics");
         Self {
             registry,
             caches,
@@ -393,6 +389,8 @@ impl Scraper {
                 cache.sample_size();
             }
             let mut families = self.registry.gather();
+            #[cfg(target_os = "linux")]
+            process::append(&mut families);
             worker_metrics(&self.workers, &mut families);
             exposition::render(&headers, &families).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
         })

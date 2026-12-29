@@ -52,7 +52,7 @@ def wait_go_shutdown_handler(port):
     raise AssertionError("Go writer did not enter its signal wait in coremain/run.go")
 
 
-def resolve(binary, plugins, queries, env=ENV, before=None, after=None, exchange=None, log=None, api_options=None, log_options=None, dotenv=False, dump_path=None, settings=None):
+def resolve(binary, plugins, queries, env=ENV, before=None, after=None, exchange=None, log=None, api_options=None, log_options=None, dotenv=False, dump_path=None, settings=None, inspect_process=None):
     with socket.socket(type=socket.SOCK_DGRAM) as probe:
         probe.bind(("127.0.0.1", 0))
         addr = probe.getsockname()
@@ -63,7 +63,7 @@ def resolve(binary, plugins, queries, env=ENV, before=None, after=None, exchange
         if log:
             config["log"] = dict(file=str(log), **(dict(format="json") if log_options is None else log_options))
         wait_go = dump_path is not None and binary == GO
-        if before or after or wait_go:
+        if before or after or wait_go or inspect_process:
             with socket.socket() as probe:
                 probe.bind(("127.0.0.1", 0))
                 port = probe.getsockname()[1]
@@ -98,7 +98,7 @@ def resolve(binary, plugins, queries, env=ENV, before=None, after=None, exchange
                     if not data:
                         raise AssertionError(logs)
                     logs.extend(data)
-                if before or after or wait_go:
+                if before or after or wait_go or inspect_process:
                     until = time.monotonic() + 3
                     while True:
                         try:
@@ -139,6 +139,8 @@ def resolve(binary, plugins, queries, env=ENV, before=None, after=None, exchange
                         size = 4 if qtype == 1 else 16
                         rr = struct.unpack_from("!HHIH", data, len(data)-size-10), data[-size:]
                     results.append((flags, qd, an, ns, ar, rr))
+                if inspect_process:
+                    inspect_process(port, proc.pid)
                 if after:
                     after(port)
                 return results
@@ -508,6 +510,73 @@ class Parity(unittest.TestCase):
                 resolve(binary, plugins, [], after=check, api_options=dict(status_details=True))
                 return out
             self.assertEqual(run(GO), run(RUST))
+
+    @unittest.skipUnless(sys.platform == "linux" and Path("/proc/self/net/netstat").is_file(),
+                         "requires Linux procfs")
+    def test_metrics_process(self):
+        import resource
+        ticks = os.sysconf("SC_CLK_TCK")
+
+        def soft(pid, which):
+            # Go may raise its own soft descriptor limit during startup.
+            n = resource.prlimit(pid, which)[0]
+            return float(2**64 - 1 if n == resource.RLIM_INFINITY else n)
+
+        def run(binary):
+            metadata = []
+            def inspect(port, pid):
+                stat = Path(f"/proc/{pid}/stat")
+                def times():
+                    fields = stat.read_text().rsplit(")", 1)[1].split()
+                    boot = int(re.search(r"(?m)^btime (\d+)", Path("/proc/stat").read_text())[1])
+                    return (int(fields[11]) + int(fields[12])) / ticks, boot + int(fields[19]) / ticks
+
+                def network():
+                    lines = Path("/proc/self/net/netstat").read_text().splitlines()
+                    parts = [line.split()[1:] for line in lines if line.startswith("IpExt:")]
+                    return dict(zip(*parts)) if parts else {}
+
+                low = network()
+                before, start = times()
+                api = HTTPConnection("127.0.0.1", port, timeout=3)
+                try:
+                    api.request("GET", "/metrics")
+                    response = api.getresponse()
+                    self.assertEqual(response.status, 200)
+                    lines = response.read().decode().splitlines()
+                finally:
+                    api.close()
+                after, end_start = times()
+                high = network()
+                values = {}
+                for line in lines:
+                    if line.startswith(("# HELP process_", "# TYPE process_")):
+                        if line.split()[2] != "process_threads":
+                            metadata.append(line)
+                    if line.startswith("process_"):
+                        name, value = line.split()
+                        self.assertNotIn(name, values)
+                        values[name] = float(value)
+                if binary == RUST:
+                    self.assertGreater(values.pop("process_threads"), 0)
+                self.assertIn(values.pop("process_start_time_seconds"), (start, end_start))
+                cpu = values.pop("process_cpu_seconds_total")
+                self.assertLessEqual(before, cpu)
+                self.assertLessEqual(cpu, after)
+                self.assertEqual(values.pop("process_virtual_memory_max_bytes"), soft(pid, resource.RLIMIT_AS))
+                self.assertEqual(values.pop("process_max_fds"), soft(pid, resource.RLIMIT_NOFILE))
+                for direction, key in (("receive", "InOctets"), ("transmit", "OutOctets")):
+                    count = values.pop(f"process_network_{direction}_bytes_total")
+                    self.assertLessEqual(float(low.get(key, 0)), count)
+                    self.assertLessEqual(count, float(high.get(key, 0)))
+                for name in ("open_fds", "virtual_memory_bytes", "resident_memory_bytes"):
+                    self.assertGreater(values.pop("process_" + name), 0)
+                self.assertEqual(values, {})
+
+            resolve(binary, [sequence("main", "reject 3")], [], inspect_process=inspect)
+            self.assertEqual(len(metadata), 18)
+            return sorted(metadata)
+        self.assertEqual(run(GO), run(RUST))
 
     def test_metrics_negotiation(self):
         proto = "application/vnd.google.protobuf; proto=io.prometheus.client.MetricFamily; encoding="
