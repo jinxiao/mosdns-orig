@@ -3925,11 +3925,11 @@ class Parity(unittest.TestCase):
             for shell in ("bash","zsh","fish","powershell"):
                 for args in [(), ("--no-descriptions",)]:
                     script = run("completion", shell, *args)
-                    if binary == RUST and shell != "bash":
-                        self.assertIn("probe", script)
-                        self.assertIn("service", script)
-                    else:
-                        self.assertIn("__complete", script)
+                    self.assertIn("__completeNoDesc" if args else "__complete", script)
+                    if binary == RUST:
+                        self.assertNotIn("@REQUEST@", script)
+                        if not args:
+                            self.assertNotIn("__completeNoDesc", script)
                     self.assertIn("mosdns", script)
                     if shell in ("bash","zsh") and shutil.which(shell):
                         subprocess.run([shell, "-n"], input=script, text=True, check=True, timeout=3)
@@ -4172,16 +4172,26 @@ class Parity(unittest.TestCase):
                             complete -C "$TEST_CMD ser"
                             complete -C "$TEST_CMD config ch"
                             complete -C "$TEST_CMD start --c"
+                            echo NEXT
+                            complete -C "$TEST_CMD config conv -i sample.yaml --"
+                            echo NEXT
+                            complete -C "$TEST_CMD start --cpu=2 --c"
+                            complete -C "$TEST_CMD completion --=b"
+                            complete -C "$TEST_CMD help -- --help=ser"
                         """]
                     else:
                         script = Path(folder) / "completion.ps1"
                         command = [program, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", """
                             $ErrorActionPreference = 'Stop'
+                            Set-StrictMode -Version Latest
                             . ./completion.ps1
-                            foreach ($suffix in ' ser',' config ch',' start --c') {
+                            foreach ($suffix in ' ser',' config ch',' start --c',
+                                     ' config conv -i sample.yaml --', ' start --cpu=2 --c',
+                                     ' completion --=b', ' help -- --help=ser') {
+                                if ($suffix -in ' config conv -i sample.yaml --',' start --cpu=2 --c') { 'NEXT' }
                                 $line = $env:TEST_CMD + $suffix
                                 $matches = [System.Management.Automation.CommandCompletion]::CompleteInput(
-                                    $line, $line.Length, $null)
+                                    ($line + 'xyz'), $line.Length, $null)
                                 foreach ($item in $matches.CompletionMatches) {
                                     $item.CompletionText.Trim() + [char]9 + $item.ToolTip.Trim()
                                 }
@@ -4197,12 +4207,13 @@ class Parity(unittest.TestCase):
                             lines = [line for line in proc.stdout.splitlines() if line.strip()]
                             results = [line.split()[0] for line in lines]
                             self.assertEqual(results[:2], ["service", "check"], (proc.stdout, proc.stderr))
-                            # PowerShell requires a tooltip. Clap falls back
-                            # to the literal candidate when help is disabled.
+                            # PowerShell requires a tooltip even with descriptions disabled.
                             description = lines[0].partition("\t")[2].strip()
                             self.assertEqual(description in ("", "service"), bool(flags), lines[0])
-                            self.assertTrue({"--config", "--cpu"} <= set(results[2:]),
-                                            (proc.stdout, proc.stderr))
+                            split = results.index("NEXT")
+                            self.assertCountEqual(results[2:split], ["--config", "--cpu"])
+                            self.assertEqual(results[split:], ["NEXT", "--out", "NEXT", "--config",
+                                                               "--=bash", "--help=service"])
 
     def test_weak_config_types(self):
         plugins = [

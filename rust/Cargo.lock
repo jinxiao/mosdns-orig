@@ -279,15 +279,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "clap_complete"
-version = "4.6.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a35200383f20018d41c14d1ab19c1727c697f544492143f7d93aa39f0187848"
-dependencies = [
- "clap",
-]
-
-[[package]]
 name = "clap_lex"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1275,7 +1266,6 @@ dependencies = [
  "base64",
  "bytes",
  "clap",
- "clap_complete",
  "domain",
  "flate2",
  "h2",

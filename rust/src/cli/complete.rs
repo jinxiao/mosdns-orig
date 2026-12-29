@@ -17,7 +17,7 @@ pub(super) fn run(words: &[String], descriptions: bool) -> Result<()> {
         .find_map(|name| std::env::var(name).ok().filter(|s| !s.is_empty()))
         .and_then(|value| crate::scalar::boolean(&value))
         .unwrap_or(true);
-    let mut root = super::commands(true);
+    let mut root = super::commands();
     root.build();
     let mut output = io::stdout().lock();
     let no_files = candidates(&root, args, prefix, |name, about| {

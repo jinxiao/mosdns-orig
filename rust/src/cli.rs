@@ -167,16 +167,15 @@ fn switch(name: &'static str) -> Arg {
 }
 
 // Keep help, completion and the actual command parser on one definition.
-fn commands(descriptions: bool) -> Command {
-    let help = |text: &'static str| if descriptions { text } else { "" };
-    let cmd = |name: &'static str, text: &'static str| Command::new(name).about(help(text));
+fn commands() -> Command {
+    let cmd = |name: &'static str, text: &'static str| Command::new(name).about(text);
     let file = |description: &'static str| {
         Arg::new("config")
             .short('c')
             .long("config")
             .value_name("FILE")
             .value_hint(ValueHint::FilePath)
-            .help(help(description))
+            .help(description)
     };
     let directory = || {
         Arg::new("dir")
@@ -184,7 +183,7 @@ fn commands(descriptions: bool) -> Command {
             .long("dir")
             .value_name("DIR")
             .value_hint(ValueHint::DirPath)
-            .help(help("working dir"))
+            .help("working dir")
     };
     let mut probe = cmd("probe", "Run some server tests.");
     for (name, about) in [
@@ -221,7 +220,7 @@ fn commands(descriptions: bool) -> Command {
     ] {
         completion = completion.subcommand(
             cmd(shell, about)
-                .arg(switch("no-descriptions").help(help("disable completion descriptions"))),
+                .arg(switch("no-descriptions").help("disable completion descriptions")),
         );
     }
     let mut service = cmd("service", "Manage mosdns as a system service.").subcommand(
@@ -254,7 +253,7 @@ fn commands(descriptions: bool) -> Command {
                                 .and_then(|value| isize::try_from(value).ok())
                                 .ok_or("expected an integer")
                         })
-                        .help(help("Worker count")),
+                        .help("Worker count"),
                 )
                 .arg(switch("as-service").hide(true)),
         )
@@ -285,7 +284,7 @@ fn commands(descriptions: bool) -> Command {
                         Arg::new("in")
                             .short('i')
                             .long("in")
-                            .help(help("input config"))
+                            .help("input config")
                             .required(true)
                             .value_hint(ValueHint::FilePath),
                     )
@@ -293,7 +292,7 @@ fn commands(descriptions: bool) -> Command {
                         Arg::new("out")
                             .short('o')
                             .long("out")
-                            .help(help("output config"))
+                            .help("output config")
                             .required(true)
                             .value_hint(ValueHint::FilePath),
                     ),
@@ -316,7 +315,7 @@ pub fn parse(args: &[String]) -> Result<Option<Options>> {
         complete::run(words, request == "__complete")?;
         return Ok(None);
     }
-    let mut root = commands(true);
+    let mut root = commands();
     root.build();
     let Some((path, flags)) = arguments::parse(&root, args)? else {
         return Ok(None);
@@ -365,24 +364,19 @@ pub fn parse(args: &[String]) -> Result<Option<Options>> {
             service::run(sub, options)?;
         }
         ["completion", sub] => {
-            let shell = sub
-                .parse::<clap_complete::Shell>()
-                .map_err(|_| anyhow::anyhow!("unsupported shell"))?;
-            let descriptions = !opts.get_flag("no-descriptions");
-            if shell == clap_complete::Shell::Bash {
-                let request = if descriptions {
-                    "__complete"
-                } else {
-                    "__completeNoDesc"
-                };
-                let script = include_str!("cli/complete.bash").replace("@REQUEST@", request);
-                std::io::stdout().write_all(script.as_bytes())?;
-                return Ok(None);
-            }
-            let mut spec = commands(descriptions);
-            let mut output = Vec::new();
-            clap_complete::generate(shell, &mut spec, "mosdns-rust", &mut output);
-            std::io::stdout().write_all(&output)?;
+            let template = match *sub {
+                "bash" => include_str!("cli/complete.bash"),
+                "fish" => include_str!("cli/complete.fish"),
+                "powershell" => include_str!("cli/complete.ps1"),
+                "zsh" => include_str!("cli/complete.zsh"),
+                _ => bail!("unsupported shell"),
+            };
+            let request = if opts.get_flag("no-descriptions") {
+                "__completeNoDesc"
+            } else {
+                "__complete"
+            };
+            std::io::stdout().write_all(template.replace("@REQUEST@", request).as_bytes())?;
         }
         _ => bail!("unknown command"),
     }
@@ -414,7 +408,7 @@ mod tests {
             assert_eq!(opts.dir, dir);
         }
         // Inspect the selected service operation without installing anything.
-        let mut root = super::commands(true);
+        let mut root = super::commands();
         root.build();
         let (path, flags) = super::arguments::parse(
             &root,
