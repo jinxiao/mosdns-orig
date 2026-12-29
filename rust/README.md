@@ -158,9 +158,9 @@ listen 可指定 IP、主机名或带作用域的 IPv6 地址，例如 `localhos
 
 `--help` 和 `-h` 也接受上述布尔值。`--help=false` 会正常执行命令，重复开关以最后一个值为准。和 Go 一样，可把带值的选项放到命令名前，例如 `mosdns-rust -c config.yaml config check`。需要值的选项会使用下一个参数，即使它以连字符开头。查看帮助时请直接运行 `mosdns-rust help config check`，不要把 `--help` 放在缺少文件名的 `-c` 后面。启动时请用 `-c` 指定配置文件，`start` 忽略额外的位置参数。
 
-使用 `mosdns-rust help` 或 `mosdns-rust help service install` 查看命令。用 `mosdns-rust completion bash` 输出补全脚本，也支持 zsh、fish 和 powershell。可加 `--no-descriptions` 省略说明。这四种脚本均调用 PATH 中的 `mosdns-rust` 动态获取候选，已填写的选项会从提示中移除。多个候选可显示说明，单个候选只插入名称。差分测试会在可用时调用 Bash 和 Zsh 检查语法，并通过 Bash、Fish 和 PowerShell（`pwsh`）验证实际补全结果。
+使用 `mosdns-rust help` 或 `mosdns-rust help service install` 查看命令。用 `mosdns-rust completion bash` 输出补全脚本，也支持 zsh、fish 和 powershell。可加 `--no-descriptions` 省略说明。这四种脚本均调用 PATH 中的同名程序动态获取候选，已填写的选项会从提示中移除。多个候选可显示说明，单个候选只插入名称。差分测试会在可用时调用 Bash 和 Zsh 检查语法，并通过 Bash、Fish 和 PowerShell（`pwsh`）验证实际补全结果。
 
-如果将 Rust 二进制安装为 `mosdns`，旧版 Go 生成的补全脚本仍可调用 `__complete` 和 `__completeNoDesc`。这两个入口只解析命令行，不执行子命令。旧脚本的候选说明可用 `MOSDNS_COMPLETION_DESCRIPTIONS=false` 关闭。
+如果将 Rust 二进制安装为 `mosdns`，请用 `mosdns completion bash` 等命令生成对应名称的脚本。其他自定义文件名默认按 `mosdns-rust` 生成。旧版 Go 生成的补全脚本仍可调用 `__complete` 和 `__completeNoDesc`。这两个入口只解析命令行，不执行子命令。旧脚本的候选说明可用 `MOSDNS_COMPLETION_DESCRIPTIONS=false` 关闭。
 
 在 Linux 上执行 `mosdns-rust service install -d /etc/mosdns -c config.yaml` 创建并启用服务，默认工作目录为可执行文件所在目录。安装需要系统服务管理权限，只应使用受信任的程序、目录和配置。已有同名服务时请先核实来源。命令操作的服务名和 Go 版相同，不能覆盖发行包安装的脚本。用 `service start` 启动服务，另有 stop、restart、status。卸载前先停止服务，再用 `service uninstall` 禁用并移除由本程序安装的文件。
 

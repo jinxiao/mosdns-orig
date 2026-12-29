@@ -1,6 +1,6 @@
-# Bash completion for mosdns-rust. Ask the installed command for the
+# Bash completion for @PROGRAM@. Ask the installed command for the
 # candidates so options, required values and aliases follow its parser.
-_mosdns__rust() {
+_@IDENT@() {
     local cur prev cword split name about width=0 columns=${COLUMNS:-80}
     local -a words descriptions
     COMPREPLY=()
@@ -41,7 +41,7 @@ _mosdns__rust() {
         COMPREPLY+=("$name")
         descriptions+=("$about")
         if (( ${#name} > width )); then width=${#name}; fi
-    done < <(command mosdns-rust @REQUEST@ "${words[@]:1:cword}" 2>/dev/null)
+    done < <(command @PROGRAM@ @REQUEST@ "${words[@]:1:cword}" 2>/dev/null)
 
     # A single result is inserted directly. Only decorate a list of choices.
     # Menu and insert-all completions insert the candidates verbatim.
@@ -62,4 +62,4 @@ _mosdns__rust() {
     fi
     return 0
 }
-complete -o default -F _mosdns__rust mosdns-rust
+complete -o default -F _@IDENT@ @PROGRAM@

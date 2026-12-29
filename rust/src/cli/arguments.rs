@@ -60,7 +60,7 @@ pub(super) fn flags(command: &Command) -> Vec<Arg> {
 // Incomplete requests and help still validate every given flag, but do
 // not require positional arguments or missing mandatory flags.
 pub(super) fn partial(flags: &[Arg]) -> Command {
-    Command::new("mosdns-rust")
+    Command::new(super::program())
         .no_binary_name(true)
         .disable_help_flag(true)
         .args_override_self(true)
@@ -170,8 +170,8 @@ pub(super) fn parse<'a>(
         }
     }
     // Always use the strict parser for execution, even for --help=false.
-    let mut parser = Command::new("mosdns-rust")
-        .bin_name(format!("mosdns-rust {}", path.join(" ")))
+    let mut parser = Command::new(super::program())
+        .bin_name(format!("{} {}", root.get_name(), path.join(" ")))
         .no_binary_name(true)
         .disable_help_flag(true)
         .args_override_self(true)

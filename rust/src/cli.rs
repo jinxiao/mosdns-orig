@@ -166,6 +166,19 @@ fn switch(name: &'static str) -> Arg {
         .value_parser(|s: &str| crate::scalar::boolean(s).ok_or("expected a boolean"))
 }
 
+// Limit shell templates to the two supported installation names. Never
+// copy an arbitrary executable path or argv[0] into generated shell code.
+fn program() -> &'static str {
+    if std::env::args_os()
+        .next()
+        .is_some_and(|path| Path::new(&path).file_name().is_some_and(|s| s == "mosdns"))
+    {
+        "mosdns"
+    } else {
+        "mosdns-rust"
+    }
+}
+
 // Keep help, completion and the actual command parser on one definition.
 fn commands() -> Command {
     let cmd = |name: &'static str, text: &'static str| Command::new(name).about(text);
@@ -237,7 +250,7 @@ fn commands() -> Command {
     ] {
         service = service.subcommand(cmd(name, about));
     }
-    Command::new("mosdns-rust")
+    Command::new(program())
         .args_override_self(true)
         .subcommand(
             cmd("start", "Start mosdns main program.")
@@ -376,7 +389,12 @@ pub fn parse(args: &[String]) -> Result<Option<Options>> {
             } else {
                 "__complete"
             };
-            std::io::stdout().write_all(template.replace("@REQUEST@", request).as_bytes())?;
+            let name = root.get_name();
+            let script = template
+                .replace("@PROGRAM@", name)
+                .replace("@IDENT@", &name.replace('-', "_"))
+                .replace("@REQUEST@", request);
+            std::io::stdout().write_all(script.as_bytes())?;
         }
         _ => bail!("unknown command"),
     }

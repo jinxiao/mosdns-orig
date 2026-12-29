@@ -4087,6 +4087,50 @@ class Parity(unittest.TestCase):
                 run("start", "--cpu=" + text, "--help", ok=False)
 
     @unittest.skipUnless(shutil.which("bash"), "requires bash")
+    def test_cli_installed_name(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            alias, native, other = [root / name for name in ("mosdns", "mosdns-rust", "custom build")]
+            for exe in (alias, native, other):
+                exe.symlink_to(RUST)
+            for shell in ("bash", "fish", "powershell", "zsh"):
+                for flag in ([], ["--no-descriptions"]):
+                    def script(exe):
+                        return subprocess.check_output([exe, "completion", shell, *flag],
+                                                       text=True, timeout=5, env=ENV)
+                    with self.subTest(shell=shell, flag=flag):
+                        default = script(native)
+                        self.assertEqual(script(other), default)
+                        self.assertIn("mosdns-rust", default)
+                        self.assertEqual(script(alias), default.replace("mosdns-rust", "mosdns")
+                                         .replace("mosdns_rust", "mosdns"))
+                        self.assertNotRegex(default, r"@[A-Z]+@")
+            for exe, name in [(alias, "mosdns"), (native, "mosdns-rust"), (other, "mosdns-rust")]:
+                for args in [("config", "conv"), ("help", "--unknown")]:
+                    result = subprocess.run([exe, *args], cwd=root, capture_output=True,
+                                            timeout=5, text=True, env=ENV)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn(f"Usage: {name} ", result.stderr)
+            # Load both Bash completions together, just as in a shared profile.
+            env = dict(ENV, PATH=folder + os.pathsep + ENV["PATH"])
+            env.pop("BASH_ENV", None)
+            subprocess.run(["bash", "--noprofile", "--norc", "-c", """
+                source <(mosdns completion bash) || exit 1
+                source <(mosdns-rust completion bash) || exit 2
+                for cmd in mosdns mosdns-rust; do
+                    spec=$(complete -p "$cmd") || exit 3
+                    fn=${spec#* -F }
+                    fn=${fn%% *}
+                    [[ $fn != "${last-}" ]] || exit 4
+                    last=$fn
+                    COMP_WORDS=("$cmd" ser)
+                    COMP_CWORD=1 COMP_LINE="$cmd ser" COMP_TYPE=9
+                    "$fn" "$cmd" ser "$cmd" || exit 5
+                    [[ ${COMPREPLY[*]} == service ]] || exit 6
+                done
+            """], cwd=root, timeout=5, check=True, env=env)
+
+    @unittest.skipUnless(shutil.which("bash"), "requires bash")
     def test_bash_completions(self):
         # Exercise Bash's registered function directly. No user profiles or
         # system-wide bash-completion package are needed for these words.
@@ -4111,7 +4155,8 @@ class Parity(unittest.TestCase):
                        MOSDNS_COMPLETION_DESCRIPTIONS="", COBRA_COMPLETION_DESCRIPTIONS="")
             env.pop("BASH_ENV", None)
             for flags in [[], ["--no-descriptions"]]:
-                script = subprocess.check_output([RUST, "completion", "bash", *flags], env=env, timeout=5)
+                script = subprocess.check_output([root / "mosdns-rust", "completion", "bash", *flags],
+                                                 env=env, timeout=5)
                 (root / "completion.bash").write_bytes(script)
                 for words in [("",), ("s",), ("config", "ch"), ("service", "install", "-c", "a b", "-"),
                               ("config", "conv", ""), ("config", "conv", "-i", "one", "-"),
@@ -4146,10 +4191,11 @@ class Parity(unittest.TestCase):
         if not (fish or pwsh):
             self.skipTest("requires fish or pwsh")
         with tempfile.TemporaryDirectory() as folder:
-            for name, binary, installed in [("mosdns", GO, GO), ("mosdns-rust", RUST, RUST),
-                                            ("mosdns", GO, RUST)]:
+            cases = [("mosdns", GO, GO), ("mosdns-rust", RUST, RUST),
+                     ("mosdns", GO, RUST), ("mosdns", RUST, RUST)]
+            for index, (name, binary, installed) in enumerate(cases):
                 # Also load an existing Go script with Rust installed as mosdns.
-                bindir = Path(folder) / ("legacy" if installed != binary else name)
+                bindir = Path(folder) / str(index)
                 bindir.mkdir()
                 (bindir / name).symlink_to(installed)
                 env = dict(ENV, PATH=str(bindir) + os.pathsep + ENV["PATH"], TEST_CMD=name,
@@ -4200,7 +4246,8 @@ class Parity(unittest.TestCase):
                     for flags in [[], ["--no-descriptions"]]:
                         with self.subTest(name=name, shell=shell, flags=flags, installed=installed):
                             script.write_bytes(subprocess.check_output(
-                                [binary, "completion", shell, *flags], env=env, timeout=4))
+                                [binary if installed != binary else bindir / name, "completion", shell, *flags],
+                                env=env, timeout=4))
                             proc = subprocess.run(command, capture_output=True, text=True,
                                                   env=env, cwd=folder, timeout=15)
                             self.assertEqual(proc.returncode, 0, proc.stderr)

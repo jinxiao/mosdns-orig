@@ -1,6 +1,6 @@
 # Pass literal argument values to the completion protocol. Incomplete
 # PowerShell syntax is never run as a command.
-Register-ArgumentCompleter -Native -CommandName 'mosdns-rust' -ScriptBlock {
+Register-ArgumentCompleter -Native -CommandName '@PROGRAM@' -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
     $parts = @()
     foreach ($node in $commandAst.CommandElements | Select-Object -Skip 1) {
@@ -24,7 +24,7 @@ Register-ArgumentCompleter -Native -CommandName 'mosdns-rust' -ScriptBlock {
         $wordToComplete = '""'
     }
     $parts += $wordToComplete
-    $lines = @(& mosdns-rust @REQUEST@ @parts 2>$null)
+    $lines = @(& @PROGRAM@ @REQUEST@ @parts 2>$null)
     if ($lines.Count -lt 2) {
         if ($lines.Count -eq 1 -and $lines[0] -eq ':4') { '' }
         return
