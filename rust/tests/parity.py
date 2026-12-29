@@ -9534,6 +9534,105 @@ $GENERATE 1-2 new$ A (
                 with self.subTest(binary=binary):
                     resolve(binary, plugins, [], log=log, exchange=check, env=dict(ENV, MOSDNS_WORKERS="3"))
 
+    def test_doh_post_size_limit(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        plugins = [
+            sequence("main", "black_hole 192.0.2.1"),
+            dict(type="http_server", args=dict(listen=f"127.0.0.1:{port}",
+                                               src_ip_header="X-Forwarded-For",
+                                               entries=[dict(path="/dns", exec="main")])),
+        ]
+        headers = {"Content-Type": "application/dns-message"}
+        query = struct.pack("!6H", 13, 256, 1, 0, 0, 0) + b"\x03abc\0\0\1\0\1"
+        # The 65,536th byte would complete the last EDNS option. The DNS
+        # decoder must never see that byte, even if it shares a body frame.
+        length = 65536 - len(query) - 11
+        incomplete = (query[:11] + b"\1" + query[12:] + b"\0" +
+                      struct.pack("!HHIHHH", 41, 4096, 0, length, 12, length - 4) +
+                      bytes(length - 4))
+        self.assertEqual(len(incomplete), 65536)
+        def run(binary):
+            results = []
+            def send(_, __):
+                for chunked in (False, True):
+                    web = HTTPConnection("127.0.0.1", port, timeout=4)
+                    try:
+                        web.connect()
+                        original = web.sock
+                        for source, expected in [("bad", 400), ("192.0.2.2", 200)]:
+                            web.request("POST", "/dns", [query] if chunked else query,
+                                        {**headers, "X-Forwarded-For": source}, encode_chunked=chunked)
+                            response = web.getresponse()
+                            self.assertEqual(response.status, expected)
+                            results.append((response.status, response.read()[-4:]))
+                            self.assertIs(web.sock, original)
+                        for body in [query.ljust(n, b"x") for n in (65534, 65535, 65536, 70000)] + [incomplete]:
+                            payload = [body[:1], body[1:65534], body[65534:]] if chunked else body
+                            web.request("POST", "/dns", payload, headers, encode_chunked=chunked)
+                            response = web.getresponse()
+                            data = response.read()
+                            self.assertEqual(response.status, 400 if body == incomplete else 200)
+                            if response.status == 200:
+                                self.assertEqual(data[-4:], socket.inet_aton("192.0.2.1"))
+                            results.append((response.status, data[:21], data[-14:]))
+                            self.assertIs(web.sock, original)
+                            web.request("POST", "/dns", b"\0\x63" + query[2:], headers)
+                            response = web.getresponse()
+                            self.assertEqual(response.status, 200)
+                            self.assertEqual(response.read()[:2], b"\0\x63")
+                            self.assertIs(web.sock, original)
+                        for extra in (262143, 262144, 262145):
+                            body = query.ljust(65535 + extra, b"x")
+                            web.request("POST", "/dns", [body] if chunked else body, headers,
+                                        encode_chunked=chunked)
+                            response = web.getresponse()
+                            self.assertEqual(response.status, 200)
+                            self.assertEqual(response.read()[-4:], socket.inet_aton("192.0.2.1"))
+                            close = extra > 262144 if chunked else extra >= 262144
+                            self.assertEqual(web.sock is None, close)
+                            results.append(response.getheader("Connection"))
+                        for valid, expect, sizes in [
+                            (False, False, (262143, 262144, 262145)),
+                            (False, True, (21, 65535)),
+                            (True, True, (21, 65534, 65535, 65536)),
+                        ]:
+                            hdr = dict(headers) if valid else {"Content-Type": "text/plain"}
+                            if expect:
+                                hdr["Expect"] = "100-continue"
+                            for size in sizes:
+                                body = query.ljust(size, b"x")
+                                if expect:
+                                    # Wait for the interim response instead of racing
+                                    # a rejection by sending a body unconditionally.
+                                    web.putrequest("POST", "/dns")
+                                    for key, value in hdr.items():
+                                        web.putheader(key, value)
+                                    if chunked:
+                                        web.putheader("Transfer-Encoding", "chunked")
+                                    else:
+                                        web.putheader("Content-Length", str(size))
+                                    web.endheaders()
+                                    if valid:
+                                        interim = b"HTTP/1.1 100 Continue\r\n\r\n"
+                                        self.assertEqual(web.sock.recv(len(interim), socket.MSG_WAITALL), interim)
+                                        web.send((f"{size:x}\r\n".encode() + body + b"\r\n0\r\n\r\n")
+                                                 if chunked else body)
+                                else:
+                                    web.request("POST", "/dns", [body] if chunked else body, hdr,
+                                                encode_chunked=chunked)
+                                response = web.getresponse()
+                                self.assertEqual(response.status, 200 if valid else 400)
+                                data = response.read()
+                                results.append((size, valid, expect, chunked, data[-4:],
+                                                web.sock is None, response.getheader("Connection")))
+                    finally:
+                        web.close()
+            resolve(binary, plugins, [], exchange=send)
+            return results
+        self.assertEqual(run(GO), run(RUST))
+
     def test_doh_get_parameters(self):
         with socket.socket() as probe:
             probe.bind(("127.0.0.1", 0))

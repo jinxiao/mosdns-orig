@@ -10,7 +10,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use base64::Engine;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Full};
 use hyper::{
     Method, Request, Response, StatusCode,
     body::{Body, Bytes, Incoming},
@@ -349,33 +349,64 @@ fn has_token(value: &hyper::header::HeaderValue, token: &[u8]) -> bool {
         .any(|v| v.eq_ignore_ascii_case(token))
 }
 
-// For an HTTP/1 route miss or redirect the handler never reads the
-// request. Drain small uploads like net/http before reusing the socket.
-// Consume frames without retaining their contents, under the same read
-// deadline. HTTP/2 streams do not share the HTTP/1 framing constraint.
-async fn finish_route(
-    mut req: Request<Incoming>,
-    deadline: Instant,
-    mut reply: Response<Full<Bytes>>,
-    consumed: &mut bool,
-) -> Response<Full<Bytes>> {
-    const LIMIT: u64 = 256 << 10;
-    if req.version() != hyper::Version::HTTP_11 || req.body().is_end_stream() {
-        return reply;
+// Match the Go handler's io.LimitReader. The limit is on the input to
+// DNS decoding, not the HTTP transport. Never collect an unbounded body.
+async fn post_wire(body: &mut Incoming) -> Result<(Bytes, u64), hyper::Error> {
+    let mut data = Vec::new();
+    let mut discarded = 0;
+    while data.len() < MAX {
+        let Some(frame) = body.frame().await else {
+            break;
+        };
+        let Ok(mut chunk) = frame?.into_data() else {
+            continue;
+        };
+        // Hyper can deliver a frame spanning the limit. Its suffix
+        // already counts toward the HTTP/1 reuse budget.
+        discarded = chunk.len().saturating_sub(MAX - data.len()) as u64;
+        chunk.truncate(MAX - data.len());
+        if data.is_empty() && (body.is_end_stream() || chunk.len() == MAX) {
+            return Ok((chunk, discarded));
+        }
+        data.extend_from_slice(&chunk);
     }
-    let skip = req.body().size_hint().lower() >= LIMIT
+    Ok((Bytes::from(data), discarded))
+}
+
+// Drain small leftover uploads like net/http before reusing an HTTP/1
+// socket. Consume frames without retaining their contents and under the
+// original read deadline. HTTP/2 streams have independent framing.
+async fn drain_http1(req: &mut Request<Incoming>, deadline: Instant, discarded: u64) -> bool {
+    const LIMIT: u64 = 256 << 10;
+    if discarded > LIMIT {
+        return false;
+    }
+    let expect = req
+        .headers()
+        .get(hyper::header::EXPECT)
+        .is_some_and(|v| !v.is_empty());
+    if req.body().is_end_stream() {
+        // Go's Expect reader must have reached EOF itself. A frame
+        // ending past the DNS limit leaves bytes unread by the handler.
+        return !expect || discarded == 0;
+    }
+    if req.version() != hyper::Version::HTTP_11 {
+        return false;
+    }
+    let skip = req
+        .body()
+        .size_hint()
+        .exact()
+        .is_some_and(|n| n >= LIMIT - discarded)
         || req.method() == Method::CONNECT
         || req
             .headers()
             .get_all(hyper::header::CONNECTION)
             .iter()
             .any(|v| has_token(v, b"close"))
-        || req
-            .headers()
-            .get(hyper::header::EXPECT)
-            .is_some_and(|v| !v.is_empty());
+        || expect;
     let drain = async {
-        let mut total = 0;
+        let mut total = discarded;
         while let Some(frame) = req.body_mut().frame().await {
             let Ok(frame) = frame else { return false };
             if let Some(data) = frame.data_ref() {
@@ -387,8 +418,17 @@ async fn finish_route(
         }
         true
     };
-    *consumed = !skip && timeout_at(deadline, drain).await.unwrap_or(false);
-    if !*consumed {
+    !skip && timeout_at(deadline, drain).await.unwrap_or(false)
+}
+
+async fn finish_route(
+    mut req: Request<Incoming>,
+    deadline: Instant,
+    mut reply: Response<Full<Bytes>>,
+    consumed: &mut bool,
+) -> Response<Full<Bytes>> {
+    *consumed = drain_http1(&mut req, deadline, 0).await;
+    if !*consumed && req.version() == hyper::Version::HTTP_11 {
         reply.headers_mut().insert(
             hyper::header::CONNECTION,
             hyper::header::HeaderValue::from_static("close"),
@@ -398,7 +438,7 @@ async fn finish_route(
 }
 
 async fn handle(
-    req: Request<Incoming>,
+    mut req: Request<Incoming>,
     original: Option<String>,
     deadline: Instant,
     listener: Arc<Listener>,
@@ -478,14 +518,22 @@ async fn handle(
         Choice::Redirect => unreachable!("handled above"),
     };
     let path = std::borrow::Cow::<[u8]>::from(percent_decode_str(raw)).into_owned();
-    let mut client = peer;
-    if let Some(header) = &routes.header
-        && let Some(value) = req.headers().get(header)
-        && !value.is_empty()
-    {
-        let raw = value.to_str().map_err(|_| BAD)?;
-        client = Some(raw.split(',').next().unwrap().parse().map_err(|_| BAD)?);
-    }
+    // Keep a header error until the POST branch has accounted for
+    // the unread body. Invalid addresses must never fall back to peer.
+    let client = routes
+        .header
+        .as_ref()
+        .and_then(|header| req.headers().get(header))
+        .filter(|v| !v.is_empty())
+        .map_or(Ok(peer), |value| {
+            let raw = value.to_str().map_err(|_| BAD)?;
+            raw.split(',')
+                .next()
+                .unwrap()
+                .parse()
+                .map(Some)
+                .map_err(|_| BAD)
+        });
     let data = match *req.method() {
         Method::GET if req.headers().get(ACCEPT).is_some_and(|v| v == MEDIA) => {
             Bytes::from(get_wire(query.unwrap_or_default()).ok_or(BAD)?)
@@ -498,21 +546,25 @@ async fn handle(
                 .uploads
                 .try_acquire()
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-            let body = timeout_at(deadline, Limited::new(req.into_body(), MAX).collect())
-                .await
-                .map_err(|_| BAD)?
-                .map_err(|_| BAD)?
-                .to_bytes();
-            *consumed = true;
-            if !valid {
+            if !valid || client.is_err() {
+                // No bytes were used by DNS. The whole body counts toward
+                // the reuse budget and must not trigger a 100 response.
+                *consumed = drain_http1(&mut req, deadline, 0).await;
                 return Err(BAD);
             }
+            let (body, discarded) = timeout_at(deadline, post_wire(req.body_mut()))
+                .await
+                .map_err(|_| BAD)?
+                .map_err(|_| BAD)?;
+            // Below the limit post_wire already read through EOF, even
+            // for chunked bodies whose size hint remains unknown.
+            *consumed = body.len() < MAX || drain_http1(&mut req, deadline, discarded).await;
             body
         }
         _ => return Err(BAD),
     };
     let mut q = Query::parse_stream(&data).ok_or(BAD)?;
-    q.client = client.map(|ip| ip.to_canonical());
+    q.client = client?.map(|ip| ip.to_canonical());
     q.meta = Some(Arc::new(Meta {
         server_name: meta
             .as_ref()
@@ -650,6 +702,8 @@ pub async fn serve(
         let listener = listener.clone();
         let meta = meta.clone();
         let chunked = !h2 && req.body().size_hint().exact().is_none();
+        let needs_drain =
+            chunked || (!h2 && req.method() == Method::POST && !req.body().is_end_stream());
         async move {
             let _guard = guard;
             if premature {
@@ -681,7 +735,7 @@ pub async fn serve(
                     .body(Full::default())
                     .unwrap()
             });
-            if close_connect || chunked && !consumed {
+            if close_connect || needs_drain && !consumed {
                 reply.headers_mut().insert(
                     hyper::header::CONNECTION,
                     hyper::header::HeaderValue::from_static("close"),

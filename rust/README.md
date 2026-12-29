@@ -138,7 +138,7 @@ plugins:
 
 ### DoH 入站
 
-[http.yaml](examples/http.yaml) 在回环地址上提供明文 HTTP 服务。需要 HTTPS 时设置 cert 和 key。GET 需要 Accept 为 application/dns-message，dns 参数使用不带填充的 Base64URL。POST 需要 Content-Type 为 application/dns-message，正文是原始 DNS 报文。path 可按 HTTP 方法、主机和路径匹配，例如 `POST resolver.test/dns/{name}`。以 / 或 `{rest...}` 结尾时匹配子树，`/dns/{$}` 只匹配 /dns/ 本身。有主机名的模式优先，其余模式选择更具体的一项。配置检查会拒绝重复或相互冲突的模式。只在受信任的代理之后设置 src_ip_header，并让代理覆盖客户端提交的同名请求头，否则客户端可伪造来源地址。
+[http.yaml](examples/http.yaml) 在回环地址上提供明文 HTTP 服务。需要 HTTPS 时设置 cert 和 key。GET 需要 Accept 为 application/dns-message，dns 参数使用不带填充的 Base64URL。POST 需要 Content-Type 为 application/dns-message，正文是原始 DNS 报文。POST 只将前 65,535 字节交给 DNS 解析器，记录被截断时返回 400。path 可按 HTTP 方法、主机和路径匹配，例如 `POST resolver.test/dns/{name}`。以 / 或 `{rest...}` 结尾时匹配子树，`/dns/{$}` 只匹配 /dns/ 本身。有主机名的模式优先，其余模式选择更具体的一项。配置检查会拒绝重复或相互冲突的模式。只在受信任的代理之后设置 src_ip_header，并让代理覆盖客户端提交的同名请求头，否则客户端可伪造来源地址。
 
 ### 监听地址与动态端口
 
