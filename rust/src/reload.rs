@@ -312,40 +312,62 @@ impl Registry {
         Ok(())
     }
 
-    fn mounted(&self, key: &str) -> bool {
-        self.manual.contains_key(key)
-            || self.caches.contains_key(key)
-            || self.reverse.contains_key(key)
+    // chi.Walk visits a mount's literal children before its wildcard,
+    // then walks that plugin's routes. A more specific mount can win
+    // dispatch without removing a parent action from this list.
+    fn plugin_directory(&self, local: bool) -> Vec<(String, &'static str)> {
+        let mut entries = Vec::new();
+        let mut add = |tag: &str, action: &'static str, method: &'static str| {
+            let root = if local {
+                mount_root(tag)
+            } else {
+                "{tag}/".to_owned()
+            };
+            entries.push((root, action, method));
+        };
+        for key in self.caches.keys() {
+            add(key, "dump", "GET");
+            add(key, "flush", "GET");
+            add(key, "load_dump", "POST");
+        }
+        for key in self.reverse.keys() {
+            add(key, "", "GET");
+        }
+        for key in self.manual.keys() {
+            add(key, "reload", "POST");
+        }
+        entries.sort_unstable_by(|(a, op, method), (b, other, verb)| {
+            let order = if a.starts_with(b) || b.starts_with(a) {
+                b.len().cmp(&a.len())
+            } else {
+                a.cmp(b)
+            };
+            order.then_with(|| (op, method).cmp(&(other, verb)))
+        });
+        entries.dedup();
+        entries
+            .into_iter()
+            .map(|(root, action, method)| {
+                // Keep ordinary text readable on loopback. Escape control
+                // characters and ambiguous URL delimiters in configured tags.
+                let root = if local
+                    && root.chars().any(|c| {
+                        c.is_control()
+                            || matches!(c, '%' | '?' | '#' | '\\' | '\u{2028}' | '\u{2029}')
+                    }) {
+                    tag_path(&root)
+                } else {
+                    root
+                };
+                (format!("/plugins/{root}{action}"), method)
+            })
+            .collect()
     }
 
-    // Build the API directory once. Only include endpoints that were
-    // actually registered, and do not publish plugin names on wildcards.
+    // Build the API directory once. Do not publish plugin names on wildcards.
     fn directory(&self, local: bool, profile: Option<Profile>) -> bytes::Bytes {
         use std::fmt::Write;
         let mut paths = vec![("/metrics".to_owned(), "GET")];
-        let tag = |s: &str| {
-            if local {
-                tag_path(&mount_root(s))
-            } else {
-                "{tag}/".to_owned()
-            }
-        };
-        for key in self.caches.keys() {
-            for (op, method) in [("dump", "GET"), ("flush", "GET"), ("load_dump", "POST")] {
-                // An exact mount owns the path ahead of any parent action.
-                if !self.mounted(&format!("{}{op}", mount_root(key))) {
-                    paths.push((format!("/plugins/{}{op}", tag(key)), method));
-                }
-            }
-        }
-        for key in self.reverse.keys() {
-            paths.push((format!("/plugins/{}", tag(key)), "GET"));
-        }
-        for key in self.manual.keys() {
-            if !self.mounted(&format!("{}reload", mount_root(key))) {
-                paths.push((format!("/plugins/{}reload", tag(key)), "POST"));
-            }
-        }
         if self.status.is_some() {
             for &path in STATUS_GET {
                 paths.push((path.to_owned(), "GET"));
@@ -374,7 +396,8 @@ impl Registry {
             }
         }
         paths.sort_unstable();
-        paths.dedup();
+        let at = paths.partition_point(|(path, _)| path.as_str() < "/plugins/");
+        paths.splice(at..at, self.plugin_directory(local));
         let mut body = String::from("Available api urls:\n");
         for (path, method) in paths {
             writeln!(body, "{method} {path}").unwrap();

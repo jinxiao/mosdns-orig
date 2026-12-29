@@ -7003,6 +7003,7 @@ $GENERATE 1-2 new$ A (
                 resolve(binary, plugins, [], before=ports.append, exchange=exchange)
 
     def test_plugin_mount_precedence(self):
+        directories = []
         for binary in (GO, RUST):
             with self.subTest(binary=binary), tempfile.TemporaryDirectory() as tmp:
                 names = Path(tmp) / "rules"
@@ -7015,6 +7016,8 @@ $GENERATE 1-2 new$ A (
                            rules("team/set/"), dict(type="cache", tag="c/"),
                            dict(type="reverse_lookup", tag="rv/"), rules("parent"),
                            dict(type="cache", tag="parent/reload/"),
+                           rules("b/load_dump"), rules("b/dump/deeper"), rules("b/flush/z"),
+                           rules("b+"), rules("b0"), rules("多级/规则"),
                            sequence("main", dict(matches="qname $a", exec="reject 3"),
                                     "$b", "$sub/cache", "black_hole 192.0.2.1")]
                 ports = []
@@ -7045,7 +7048,7 @@ $GENERATE 1-2 new$ A (
                         self.assertIn(b"new.test.", gzip.decompress(dump))
                     names.write_text("full:new.test\n")
                     for method, path in [("POST", "/plugins/a/reload"), ("GET", "/plugins/b/flush"),
-                                         ("GET", "/plugins/sub%2Fcache/flush"),
+                                         ("POST", "/plugins/b/load_dump"), ("GET", "/plugins/sub%2Fcache/flush"),
                                          ("GET", "/plugins/sub/cache/%66lush"),
                                          ("POST", "/plugins/c%2Bd/reload"), ("POST", "/plugins/e%3Af/reload")]:
                         self.assertTrue(call(method, path).startswith(f"Invalid request {method} {path}\n".encode()))
@@ -7062,11 +7065,16 @@ $GENERATE 1-2 new$ A (
                         self.assertTrue(call(method, "/plugins/"+path).startswith(b"Invalid request "))
                     for tag in ["c+d", "e:f", "space%20x", "b/flush", "team/set", "parent"]:
                         self.assertEqual(call("POST", f"/plugins/{tag}/reload", 204), b"")
-                    if binary == RUST:
-                        self.assertNotIn(b"GET /plugins/b/flush", listing)
-                        self.assertNotIn(b"POST /plugins/a/reload", listing)
-                        self.assertIn(b"POST /plugins/b/flush/reload", listing)
+                    # Walk lists registered actions even if a child mount
+                    # wins dispatch. Preserve order and the original tag text.
+                    for line in (b"GET /plugins/b/flush", b"POST /plugins/a/reload",
+                                 b"POST /plugins/b/load_dump", b"POST /plugins/b/flush/reload",
+                                 b"POST /plugins/space x/reload", "POST /plugins/多级/规则/reload".encode()):
+                        self.assertIn(line, listing)
+                    directories.append([line for line in listing if b"/debug/pprof" not in line])
                 resolve(binary, plugins, [], before=ports.append, exchange=exchange)
+        self.assertEqual(len(directories), 2)
+        self.assertEqual(*directories)
 
     def test_loopback_plugin_directory(self):
         with tempfile.NamedTemporaryFile() as rules:
@@ -7187,6 +7195,7 @@ $GENERATE 1-2 new$ A (
         plugins = [dict(tag="team", type="cache"), dict(tag="team/flush", type="reverse_lookup"),
                    dict(tag="sub/cache", type="cache"), sequence("main", "$team/flush",
                        "$team", dict(matches="has_resp", exec="accept"), "black_hole 192.0.2.1")]
+        directories = []
         def check(port):
             def get(path):
                 conn = HTTPConnection("127.0.0.1", port, timeout=3)
@@ -7198,15 +7207,22 @@ $GENERATE 1-2 new$ A (
                 finally:
                     conn.close()
             listing = get("/").decode().splitlines()
-            self.assertNotIn("GET /plugins/team/flush", listing)
+            directories.append([line for line in listing if "/debug/pprof" not in line])
+            self.assertIn("GET /plugins/team/flush", listing)
             self.assertIn("GET /plugins/team/flush/", listing)
             self.assertIn("GET /plugins/sub/cache/dump", listing)
-            self.assertTrue(get("/plugins/sub%2Fcache/dump"))
+            paths = ["/plugins/team/flush", "/plugins/team/flush/"]
+            if binary == RUST:
+                self.assertTrue(get("/plugins/sub%2Fcache/dump"))
+                paths.append("/plugins/team%2Fflush/")
             snapshot = get("/plugins/team/dump")
-            for path in ["/plugins/team/flush", "/plugins/team%2Fflush/"]:
+            self.assertIn(b"local.test.", gzip.decompress(snapshot))
+            for path in paths:
                 self.assertEqual(get(path+"?ip=192.0.2.1"), b"local.test.")
             self.assertEqual(get("/plugins/team/dump"), snapshot)
-        resolve(RUST, plugins, [("local.test", 1)], after=check)
+        for binary in (GO, RUST):
+            resolve(binary, plugins, [("local.test", 1)], after=check)
+        self.assertEqual(*directories)
 
     def test_offline_api_address_diagnostics(self):
         with tempfile.TemporaryDirectory() as folder:
