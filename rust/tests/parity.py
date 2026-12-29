@@ -1305,6 +1305,53 @@ class Parity(unittest.TestCase):
                         errors = [e["error"] for e in events if e["msg"] == "internal err: failed to pack resp msg"]
                         self.assertEqual(errors, ["dns: buffer size too small"] if n > 1025 else [])
 
+    def test_short_response_cache_dump(self):
+        samples = [(13, b"\x01h", 1), (20, b"\x01i", 1), (27, b"\x01g", 2),
+                   (33, b"\0\1", 4), (35, b"\0\1", 5), (44, b"\x01", 1),
+                   (51, b"\x01\0", 3), (52, b"\1\2", 1), (104, b"\0\1", 8),
+                   (256, b"\0\1", 2), (257, b"\x80", 1), (62, b"\0\0\0\1", 2)]
+        samples += [(k, b"", n) for k, n in [(19, 1), (25, 4), (29, 16), (37, 5), (43, 4), (48, 4),
+                                              (50, 6), (55, 4), (63, 6), (106, 10), (108, 6), (109, 8)]]
+        def fields(kind, body):
+            return struct.pack("!HHIH", kind, 1, 120, len(body)) + body
+        for writer, reader in [(GO, GO), (RUST, GO), (GO, RUST), (RUST, RUST)]:
+            with self.subTest(writer=writer, reader=reader), tempfile.TemporaryDirectory() as folder, \
+                    socket.socket(type=socket.SOCK_DGRAM) as up:
+                up.bind(("127.0.0.1", 0))
+                up.settimeout(2)
+                path = Path(folder) / "short.dump"
+                def plugins(last):
+                    return [dict(type="cache", tag="store", args=dict(dump_file=str(path))),
+                            sequence("main", "$store", dict(matches="has_resp", exec="accept"), last)]
+                def check(client, addr, restored):
+                    question = b"\x04test\0\0\xff\0\1"
+                    for i in range(2):
+                        client.sendto(struct.pack("!6H", i, 256, 1, 0, 0, 0) + question, addr)
+                        header = struct.pack("!5H", 0x8180, 1, len(samples), 0, 0)
+                        if not restored and not i:
+                            req, peer = up.recvfrom(2048)
+                            data = b"".join(b"\xc0\x0c" + fields(k, v) for k, v, _ in samples)
+                            up.sendto(req[:2] + header + question + data, peer)
+                        r = client.recv(2048)
+                        self.assertEqual(r[:22], struct.pack("!H", i) + header + question)
+                        pos = 22
+                        for k, v, n in samples:
+                            name, pos = self.read_wire_name(r, pos)
+                            self.assertEqual(name, [b"test"])
+                            kind, cls, ttl, size = struct.unpack_from("!HHIH", r, pos)
+                            self.assertEqual((kind, cls), (k, 1))
+                            self.assertTrue(0 < ttl <= 120)
+                            self.assertEqual(r[pos+10:pos+10+size], v + bytes(n))
+                            pos += 10 + size
+                        self.assertEqual(pos, len(r))
+                    self.assertFalse(select.select([up], [], [], .02)[0])
+                forward = f"forward 127.0.0.1:{up.getsockname()[1]}"
+                resolve(writer, plugins(forward), [], exchange=lambda c,a: check(c,a,False), dump_path=path)
+                snapshot = gzip.decompress(path.read_bytes())
+                for k, v, n in samples:
+                    self.assertIn(fields(k, v + bytes(n)), snapshot)
+                resolve(reader, plugins("reject 5"), [], exchange=lambda c,a: check(c,a,True))
+
     def test_uri_response_octets(self):
         # Go stores original targets in memory but packs them on both output
         # and dump. Restoring a dump therefore consumes one escape layer.

@@ -19,6 +19,12 @@ use std::{
 
 pub const MAX_WIRE: usize = 16384;
 
+// The in-memory wire omits OPT. Its serialized v3 representation must
+// still fit when the cache partition's ECS scope is appended.
+fn wire_budget(scope: Option<&[u8]>) -> usize {
+    MAX_WIRE.saturating_sub(scope.map_or(0, |raw| 11 + raw.len()))
+}
+
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Options {
@@ -339,10 +345,7 @@ impl Cache {
         let Some(scope) = partition.scope(upstream) else {
             return;
         };
-        if scope
-            .as_ref()
-            .is_some_and(|opt| len + 11 + opt.len() > MAX_WIRE)
-        {
+        if len > wire_budget(scope.as_deref()) {
             return;
         }
         let entry = Entry {

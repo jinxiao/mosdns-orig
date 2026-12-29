@@ -7,7 +7,7 @@ mod octet_reply;
 pub(crate) use decode::decode_message;
 use hickory_proto::op::{Edns, Message, MessageType, OpCode};
 pub(crate) use legacy::walk_name;
-pub(crate) use octet_reply::pack_uri;
+pub(crate) use octet_reply::pack_snapshot;
 use std::{borrow::Cow, net::IpAddr};
 
 pub fn word(b: &[u8], at: usize) -> u16 {

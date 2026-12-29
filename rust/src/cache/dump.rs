@@ -477,13 +477,13 @@ impl Cache {
                 let saved = stored.as_secs() as i64;
                 let key = dump_key(&key);
                 let lifetime = msg.lifetime;
-                // Bit 2 records the original DO flag even though cached
-                // messages have their OPT removed. Do not rewrite such data.
-                let packed = if key[0] & 4 == 0 {
-                    crate::wire::pack_uri(msg.message(), spellings.as_deref())
-                } else {
-                    None
-                };
+                let room = super::wire_budget(scope.as_deref());
+                let packed = crate::wire::pack_snapshot(
+                    msg.message(),
+                    spellings.as_deref(),
+                    key[0] & 4 != 0,
+                    room,
+                );
                 let mut msg = packed.unwrap_or_else(|| msg.message().to_vec());
                 if let Some(scope) = scope {
                     let count = word(&msg, 10) + 1;
@@ -638,7 +638,7 @@ impl Cache {
             .checked_sub(Duration::from_secs((wall - e.saved) as u64))
             .context("invalid cache time")?;
         let wire = crate::wire::encode_reply(&mut msg, &e.msg)?;
-        if wire.len() > MAX_WIRE || wire[2] & 2 != 0 {
+        if wire.len() > super::wire_budget(scope.as_deref()) || wire[2] & 2 != 0 {
             return Ok(None);
         }
         let (ttls, _) = offsets(&wire).context("invalid cache record")?;
@@ -751,6 +751,44 @@ mod tests {
         plain.key[0] &= !16;
         plain.key.drain(5..11);
         assert!(parse(plain).is_none());
+    }
+
+    #[test]
+    fn restored_srv_reserves_room_for_ecs_after_expanding_the_target() {
+        let cache = Cache::new(Options::default()).unwrap();
+        let q = Query::parse(b"\0\x01\x01\0\0\x01\0\0\0\0\0\0\x04Test\0\0\x21\0\x01").unwrap();
+        let opt = [
+            0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 12, 0, 8, 0, 8, 0, 1, 25, 16, 192, 0, 2, 128,
+        ];
+        let mut key = vec![24, 0, 33, 0, 1, 1, 25, 192, 0, 2, 128];
+        key.extend_from_slice(b"Test.");
+        // The two-byte pointer to Test. becomes a six-byte literal on restore.
+        for room in [4, 3, 0] {
+            let mut data = b"\xc0\x0c\0\x21\0\x01\0\0\0\x78\0\x08\0\0\0\0\0\x35\xc0\x0c".to_vec();
+            data.extend_from_slice(b"\xc0\x0c\xff\0\0\x01\0\0\0\x78");
+            let pad = MAX_WIRE - room - opt.len() - 22 - data.len() - 2;
+            data.extend_from_slice(&(pad as u16).to_be_bytes());
+            data.resize(data.len() + pad, 1);
+            let mut msg = q.records(2, &data);
+            msg[11] = 1;
+            msg.extend_from_slice(&opt);
+            assert_eq!(msg.len(), MAX_WIRE - room);
+            let cached = Cached {
+                key: key.clone(),
+                msg,
+                expires: 1120,
+                saved: 1000,
+                fresh: 1120,
+            };
+            let parsed = cache.parse_entry(cached, 1001, Instant::now()).unwrap();
+            if room == 4 {
+                let (_, entry) = parsed.unwrap();
+                assert_eq!(entry.wire.message().len() + opt.len(), MAX_WIRE);
+                assert_eq!(entry.scope.as_deref(), Some(&opt[11..]));
+            } else {
+                assert!(parsed.is_none(), "remaining room: {room}");
+            }
+        }
     }
 
     #[test]

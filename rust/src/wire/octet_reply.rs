@@ -7,16 +7,30 @@ use std::{borrow::Cow, sync::LazyLock};
 pub(super) static GO_CAA: LazyLock<bool> =
     LazyLock::new(|| std::env::var_os("MOSDNS_GO_CAA").is_some_and(|v| v == "1"));
 
-// The cache stores the original, unescaped targets without an OPT.
-// Only rewrite URI targets here. Keep incomplete fields readable. The caller
-// has checked the original query's DO bit in the cache key.
-pub(crate) fn pack_uri(data: &[u8], spellings: Option<&crate::zone::Spellings>) -> Option<Vec<u8>> {
-    if data.len() < 17 || word(data, 4) != 1 || !data.contains(&b'\\') {
+// Cache entries carry the original DO bit in the key, without an OPT.
+// A snapshot must fit with its optional ECS record and remain readable.
+pub(crate) fn pack_snapshot(
+    data: &[u8],
+    spellings: Option<&crate::zone::Spellings>,
+    dnssec: bool,
+    limit: usize,
+) -> Option<Vec<u8>> {
+    if data.len() < 17 || word(data, 4) != 1 {
         return None;
     }
     let start = crate::records::after_name(data, 12)? + 4;
-    // Cached data contains no OPT. Reject one even if supplied directly.
-    pack_ordinary(data, start, &[], Destination::Snapshot, spellings)
+    let packed = pack_ordinary(
+        data,
+        start,
+        &[],
+        Destination::Snapshot { dnssec },
+        spellings,
+    )?;
+    if packed.len() > limit {
+        return None;
+    }
+    let parsed = super::decode_message(&packed).ok()?;
+    super::valid_response_records(&parsed).then_some(packed)
 }
 
 // miekg/dns budgets a byte per absent domain, two per empty
@@ -119,7 +133,7 @@ impl Query<'_> {
 enum Destination {
     Udp(usize),
     Stream(usize),
-    Snapshot,
+    Snapshot { dnssec: bool },
 }
 
 #[cold]
@@ -132,7 +146,7 @@ fn pack_ordinary(
 ) -> Option<Vec<u8>> {
     let limit = match destination {
         Destination::Udp(n) | Destination::Stream(n) => n,
-        Destination::Snapshot => usize::from(u16::MAX),
+        Destination::Snapshot { .. } => usize::from(u16::MAX),
     };
     let udp = matches!(destination, Destination::Udp(_));
     let ordinary =
@@ -149,7 +163,10 @@ fn pack_ordinary(
     {
         return None;
     }
-    let dnssec = tail.get(7).is_some_and(|flags| flags & 0x80 != 0);
+    let dnssec = match destination {
+        Destination::Snapshot { dnssec } => dnssec,
+        _ => tail.get(7).is_some_and(|flags| flags & 0x80 != 0),
+    };
     let mut budget = limit.checked_sub(start + tail.len())?;
     let mut pos = start;
     let mut keep = 0;
@@ -178,10 +195,6 @@ fn pack_ordinary(
         } else {
             None
         };
-        if matches!(destination, Destination::Snapshot) && (code != 256 || original.len() < 4) {
-            keep += 1;
-            continue;
-        }
         let has_bitmap = match code {
             30 | 47 => !original.is_empty(),
             50 | 62 => original.len() >= 6,
@@ -194,7 +207,16 @@ fn pack_ordinary(
         };
         let body = compact.as_ref();
         let missing = super::extra::missing_fields(code, body);
-        let mut padding = missing.unwrap_or(0);
+        // The empty SOA's 20 default bytes cannot be unpacked as two
+        // names followed by five integers. Retain its readable wire form.
+        let mut padding = if matches!(destination, Destination::Snapshot { .. })
+            && code == 6
+            && body.is_empty()
+        {
+            0
+        } else {
+            missing.unwrap_or(0)
+        };
         let isdn = code == 20 && !body.is_empty();
         if isdn {
             if !super::extra::strings(20, body) {
@@ -496,11 +518,8 @@ mod tests {
         let q = Query::parse(raw).unwrap();
         let rr = b"\xc0\x0c\x01\0\0\x01\0\0\0\x3c\0\x08\0\x5c\0\x01\\097";
         let reply = q.records(1, rr);
-        assert!(
-            pack_uri(&reply, None)
-                .unwrap()
-                .ends_with(b"\0\x05\0\x5c\0\x01a")
-        );
+        let snapshot = |packet: &[u8]| pack_snapshot(packet, None, false, 16384);
+        assert!(snapshot(&reply).unwrap().ends_with(b"\0\x05\0\x5c\0\x01a"));
         // An oversized suffix outside the UDP budget does not prevent
         // the retained target from being decoded.
         let mut long = rr.repeat(2);
@@ -512,7 +531,7 @@ mod tests {
         assert!(short.ends_with(b"\0\x05\0\x5c\0\x01a"));
         let mut ad = reply.clone();
         ad[3] |= 0x20;
-        assert!(pack_uri(&ad, None).is_none());
+        assert!(snapshot(&ad).is_none());
         let mut client = raw.to_vec();
         client[11] = 1;
         client.extend_from_slice(b"\0\0\x29\x04\xb0\0\0\x80\0\0\0");
@@ -523,15 +542,25 @@ mod tests {
                 .finish(original)
                 .ends_with(&[rr.as_slice(), &client[22..]].concat())
         );
-        assert!(pack_uri(&dnssec.records(1, rr), None).is_none());
-        // A backslash outside the target must not trigger unrelated
-        // padding in a cache snapshot.
+        assert!(snapshot(&dnssec.records(1, rr)).is_none());
+        // Padding is independent of backslashes in non-string fields.
         let short = b"\xc0\x0c\0\x14\0\x01\0\0\0\x5c\0\x02\x01x";
-        assert!(pack_uri(&q.records(1, short), None).is_none());
+        let padded = b"\xc0\x0c\0\x14\0\x01\0\0\0\x5c\0\x03\x01x\0";
+        let one = q.records(1, short);
+        assert!(pack_snapshot(&one, None, false, one.len()).is_none());
+        assert!(snapshot(&one).unwrap().ends_with(padded));
         let mixed = q.records(2, &[short.as_slice(), rr].concat());
-        let packed = pack_uri(&mixed, None).unwrap();
-        assert!(packed[22..].starts_with(short));
+        let packed = snapshot(&mixed).unwrap();
+        assert!(packed[22..].starts_with(padded));
         assert!(packed.ends_with(b"\0\x05\0\x5c\0\x01a"));
+        let secure = pack_snapshot(&mixed, None, true, 16384).unwrap();
+        assert!(secure[22..].starts_with(padded));
+        assert!(secure.ends_with(rr));
+        let soa = b"\xc0\x0c\0\x06\0\x01\0\0\0\x5c\0\0";
+        let mixed = q.records(2, &[soa.as_slice(), short].concat());
+        let packed = snapshot(&mixed).unwrap();
+        assert!(packed[22..].starts_with(soa));
+        assert!(packed.ends_with(padded));
         for kind in [24u16, 46, 249, 250] {
             let mut records = rr.repeat(32);
             let offset = rr.len() * 31 + 2;
@@ -541,7 +570,7 @@ mod tests {
         for kind in [1u16, 24, 46, 250, 257] {
             let mut records = rr.repeat(2);
             records[rr.len() + 2..rr.len() + 4].copy_from_slice(&kind.to_be_bytes());
-            assert!(pack_uri(&q.records(2, &records), None).is_none());
+            assert!(snapshot(&q.records(2, &records)).is_none());
         }
     }
 
