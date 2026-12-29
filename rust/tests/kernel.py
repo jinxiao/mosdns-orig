@@ -54,6 +54,22 @@ for action in ("ipset missing4,inet,24 missing6,inet6,64",
         else:
             assert (flags, qd, an, ns, ar, answer) == (0x8182, 1, 0, 0, 0, None), results
 
+# Main omits the CIDR attribute when a signed mask is outside the
+# address family's range. Verify the resulting host entries in the driver.
+for action in ("ipset unmasked4,inet,33 unmasked6,inet6,-1",
+               "ipset ips4,inet,24 ,inet,24",
+               "ipset " + "x"*32 + ",inet,24",
+               "ipset " + "x"*33 + ",inet,24"):
+    rules = sequence("main", "black_hole 198.51.100.47 2001:db8:2::47", action, "ttl 97")
+    results = resolve(binary, [rules], [("test", 1), ("test", 28)])
+    for index, (flags, qd, an, ns, ar, answer) in enumerate(results):
+        if "x"*33 in action and index == 0:
+            assert (flags, qd, an, ns, ar, answer) == (0x8182, 1, 0, 0, 0, None), results
+        else:
+            assert (flags, qd, an, ns, ar) == (0x8180, 1, 1, 0, 0), results
+            assert answer[0][2] == 97, results
+    print(mode, action, "ok")
+
 with socket.socket(type=socket.SOCK_DGRAM) as upstream:
     upstream.bind(("127.0.0.1", 0))
     upstream.settimeout(2)

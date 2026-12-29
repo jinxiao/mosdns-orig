@@ -1780,6 +1780,13 @@ class Parity(unittest.TestCase):
             path = Path(folder) / "test.yaml"
             for valid, rule in [(True, "ipset first,inet,24 second,inet6,64"),
                                 (True, "nftset ip,t,v4,ipv4_addr,32 ip6,t,v6,ipv6_addr,128"),
+                                (True, "ipset ,inet,24"), (True, "ipset first,inet,-0"),
+                                (True, "ipset first,inet,33 second,inet6,-1"),
+                                (True, "ipset " + "a"*32 + ",inet,24"),
+                                (True, "ipset " + "a"*33 + ",inet,24"),
+                                (True, "nftset inet,t,v4,ipv4_addr,-0"),
+                                (False, "ipset first,inet,bad"),
+                                (False, "ipset first,inet,9223372036854775808"),
                                 (False, "ipset first,bad,1"), (False, "nftset"),
                                 (False, "nftset inet,t,v4,ipv4_addr,33")]:
                 plugins = [sequence("main", rule), dict(type="udp_server", args=dict(entry="main", listen="127.0.0.1:5353"))]

@@ -75,7 +75,7 @@ func main() {
 		routeTest(parent)
 		return
 	}
-	for name, family := range map[string]uint8{"ips4": syscall.AF_INET, "ips6": syscall.AF_INET6} {
+	for name, family := range map[string]uint8{"ips4": syscall.AF_INET, "ips6": syscall.AF_INET6, "unmasked4": syscall.AF_INET, "unmasked6": syscall.AF_INET6} {
 		must(netlink.IpsetCreate(name, "hash:net", netlink.IpsetCreateOptions{Family: family}))
 	}
 	c := &nftables.Conn{}
@@ -92,7 +92,7 @@ func main() {
 	test.ExtraFiles = []*os.File{parent}
 	test.Stdout, test.Stderr = os.Stdout, os.Stderr
 	must(test.Run())
-	for name, want := range map[string]string{"ips4": "192.0.2.0/24", "ips6": "2001:db8:1::/64"} {
+	for name, want := range map[string]string{"ips4": "192.0.2.0/24", "ips6": "2001:db8:1::/64", "unmasked4": "198.51.100.47/32", "unmasked6": "2001:db8:2::47/128"} {
 		contents, err := netlink.IpsetList(name)
 		must(err)
 		var got []string

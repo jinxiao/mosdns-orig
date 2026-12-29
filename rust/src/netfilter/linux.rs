@@ -67,7 +67,9 @@ fn ipset(dst: &Destination, ip: IpAddr, seq: u32) -> Vec<u8> {
     let mut addr = vec![];
     ip_attr(&mut addr, NETWORK | if ip.is_ipv4() { 1 } else { 2 }, ip);
     attr(&mut data, NESTED | 1, &addr);
-    attr(&mut data, 3, &[dst.mask]);
+    if dst.mask != 0 {
+        attr(&mut data, 3, &[dst.mask]);
+    }
     attr(&mut data, NETWORK | 9, &[0; 4]);
     attr(&mut body, NESTED | 7, &data);
     let mut out = vec![];
@@ -316,7 +318,11 @@ impl Session {
     pub(super) fn update(&mut self, sets: &Sets, ips: &[IpAddr], alive: &Gate) -> Result<()> {
         if sets.target(ips[0]).unwrap().family == 0 {
             for &ip in ips {
-                let packet = ipset(sets.target(ip).unwrap(), ip, self.seq);
+                let dst = sets.target(ip).unwrap();
+                // The Go client checks length on use, before constructing
+                // a request, and never truncates to a different set name.
+                ensure!(dst.set.len() <= 32, "ipset name too long");
+                let packet = ipset(dst, ip, self.seq);
                 self.exchange(&packet, self.seq, Expected::Ack(IPSET_ADD), alive)?;
             }
         } else {
@@ -380,6 +386,18 @@ mod tests {
                 IpAddr::V6(ip) => assert_eq!(addr[0].1, ip.octets()),
             }
             assert_eq!(data[1], (3, &[mask][..]));
+        }
+    }
+    #[test]
+    fn out_of_range_ipset_mask_omits_cidr() {
+        let sets = Sets::parse("ipset", &["a,inet,33", "b,inet6,-1"]).unwrap();
+        for ip in ["192.0.2.47", "2001:db8::47"] {
+            let ip: IpAddr = ip.parse().unwrap();
+            let packet = ipset(sets.target(ip).unwrap(), ip, 27);
+            let fields = attrs(&packet[20..]);
+            let payload = attrs(fields[2].1);
+            assert_eq!(payload.len(), 2);
+            assert!(payload.iter().all(|(kind, _)| *kind != 3));
         }
     }
     #[test]

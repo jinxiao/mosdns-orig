@@ -48,7 +48,7 @@ CAA 值默认按收到的字节返回。需要复现 Go 对含反斜线的值再
 | cache | size、lazy_cache_ttl、nxdomain_ttl、servfail_ttl、dump_file、dump_interval。命中后用 has_resp 和 accept 提前结束。 |
 | forward | udp://、tcp://、tls://、https://、doq://、quic:// 和 h3://，upstreams 下的 addr、tag、dial_addr、enable_pipeline、enable_http3 和 idle_timeout（秒），strategy、concurrent、timeout_ms、retries、health_check。默认 race 每轮一个，显式并发上限 3，round_robin 每轮一个。UDP 收到有效 TC 应答时向同一上游改用 TCP。 |
 
-Linux 集合写入直接使用 netfilter netlink，无需调用外部命令。掩码为 0 时，ipset 的 IPv4、IPv6 默认前缀分别是 24 和 32，nftset 分别是 24 和 48。普通 nftables 集合写入单个地址，interval 集合使用前缀范围。ipset 请求发送成功后，即使内核拒绝写入，仍继续执行后续 DNS 规则。Rust 会校验内核回执，并在进程首次收到明确拒绝时输出警告。请单独检查集合内容，DNS 应答成功不能证明写入成功。发送失败、回执异常或 nftset 操作失败仍返回 SERVFAIL。
+Linux 集合写入直接使用 netfilter netlink，无需调用外部命令。掩码为 0 时，ipset 的 IPv4、IPv6 默认前缀分别是 24 和 32，nftset 分别是 24 和 48。ipset 的空集合名会禁用对应地址族，越界掩码会省略 CIDR 属性，hash:net 集合会写入单个地址。超过 32 字节的 ipset 名称在实际写入时出错。nftset 仍拒绝越界掩码。普通 nftables 集合写入单个地址，interval 集合使用前缀范围。ipset 请求发送成功后，即使内核拒绝写入，仍继续执行后续 DNS 规则。Rust 会校验内核回执，并在进程首次收到明确拒绝时输出警告。请单独检查集合内容，DNS 应答成功不能证明写入成功。发送失败、回执异常或 nftset 操作失败仍返回 SERVFAIL。
 
 摘要、调试和追踪使用 info 级别。调试输出采用分节的 DNS 报文文本，包含当时的查询、已有应答和显式透传的 EDNS 选项。可能包含客户端子网和 COOKIE，请限制使用范围及日志访问权限。调试时看到的是当前规则处的 RA 标志，入口在最终应答里统一设置 RA。追踪会记录域名、可用的客户端 IP、规则动作名、标签、编号和处理结果，不包含规则参数或上游 URL。为保留每次上游选择，已开启追踪的查询独立转发。没有查询日志规则的入口不会为普通同步本地应答分配日志上下文。
 

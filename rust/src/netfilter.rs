@@ -63,21 +63,36 @@ impl Sets {
                 }
                 _ => bail!("invalid {kind} arguments"),
             };
-            let max = if family == 0 { 32 } else { 256 };
-            ensure!(
-                !set.is_empty() && set.len() < max && !set.contains('\0'),
-                "invalid netfilter set name"
-            );
-            let mut mask = mask.parse::<u8>()?;
-            ensure!(mask <= if v6 { 128 } else { 32 }, "invalid mask");
-            if mask == 0 {
-                mask = match (v6, family) {
+            ensure!(!set.contains('\0'), "invalid netfilter set name");
+            let mask = mask.parse::<isize>()?;
+            let dst = if v6 { &mut result.v6 } else { &mut result.v4 };
+            if family == 0 && set.is_empty() {
+                // Empty names disable the family, including a previous
+                // declaration in the same ipset action.
+                *dst = None;
+                continue;
+            }
+            let bits = if v6 { 128 } else { 32 };
+            if family != 0 {
+                ensure!(
+                    !set.is_empty() && set.len() < 256,
+                    "invalid nftables set name"
+                );
+                ensure!((0..=bits).contains(&mask), "invalid mask");
+            }
+            let mask = if mask == 0 {
+                match (v6, family) {
                     (false, _) => 24,
                     (true, 0) => 32,
                     _ => 48,
-                };
-            }
-            let dst = if v6 { &mut result.v6 } else { &mut result.v4 };
+                }
+            } else if (1..=bits).contains(&mask) {
+                mask as u8
+            } else {
+                // Go passes a Prefix with the address but no valid length
+                // to ipset. Zero here omits the attribute, never a /0.
+                0
+            };
             *dst = Some(Destination {
                 family,
                 table: table.into(),
@@ -156,6 +171,10 @@ mod tests {
         let set = Arc::new(Sets::parse("ipset", &["a,inet,0", "b,inet6,0"]).unwrap());
         assert_eq!(set.v4.as_ref().unwrap().mask, 24);
         assert_eq!(set.v6.as_ref().unwrap().mask, 32);
+        let disabled = Sets::parse("ipset", &["a,inet,24", ",inet,-0"]).unwrap();
+        assert!(disabled.v4.is_none());
+        assert!(Sets::parse("ipset", &[",inet,invalid"]).is_err());
+        assert!(Sets::parse("ipset", &["a\0b,inet,24"]).is_err());
         let nft = Arc::new(Sets::parse("nftset", &["inet,table,dns,ipv6_addr,0"]).unwrap());
         assert_eq!(nft.v6.as_ref().unwrap().mask, 48);
         let q = crate::wire::Query::parse(&[0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1])
