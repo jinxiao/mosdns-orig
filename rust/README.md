@@ -41,7 +41,7 @@ CAA 值默认按收到的字节返回。需要复现 Go 对含反斜线的值再
 | fallback | primary 和 secondary 引用此前定义的可执行插件。主分支无应答、执行失败或超过 threshold（毫秒，默认 500）时可使用备用结果。always_standby 为 true 时立即启动备用分支，仍优先等待主分支。每个查询最多启动 256 个分支，进程最多同时运行 4096 个分支，均受原查询的 5 秒期限限制。 |
 | redirect | rules 与 files 使用和 hosts 相同的匹配语法，例如 `args: {rules: ["domain:old.test new.test"]}`。后续规则使用新域名，返回时还原原问题并在答案开头插入 TTL 为 1 秒的 CNAME。嵌套改名最多 32 层，保留的每份原始查询按 8 KiB 向上取整，总计最多 256 KiB。包含反斜杠转义的目标名在规则匹配中保留原文本，跳过这些改名结果的缓存写入。 |
 | reverse_lookup | 在解析动作前调用，最多保存 size 条地址到域名的映射（默认 65536）。ttl 默认 7200 秒，也限制返回的 A 和 AAAA 记录的最大 TTL。启用 handle_ptr 时可用已保存的域名回答 PTR，TTL 为 5 秒。管理接口为 `GET /plugins/标签/?ip=192.0.2.1`。找到映射时返回域名，未找到时返回 HTTP 200 和空正文。参数缺失或地址无效时返回 400 和纯文本诊断。 |
-| rate_limiter | 命名匹配器，默认每个客户端网段 qps 为 20，burst 为 40，mask4 为 32，mask6 为 48。可用 `matches: "!$limit"` 匹配超额查询，配合 `exec: reject 5` 拒绝。不同协议和工作线程共享同一插件的限额。 |
+| rate_limiter | 命名匹配器，默认每个客户端网段 qps 为 20，burst 为 40，mask4 为 32，mask6 为 48。qps 非正时使用默认值，NaN 和正无穷大会报错。可用 `matches: "!$limit"` 匹配超额查询，配合 `exec: reject 5` 拒绝。不同协议和工作线程共享同一插件的限额。 |
 | arbitrary | 从 rules 和 files 加载 DNS 区域记录，按完整域名、类型和类别查找。注意 AMTRELAY 沿用 Go 的打包行为，发现标志为 1 时本地应答省略网关，普通文本配置中的网关仍可在调试日志中看到。支持 $ORIGIN、$TTL、$GENERATE 和多行记录。每个输入的 $GENERATE 展开上限为 64 MiB，逐行按原始展开文本和转换后文本中的较大值计费。默认 TTL 为 3600，不加载 $INCLUDE。可直接使用 SPF、URI、EUI48、APL 等[记录文本](PARITY.md#arbitrary-区域记录)。示例为 `args: {rules: ["local.test. 60 IN A 192.0.2.1"]}`。 |
 | hosts | entries 和 files，默认完整匹配，可用 full:、domain:、regexp: 和 keyword:。地址记录 TTL 为 10 秒。已配置的主机缺少请求的地址族时，返回带 SOA 的空应答。 |
 | sleep | 可用 duration 配置毫秒数，或在序列中使用 sleep 50 和 $_sleep_500ms。 |

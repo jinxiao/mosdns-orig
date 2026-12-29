@@ -361,6 +361,10 @@ Go 的帮助还列出 properties、props、prop、hcl、tfvars 和 ini。在本�
 
 `test_yaml_duplicate_bom` 和 `test_yaml_duplicate_bom_runtime` 对照 UTF-8、UTF-16 LE 和 BE 开头的重复 BOM。go-yaml v3.0.6 会把读取缓冲区开头的第二个 BOM 误认为后续行的前缀。转换和加载都可能丢失键名首字符，例如第二行的 `note` 被读成 `ote`。测试检查源文件不变。请只写一个 BOM。
 
+## 速率限制
+
+单元测试 reference_refill_boundaries 对照 Go x/time/rate 在 4 个速率下各 10 个指定时刻的判断。若补足一个令牌只需不到一纳秒，Go 将等待时间截为零。Rust 保留这次消耗后的令牌余额。test_nonpositive_rate_default 核对 YAML、TOML 和 JSON 中的负无穷大使用默认速率。Go 接受 NaN 和正无穷大，Rust 仍拒绝这两种无法提供有效限额的配置。
+
 ## 仍有差异或缺少实机验证的部分
 
 - 弱类型配置测试覆盖带引号的数值与布尔值、单项列表、日志、监听地址、代理和上游健康检查的空值、缓存非正参数及错误输入。64 位环境实测 sleep 的 duration 设为数字 -1 时不等待，字符串 "-1" 在检查阶段被拒绝。sleep 的命名插件、内联动作和 fallback 的阈值按 Go 的 64 位有符号纳秒计算，溢出后再判断是否采用默认值。测试对照主备选择和状态页，包括负数转正、正数转负、正值不足一毫秒和无符号整数字符串上界。另对照反查和延迟缓存的超长秒数，检查 A 记录 TTL、PTR 应答和命中次数。Rust 单测检查缓存文件中超过 32 位秒数的保留期、时间戳取整的上限和越界拒绝。设置了 dump_file 且正数 dump_interval 换算后非正时，Rust 在初始化阶段报错，以避免 Go 启动定时器时的 panic。未设置 dump_file 时两端都忽略间隔。qps 的十六进制浮点字符串已覆盖中点舍入、次正规数、下溢及溢出。

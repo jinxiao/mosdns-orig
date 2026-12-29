@@ -8399,6 +8399,19 @@ $GENERATE 1-2 new$ A (
                                         ("old.168.192.in-addr.arpa",28)])
         self.assertEqual([r[-1][0][2] for r in result], [3600,90])
 
+    def test_nonpositive_rate_default(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for ext, raw in (("yaml", "plugins: [{type: rate_limiter, args: {qps: -.Inf}}]"),
+                             ("toml", "[[plugins]]\ntype = 'rate_limiter'\nargs.qps = -inf"),
+                             ("json", '{"plugins":[{"type":"rate_limiter","args":{"qps":"-Infinity"}}]}')):
+                path = Path(folder) / f"rate.{ext}"
+                path.write_text(raw + "\n")
+                for binary in (GO, RUST):
+                    with self.subTest(ext=ext, binary=binary):
+                        p = subprocess.run([binary, "config", "check", "-c", path], env=ENV,
+                                           capture_output=True, timeout=5)
+                        self.assertEqual(p.returncode, 0, p.stderr)
+
     def test_client_limit(self):
         for mask in (24, 32):
             plugins = [

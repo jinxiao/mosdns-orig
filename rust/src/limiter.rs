@@ -39,10 +39,12 @@ const GC_INTERVAL: Duration = Duration::from_secs(60);
 
 impl Limiter {
     pub fn new(o: Options) -> Result<Self> {
-        ensure!(o.qps.is_finite(), "invalid qps");
+        // Apply the nonpositive default before validating the active rate.
+        let qps = if o.qps <= 0.0 { 20.0 } else { o.qps };
+        ensure!(qps.is_finite(), "invalid qps");
         ensure!(o.mask4 <= 32 && o.mask6 <= 128, "invalid rate limiter mask");
         Ok(Self {
-            qps: if o.qps > 0.0 { o.qps } else { 20.0 },
+            qps,
             burst: if o.burst > 0 { o.burst as f64 } else { 40.0 },
             masks: [
                 if o.mask4 > 0 { o.mask4 as u8 } else { 32 },
@@ -72,12 +74,14 @@ impl Limiter {
     fn take(&self, bucket: &mut Bucket, now: Instant) -> bool {
         let elapsed = now.duration_since(bucket.last_grant).as_secs_f64();
         bucket.seen = now;
-        let tokens = (bucket.tokens + elapsed * self.qps).min(self.burst);
-        if tokens < 1.0 {
+        let remaining = (bucket.tokens + elapsed * self.qps).min(self.burst) - 1.0;
+        // x/time/rate truncates the wait to integer nanoseconds. A grant
+        // just before a refill still carries its fractional debt forward.
+        if remaining < 0.0 && (-remaining / self.qps) * 1e9 >= 1.0 {
             return false;
         }
         bucket.last_grant = now;
-        bucket.tokens = tokens - 1.0;
+        bucket.tokens = remaining;
         true
     }
 
@@ -144,6 +148,86 @@ mod tests {
             let now = start + Duration::from_millis(n * 100);
             assert_eq!(limit.take(&mut bucket, now), n == 10);
             assert_eq!(bucket.seen, now);
+        }
+    }
+
+    #[test]
+    fn reference_refill_boundaries() {
+        // AllowN(t + offset, 1) with a one-token burst, in order.
+        let offsets = [
+            0,
+            333_333_332,
+            333_333_333,
+            333_333_334,
+            666_666_666,
+            999_999_999,
+            1_000_000_000,
+            // At 3 QPS the accumulated debt now exceeds a nanosecond.
+            1_333_333_332,
+            3_333_333_333,
+            3_333_333_334,
+        ];
+        for (qps, expected) in [
+            (
+                3.0,
+                [
+                    true, false, true, false, true, true, false, false, true, false,
+                ],
+            ),
+            (
+                7.0,
+                [
+                    true, true, false, false, true, true, false, true, true, false,
+                ],
+            ),
+            (
+                0.3,
+                [
+                    true, false, false, false, false, false, false, false, true, false,
+                ],
+            ),
+            (
+                1.0,
+                [
+                    true, false, false, false, false, true, false, false, true, false,
+                ],
+            ),
+        ] {
+            let limit = Limiter::new(Options {
+                qps,
+                burst: 1,
+                ..Default::default()
+            })
+            .unwrap();
+            let start = Instant::now();
+            let mut bucket = Bucket {
+                tokens: 1.0,
+                seen: start,
+                last_grant: start,
+            };
+            for (ns, ok) in offsets.into_iter().zip(expected) {
+                assert_eq!(
+                    limit.take(&mut bucket, start + Duration::from_nanos(ns)),
+                    ok,
+                    "qps={qps} offset={ns}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rate_defaults_and_validation() {
+        let make = |qps| {
+            Limiter::new(Options {
+                qps,
+                ..Default::default()
+            })
+        };
+        for qps in [f64::NEG_INFINITY, -1.0, 0.0] {
+            assert_eq!(make(qps).unwrap().qps, 20.0);
+        }
+        for qps in [f64::NAN, f64::INFINITY] {
+            assert!(make(qps).is_err());
         }
     }
 
