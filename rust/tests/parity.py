@@ -1758,9 +1758,10 @@ class Parity(unittest.TestCase):
     def test_legacy_name_relocation(self):
         for counts in [(8, 0, 0), (1, 1, 6), (0, 2, 6)]:
             with self.subTest(counts=counts):
-                self.check_legacy_name_relocation(counts)
+                self.check_legacy_name_relocation(counts, 0)
+        self.check_legacy_name_relocation((0, 2, 6), 3)
 
-    def check_legacy_name_relocation(self, counts):
+    def check_legacy_name_relocation(self, counts, rcode):
         # An empty SOA grows by 20 octets, moving the following NS
         # target. MD, MF, MB, MG, MR and both MINFO names point at it.
         with socket.socket(type=socket.SOCK_DGRAM) as up:
@@ -1784,11 +1785,11 @@ class Parity(unittest.TestCase):
                     if not i:
                         p, peer = up.recvfrom(4096)
                         self.assertEqual(p[12:22], q)
-                        up.sendto(p[:2] + struct.pack("!5H", 0x8180, 1, *counts) + q + records, peer)
+                        up.sendto(p[:2] + struct.pack("!5H", 0x8180 | rcode, 1, *counts) + q + records, peer)
                     self.assertEqual(select.select([client, up], [], [], 2)[0], [client])
                     r = client.recv(4096)
                     kinds = ([5] if host == src else []) + [6, 2] + types
-                    header = struct.pack("!6H", i, 0x8180, 1, counts[0]+(host == src), *counts[1:]) + q
+                    header = struct.pack("!6H", i, 0x8180 | rcode, 1, counts[0]+(host == src), *counts[1:]) + q
                     self.assertTrue(r.startswith(header))
                     pos = len(header)
                     for k in kinds:
