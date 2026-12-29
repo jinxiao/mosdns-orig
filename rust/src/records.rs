@@ -48,12 +48,62 @@ impl Cursor {
     }
 }
 
-// Go's UDP truncation estimate uses the escaped spelling produced by
-// unpackString. Only character strings contribute these extra bytes.
-// In particular, NAPTR's trailing domain is not a fourth string.
-pub(crate) fn string_overhead(kind: u16, data: &[u8]) -> usize {
+// Go estimates decoded lengths from padded base64 text. This changes
+// the UDP cutoff by up to two bytes without changing the payload.
+fn base64_padding(size: usize) -> usize {
+    size.div_ceil(3) * 3 - size
+}
+
+// IPSECKEY uses len(GatewayHost)+1 rather than domainNameLen.
+// Count the escapes in the absolute presentation name. A literal root
+// has one presentation character plus the extra byte charged by Go.
+fn gateway_size(data: &[u8]) -> Option<(usize, usize)> {
+    let mut pos = 3;
+    let mut extra = 0;
+    loop {
+        let len = usize::from(*data.get(pos)?);
+        pos += 1;
+        if len == 0 {
+            return Some((pos, extra + usize::from(pos == 4)));
+        }
+        if len > 63 {
+            return None;
+        }
+        for b in data.get(pos..pos + len)? {
+            extra += match b {
+                b'.' | b' ' | b'\'' | b'@' | b';' | b'(' | b')' | b'"' | b'\\' => 1,
+                32..=126 => 0,
+                _ => 3,
+            };
+        }
+        pos += len;
+    }
+}
+
+// Estimate the space beyond the wire length charged by Go. Character
+// strings use their escaped spelling. NAPTR's final name isn't a string.
+pub(crate) fn rdata_overhead(kind: u16, data: &[u8]) -> usize {
     let (mut fields, count) = match kind {
         13 | 16 | 19 | 20 | 27 | 56 | 99 | 100 | 258 | 261 => (data, usize::MAX),
+        // SIG and RRSIG carry an uncompressed signer before the signature.
+        24 | 46 => {
+            return after_name(data, 18)
+                .map_or(0, |end| base64_padding(data.len().saturating_sub(end)));
+        }
+        25 | 48 | 57 | 60 => return base64_padding(data.len().saturating_sub(4)),
+        37 => return base64_padding(data.len().saturating_sub(5)),
+        45 if data.len() > 3 => {
+            let (end, extra) = match data[1] {
+                1 => (7, 0),
+                2 => (19, 0),
+                3 => gateway_size(data).unwrap_or((data.len(), 0)),
+                _ => (3, 0),
+            };
+            return extra + base64_padding(data.len().saturating_sub(end));
+        }
+        49 | 61 => return base64_padding(data.len()),
+        // HIP includes the public key length but may end at the header.
+        55 if data.len() > 4 => return base64_padding(usize::from(word(data, 2))),
         35 if data.len() >= 4 => (&data[4..], 3),
         // CAA tags use unpackString. The value is an octet string and
         // does not expand when read from a DNS message.
@@ -186,7 +236,7 @@ pub fn truncate(
                 Some((_, crate::zone::Spelling::Uri(target))) if rr.kind == 256 => {
                     (4 + target.len()).saturating_sub(cursor.pos - (rr.ttl + 6))
                 }
-                _ => string_overhead(rr.kind, &data[rr.ttl + 6..cursor.pos]),
+                _ => rdata_overhead(rr.kind, &data[rr.ttl + 6..cursor.pos]),
             };
             if cursor.pos + opt_len + extra > limit {
                 break 'records;
@@ -426,7 +476,7 @@ fn string_budget_matches_bytewise_count() {
         let mut expected = 0;
         for n in 0..=u8::MAX {
             data[0] = n;
-            assert_eq!(string_overhead(16, &data), expected);
+            assert_eq!(rdata_overhead(16, &data), expected);
             let byte = start.wrapping_add(n);
             data.push(byte);
             expected += match byte {
@@ -438,5 +488,5 @@ fn string_budget_matches_bytewise_count() {
     }
     let mut segment = vec![255];
     segment.extend([0; 255]);
-    assert_eq!(string_overhead(16, &segment.repeat(255)), 255 * 255 * 3);
+    assert_eq!(rdata_overhead(16, &segment.repeat(255)), 255 * 255 * 3);
 }

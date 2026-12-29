@@ -2509,35 +2509,55 @@ class Parity(unittest.TestCase):
         self.compare_forwarded_fields(bad, range(len(bad)))
 
     def test_hip_key_budget(self):
-        # Go rounds the public key length up to a multiple of three
-        # when reserving UDP space. The wire key remains unpadded.
+        self.compare_encoded_budget([(55, bytes(4))])
+
+    def test_base64_udp_budget(self):
+        signer = b"\0\1"+bytes(16)+b"\2ab\0"
+        self.compare_encoded_budget([
+            (24, signer), (46, signer), (25, bytes(4)), (37, bytes(5)),
+            (45, b"\1\0\2"), (45, b"\1\1\2"+bytes(4)), (45, b"\1\2\2"+bytes(16)),
+            (45, b"\1\3\2\2ab\0"), (48, bytes(4)), (49, b""), (57, bytes(4)),
+            (60, bytes(4)), (61, b"")])
+
+    def test_ipseckey_gateway_budget(self):
+        self.compare_encoded_budget([(45, b"\1\7\2")])
+        self.compare_encoded_budget([(45, b"\1\3\2\0")], 1)
+        for chars, extra in [(b". '@;()\"\\", 1), (b"\0\x1f\x7f\xff", 3), (b"$A~", 0)]:
+            self.compare_encoded_budget([(45, b"\1\3\2\1"+bytes([c])+b"\0") for c in chars], extra)
+
+    def compare_encoded_budget(self, records, extra=0):
+        # Go rounds the payload length up to a multiple of three
+        # when reserving UDP space. The wire data remains unpadded.
         with socket.socket(type=socket.SOCK_DGRAM) as up:
             up.bind(("127.0.0.1", 0))
             up.settimeout(2)
             plugins = [sequence("main", f"forward 127.0.0.1:{up.getsockname()[1]}")]
             def check(client, addr):
-                for name in (b"\2ab\0", b"\3abc\0", b"\4abcd\0"):
-                    q = name+struct.pack("!HH", 55, 1)
-                    for opt in (b"", bytes.fromhex("0000290200000000000000")):
-                        base = 12+len(q)+12+4+len(name)+len(opt)
-                        for n in range(512-base-3, 512-base+2):
-                            body = struct.pack("!BBH", 0, 1, n)+bytes(n)+name
-                            rr = struct.pack("!HHHIH", 0xc00c, 55, 1, 120, len(body))+body
-                            client.sendto(struct.pack("!6H", n, 256, 1, 0, 0, bool(opt))+q+opt, addr)
-                            req, peer = up.recvfrom(4096)
-                            self.assertEqual(req[12:12+len(q)], q)
-                            up.sendto(req[:2]+struct.pack("!5H", 0x8180, 1, 1, 0, 0)+q+rr, peer)
-                            r = client.recv(4096)
-                            fits = base+((n+2)//3)*3 <= 512
-                            header = struct.pack("!6H", n, 0x8180 if fits else 0x8380, 1, fits, 0, bool(opt))
-                            tail = bytes.fromhex("00002904b0000000000000") if opt else b""
-                            self.assertLessEqual(len(r), 512)
-                            self.assertEqual(r[:12+len(q)], header+q, (binary, base, n))
-                            pos = 12+len(q)
-                            if fits:
-                                owner, pos = self.read_wire_name(r, pos)
-                                self.assertEqual(owner, [name[1:-1]])
-                            self.assertEqual(r[pos:], (rr[2:] if fits else b"")+tail, (binary, base, n))
+                for kind, prefix in records:
+                    for name in (b"\2ab\0", b"\3abc\0", b"\4abcd\0"):
+                        q = name+struct.pack("!HH", kind, 1)
+                        for opt in (b"", bytes.fromhex("0000290200000000000000")):
+                            base = 12+len(q)+12+len(prefix)+(len(name) if kind == 55 else 0)+len(opt)
+                            for n in range(512-base-extra-3, 512-base-extra+2):
+                                body = prefix+bytes(n)
+                                if kind == 55:
+                                    body = struct.pack("!BBH", 0, 1, n)+bytes(n)+name
+                                rr = struct.pack("!HHHIH", 0xc00c, kind, 1, 120, len(body))+body
+                                client.sendto(struct.pack("!6H", n, 256, 1, 0, 0, bool(opt))+q+opt, addr)
+                                req, peer = up.recvfrom(4096)
+                                self.assertEqual(req[12:12+len(q)], q)
+                                up.sendto(req[:2]+struct.pack("!5H", 0x8180, 1, 1, 0, 0)+q+rr, peer)
+                                r = client.recv(4096)
+                                fits = base+extra+((n+2)//3)*3 <= 512
+                                header = struct.pack("!6H", n, 0x8180 if fits else 0x8380, 1, fits, 0, bool(opt))
+                                tail = bytes.fromhex("00002904b0000000000000") if opt else b""
+                                self.assertLessEqual(len(r), 512)
+                                self.assertEqual(r[:12+len(q)], header+q, (binary, kind, base, n))
+                                pos = 12+len(q)
+                                if fits:
+                                    owner, pos = self.read_wire_name(r, pos)
+                                    self.assertEqual(owner, [name[1:-1]])
+                                self.assertEqual(r[pos:], (rr[2:] if fits else b"")+tail, (binary, kind, base, n))
             for binary in (GO, RUST):
                 resolve(binary, plugins, [], exchange=check)
 
