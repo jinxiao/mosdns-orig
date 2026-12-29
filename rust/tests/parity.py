@@ -1094,6 +1094,9 @@ class Parity(unittest.TestCase):
                         raw = b'"\\' + b"\x80"*(remaining//4) + b"x"*(remaining%4)
                         cases.append((kind, first + [record(kind, raw)], opt, count - (delta > 0)))
 
+        # Truncation still has to emit the empty ISDN subaddress
+        # in every record that survives the cutoff.
+        cases.append((20, [string(b"X")]*48, b"", 32))
         # Go budgets one length octet even if the ISDN subaddress is omitted.
         for delta in (-1, 0, 1):
             size = 512 - 22 - 12 - 2 + delta
@@ -1131,6 +1134,45 @@ class Parity(unittest.TestCase):
         for binary in (GO, RUST):
             run(binary)
 
+    def test_large_isdn_answer_budget(self):
+        # Expanding a 63,022-byte TCP answer in full would exceed the
+        # stream length field. The UDP client gets only the retained RRs.
+        with socket.socket() as up:
+            up.bind(("127.0.0.1", 0))
+            up.listen()
+            up.settimeout(3)
+            plugins = [sequence("main", f"forward tcp://127.0.0.1:{up.getsockname()[1]}")]
+            def check(client, addr):
+                q = b"\x04test\0" + struct.pack("!HH", 20, 1)
+                client.sendto(struct.pack("!6H", 1, 256, 1, 0, 0, 0) + q, addr)
+                conn, _ = up.accept()
+                with conn, conn.makefile("rb") as stream:
+                    conn.settimeout(2)
+                    req = stream.read(int.from_bytes(stream.read(2), "big"))
+                    self.assertEqual(req[12:22], q)
+                    rr = struct.pack("!HHHIH", 0xc00c, 20, 1, 120, 2) + b"\x01X"
+                    wire = req[:2] + struct.pack("!5H", 0x8180, 1, 4500, 0, 0) + q + rr*4500
+                    conn.sendall(struct.pack("!H", len(wire)) + wire)
+                    reply = client.recv(4096)
+                expected = struct.pack("!HHHIH", 0xc00c, 20, 1, 120, 3) + b"\x01X\0"
+                self.assertEqual(reply, struct.pack("!6H", 1, 0x8380, 1, 32, 0, 0) + q + expected*32)
+            for binary in (GO, RUST):
+                resolve(binary, plugins, [], exchange=check)
+
+    def test_complete_local_hinfo_budget(self):
+        rule = 'test. 120 IN HINFO "' + '中'*42 + '" "x"'
+        plugins = [dict(tag="zone", type="arbitrary", args=dict(rules=[rule])),
+                   sequence("main", "$zone")]
+        def check(client, addr):
+            q = b"\x04test\0" + struct.pack("!HH", 13, 1)
+            client.sendto(struct.pack("!6H", 1, 256, 1, 0, 0, 0) + q, addr)
+            reply = client.recv(4096)
+            self.assertEqual(reply[:22], struct.pack("!6H", 1, 0x8180, 1, 1, 0, 0) + q)
+            self.assertTrue(reply.endswith(b"\x7e" + "中".encode()*42 + b"\x01x"))
+        for binary in (GO, RUST):
+            with self.subTest(binary=binary):
+                resolve(binary, plugins, [], exchange=check)
+
     def test_local_string_budget(self):
         cases = [
             ("中"*90, b"\xff" + "中".encode()*85 + b"\x0f" + "中".encode()*5, False),
@@ -1163,6 +1205,10 @@ class Parity(unittest.TestCase):
 
     def test_zone_string_segments(self):
         cases = [
+            (13, 'HINFO "cpu\nos"', b"\x03cpu\x02os"),
+            (13, r'HINFO "cpu\010os"', b"\x06cpu\nos\0"),
+            (20, 'ISDN "123\n45"', b"\x03123\x0245"),
+            (20, r'ISDN "123\01045"', b"\x06123\n45\0"),
             (100, 'UINFO "' + 'a'*255 + r'\065'*75 + '"', b"\xff" + b"a"*255),
             (20, 'ISDN "1" "2" "' + r'\065'*119 + '"', None),
             (16, 'TXT "' + 'a'*237 + '\n' + 'b'*237 + '"',
@@ -1626,12 +1672,34 @@ class Parity(unittest.TestCase):
         samples = json.loads((Path(__file__).parent / "testdata" / "zone.json").read_text())
         cases = [(int(k), b"") for k in samples if k not in ("24", "46")]
         cases.extend([(256, b"\x80\x03"), (257, b"\x80")])
+        self.compare_forwarded_fields(cases)
+
+    def test_partial_forwarded_records(self):
+        # Each set gives the valid field boundaries, including the
+        # boundary before an omitted domain name.
+        fields = [(13, b"\x01X\x01Y", {2, 4}), (20, b"\x01X\x01Y", {2, 4}),
+                  (27, b"\x01X\x01Y\x01Z", {2, 4, 6}),
+                  (33, b"\0\x01\0\x02\0\x03", {2, 4, 6}),
+                  (35, b"\0\x01\0\x02\x01a\x03sip\x02xx", {2, 4, 6, 10, 13}),
+                  (256, b"\0\x01\0\x02", {2, 4}), (257, b"\x80\x04test", {1, 6})]
+        cases = [(kind, b"\0\x05") for kind in (15, 18, 21, 26, 36, 64, 65, 107)]
+        invalid = set()
+        for kind, data, ends in fields:
+            for size in range(1, len(data)+1):
+                if size not in ends:
+                    invalid.add(len(cases))
+                cases.append((kind, data[:size]))
+        self.compare_forwarded_fields(cases, invalid)
+
+    def compare_forwarded_fields(self, cases, invalid=()):
         with socket.socket(type=socket.SOCK_DGRAM) as up:
             up.bind(("127.0.0.1", 0))
             up.settimeout(1)
-            plugins = [dict(type="cache", tag="store", args=dict(size=1024)),
+            plugins = [dict(type="forward", tag="up", args=dict(timeout_ms=100,
+                            upstreams=[dict(addr=f"127.0.0.1:{up.getsockname()[1]}")])),
+                       dict(type="cache", tag="store", args=dict(size=1024)),
                        sequence("main", "$store", dict(matches="has_resp", exec="accept"),
-                                f"forward 127.0.0.1:{up.getsockname()[1]}")]
+                                "$up")]
             expected = {}
             def check(client, addr):
                 for i, (kind, body) in enumerate(cases):
@@ -1640,12 +1708,15 @@ class Parity(unittest.TestCase):
                     rr = struct.pack("!HHHIH", 0xc00c, kind, 1, 120, len(body)) + body
                     for hit in (0, 1):
                         client.sendto(struct.pack("!6H", i*2+hit, 256, 1, 0, 0, 0) + q, addr)
-                        if not hit:
+                        if not hit or i in invalid:
                             req, peer = up.recvfrom(4096)
                             self.assertEqual(req[12:12+len(q)], q)
                             up.sendto(req[:2] + struct.pack("!5H", 0x8180, 1, 1, 0, 0) + q + rr, peer)
                         self.assertEqual(select.select([client, up], [], [], 2)[0], [client], (i, hit))
                         r = client.recv(4096)
+                        if i in invalid:
+                            self.assertEqual(r, struct.pack("!6H", i*2+hit, 0x8182, 1, 0, 0, 0) + q)
+                            continue
                         header = struct.pack("!6H", i*2+hit, 0x8180, 1, 1, 0, 0) + q
                         self.assertTrue(r.startswith(header))
                         pos = len(header)

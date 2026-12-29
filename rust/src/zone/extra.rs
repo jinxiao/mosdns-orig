@@ -129,13 +129,13 @@ fn character_strings(input: &str) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-fn isdn(input: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+fn hinfo_or_isdn(input: &str, bytes: &[u8]) -> Result<Vec<u8>> {
     let mut fields = Vec::new();
     let mut remaining = bytes;
     while let Some((&n, rest)) = remaining.split_first() {
         let (text, tail) = rest
             .split_at_checked(usize::from(n))
-            .context("invalid ISDN field")?;
+            .context("invalid HINFO or ISDN field")?;
         fields.push(text);
         remaining = tail;
     }
@@ -161,10 +161,12 @@ fn isdn(input: &str, bytes: &[u8]) -> Result<Vec<u8>> {
         }
     }
     let mut out = Vec::new();
-    let (address, rest) = fields.split_first().context("missing ISDN address")?;
+    let (address, rest) = fields
+        .split_first()
+        .context("missing HINFO or ISDN field")?;
     let sub = rest.join(&b' ');
     for text in [*address, sub.as_slice()] {
-        out.push(u8::try_from(text.len()).context("ISDN field too long")?);
+        out.push(u8::try_from(text.len()).context("HINFO or ISDN field too long")?);
         out.extend_from_slice(text);
     }
     Ok(out)
@@ -176,11 +178,13 @@ pub(super) struct Encoded {
 }
 
 pub(super) fn encode(parser: &Zonefile, kind: &str, mut input: &str) -> Result<Option<Encoded>> {
-    // The URI and CAA scanners pack raw quoted text themselves. Preserve
-    // a literal LF as one source byte for Go's pre-pack size calculation.
+    // Preserve literal LF for URI and CAA byte counts and for Go's
+    // whitespace split of a single HINFO or ISDN field.
     if input.contains('\n')
         && !kind.eq_ignore_ascii_case("URI")
         && !kind.eq_ignore_ascii_case("CAA")
+        && !kind.eq_ignore_ascii_case("HINFO")
+        && !kind.eq_ignore_ascii_case("ISDN")
     {
         return encode(parser, kind, &input.replace('\n', r"\010"));
     }
@@ -193,6 +197,7 @@ pub(super) fn encode(parser: &Zonefile, kind: &str, mut input: &str) -> Result<O
     name.make_ascii_uppercase();
     let code: u16 = match std::str::from_utf8(name)? {
         "TXT" if input.len() > 255 => 16,
+        "HINFO" => 13,
         "X25" => 19,
         "NSAP-PTR" => 23,
         "SIG" => 24,
@@ -263,7 +268,7 @@ pub(super) fn encode(parser: &Zonefile, kind: &str, mut input: &str) -> Result<O
             let bitmap = equivalent(parser, "NSEC", &format!(". {input}"))?;
             data.extend_from_slice(&bitmap[1..]);
         }
-        20 => data = isdn(input, &character_strings(input)?)?,
+        13 | 20 => data = hinfo_or_isdn(input, &character_strings(input)?)?,
         18 | 21 | 26 | 36 | 58 | 107 => {
             if code != 58 {
                 data.extend(number(field(&mut input)?)?.to_be_bytes());

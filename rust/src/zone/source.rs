@@ -252,9 +252,8 @@ fn string_spelling(kind: &str, mut fields: &str) -> Option<super::Spelling> {
         return None;
     }
     let (skip, take) = match kind.to_ascii_uppercase().as_str() {
-        "TXT" | "NINFO" | "SPF" | "AVC" | "RESINFO" | "ISDN" => (0, usize::MAX),
+        "TXT" | "NINFO" | "SPF" | "AVC" | "RESINFO" | "ISDN" | "HINFO" => (0, usize::MAX),
         "X25" | "UINFO" => (0, 1),
-        "HINFO" => (0, 2),
         "GPOS" => (0, 3),
         "NAPTR" => (2, 3),
         _ => return None,

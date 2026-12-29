@@ -48,6 +48,35 @@ pub(crate) fn empty_len(kind: u16) -> Option<usize> {
     })
 }
 
+// A short miekg/dns record may end *between* fields, never halfway
+// through an integer, character string or domain. Return the number of
+// zero octets emitted for absent fields. An absent name emits no bytes.
+// None means that the complete type-specific decoder must handle it.
+pub(super) fn missing_fields(kind: u16, body: &[u8]) -> Option<usize> {
+    if body.is_empty() {
+        return empty_len(kind);
+    }
+    let (mut fields, mut remaining) = match (kind, body.len()) {
+        (15 | 18 | 21 | 26 | 36 | 64 | 65 | 107, 2) => return Some(0),
+        (33, 2 | 4 | 6) => return Some(6 - body.len()),
+        (35, 2) => return Some(5),
+        (35, 4..) => (&body[4..], 3),
+        (13, _) => (body, 2),
+        (27, _) => (body, 3),
+        (256, 2) => return Some(2),
+        (257, 1) => return Some(1),
+        _ => return None,
+    };
+    while let Some(&n) = fields.first() {
+        if remaining == 0 {
+            return None;
+        }
+        fields = fields.get(1 + usize::from(n)..)?;
+        remaining -= 1;
+    }
+    Some(remaining)
+}
+
 // Forwarders do not need to recognize the property name. Bound both
 // fields by this record, with no interpretation of the policy value.
 pub(crate) fn caa_fields(data: &[u8]) -> Option<(&[u8], &[u8])> {

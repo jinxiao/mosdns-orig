@@ -106,7 +106,6 @@ impl Query<'_> {
             &[192, 12][..]
         };
         let base = self.end + tail.len();
-        let rr_len = owner.len() + 10 + width;
         // miekg/dns estimates one byte per absent domain, two per empty
         // type bitmap and two more for NSEC3's salt/hash length fields.
         let overhead = match kind {
@@ -116,41 +115,43 @@ impl Query<'_> {
             50 => 4,
             _ => 0,
         };
-        let keep = if self.limit == usize::from(u16::MAX) {
-            if base + count * rr_len > limit {
-                return None;
-            }
-            count
-        } else {
-            count.min(limit.checked_sub(base)? / (rr_len + overhead))
-        };
-        if width == 0 && keep == count {
-            return None;
-        }
-        let mut packed = Vec::with_capacity(base + keep * rr_len);
+        let udp = self.limit != usize::from(u16::MAX);
+        let mut budget = limit.checked_sub(base)?;
+        let mut keep = 0;
+        let mut changed = false;
+        let mut packed = Vec::with_capacity((data.len() + width * count).min(limit));
         packed.extend_from_slice(&data[..self.end]);
         let mut records = &data[self.end..];
         for i in 0..count {
             let rest = records.strip_prefix(owner)?;
             let (head, rest) = rest.split_at_checked(10)?;
             let n = usize::from(word(head, 8));
-            if word(head, 0) != kind
-                || word(head, 2) != 1
-                || !matches!((kind, n), (_, 0) | (256, 2) | (257, 1))
-            {
+            if word(head, 0) != kind || word(head, 2) != 1 {
                 return None;
             }
             let (body, rest) = rest.split_at_checked(n)?;
-            if i < keep {
+            let padding = super::extra::missing_fields(kind, body)?;
+            let width = n + padding;
+            let mut cost = owner.len() + 10 + width;
+            if udp {
+                cost += overhead;
+                if matches!(kind, 13 | 27 | 35) {
+                    cost += crate::records::string_overhead(kind, body);
+                }
+            }
+            if i == keep && cost <= budget {
+                budget -= cost;
+                keep += 1;
+                changed |= padding != 0;
                 packed.extend_from_slice(owner);
                 packed.extend_from_slice(&head[..8]);
                 packed.extend_from_slice(&(width as u16).to_be_bytes());
                 packed.extend_from_slice(body);
-                packed.resize(packed.len() + width - n, 0);
+                packed.resize(packed.len() + padding, 0);
             }
             records = rest;
         }
-        if records != tail {
+        if records != tail || (keep < count && !udp) || (keep == count && !changed) {
             return None;
         }
         if keep < count {
@@ -181,18 +182,23 @@ impl Query<'_> {
         {
             return None;
         }
+        let owner = if self.end == 17 && kind == 20 {
+            &[0][..]
+        } else {
+            &[192, 12][..]
+        };
         let mut pos = self.end;
         let mut out = Vec::new();
         let mut copied = 0;
         let mut saved = spellings.into_iter().flatten().peekable();
         for ordinal in 0..word(data, 6) {
-            let header = data.get(pos..pos + 12)?;
-            if header[..2] != [192, 12] || word(header, 2) != kind || word(header, 4) != 1 {
+            let header = data.get(pos..)?.strip_prefix(owner)?.get(..10)?;
+            if word(header, 0) != kind || word(header, 2) != 1 {
                 return None;
             }
-            let size = usize::from(word(header, 10));
-            let offset = pos + 10;
-            pos += 12 + size;
+            let size = usize::from(word(header, 8));
+            let offset = pos + owner.len() + 8;
+            pos = offset + 2 + size;
             let body = data.get(offset + 2..pos)?;
             match kind {
                 20 => {

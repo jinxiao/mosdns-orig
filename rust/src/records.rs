@@ -51,7 +51,7 @@ impl Cursor {
 // Go's UDP truncation estimate uses the escaped spelling produced by
 // unpackString. Only character strings contribute these extra bytes.
 // In particular, NAPTR's trailing domain is not a fourth string.
-fn string_overhead(kind: u16, data: &[u8]) -> usize {
+pub(crate) fn string_overhead(kind: u16, data: &[u8]) -> usize {
     let (mut fields, count) = match kind {
         13 | 16 | 19 | 20 | 27 | 56 | 99 | 100 | 258 | 261 => (data, usize::MAX),
         35 if data.len() >= 4 => (&data[4..], 3),

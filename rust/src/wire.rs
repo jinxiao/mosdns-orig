@@ -783,8 +783,23 @@ impl<'a> Query<'a> {
         spellings: Option<&crate::zone::Spellings>,
     ) -> Vec<u8> {
         if options.is_empty() || !self.edns {
+            // Pad ISDN before budgeting so a TC response still includes
+            // the empty subaddress in each retained record.
+            let out = if self.qtype() == 20 {
+                // UDP can discard a suffix before writing the packet.
+                // At most one octet is added per validated answer.
+                let bound = if self.limit == usize::from(u16::MAX) {
+                    self.limit
+                } else {
+                    out.len() + usize::from(word(&out, 6))
+                };
+                self.pack_octets(&out, bound, spellings).unwrap_or(out)
+            } else {
+                out
+            };
             let out = self.finish_limit(out, self.limit, spellings);
-            if (self.qtype() == 20 || (self.qtype() == 257 && *octet_reply::GO_CAA))
+            if self.qtype() == 257
+                && *octet_reply::GO_CAA
                 && !out.is_empty()
                 && let Some(repacked) = self.pack_octets(&out, self.limit, spellings)
             {
@@ -856,7 +871,10 @@ impl<'a> Query<'a> {
         }
         out[3] |= 128;
         if out.len() >= self.end + 11
-            && (self.end == 17 || (out.len() >= self.end + 12 && word(&out, self.end + 10) <= 2))
+            && (self.end == 17
+                || matches!(self.qtype(), 13 | 27 | 33 | 35)
+                || (out.len() >= self.end + 12 && word(&out, self.end + 10) <= 2))
+            && spellings.is_none()
             && let Some(packed) = self.pack_defaults(&out, limit)
         {
             out = packed;
@@ -973,6 +991,27 @@ impl<'a> Query<'a> {
             && m.queries() != crate::edns::decode(sent)?.queries()
         {
             return None;
+        }
+        // Hickory treats these types as opaque. Reject a partial
+        // integer or an overlong character string before caching.
+        for record in m
+            .answers()
+            .iter()
+            .chain(m.name_servers())
+            .chain(m.additionals())
+        {
+            if let hickory_proto::rr::RData::Unknown { code, rdata } = record.data() {
+                let body = rdata.anything();
+                let kind = u16::from(*code);
+                match kind {
+                    20 if !body.is_empty() && !extra::strings(20, body) => return None,
+                    27 => {
+                        extra::missing_fields(kind, body)?;
+                    }
+                    256 if matches!(body.len(), 1 | 3) => return None,
+                    _ => (),
+                }
+            }
         }
         let rcode = u16::from(m.response_code());
         // An upstream may supply ECS even for a plain query. Remember it

@@ -95,7 +95,23 @@ fn read_octets(src: &mut BinDecoder<'_>) -> Option<Record> {
     if size > src.len() {
         return None;
     }
+    let short = matches!(u16::from(kind), 13 | 15 | 33 | 35 | 64 | 65)
+        && size != 0
+        && super::extra::missing_fields(
+            kind.into(),
+            src.clone(src.index() as u16)
+                .read_slice(size)
+                .ok()?
+                .unverified(),
+        )
+        .is_some();
     let value = match kind {
+        // A complete prefix with no name cannot contain any name
+        // pointers. Defer padding to the unsigned client writer.
+        _ if short => RData::Unknown {
+            code: kind,
+            rdata: NULL::with(src.read_slice(size).ok()?.unverified().to_vec()),
+        },
         RecordType::CAA => {
             // A forwarding resolver need not recognize an issuer property.
             // Keep flags, tag and value verbatim. These fields cannot contain
