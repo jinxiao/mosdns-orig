@@ -45,21 +45,14 @@ impl<'de> Visitor<'de> for Reader {
     fn visit_bool<E>(self, b: bool) -> Result<Value, E> {
         Ok(b.into())
     }
-    // Go decodes JSON numbers as float64. Within its exact integer
-    // range keep the integer representation for typed settings.
+    // Go decodes every JSON number as float64. Preserve that type until
+    // the destination field is known, including for unsigned durations
+    // where negative floating-point inputs convert differently on ARM64.
     fn visit_i64<E>(self, n: i64) -> Result<Value, E> {
-        Ok(if n.unsigned_abs() > 1 << 53 {
-            (n as f64).into()
-        } else {
-            n.into()
-        })
+        Ok((n as f64).into())
     }
     fn visit_u64<E>(self, n: u64) -> Result<Value, E> {
-        Ok(if n > 1 << 53 {
-            (n as f64).into()
-        } else {
-            n.into()
-        })
+        Ok((n as f64).into())
     }
     fn visit_f64<E>(self, n: f64) -> Result<Value, E> {
         Ok(n.into())
@@ -131,43 +124,6 @@ fn repair_unicode(data: &mut Vec<u8>) -> bool {
     changed
 }
 
-// encoding/json uses the shortest round-tripping digits, with fixed-point
-// notation for 1e-6 <= |x| < 1e21. Ryū uses different cutoffs, so shift
-// its decimal point without rounding the significand a second time.
-// TOML uses fixed-point notation at every exponent.
-pub(super) fn decimal(value: f64, fixed_only: bool) -> String {
-    let mut buffer = ryu::Buffer::new();
-    let text = buffer.format_finite(value);
-    let Some((mantissa, exp)) = text.split_once('e') else {
-        return text.strip_suffix(".0").unwrap_or(text).to_owned();
-    };
-    let exponent: i32 = exp.parse().expect("Ryū exponent");
-    if !fixed_only && !(-6..21).contains(&exponent) {
-        return format!("{mantissa}e{exponent:+}");
-    }
-    let digits = mantissa.trim_start_matches('-').replace('.', "");
-    let mut fixed = String::new();
-    if value.is_sign_negative() {
-        fixed.push('-');
-    }
-    if exponent < 0 {
-        fixed.push_str("0.");
-        fixed.extend(std::iter::repeat_n('0', (-exponent - 1) as usize));
-        fixed.push_str(&digits);
-    } else {
-        let point = exponent as usize + 1;
-        if point < digits.len() {
-            fixed.push_str(&digits[..point]);
-            fixed.push('.');
-            fixed.push_str(&digits[point..]);
-        } else {
-            fixed.push_str(&digits);
-            fixed.extend(std::iter::repeat_n('0', point - digits.len()));
-        }
-    }
-    fixed
-}
-
 struct Output<'a>(&'a Value);
 
 impl serde::Serialize for Output<'_> {
@@ -193,8 +149,9 @@ impl serde::Serialize for Output<'_> {
                     .filter(|v| v.is_finite())
                     .ok_or_else(|| S::Error::custom("non-finite JSON number"))?;
                 // Only pass a generated, finite number through RawValue.
-                let token = serde_json::value::RawValue::from_string(decimal(f, false))
-                    .map_err(S::Error::custom)?;
+                let token =
+                    serde_json::value::RawValue::from_string(crate::scalar::decimal(f, false))
+                        .map_err(S::Error::custom)?;
                 token.serialize(s)
             }
             v => v.serialize(s),
@@ -224,4 +181,19 @@ pub(super) fn write(value: &Value) -> Result<String> {
     }
     out.push_str(&text[start..]);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn numbers_stay_floats_until_typed_decoding() {
+        let value =
+            super::read(b"[-18446744073670, -18446744073670.0, 1, 1e0, -0, 0]".to_vec()).unwrap();
+        let items = value.as_sequence().unwrap();
+        assert!(items.iter().all(super::Value::is_f64));
+        assert_eq!(items[0], items[1]);
+        assert_eq!(items[2], items[3]);
+        assert!(items[4].as_f64().unwrap().is_sign_negative());
+        assert!(items[5].as_f64().unwrap().is_sign_positive());
+    }
 }

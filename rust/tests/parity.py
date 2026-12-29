@@ -4759,6 +4759,57 @@ class Parity(unittest.TestCase):
         main.update(TYPE="sequence", Args=[{"Exec": "black_hole 192.0.2.16"}])
         self.assertEqual(self.compare([main])[0][-1][1], socket.inet_aton("192.0.2.16"))
 
+    def test_json_equivalent_numbers(self):
+        for a, b in [("1", "1.0"), ("1e0", "1"), ("0", "0.0"), ("-0", "-0.0"),
+                     ("-2.0", "-2"), ("9007199254740992", "9007199254740993.0")]:
+            with self.subTest(a=a, b=b), tempfile.TemporaryDirectory() as folder:
+                root = Path(folder)
+                src = root / "numbers.json"
+                src.write_text('{"plugins":[{"type":"hosts","tag":' + a + ',"TAG":' + b + '}]}')
+                include = root / "include.yaml"
+                include.write_text("include: [numbers.json]\n")
+                for binary in (GO, RUST):
+                    for path in (src, include):
+                        subprocess.run([binary, "config", "check", "-c", path], cwd=root,
+                                       capture_output=True, env=ENV, timeout=5, check=True)
+                src.write_text('{"a.b":[' + a + '],"A":{"B":[' + b + ']}}')
+                for target in ("json", "toml", "env"):
+                    outputs = []
+                    for i, binary in enumerate((GO, RUST)):
+                        dest = root / f"out{i}.{target}"
+                        subprocess.run([binary, "config", "conv", "-i", src, "-o", dest],
+                                       capture_output=True, env=ENV, timeout=5, check=True)
+                        outputs.append(dest.read_bytes())
+                    self.assertEqual(*outputs)
+        for ext, data in [("json", '{"n":0,"N":-0.0}'), ("json", '{"n":1,"N":1.0000000000000002}'),
+                          ("yaml", "n: 1\nN: 1.0"), ("toml", "n=1\nN=1.0")]:
+            with self.subTest(ext=ext, data=data), tempfile.TemporaryDirectory() as folder:
+                src = Path(folder) / ("input." + ext)
+                src.write_text(data + "\n")
+                p = subprocess.run([RUST, "config", "conv", "-i", src, "-o", src.with_name("out.json")],
+                                   capture_output=True, env=ENV, timeout=5)
+                self.assertNotEqual(p.returncode, 0)
+
+    def test_float_plugin_tags(self):
+        for ext, template in [
+            ("yaml", 'plugins: [{type: hosts, tag: NUMBER}, {type: sequence, args: [{exec: "$TAG"}]}]'),
+            ("json", '{"plugins":[{"type":"hosts","tag":NUMBER},{"type":"sequence","args":[{"exec":"$TAG"}]}]}'),
+            ("toml", 'plugins=[{type="hosts",tag=NUMBER},{type="sequence",args=[{exec="$TAG"}]}]'),
+        ]:
+            numbers = [("1000000000000000.25", "1000000000000000.2"),
+                       ("-1000000000000000.25", "-1000000000000000.2"),
+                       ("1e-7", "0.0000001"), ("1e21", "1000000000000000000000"), ("-0.0", "-0")]
+            if ext != "json":
+                dot = "." if ext == "yaml" else ""
+                numbers += [(dot + "inf", "+Inf"), ("-" + dot + "inf", "-Inf"), (dot + "nan", "NaN")]
+            for raw, tag in numbers:
+                with self.subTest(ext=ext, raw=raw), tempfile.TemporaryDirectory() as folder:
+                    src = Path(folder) / ("tags." + ext)
+                    src.write_text(template.replace("NUMBER", raw).replace("TAG", tag) + "\n")
+                    for binary in (GO, RUST):
+                        subprocess.run([binary, "config", "check", "-c", src],
+                                       env=ENV, capture_output=True, check=True, timeout=5)
+
     def test_dotted_configuration(self):
         for enabled in (True, False):
             def check(port):
@@ -5088,13 +5139,31 @@ merged: {<<: *base, text: '2026-12-1'}
             restored = read(convert(GO, saved, root / "restored.json"))
             self.assertEqual(json.dumps(restored, sort_keys=True), json.dumps(reference, sort_keys=True))
 
+    def test_yaml_numeric_roundtrip_types(self):
+        numbers = ("[1, 1.0, -0, -0.0, 999999, 999999.0, -999999.0, 1000000, 1000000.0, "
+                   "-1000000.0, 1e7, 9007199254740992, 9999.5]")
+        for ext, raw in [("json", '{"a":' + numbers + '}'), ("yaml", "a: " + numbers),
+                         ("toml", "a = " + numbers)]:
+            with self.subTest(ext=ext), tempfile.TemporaryDirectory() as folder:
+                src = Path(folder) / ("input." + ext)
+                src.write_text(raw + "\n")
+                outputs = []
+                for i, binary in enumerate((GO, RUST)):
+                    out = src.with_name(f"{i}.yaml")
+                    back = src.with_name(f"{i}.toml")
+                    for exe, inp, dest in [(binary, src, out), (GO, out, back)]:
+                        subprocess.run([exe, "config", "conv", "-i", inp, "-o", dest],
+                                       env=ENV, capture_output=True, timeout=5, check=True)
+                    outputs.append(back.read_bytes())
+                self.assertEqual(*outputs)
+
     def test_yaml_numeric_keys(self):
         with tempfile.TemporaryDirectory() as folder:
             src = Path(folder) / "in.yml"
             src.write_text("&a 01: *a\n&other 1: *other\nnull: ignored\n012: root\n08: other\n&root 001: *root\nnumber: &n 09\n*n : alias\n"
                            "refs: [{&k 012: *k}, {&b True: *b}, {*n : *n}]\n"
                            "key: [{012: oct, 08: dec, 0xff: hex, 1e8: exp, "
-                           ".5: half, true: yes, ~: null-key, '09': literal}]\n")
+                           ".5: half, 1000000000000000.25: tie, true: yes, ~: null-key, '09': literal}]\n")
             for index, binary in enumerate((GO, RUST)):
                 out = src.with_name(f"answer{index}.json")
                 p = subprocess.run([binary, "config", "conv", "-i", src, "-o", out],
@@ -5103,7 +5172,7 @@ merged: {<<: *base, text: '2026-12-1'}
                 self.assertEqual(json.loads(out.read_bytes()), {
                     "01": 1, "1": 1, "001": 1, "number": 9, "09": "alias", "refs": [{"10": 10}, {"true": True}, {"9": 9}],
                     "012": "root", "08": "other", "key": [{"10": "oct", "8": "dec", "255": "hex",
-                    "100000000": "exp", "0.5": "half", "true": "yes", "": "null-key", "09": "literal"}]})
+                    "100000000": "exp", "0.5": "half", "1000000000000000.2": "tie", "true": "yes", "": "null-key", "09": "literal"}]})
 
     def test_yaml_numeric_tags(self):
         with tempfile.TemporaryDirectory() as folder:

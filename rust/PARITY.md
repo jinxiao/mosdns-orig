@@ -237,6 +237,8 @@ X25 文本地址使用单个未加引号的字段。未转义的双引号和额�
 
 `test_equivalent_configuration_keys` 对照九组 JSON、TOML、YAML 和 dotenv 的直接检查、include 加载和转换结果。实际启动含等值重复字段的 sequence 插件并验证 UDP 应答。大小写折叠后同名的映射忽略键顺序，列表保留元素顺序。若值冲突，Rust 仍然拒绝，避免依赖 Go 映射的遍历顺序。
 
+`test_json_equivalent_numbers` 对照六组 JSON 数值。与 Go 相同，整数、小数和指数形式均按双精度数值比较，负零保留符号。另验证不同值、相反符号的零以及 YAML 和 TOML 的不同数值类型仍会被判为冲突。`test_float_plugin_tags` 用 21 组 JSON、YAML 和 TOML 配置引用数值标签，覆盖最短十进制表示的舍入临界点、大小指数、负零、无穷大和 NaN。
+
 JSON、YAML 和 TOML 的配置键转为小写，列表以外的点分路径可以和嵌套映射合并。用混合大小写的 log 和 api 键实际启动两个服务，验证 DNS 应答和状态页开关。关闭状态页时，回环地址上的七个 GET 路径和 POST /status/trace 都与 Go 对照 HTTP 200 和纯文本接口目录，忽略按构建选项变化的 pprof 条目。另在 Rust 检查查询参数不回显、请求正文不进入追踪和非回环目录路由的 404。插件路径与错误方法另见[插件管理接口](#插件管理接口)。
 
 `test_config_unicode_bom` 对照 30 组输入的接受结果和 JSON 输出，包括大小端 UTF-16、无标记输入、奇数长度、孤立代理码位、控制字符和 TOML、JSON 的格式边界。`test_yaml_utf16_runtime` 用两种字节序的 YAML 文件验证 include 和 UDP 应答。
@@ -255,7 +257,7 @@ JSON、YAML 和 TOML 的配置键转为小写，列表以外的点分路径可�
 
 `test_yaml_merge_conversion` 用 21 组 YAML 对照直接继承、合并列表、显式覆盖、嵌套、点分键、列表内合并、带引号的字面键和无效输入。有效输入还检查 Rust 写出的 YML 经 Go 转为 JSON 的结果。`test_yaml_merge_runtime` 通过 include 加载三个 hosts 插件，检查显式覆盖的地址及继承的地址。合并前检查重复键，包括引号和转义写法。`test_yaml_alias_reuse` 对照一个锚点被复用 99、100、250 次的配置。`test_yaml_alias_keys` 对照块映射、流式映射中紧跟冒号的别名，同时检查引号、块文本、普通标量和文档边界。读取时保留 serde-saphyr 的深度、别名数量、事件数和字节限制，使用传统八进制整数，布尔值只识别 true 与 false 的标准大小写形式。不同 YAML 实现对特殊标签、日期、数字拼写和超深结构的处理仍可能有差异。
 
-`test_yaml_numeric_scalars` 对照普通值和相同内容的引号字符串，覆盖传统八进制、含 8 或 9 的前导零数字、下划线、指数、超出整数范围的数、显式标签和块文本。核对 JSON 和由 Go 读回的 YAML。`test_yaml_numeric_keys` 还检查根键保留拼写、嵌套键按值转为字符串和别名作为键及值。`test_yaml_numeric_tags` 核对显式整数和浮点标签的范围限制。`test_yaml_numeric_blocks` 对照 LF 和 CRLF 下块文本后接同级字段和下一列表项。按 YAML 解析器给出的字节区间处理完整的普通标量和显式数字。标量别名跨根键和值复用时分别保留拼写和数值，并计入别名和字节限制。DNS 请求路径不参与。`test_nonfinite_config_json` 对照 YAML 和 TOML 输入，转换 JSON 时拒绝无穷大和 NaN。
+`test_yaml_numeric_scalars` 对照普通值和相同内容的引号字符串，覆盖传统八进制、含 8 或 9 的前导零数字、下划线、指数、超出整数范围的数、显式标签和块文本。核对 JSON 和由 Go 读回的 YAML。`test_yaml_numeric_keys` 还检查根键保留拼写、嵌套键按值转为字符串、浮点舍入临界点和别名作为键及值。`test_yaml_numeric_tags` 核对显式整数和浮点标签的范围限制。`test_yaml_numeric_blocks` 对照 LF 和 CRLF 下块文本后接同级字段和下一列表项。按 YAML 解析器给出的字节区间处理完整的普通标量和显式数字。标量别名跨根键和值复用时分别保留拼写和数值，并计入别名和字节限制。DNS 请求路径不参与。`test_nonfinite_config_json` 对照 YAML 和 TOML 输入，转换 JSON 时拒绝无穷大和 NaN。
 
 `test_yaml_timestamp_load`、`test_yaml_timestamp_conversion` 和 `test_yaml_timestamp_zones` 对照 YAML 日期、日期时间与显式时间标签。覆盖短日期、闰年、区域偏移、小数秒、块文本、带引号原文、别名、合并及用作键的日期。转换时对照 JSON、dotenv、TOML 和由 Go 读回的 YAML。遇到时间值时额外解析一次，只在生成的时间值处改一位字符，按两棵配置树的差异识别继承的时间和同名字符串。普通配置不做该步。时区名称按测试环境 UTC 处理。
 
@@ -267,7 +269,7 @@ JSON、YAML 和 TOML 的配置键转为小写，列表以外的点分路径可�
 
 `test_yaml_binary_conversion` 用 UTF-8 文本、单字节错误、残缺的多字节序列、块文本、别名和继承值对照 YAML 的 `!!binary`。JSON 每个无效字节写出一个替换字符，TOML 使用对应码位，dotenv 保留原始字节。用 Go 读回 Rust 生成的 YAML，检查无效字节不会与相同内容的普通字符串混淆。`test_yaml_binary_base64` 检查 Base64 的填充、未使用的尾位和换行。`test_yaml_binary_overridden` 和实际 UDP 查询检查被覆盖的默认值不会阻止启动。Rust 加载实际使用的配置值时仍要求合法 UTF-8，包括在其他位置引用的别名。转换保留原始字节的逻辑只用于值，二进制键和别名组合尚未完全覆盖。
 
-config conv 转换时省略列表以外的空映射和 null 字段，保留空列表。列表中的映射保留字面点号，转 TOML 时省略映射中的 null。JSON 输入的大整数按双精度浮点数舍入。YAML 输出的数值零读回为整数零，包括负零，字符串中的负号不变。配置加载保留未知字段检查，忽略根级空 include。大小写归一化后，Rust 只合并值等价的同名字段。展开时会检查保留的字段，拒绝冲突路径。加载服务配置时仍拒绝带空分段的点分键。单次处理最多为点分键增加 100,000 个父节点，转换时深度上限为 64 层，加载时包含根节点最多 32 层。
+config conv 转换时省略列表以外的空映射和 null 字段，保留空列表。列表中的映射保留字面点号，转 TOML 时省略映射中的 null。JSON 输入的大整数按双精度浮点数舍入。`test_yaml_numeric_roundtrip_types` 将 JSON、YAML 和 TOML 分别转为 YAML，再经 Go 转为 TOML 对照类型。绝对值小于一百万的整值浮点数读回为整数，负零读回为零，字符串中的负号不变。配置加载保留未知字段检查，忽略根级空 include。大小写归一化后，Rust 只合并值等价的同名字段。展开时会检查保留的字段，拒绝冲突路径。加载服务配置时仍拒绝带空分段的点分键。单次处理最多为点分键增加 100,000 个父节点，转换时深度上限为 64 层，加载时包含根节点最多 32 层。
 
 `test_empty_dotted_components` 用 19 组 YAML 对照 JSON、TOML、dotenv 和由 Go 读回的 YAML，另核对 7 组启动配置检查。转换时 `a..b` 生成两层父映射，第二层的键为空字符串。Go 枚举原始空根键下的字段时不增加路径分隔符，因此 `'': {x: y}` 会消失。全空路径能找到叶子时仍保留，例如 `'': {'': 'v'}`。点号展开生成的空键在本次转换中仍保留。非有限数作根键时保留拼写，再按点号展开。`test_empty_root_selection` 另对照 22 组空根路径回查、列表下标、嵌套 null 键及非有限值。回查先匹配最长的键，遇到 null 再试较短前缀。列表下标允许带符号的零，复制列表元素等选中值时检查展开预算。JSON 转换失败时 Go 可能留下空文件，Rust 在创建目标文件前检查非有限数。
 

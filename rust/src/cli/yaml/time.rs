@@ -164,6 +164,17 @@ impl Serialize for Output<'_> {
                 serde_saphyr::Tagged(text, Some("tag:yaml.org,2002:timestamp".into()))
                     .serialize(serializer)
             }
+            // Go formats YAML floats with the shortest %g spelling.
+            // Below 1e6 an integral float is read back as an integer
+            // (including -0). Keep the original type until this point.
+            Value::Number(n) if n.is_f64() => {
+                let f = n.as_f64().unwrap();
+                if f.abs() < 1e6 && f.fract() == 0.0 {
+                    serializer.serialize_i64(f as i64)
+                } else {
+                    serializer.serialize_f64(f)
+                }
+            }
             other => other.serialize(serializer),
         }
     }

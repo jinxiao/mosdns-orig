@@ -487,19 +487,12 @@ fn float(out: &mut String, value: f64) {
 
 // Viper formats sequences as a single Go-style string. This format is
 // lossy and should not be used for round trips with structured data.
-fn display(
-    out: &mut Vec<u8>,
-    value: &Value,
-    depth: usize,
-    json: bool,
-    scratch: &mut String,
-) -> Result<()> {
+fn display(out: &mut Vec<u8>, value: &Value, depth: usize, scratch: &mut String) -> Result<()> {
     ensure!(depth <= MAX_DEPTH, "dotenv nesting too deep");
     match value {
         Value::Null => out.extend_from_slice(b"<nil>"),
         Value::Bool(b) => write!(out, "{b}")?,
-        // Go decodes all JSON numbers into float64 for config conversion.
-        Value::Number(n) if json || n.is_f64() => {
+        Value::Number(n) if n.is_f64() => {
             scratch.clear();
             float(scratch, n.as_f64().unwrap());
             out.extend_from_slice(scratch.as_bytes());
@@ -512,7 +505,7 @@ fn display(
                 if i > 0 {
                     out.push(b' ')
                 }
-                display(out, part, depth + 1, json, scratch)?;
+                display(out, part, depth + 1, scratch)?;
             }
             out.push(b']');
         }
@@ -523,7 +516,7 @@ fn display(
                     out.push(b' ')
                 }
                 write!(out, "{name}:")?;
-                display(out, part, depth + 1, json, scratch)?;
+                display(out, part, depth + 1, scratch)?;
             }
             out.push(b']');
         }
@@ -537,12 +530,11 @@ fn display(
     Ok(())
 }
 
-pub(super) fn encode(value: &Value, json: bool) -> Result<Vec<u8>> {
+pub(super) fn encode(value: &Value) -> Result<Vec<u8>> {
     fn flatten<'a>(
         dest: &mut BTreeMap<String, &'a Value>,
         prefix: &str,
         map: &'a Mapping,
-        json: bool,
         depth: usize,
         budget: &mut usize,
     ) -> Result<()> {
@@ -559,15 +551,15 @@ pub(super) fn encode(value: &Value, json: bool) -> Result<Vec<u8>> {
                 } else {
                     format!("{key}_")
                 };
-                flatten(dest, &next, child, json, depth + 1, budget)?;
+                flatten(dest, &next, child, depth + 1, budget)?;
             } else if !value.is_null()
                 && let Some(previous) = dest.insert(key, value)
             {
                 // Go map iteration can choose either value. Accept the
                 // collision only when both choices write identical bytes.
                 let (mut left, mut right, mut scratch) = (Vec::new(), Vec::new(), String::new());
-                display(&mut left, previous, 0, json, &mut scratch)?;
-                display(&mut right, value, 0, json, &mut scratch)?;
+                display(&mut left, previous, 0, &mut scratch)?;
+                display(&mut right, value, 0, &mut scratch)?;
                 ensure!(left == right, "duplicate flattened dotenv key");
             }
         }
@@ -579,7 +571,6 @@ pub(super) fn encode(value: &Value, json: bool) -> Result<Vec<u8>> {
         &mut fields,
         "",
         value.as_mapping().context("expected a map")?,
-        json,
         0,
         &mut budget,
     )?;
@@ -589,7 +580,7 @@ pub(super) fn encode(value: &Value, json: bool) -> Result<Vec<u8>> {
     let mut scratch = String::new();
     for (name, val) in fields {
         write!(out, "{}=", crate::case::upper(&name))?;
-        display(&mut out, val, 0, json, &mut scratch)?;
+        display(&mut out, val, 0, &mut scratch)?;
         out.push(b'\n');
     }
     Ok(out)
@@ -633,7 +624,7 @@ mod tests {
         raw.extend_from_slice("\\n".repeat(16_384).as_bytes());
         raw.push(b'"');
         let mut value = settings(parse(&raw).unwrap(), "yaml").unwrap();
-        prepare(&mut value, Target::Yaml, false).unwrap();
+        prepare(&mut value, Target::Yaml).unwrap();
         let output = yaml(&value).unwrap();
         assert!(output.contains("b: !!binary /w=="));
         assert!(output.len() < 50_000);
@@ -644,7 +635,7 @@ mod tests {
     fn bound_expansion_and_keys() {
         let decode = |bytes: &[u8]| -> Result<Value> {
             let mut value = settings(parse(bytes)?, "")?;
-            prepare(&mut value, Target::Load, false)?;
+            prepare(&mut value, Target::Load)?;
             Ok(value)
         };
         let mut budget = 2;
@@ -655,9 +646,9 @@ mod tests {
         assert!(decode(b"API.http=127.0.0.1:53\napi=x").is_err());
         assert!(decode(b"api.status=true\nAPI.STATUS=false").is_err());
         let collision: Value = serde_yaml_ng::from_str("A: x\na: y").unwrap();
-        assert!(encode(&collision, false).is_err());
+        assert!(encode(&collision).is_err());
         let repeated: Value = serde_yaml_ng::from_str("i: x\nı: y").unwrap();
-        assert_eq!(encode(&repeated, false).unwrap(), b"I=x\nI=y\n");
+        assert_eq!(encode(&repeated).unwrap(), b"I=x\nI=y\n");
         assert_eq!(decode(b"A=one\nA=two").unwrap()["a"], "two");
         assert!(decode(&[0xfe, 0xff, 0x41]).is_err());
         assert!(
@@ -667,6 +658,6 @@ mod tests {
                 .contains("hidden")
         );
         let collision: Value = serde_yaml_ng::from_str("a: {b: 1}\na_b: 2").unwrap();
-        assert!(encode(&collision, false).is_err());
+        assert!(encode(&collision).is_err());
     }
 }

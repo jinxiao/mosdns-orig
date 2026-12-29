@@ -5,7 +5,7 @@ use super::{Config, Value, from_value};
 use anyhow::{Context, Result, ensure};
 
 pub(super) fn decode(mut raw: Value) -> Result<Config> {
-    crate::cli::settings::prepare(&mut raw, crate::cli::settings::Target::Load, false)?;
+    crate::cli::settings::prepare(&mut raw, crate::cli::settings::Target::Load)?;
     normalize("", &mut raw, 0, false)?;
     Ok(from_value(raw)?)
 }
@@ -125,7 +125,7 @@ fn coerce(field: &str, value: &mut Value) -> Result<()> {
                 *value = Value::String(
                     n.as_f64()
                         .filter(|_| n.is_f64())
-                        .map_or_else(|| n.to_string(), |f| f.to_string()),
+                        .map_or_else(|| n.to_string(), |f| crate::scalar::decimal(f, true)),
                 )
             }
             Value::Bool(b) => *value = Value::String(u8::from(*b).to_string()),

@@ -43,6 +43,54 @@ pub fn integer(text: &str) -> Option<i128> {
     })
 }
 
+// encoding/json uses the shortest round-tripping digits, with fixed-point
+// notation for 1e-6 <= |x| < 1e21. Ryū uses different cutoffs, so shift
+// its decimal point without rounding the significand a second time.
+// TOML and weak string conversions use fixed-point at every exponent.
+pub fn decimal(value: f64, fixed_only: bool) -> String {
+    if value.is_nan() {
+        return "NaN".to_owned();
+    }
+    if value.is_infinite() {
+        return if value.is_sign_negative() {
+            "-Inf"
+        } else {
+            "+Inf"
+        }
+        .to_owned();
+    }
+    let mut buffer = ryu::Buffer::new();
+    let text = buffer.format_finite(value);
+    let Some((mantissa, exp)) = text.split_once('e') else {
+        return text.strip_suffix(".0").unwrap_or(text).to_owned();
+    };
+    let exponent: i32 = exp.parse().expect("Ryū exponent");
+    if !fixed_only && !(-6..21).contains(&exponent) {
+        return format!("{mantissa}e{exponent:+}");
+    }
+    let digits = mantissa.trim_start_matches('-').replace('.', "");
+    let mut fixed = String::new();
+    if value.is_sign_negative() {
+        fixed.push('-');
+    }
+    if exponent < 0 {
+        fixed.push_str("0.");
+        fixed.extend(std::iter::repeat_n('0', (-exponent - 1) as usize));
+        fixed.push_str(&digits);
+    } else {
+        let point = exponent as usize + 1;
+        if point < digits.len() {
+            fixed.push_str(&digits[..point]);
+            fixed.push('.');
+            fixed.push_str(&digits[point..]);
+        } else {
+            fixed.push_str(&digits);
+            fixed.extend(std::iter::repeat_n('0', point - digits.len()));
+        }
+    }
+    fixed
+}
+
 // Validate digit separators before stripping them. Plain decimal Accept
 // weights need no allocation.
 pub fn float_literal(text: &str) -> Option<(bool, std::borrow::Cow<'_, str>)> {

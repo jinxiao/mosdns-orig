@@ -69,7 +69,7 @@ fn scalar(out: &mut String, value: &Value) -> Result<()> {
             } else if f.is_infinite() {
                 out.push_str(if f.is_sign_negative() { "-inf" } else { "inf" });
             } else {
-                let fixed = super::json::decimal(f, true);
+                let fixed = crate::scalar::decimal(f, true);
                 out.push_str(&fixed);
                 if !fixed.contains('.') {
                     out.push_str(".0");

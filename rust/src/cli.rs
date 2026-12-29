@@ -75,7 +75,6 @@ const DEFAULT_TOML: &str = include_str!("../examples/default.toml");
 fn write(path: &str, mut value: Value, source: Option<&str>) -> Result<()> {
     let replace = source.is_none();
     let ext = output_format(path).unwrap_or(if replace { "yaml" } else { "" });
-    let json = source.is_some_and(|path| input_format(path) == "json");
     if !replace {
         let target = match ext {
             "yaml" | "yml" => settings::Target::Yaml,
@@ -83,7 +82,7 @@ fn write(path: &str, mut value: Value, source: Option<&str>) -> Result<()> {
             "json" => settings::Target::Json,
             _ => settings::Target::Other,
         };
-        settings::prepare(&mut value, target, json)?;
+        settings::prepare(&mut value, target)?;
     }
     ensure!(value.is_mapping(), "expected a configuration map");
     let data = match ext {
@@ -94,7 +93,7 @@ fn write(path: &str, mut value: Value, source: Option<&str>) -> Result<()> {
         "yaml" | "yml" => serde_saphyr::to_string(&yaml::Output(&value))?,
         "toml" => toml_output::write(&value)?,
         "json" => json::write(&value)?,
-        "env" | "dotenv" => return save(path, &dotenv::encode(&value, json)?, source),
+        "env" | "dotenv" => return save(path, &dotenv::encode(&value)?, source),
         _ => bail!("expected a YAML, TOML, JSON or dotenv output file"),
     };
     save(path, data.as_bytes(), source)

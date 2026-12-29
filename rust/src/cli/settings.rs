@@ -18,17 +18,12 @@ pub(crate) enum Target {
     Other,
 }
 
-pub(crate) fn prepare(root: &mut Value, target: Target, json: bool) -> Result<()> {
+pub(crate) fn prepare(root: &mut Value, target: Target) -> Result<()> {
     if root.is_null() {
         *root = Value::Mapping(Mapping::new());
     }
     let mut remaining = MAX_PARENTS;
     visit(root, target, true, 0, &mut remaining)?;
-    // Output coercions can erase differences such as the sign of zero.
-    // Perform them only once all collisions have been checked.
-    if target == Target::Yaml || (target == Target::Toml && json) {
-        output_numbers(root, target)?;
-    }
     Ok(())
 }
 
@@ -71,8 +66,7 @@ fn fold_keys(map: &mut Mapping) -> Result<Vec<(String, Value)>> {
             Value::String(s) => s,
             Value::Bool(b) => b.to_string(),
             Value::Null => String::new(),
-            Value::Number(n) if n.as_f64() == Some(f64::INFINITY) => "+inf".to_owned(),
-            Value::Number(n) if n.is_f64() => n.as_f64().unwrap().to_string(),
+            Value::Number(n) if n.is_f64() => crate::scalar::decimal(n.as_f64().unwrap(), true),
             Value::Number(n) => n.to_string(),
             _ => anyhow::bail!("expected a configuration key"),
         };
@@ -367,33 +361,6 @@ fn visit(
     Ok(())
 }
 
-fn output_numbers(value: &mut Value, target: Target) -> Result<()> {
-    match value {
-        Value::Mapping(map) => {
-            for child in map.values_mut() {
-                output_numbers(child, target)?;
-            }
-        }
-        Value::Sequence(items) => {
-            for child in items {
-                output_numbers(child, target)?;
-            }
-        }
-        Value::Number(n) if target == Target::Yaml && n.is_f64() => {
-            // Go writes -0 as an integer in YAML. Both decoders read
-            // that token as 0. Never rewrite quoted text or block scalars.
-            if n.as_f64() == Some(0.0) {
-                *value = 0.into();
-            }
-        }
-        Value::Number(n) if target == Target::Toml && !n.is_f64() => {
-            *value = Value::from(n.as_f64().context("invalid JSON number")?);
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
 // Disjoint or equivalent leaves may share a parent. Do not silently overwrite a
 // setting based on the iteration order of a source mapping.
 fn merge(dst: &mut Mapping, key: Value, item: Value) -> Result<()> {
@@ -432,7 +399,7 @@ mod tests {
             "LOG: {Buffer: {size: 8}}\nlog.buffer.enabled: true",
         ] {
             let mut value = yaml(raw);
-            prepare(&mut value, Target::Load, false).unwrap();
+            prepare(&mut value, Target::Load).unwrap();
             assert_eq!(value, yaml("log: {buffer: {enabled: true, size: 8}}"));
         }
         for raw in [
@@ -449,7 +416,7 @@ mod tests {
                 Target::Json,
                 Target::Toml,
             ] {
-                assert!(prepare(&mut yaml(raw), mode, false).is_err(), "{raw}");
+                assert!(prepare(&mut yaml(raw), mode).is_err(), "{raw}");
             }
         }
     }
@@ -470,7 +437,7 @@ mod tests {
                 Target::Toml,
             ] {
                 let mut value = yaml(raw);
-                prepare(&mut value, mode, false).unwrap();
+                prepare(&mut value, mode).unwrap();
                 assert_eq!(value.as_mapping().unwrap().len(), 1);
             }
         }
@@ -492,7 +459,7 @@ mod tests {
                 Target::Json,
                 Target::Toml,
             ] {
-                assert!(prepare(&mut yaml(raw), mode, false).is_err(), "{raw}");
+                assert!(prepare(&mut yaml(raw), mode).is_err(), "{raw}");
             }
         }
     }
@@ -500,7 +467,7 @@ mod tests {
     #[test]
     fn empty_segments_respect_loading_and_budget_limits() {
         let mut value = yaml("log..level: info");
-        assert!(prepare(&mut value, Target::Load, false).is_err());
+        assert!(prepare(&mut value, Target::Load).is_err());
         for target in [Target::Other, Target::Json, Target::Yaml, Target::Toml] {
             let mut v = yaml("a..b: x");
             assert!(visit(&mut v, target, true, 0, &mut 1).is_err());
@@ -544,7 +511,7 @@ mod tests {
         for (mode, limit) in [(Target::Load, LOAD_DEPTH - 1), (Target::Yaml, MAX_DEPTH)] {
             for n in [limit, limit + 1] {
                 let mut raw = yaml(&format!("{}k: 1", "x.".repeat(n - 1)));
-                assert_eq!(prepare(&mut raw, mode, false).is_ok(), n == limit);
+                assert_eq!(prepare(&mut raw, mode).is_ok(), n == limit);
             }
         }
     }
