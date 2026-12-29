@@ -42,3 +42,134 @@ pub fn integer(text: &str) -> Option<i128> {
         number
     })
 }
+
+// Validate digit separators before stripping them. Plain decimal Accept
+// weights need no allocation.
+pub fn float_literal(text: &str) -> Option<(bool, std::borrow::Cow<'_, str>)> {
+    let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let hex = unsigned.starts_with("0x") || unsigned.starts_with("0X");
+    let exponent = if hex {
+        unsigned.find(['p', 'P']).unwrap_or(unsigned.len())
+    } else {
+        0
+    };
+    let bytes = unsigned.as_bytes();
+    for (i, _) in unsigned.match_indices('_') {
+        let digit = |c: u8| {
+            if i < exponent {
+                c.is_ascii_hexdigit()
+            } else {
+                c.is_ascii_digit()
+            }
+        };
+        if !(i > 0
+            && i + 1 < bytes.len()
+            && (digit(bytes[i - 1]) || (hex && i == 2))
+            && digit(bytes[i + 1]))
+        {
+            return None;
+        }
+    }
+    let clean = if text.contains('_') {
+        text.replace('_', "").into()
+    } else {
+        text.into()
+    };
+    Some((hex, clean))
+}
+
+// goautoneg keeps the parsed value when ParseFloat(s, 32) returns a
+// range error. A syntax error, including a signed NaN, yields zero.
+pub fn float32(text: &str) -> Option<f32> {
+    let (hex, clean) = float_literal(text)?;
+    if hex {
+        return Some(f32::from_bits(hex_bits::<23, 8>(&clean)? as u32));
+    }
+    let value = clean.parse::<f32>().ok()?;
+    (!value.is_nan() || text.eq_ignore_ascii_case("nan")).then_some(value)
+}
+
+// Keep 16 significant hex digits and a sticky bit. Round exactly once,
+// including when the leading bit is below the normal exponent range.
+// M is the explicit mantissa width, E is the exponent width. Return
+// infinity on range overflow so callers can apply their own error policy.
+pub fn hex_bits<const M: u32, const E: u32>(text: &str) -> Option<u64> {
+    let bias = (1_i64 << (E - 1)) - 1;
+    let min = 1 - bias;
+    let sign = u64::from(text.starts_with('-')) << (M + E);
+    let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
+    let hex = unsigned
+        .strip_prefix("0x")
+        .or_else(|| unsigned.strip_prefix("0X"))?;
+    let (number, power) = hex.split_once(['p', 'P'])?;
+    let digits = power.strip_prefix(['-', '+']).unwrap_or(power);
+    if digits.is_empty() || number.is_empty() || number == "." {
+        return None;
+    }
+    let mut exp = 0i64;
+    for ch in digits.chars() {
+        let digit = i64::from(ch.to_digit(10)?);
+        // Match strconv's limit on excessively long exponents.
+        if exp < 10000 {
+            exp = exp * 10 + digit;
+        }
+    }
+    if power.starts_with('-') {
+        exp = -exp;
+    }
+    let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
+    exp -= 4 * fraction.len() as i64;
+    let mut mantissa = 0u64;
+    for ch in whole.chars().chain(fraction.chars()) {
+        let digit = u64::from(ch.to_digit(16)?);
+        if mantissa < 1 << 60 {
+            mantissa = (mantissa << 4) | digit;
+        } else {
+            mantissa |= u64::from(digit != 0);
+            exp += 4;
+        }
+    }
+    let zeros = mantissa.leading_zeros();
+    exp += 63 - i64::from(zeros);
+    if mantissa == 0 || exp < min - i64::from(M) - 1 {
+        return Some(sign);
+    }
+    if exp > bias {
+        return Some(sign | (((1_u64 << E) - 1) << M));
+    }
+    let normalized = u128::from(mantissa << zeros);
+    let shift = 63 - i64::from(M) + (min - exp).max(0);
+    let keep = (normalized >> shift) as u64;
+    let remainder = normalized & ((1 << shift) - 1);
+    let half = 1 << (shift - 1);
+    let round = remainder > half || (remainder == half && keep & 1 == 1);
+    // The implicit leading one contributes one to the biased exponent.
+    let bits = (((exp - min).max(0) as u64) << M) + keep + u64::from(round);
+    Some(sign | bits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::float32;
+    #[test]
+    fn rounded_hex_weights() {
+        for (s, expected) in [
+            ("0x1.000001p0", 1.0_f32),
+            ("0x1.00000100000000001p0", 1.0 + f32::EPSILON),
+            ("-0x_1.000003p0", -1.0 - 2.0 * f32::EPSILON),
+            ("0x1.fffffep127", f32::MAX),
+            ("0x1.ffffffp127", f32::INFINITY),
+            ("-0x1p1024", f32::NEG_INFINITY),
+            ("0x1p-150", 0.0),
+            ("0x1.0000000000000001p-150", f32::from_bits(1)),
+            ("0x1.8p-149", f32::from_bits(2)),
+            ("0x.ffffffp-126", f32::MIN_POSITIVE),
+            ("-0x1p-200", -0.0),
+        ] {
+            assert_eq!(float32(s).unwrap().to_bits(), expected.to_bits(), "{s}");
+        }
+        for s in ["-NaN", "+NaN", "1__0", "0x1p_1", "0_x1p1"] {
+            assert!(float32(s).is_none(), "{s}");
+        }
+    }
+}

@@ -49,6 +49,14 @@ impl Format {
     }
 }
 
+fn second(tail: &str, delimiter: char) -> Option<&str> {
+    match tail.split_once(delimiter) {
+        Some((field, "")) => Some(field),
+        None if !tail.is_empty() => Some(tail),
+        _ => None,
+    }
+}
+
 // expfmt defaults to 0.0.4, even when the only offer is OpenMetrics.
 // Names are fixed ASCII identifiers in our registry. The escaping scheme
 // affects their advertised representation, never the label values.
@@ -56,25 +64,27 @@ fn negotiate(accept: &str) -> (Format, &str) {
     let mut choices = Vec::new();
     for clause in accept.split(',') {
         let mut parts = clause.trim_matches(' ').split(';');
-        let media = parts.next().unwrap().trim_matches(' ');
-        let Some((ty, sub)) = media
-            .split_once('/')
-            .or_else(|| (media == "*").then_some(("*", "*")))
-        else {
-            continue;
+        let media = parts.next().unwrap();
+        // goautoneg consumes at most two fields. A single trailing
+        // separator leaves an empty remainder, which it accepts.
+        let (ty, tail) = media.split_once('/').unwrap_or((media, ""));
+        let ty = ty.trim_matches(' ');
+        let sub = match second(tail, '/') {
+            Some(sub) => sub.trim_matches(' '),
+            None if tail.is_empty() && ty == "*" => "*",
+            None => continue,
         };
-        let (ty, sub) = (ty.trim_matches(' '), sub.trim_matches(' '));
         let (mut version, mut proto, mut encoding, mut escaping) = ("", "", "", "");
         let mut q = 1.0_f32;
         for part in parts {
             let Some((key, value)) = part.split_once('=') else {
                 continue;
             };
-            if value.is_empty() || value.contains('=') {
+            let Some(value) = second(value, '=') else {
                 continue;
-            }
+            };
             match key.trim_matches(' ') {
-                "q" => q = value.parse().unwrap_or(0.0),
+                "q" => q = crate::scalar::float32(value).unwrap_or(0.0),
                 "version" => version = value.trim_matches(' '),
                 "proto" => proto = value.trim_matches(' '),
                 "encoding" => encoding = value.trim_matches(' '),

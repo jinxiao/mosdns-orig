@@ -183,34 +183,15 @@ fn qps(text: &str) -> Result<f64> {
 }
 
 pub(super) fn parse_float(text: &str) -> Result<f64> {
-    let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
-    let hex = unsigned.starts_with("0x") || unsigned.starts_with("0X");
-    let exponent = if hex {
-        unsigned.find(['p', 'P']).unwrap_or(unsigned.len())
-    } else {
-        0
-    };
-    let bytes = unsigned.as_bytes();
-    for (i, _) in unsigned.match_indices('_') {
-        let digit = |c: u8| {
-            if i < exponent {
-                c.is_ascii_hexdigit()
-            } else {
-                c.is_ascii_digit()
-            }
-        };
-        ensure!(
-            i > 0
-                && i + 1 < bytes.len()
-                && (digit(bytes[i - 1]) || (hex && i == 2))
-                && digit(bytes[i + 1]),
-            "invalid numeric separator"
-        );
-    }
-    let clean = text.replace('_', "");
+    let (hex, clean) = crate::scalar::float_literal(text).context("invalid numeric separator")?;
     if hex {
-        hex_float(&clean).context("invalid hexadecimal float")
+        let bits =
+            crate::scalar::hex_bits::<52, 11>(&clean).context("invalid hexadecimal float")?;
+        let value = f64::from_bits(bits);
+        ensure!(value.is_finite(), "invalid hexadecimal float");
+        Ok(value)
     } else {
+        let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
         let value = clean.parse::<f64>()?;
         // Rust rounds decimal overflow to infinity and accepts signed
         // NaN. strconv reports a parse error in both cases.
@@ -223,62 +204,6 @@ pub(super) fn parse_float(text: &str) -> Result<f64> {
         );
         Ok(value)
     }
-}
-
-// Keep 16 significant hex digits and a sticky bit. Round exactly once,
-// including when the leading bit is below the normal exponent range.
-fn hex_float(text: &str) -> Option<f64> {
-    let sign = u64::from(text.starts_with('-')) << 63;
-    let unsigned = text.strip_prefix(['-', '+']).unwrap_or(text);
-    let hex = unsigned
-        .strip_prefix("0x")
-        .or_else(|| unsigned.strip_prefix("0X"))?;
-    let (number, power) = hex.split_once(['p', 'P'])?;
-    let digits = power.strip_prefix(['-', '+']).unwrap_or(power);
-    if digits.is_empty() || number.is_empty() || number == "." {
-        return None;
-    }
-    let mut exp = 0i64;
-    for ch in digits.chars() {
-        let digit = i64::from(ch.to_digit(10)?);
-        // Match strconv's limit on excessively long exponents.
-        if exp < 10000 {
-            exp = exp * 10 + digit;
-        }
-    }
-    if power.starts_with('-') {
-        exp = -exp;
-    }
-    let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
-    exp -= 4 * fraction.len() as i64;
-    let mut mantissa = 0u64;
-    for ch in whole.chars().chain(fraction.chars()) {
-        let digit = u64::from(ch.to_digit(16)?);
-        if mantissa < 1 << 60 {
-            mantissa = (mantissa << 4) | digit;
-        } else {
-            mantissa |= u64::from(digit != 0);
-            exp += 4;
-        }
-    }
-    let zeros = mantissa.leading_zeros();
-    exp += 63 - i64::from(zeros);
-    if mantissa == 0 || exp < -1075 {
-        return Some(f64::from_bits(sign));
-    }
-    if exp > 1023 {
-        return None;
-    }
-    let normalized = u128::from(mantissa << zeros);
-    let shift = 11 + (-1022 - exp).max(0);
-    let keep = (normalized >> shift) as u64;
-    let remainder = normalized & ((1 << shift) - 1);
-    let half = 1 << (shift - 1);
-    let round = remainder > half || (remainder == half && keep & 1 == 1);
-    // The implicit leading one contributes one to the biased exponent.
-    let bits = (((exp + 1022).max(0) as u64) << 52) + keep + u64::from(round);
-    let value = f64::from_bits(sign | bits);
-    value.is_finite().then_some(value)
 }
 
 fn integer(text: &str) -> Option<Value> {
