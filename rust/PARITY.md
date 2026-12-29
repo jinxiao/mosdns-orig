@@ -333,6 +333,10 @@ Go 的帮助还列出 properties、props、prop、hcl、tfvars 和 ini。在本�
 
 `test_yaml_document_lookahead` 对照首个文档结束标记或下一个文档起始标记之后的两个词法单元。核对跨行键、引号、指令、别名和不完整集合的处理，后续文档不参与配置合并。
 
+## YAML 文件末尾的块文本
+
+`test_yaml_block_end_of_file` 对照字面和折叠样式、显式缩进、末尾空格及有无文件尾换行。另从 include 加载以插件标签结束的配置，核对实际应答。
+
 ## YAML 缩进中的制表符
 
 `test_yaml_indentation_tabs` 对照块映射键、空行和注释的缩进限制，并检查行内集合分隔符、多行文本和块标量中合法的制表符。

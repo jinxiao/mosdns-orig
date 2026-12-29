@@ -5606,6 +5606,43 @@ Time = 2026-01-01T01:02:03-00:00
                         if out.exists():
                             self.assertEqual(json.loads(out.read_bytes()), expected)
 
+    def test_yaml_block_end_of_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "input.yaml"
+            for i, style in enumerate(("|", "|+", "|-", "|2", ">", ">2+", ">-")):
+                for n, (body, expected) in enumerate((
+                        ("text", "text"), ("text  ", "text  "), ("text\n", "text\n"),
+                        ("first\n  last", "first last" if style.startswith(">") else "first\nlast"))):
+                    src.write_text(f"first: |\n  other\nlast: &s {style} # end\n  {body}")
+                    for k, binary in enumerate((GO, RUST)):
+                        with self.subTest(style=style, text=body, binary=binary):
+                            out = src.with_name(f"{i}-{n}-{k}.json")
+                            subprocess.run([binary, "config", "conv", "-i", src, "-o", out],
+                                           env=ENV, check=True, timeout=5, capture_output=True)
+                            self.assertEqual(json.loads(out.read_bytes()), {
+                                "first": "other\n", "last": expected.rstrip("\n") if "-" in style else expected,
+                            })
+            for i, (tail, value) in enumerate((("|+ # end", ""), ("|+\n  ", ""),
+                                               (">2+\n ", ""), (">+\n \n  ", "\n"),
+                                               ("|2+\n   \t", " \t"), (">2\n   ", " "),
+                                               ("|+\n  \u2028  ", "\u2028"), (">+\n  \u2029  ", "\u2029"),
+                                               ("|+\r\u0085  ", "\n"), ("!<tag:yaml.org,2002:str> >+\n  ", ""),
+                                               ("\n  |+\n  ", ""), ("\n  >+\n  \u2029  ", "\u2029"),
+                                               ("!<tag:yaml.org,2002:str>\n  >+\n  ", ""),
+                                               (">\n  >hello", ">hello"), ("|\n  |test", "|test"))):
+                src.write_text("last: " + tail)
+                for k, binary in enumerate((GO, RUST)):
+                    with self.subTest(tail=tail, binary=binary):
+                        out = src.with_name(f"empty-{i}-{k}.json")
+                        subprocess.run([binary, "config", "conv", "-i", src, "-o", out],
+                                       env=ENV, check=True, timeout=5, capture_output=True)
+                        self.assertEqual(json.loads(out.read_bytes()), {"last": value})
+            src.write_text("plugins:\n  - type: sequence\n    args:\n"
+                           "      - exec: black_hole 192.0.2.81\n    tag: |\n      main")
+            for binary in (GO, RUST):
+                result = resolve(binary, [], [("example.test", 1)], settings=dict(include=[str(src)]))
+                self.assertEqual(result[0][-1][-1], socket.inet_aton("192.0.2.81"))
+
     def test_yaml_block_tab_indentation(self):
         with tempfile.TemporaryDirectory() as folder:
             src = Path(folder) / "in.yaml"
