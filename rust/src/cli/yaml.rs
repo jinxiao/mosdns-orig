@@ -148,6 +148,13 @@ impl Edits<'_> {
         );
         self.output.push_str(&self.data[self.last..range.start]);
         self.output.push_str(new);
+        if new.is_empty() {
+            // When removing a tag on the first key, also remove its
+            // horizontal separator. Otherwise it indents the entire map.
+            let tail = self.data[range.end..].trim_start_matches([' ', '\t']);
+            self.last = self.data.len() - tail.len();
+            return Ok(());
+        }
         // For literal and folded blocks the parser spans the body, its
         // final line break and even the indentation of the next field.
         // Leave all trailing layout in the source stream.
@@ -262,6 +269,44 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
                 ..
             } => {
                 edits.charge(value.len())?;
+                // An explicit ! leaves Go's implicit resolution enabled.
+                // Other non-schema tags on scalars keep their decoded text.
+                // Change only the tag so folded blocks, quotes and anchors
+                // remain under the parser's control.
+                let mut tag = tag;
+                if let Some(t) = &tag {
+                    let kind = t.suffix_in_namespace("tag:yaml.org,2002:");
+                    match kind.as_deref() {
+                        _ if t.parts() == ("", "!") => {
+                            // A plain key may begin with --- after a tag.
+                            // Keep it out of column zero on the next parse.
+                            if value.starts_with("---") || value.starts_with("...") {
+                                continue;
+                            }
+                            let token = span.tag_span().context("missing non-specific tag")?;
+                            if matches!(style, ScalarStyle::Plain { implicit: true, .. }) {
+                                // Deleting the only token in [! ] would lose
+                                // the null element, including an anchor on it.
+                                let null = "!<tag:yaml.org,2002:null>";
+                                edits.charge(null.len())?;
+                                edits.replace(token, null)?;
+                                continue;
+                            }
+                            edits.replace(token, "")?;
+                            tag = None;
+                        }
+                        Some(
+                            "int" | "float" | "bool" | "null" | "str" | "binary" | "timestamp",
+                        ) => {}
+                        Some("merge") if key && value == "<<" => {}
+                        _ => {
+                            let token = "!<tag:yaml.org,2002:str>";
+                            edits.charge(token.len())?;
+                            edits.replace(span.tag_span().context("missing scalar tag")?, token)?;
+                            continue;
+                        }
+                    }
+                }
                 let int = tag
                     .as_ref()
                     .is_some_and(|t| t.is_yaml_core_schema_tag("int"));
@@ -347,7 +392,10 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
                     ensure!(anchors.len() < budget.max_anchors, "too many YAML anchors");
                     anchors.insert(anchor_id, (root_key, other));
                 }
-                if root_key && let Some(tag) = span.tag_span() {
+                if root_key
+                    && tag.is_some()
+                    && let Some(tag) = span.tag_span()
+                {
                     edits.replace(tag, "")?;
                 }
                 if span.slice(data) != Some(&new) {

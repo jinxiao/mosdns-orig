@@ -4691,6 +4691,7 @@ merged: {<<: *base, text: '2026-12-1'}
     def test_yaml_document_boundary(self):
         for raw, expected in [
             ("name: first\n---\nname: second\n", {"name": "first"}),
+            ("! --- plugins: []\nnext: 2", {"--- plugins": [], "next": 2}),
             ("---\nname: first\n...\n---\nname: second\n", {"name": "first"}),
             ("---\n---\nname: ignored\n", {}),
             ("first: 08\r\n---\r\ninvalid: [\r\n", {"first": 8}),
@@ -4752,6 +4753,46 @@ plugins:
                     self.assertEqual(p.returncode, 0, p.stderr)
                     result = resolve(binary, [], [("a.test", 1)], settings=dict(include=[str(src)]))
                     self.assertEqual(result[0][-1][-1], socket.inet_aton("192.0.2.1"))
+
+    def test_yaml_scalar_tags(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "values.yml"
+            src.write_text("""%TAG !eg! tag:example.com,2026:
+---
+! 08: number
+! false: boolean
+! &key 09: *key
+empty_nodes: [[! , 1], [1, ! ], [! ], [! &n , *n], [&f ! , *f], [! "", ! , 1]]
+custom: [!local 012, !eg!name true, !<tag:example.com,2026:string> false, !custom null,
+         !local ~, !local 1_2e2, !custom "123", !local 2026-12-01, !local 0xff]
+empty: !custom
+merge: {!local <<: kept}
+extra: {!!str <<: literal}
+non_specific: [! 08, ! false, ! 1_2.0, ! 2026-1-2, ! "012", ! 'true', ! null]
+inherited: {! <<: {type: hosts}}
+collection: !local [012, false]
+aliases: [&a !local 012, *a, !n &b false, *b]
+other: [!!merge 012, !!seq 08, !!map true, !!str 123, !!binary YWJj]
+""")
+            for index, binary in enumerate((GO, RUST)):
+                out = src.with_name(f"answer{index}.json")
+                p = subprocess.run([binary, "config", "conv", "-i", src, "-o", out],
+                                   capture_output=True, env=ENV, timeout=4)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                item = json.loads(out.read_bytes())
+                self.assertEqual((item["08"], item["false"], item["09"]), ("number", "boolean", 9))
+                self.assertEqual(item["empty_nodes"], [[None, 1], [1, None], [None], [None, None],
+                                                       [None, None], ["", None, 1]])
+                self.assertEqual(item["custom"], ["012", "true", "false", "null", "~", "1_2e2",
+                                                   "123", "2026-12-01", "0xff"])
+                self.assertEqual(item["empty"], "")
+                self.assertEqual(item["merge"], {"<<": "kept"})
+                self.assertEqual(item["extra"], {"<<": "literal"})
+                self.assertEqual(item["non_specific"], [8, False, 12, "2026-01-02T00:00:00Z", "012", "true", None])
+                self.assertEqual(item["inherited"], {"type": "hosts"})
+                self.assertEqual(item["collection"], [10, False])
+                self.assertEqual(item["aliases"], ["012", "012", "false", "false"])
+                self.assertEqual(item["other"], ["012", "08", "true", "123", "abc"])
 
     def test_yaml_merge_conversion(self):
         samples = [
