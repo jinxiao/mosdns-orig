@@ -3026,6 +3026,87 @@ class Parity(unittest.TestCase):
                     self.assertIn(";; flags: qr rd ra z;", text)
                 resolve(reader, plugins("reject 5"), [], exchange=lambda *args: check(*args, False))
 
+    def test_single_question_section_filter(self):
+        # The Go entry handler drops prerequisite and update records
+        # before running the rule sequence, even for opcode UPDATE.
+        question = b"\x04test\0\0\6\0\1"
+        rr = struct.pack("!HHHIH", 0xc00c, 1, 1, 60, 4) + b"\xc0\0\2\1"
+        for binary in (GO, RUST):
+            def check(client, addr):
+                for op in (0, 4, 5):
+                    flags = op << 11
+                    for i, (an, ns, ar) in enumerate(((1,0,0), (0,1,0), (1,1,0), (0,0,2))):
+                        header = struct.pack("!6H", i, flags, 1, an, ns, ar)
+                        client.sendto(header + question + rr*(an+ns+ar), addr)
+                    for ar in (0, 1):
+                        header = struct.pack("!6H", 100+ar, flags, 1, 0, 0, ar)
+                        client.sendto(header + question + rr*ar, addr)
+                        self.assertEqual(client.recv(512),
+                                         struct.pack("!6H", 100+ar, flags | 0x8083, 1, 0, 0, 0)+question)
+                self.assertFalse(select.select([client], [], [], .1)[0])
+            resolve(binary, [sequence("main", "reject 3")], [], exchange=check)
+
+    def test_response_opcode_packing(self):
+        # A TCP upstream can return TC without triggering a transport
+        # retry. Retain its flag, even when all records fit downstream.
+        from contextlib import ExitStack
+        from itertools import product
+        records = [
+            (1, b"\xc0\0\2\1", b"\xc0\0\2\1"),
+            (6, b"", bytes(20)),
+            (20, b"\x01x", b"\x01x\0"),
+            (44, b"\x01", b"\x01\0"),
+            (50, bytes.fromhex("01000000000000024000"), bytes.fromhex("010000000000000140")),
+        ]
+        def run(binary):
+            rows = []
+            with socket.socket() as up:
+                up.bind(("127.0.0.1", 0))
+                up.listen()
+                up.settimeout(3)
+                plugins = [sequence("main", f"forward tcp://127.0.0.1:{up.getsockname()[1]}")]
+                def exchange(client, addr):
+                    with ExitStack() as active:
+                        stream = None
+                        cases = product(range(16), (0, 0x40, 0x200, 0x240), records, (1, 42))
+                        for opcode, flags, (kind, raw, expected), count in cases:
+                            seq = len(rows)
+                            question = b"\x04test\0" + struct.pack("!HH", kind, 1)
+                            qflags = 0x100 | opcode << 11
+                            client.sendto(struct.pack("!6H", seq, qflags, 1, 0, 0, 0)+question, addr)
+                            length = stream.read(2) if stream else None
+                            if not length:
+                                active.close()
+                                conn = active.enter_context(up.accept()[0])
+                                conn.settimeout(2)
+                                stream = active.enter_context(conn.makefile("rb"))
+                                length = stream.read(2)
+                            req = stream.read(struct.unpack("!H", length)[0])
+                            self.assertEqual(req[2:4], struct.pack("!H", qflags))
+                            self.assertEqual(req[12:22], question)
+                            hdr = req[:2] + struct.pack("!5H", qflags | 0x8000 | flags, 1, count, 0, 0)
+                            rr = struct.pack("!HHHIH", 0xc00c, kind, 1, 120, len(raw)) + raw
+                            answer = hdr + question + rr*count
+                            conn.sendall(struct.pack("!H", len(answer)) + answer)
+                            r = client.recv(4096)
+                            self.assertLessEqual(len(r), 512)
+                            kept = int.from_bytes(r[6:8], "big")
+                            self.assertTrue(0 < kept <= count, (binary, seq, r[:12]))
+                            mask = qflags | 0x8080 | flags | (0x200 if kept < count else 0)
+                            self.assertEqual(r[:22], struct.pack("!6H", seq, mask, 1, kept, 0, 0)+question)
+                            pos = 22
+                            for _ in range(kept):
+                                owner, pos = self.read_wire_name(r, pos)
+                                self.assertEqual(owner, [b"test"])
+                                body = struct.pack("!HHIH", kind, 1, 120, len(expected)) + expected
+                                self.assertEqual(r[pos:pos+len(body)], body, (binary, seq))
+                                pos += len(body)
+                            self.assertEqual(pos, len(r))
+                            rows.append(kept)
+                resolve(binary, plugins, [], exchange=exchange)
+            return rows
+        self.assertEqual(run(GO), run(RUST))
+
     def test_query_flags_and_edns_version(self):
         question = bytes.fromhex("04636173650000010001")
         cases = [(0x100, 0, 1, 0), (0x110, 3, 2, 0x8000),

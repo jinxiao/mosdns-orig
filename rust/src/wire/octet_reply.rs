@@ -149,10 +149,11 @@ impl Query<'_> {
         let count = answers + authority + additional;
         if !ordinary(self.qtype())
             || count == 0
-            || self.raw[2] & 0x78 != 0
-            // All four-bit response codes use the same record writer.
-            // Leave truncated, authenticated and non-query packets intact.
-            || word(data, 2) & 0xfa20 != 0x8000
+            // All opcodes use the same field writer. TC describes the
+            // original response, not a partial field in a retained RR.
+            // Check the opcode again and keep authenticated bytes intact.
+            || data[2] & 0x78 != self.raw[2] & 0x78
+            || word(data, 2) & 0x8020 != 0x8000
             || !self.matches_question(data)
         {
             return None;
@@ -379,7 +380,12 @@ mod tests {
         let mut expected = packed.clone();
         expected[3] |= 0x40;
         assert_eq!(query.finish(reserved), expected);
-        for flag in [0x20, 0x200, 0x800] {
+        let mut truncated = query.records(1, rr);
+        truncated[2] |= 2;
+        let padded = query.finish(truncated);
+        assert_eq!(padded[2] & 2, 2);
+        assert_eq!(padded.len(), raw.len() + 32);
+        for flag in [0x20, 0x800] {
             let mut copy = reply.clone();
             copy[2..4].copy_from_slice(&(word(&reply, 2) | flag).to_be_bytes());
             assert_eq!(query.finish(copy.clone()), copy);
