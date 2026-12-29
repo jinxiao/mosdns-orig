@@ -5182,6 +5182,54 @@ class Parity(unittest.TestCase):
                                      [("dotted.test", 1)], after=check, api_options={}, settings=settings)
                     self.assertEqual(result[0][-1][1], socket.inet_aton("192.0.2.94"))
 
+    def test_conversion_selected_maps(self):
+        cases = []
+        for mapping in ({}, {"enabled": None}, {"metadata": {}}, {"value": 1, "extra": None},
+                        {"nested.prop": None, "key": 1},
+                        {"x": {"y": None}}, {"list": [{"Name": None, "Key.X": True}]}):
+            for flat, nested in ((mapping, None), (None, mapping)):
+                cases.append({"Log.Sampling": flat, "log": {"SAMPLING": nested}})
+        cases += [{"a": {"b.c": {"x": None}}, "a.b": {"c": None}, "a.b.c": {"y": None}},
+                  {"A": {"x": None, "k": 1}, "a": {"k": 1}}, {"A": {"x": {}}, "a": {}},
+                  {"": {"x": None}, "x": {"y": None}}, {"": {".x": None}, ".x": {"y": None}},
+                  {"a.b": {}, "a": {"b": 1}}, {"a.b": {"x": 1}, "a": {"b": "v"}},
+                  {"a": 1, "a.b": None}, {"a": 2, "a.b": {}}, {"a": None, "a.b": {}},
+                  {"a": {"b": None}, "a.b": False}, {"a": {"b": {}}, "a.b": 1},
+                  {"": {"x": {}, ".x": 1}}, {"": {"": 1, "child": None, "empty": {}}}]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for i, config in enumerate(cases):
+                for ext, data in (("yaml", config), ("json", dict(reversed(config.items())))):
+                    source = root / ("input." + ext)
+                    source.write_text(json.dumps(data))
+                    for target in ("json", "yaml", "toml", "env"):
+                        with self.subTest(config=config, ext=ext, target=target):
+                            outputs = []
+                            for binary in (GO, RUST):
+                                dest = root / f"{i}-{ext}-{len(outputs)}.{target}"
+                                subprocess.run([binary, "config", "conv", "-i", source, "-o", dest],
+                                               check=True, capture_output=True, env=ENV, timeout=5)
+                                outputs.append(dest.read_bytes())
+                            self.assertEqual(*outputs)
+
+    def test_conversion_nested_selection(self):
+        # Main can also merge a.b.x into the selected a.b. Rust keeps
+        # the complete map in both orders. Compare with that Go result.
+        config = {"a": {"b": None}, "a.b": {"x": None}, "a.b.x": {"y": None}}
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for ext in ("json", "yaml", "toml", "env"):
+                outputs = []
+                for binary, data in ((GO, {"a": {"b": None}, "a.b": {"x": None}}),
+                                     (RUST, config), (RUST, dict(reversed(config.items())))):
+                    src = root / "input.json"
+                    src.write_text(json.dumps(data))
+                    dest = root / f"{len(outputs)}.{ext}"
+                    subprocess.run([binary, "config", "conv", "-i", src, "-o", dest],
+                                   check=True, capture_output=True, env=ENV, timeout=5)
+                    outputs.append(dest.read_bytes())
+                self.assertEqual(outputs, [outputs[0]] * 3)
+
     def test_settings_conversion(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

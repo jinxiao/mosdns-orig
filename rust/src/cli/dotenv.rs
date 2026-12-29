@@ -431,9 +431,7 @@ pub(super) fn encode(value: &Value) -> Result<Vec<u8>> {
                     format!("{key}_")
                 };
                 flatten(dest, &next, child, depth + 1, budget)?;
-            } else if !value.is_null()
-                && let Some(previous) = dest.insert(key, value)
-            {
+            } else if let Some(previous) = dest.insert(key, value) {
                 // Go map iteration can choose either value. Accept the
                 // collision only when both choices write identical bytes.
                 let (mut left, mut right, mut scratch) = (Vec::new(), Vec::new(), String::new());

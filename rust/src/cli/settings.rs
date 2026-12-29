@@ -22,8 +22,14 @@ pub(crate) fn prepare(root: &mut Value, target: Target) -> Result<()> {
     if root.is_null() {
         *root = Value::Mapping(Mapping::new());
     }
+    if target != Target::Load && needs_selection(root, 0) {
+        select_maps(root)?;
+    }
     let mut remaining = MAX_PARENTS;
     visit(root, target, true, 0, &mut remaining)?;
+    if target != Target::Load {
+        clear_selection(root);
+    }
     Ok(())
 }
 
@@ -47,6 +53,25 @@ fn check_duplicate(map: &mut Mapping, key: &str, value: &mut Value, depth: usize
     Ok(())
 }
 
+fn key_name(key: Value) -> Result<String> {
+    // Nested YAML keys are resolved before Viper converts them to
+    // strings. This also applies when a key is a scalar alias.
+    let mut key = match key {
+        Value::String(s) => s,
+        Value::Bool(b) => b.to_string(),
+        Value::Null => String::new(),
+        Value::Number(n) if n.is_f64() => crate::scalar::decimal(n.as_f64().unwrap(), true),
+        Value::Number(n) => n.to_string(),
+        _ => anyhow::bail!("expected a configuration key"),
+    };
+    if key.is_ascii() {
+        key.make_ascii_lowercase();
+    } else {
+        key = crate::case::lower(&key).into_owned();
+    }
+    Ok(key)
+}
+
 // Keep duplicates until both subtrees have been normalized. Ordinary
 // maps allocate no side storage and retain the fast path below.
 fn fold_keys(map: &mut Mapping) -> Result<Vec<(String, Value)>> {
@@ -60,21 +85,7 @@ fn fold_keys(map: &mut Mapping) -> Result<Vec<(String, Value)>> {
     }
     let mut normalized = Mapping::with_capacity(map.len());
     for (key, value) in std::mem::take(map) {
-        // Nested YAML keys are resolved before Viper converts them to
-        // strings. This also applies when a key is a scalar alias.
-        let mut key = match key {
-            Value::String(s) => s,
-            Value::Bool(b) => b.to_string(),
-            Value::Null => String::new(),
-            Value::Number(n) if n.is_f64() => crate::scalar::decimal(n.as_f64().unwrap(), true),
-            Value::Number(n) => n.to_string(),
-            _ => anyhow::bail!("expected a configuration key"),
-        };
-        if key.is_ascii() {
-            key.make_ascii_lowercase();
-        } else {
-            key = crate::case::lower(&key).into_owned();
-        }
+        let key = key_name(key)?;
         match normalized.entry(Value::String(key)) {
             Entry::Vacant(entry) => {
                 entry.insert(value);
@@ -132,6 +143,125 @@ fn equivalent(left: &mut Value, right: &mut Value, depth: usize) -> Result<bool>
             Ok(a.tag == b.tag && equivalent(&mut a.value, &mut b.value, depth + 1)?)
         }
         (a, b) => Ok(a == b),
+    }
+}
+
+// Skip the flattened path index entirely on ordinary configurations.
+// A list is a leaf, even if its entries have dotted names.
+fn needs_selection(value: &Value, depth: usize) -> bool {
+    depth < MAX_DEPTH
+        && value.as_mapping().is_some_and(|m| {
+            m.iter().any(|(k, v)| {
+                k.as_str()
+                    .is_none_or(|name| name.contains('.') || (depth == 0 && name.is_empty()))
+                    || needs_selection(v, depth + 1)
+            })
+        })
+}
+
+// Viper enumerates leaf paths before looking up their values. A path
+// from a null or a shorter spelling may resolve to an entire map. Mark
+// it before expanding dots or pruning nulls inside that map. Components
+// are ranked by length from the root, so "a.b" outranks "a" then "b".
+fn select_maps(root: &mut Value) -> Result<()> {
+    use std::collections::HashMap;
+    fn walk(
+        value: &mut Value,
+        path: &mut String,
+        parts: &mut Vec<usize>,
+        budget: &mut usize,
+        action: &mut impl FnMut(&str, &[usize], &mut Value) -> Result<()>,
+    ) -> Result<()> {
+        let Value::Mapping(map) = value else {
+            return Ok(());
+        };
+        ensure!(
+            parts.len() < MAX_DEPTH || map.is_empty(),
+            "configuration nesting too deep"
+        );
+        for (key, child) in map {
+            let name = match key {
+                Value::String(s) => crate::case::lower(s),
+                _ => key_name(key.clone())?.into(),
+            };
+            let len = path.len();
+            if len > 0 {
+                path.push('.');
+            }
+            path.push_str(&name);
+            parts.push(name.len());
+            *budget = budget
+                .checked_sub(path.len() + parts.len() + 1)
+                .context("settings path budget exceeded")?;
+            action(path, parts, child)?;
+            walk(child, path, parts, budget, action)?;
+            parts.pop();
+            path.truncate(len);
+        }
+        Ok(())
+    }
+    let mut path = String::new();
+    let mut parts = Vec::new();
+    let limit = serde_saphyr::Budget::default().max_total_scalar_bytes;
+    #[derive(Default)]
+    struct Choice {
+        enumerated: bool,
+        winner: Vec<usize>,
+    }
+    let mut choices = HashMap::<String, Choice>::new();
+    let mut budget = limit;
+    walk(
+        root,
+        &mut path,
+        &mut parts,
+        &mut budget,
+        &mut |name, rank, v| {
+            if v.is_mapping() || rank.len() > 1 || name.contains('.') {
+                // The empty root contributes names to AllKeys but cannot
+                // override values from the root. Null never wins a lookup.
+                let choice = choices.entry(name.to_owned()).or_default();
+                choice.enumerated |= !v.is_mapping();
+                if !v.is_null() && rank[0] != 0 && rank > choice.winner.as_slice() {
+                    choice.winner = rank.to_vec();
+                }
+            }
+            Ok(())
+        },
+    )?;
+    choices.retain(|_, c| c.enumerated && !c.winner.is_empty());
+    if choices.is_empty() {
+        return Ok(());
+    }
+    budget = limit;
+    walk(
+        root,
+        &mut path,
+        &mut parts,
+        &mut budget,
+        &mut |name, rank, v| {
+            if rank[0] != 0
+                && v.is_mapping()
+                && choices
+                    .get(name)
+                    .is_some_and(|choice| rank == choice.winner)
+            {
+                *v = whole_map(std::mem::take(v));
+            }
+            Ok(())
+        },
+    )
+}
+
+fn clear_selection(value: &mut Value) {
+    if let Value::Tagged(t) = value
+        && t.tag == WHOLE_MAP
+    {
+        *value = std::mem::take(&mut t.value);
+    }
+    if let Value::Mapping(m) = value {
+        for child in m.values_mut() {
+            clear_selection(child);
+        }
     }
 }
 
@@ -275,6 +405,9 @@ fn visit(
     };
     ensure!(within_limit, "configuration nesting too deep");
     match value {
+        Value::Tagged(t) if t.tag == WHOLE_MAP && target != Target::Load => {
+            visit(&mut t.value, target, false, depth, remaining)?;
+        }
         Value::Mapping(map) => {
             let duplicates = fold_keys(map)?;
             let mut dotted = false;
@@ -296,6 +429,13 @@ fn visit(
                 }
                 let expand = settings && !selected.contains(key);
                 visit(child, target, expand, depth + levels, remaining)?;
+                if settings
+                    && !expand
+                    && target != Target::Load
+                    && matches!(child, Value::Mapping(_))
+                {
+                    *child = whole_map(std::mem::take(child));
+                }
                 Ok(depth + levels)
             };
             for (key, child) in map.iter_mut() {
@@ -310,7 +450,7 @@ fn visit(
             if target != Target::Load {
                 map.retain(|_, child| {
                     !((settings || target == Target::Toml) && child.is_null()
-                        || settings && child.as_mapping().is_some_and(Mapping::is_empty))
+                        || settings && matches!(child, Value::Mapping(m) if m.is_empty()))
                 });
             }
             if dotted {
@@ -334,6 +474,11 @@ fn visit(
                         }
                         // A later dotted key wasn't part of the original map.
                         // Omit a missing branch if it adds no leaf settings.
+                        if inside_whole_map && target != Target::Load {
+                            // Keep the complete selected value regardless of
+                            // the order of other literal paths in the input.
+                            break;
+                        }
                         if inside_whole_map && !dst.contains_key(part) && !has_leaf(&item) {
                             ensure!(
                                 path.all(|p| !p.is_empty()),
@@ -413,6 +558,10 @@ fn whole_map(value: Value) -> Value {
 fn merge(dst: &mut Mapping, key: Value, item: Value, target: Target) -> Result<()> {
     if let Some(existing) = dst.get_mut(&key) {
         match (existing, item) {
+            (Value::Tagged(t), _) if target != Target::Load && t.tag == WHOLE_MAP => {}
+            (left, Value::Tagged(t)) if target != Target::Load && t.tag == WHOLE_MAP => {
+                *left = Value::Tagged(t);
+            }
             (Value::Mapping(parent), Value::Mapping(children)) => {
                 for (k, v) in children {
                     merge(parent, k, v, target)?;
@@ -556,6 +705,22 @@ mod tests {
         let mut remaining = MAX_PARENTS;
         let err = select_empty_root(&mut root, Target::Json, &mut remaining, 4096).unwrap_err();
         assert!(err.to_string().contains("empty root path budget"));
+    }
+
+    #[test]
+    fn ordinary_maps_do_not_need_a_path_index() {
+        let mut root = yaml("a: {v: 1, nested: {k: 2}, items: [{x.y: 3}]}");
+        assert!(!needs_selection(&root, 0));
+        root["a"]["nested"]["x.y"] = true.into();
+        assert!(needs_selection(&root, 0));
+    }
+
+    #[test]
+    fn selected_values_are_unwrapped_recursively() {
+        let mut root = whole_map(yaml("a: {}"));
+        root["a"] = whole_map(yaml("b: {c: 1}"));
+        clear_selection(&mut root);
+        assert_eq!(root, yaml("a: {b: {c: 1}}"));
     }
 
     #[test]
