@@ -24,7 +24,7 @@ use percent_encoding::percent_decode_str;
 use serde::Deserialize;
 use std::{collections::HashMap, io, net::IpAddr, ops::ControlFlow, sync::Arc, time::Duration};
 use tokio::{
-    io::{AsyncRead, AsyncWrite},
+    io::{AsyncRead, AsyncWrite, AsyncWriteExt},
     sync::watch,
     time::{Instant, timeout_at},
 };
@@ -416,21 +416,6 @@ async fn handle(
     } else {
         (req.uri().path(), req.uri().query())
     };
-    if req.version() != hyper::Version::HTTP_2 && !valid_encoding(raw) {
-        let mut builder = Response::builder()
-            .status(BAD)
-            .header(CONTENT_TYPE, "text/plain; charset=utf-8");
-        if req.version() == hyper::Version::HTTP_11 {
-            builder = builder.header("connection", "close");
-        }
-        return builder
-            .body(if *req.method() == Method::HEAD {
-                Full::default()
-            } else {
-                Full::new(Bytes::from_static(b"400 Bad Request"))
-            })
-            .map_err(|_| BAD);
-    }
     if req.version() != hyper::Version::HTTP_2
         && req
             .headers()
@@ -574,6 +559,22 @@ impl Drop for Active {
     }
 }
 
+// A malformed percent escape is a transport parse error in net/http,
+// before a request (including its method) reaches the handler.
+#[derive(Debug)]
+struct InvalidPath(Option<h2::Error>);
+
+impl std::fmt::Display for InvalidPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid URL escape")
+    }
+}
+impl std::error::Error for InvalidPath {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.as_ref().map(|err| err as &dyn std::error::Error)
+    }
+}
+
 pub async fn serve(
     stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     listener: Arc<Listener>,
@@ -640,7 +641,7 @@ pub async fn serve(
         let guard = Active(active.clone());
         let head = req.method() == Method::HEAD;
         let close_connect = !h2 && req.method() == Method::CONNECT;
-        let invalid_path = h2 && !valid_encoding(req.uri().path());
+        let invalid_path = !valid_encoding(req.uri().path());
         let listener = listener.clone();
         let meta = meta.clone();
         let chunked = !h2 && req.body().size_hint().exact().is_none();
@@ -655,7 +656,9 @@ pub async fn serve(
             // Go rejects invalid percent escapes before dispatching the
             // HTTP/2 stream. Hyper propagates the reason as RST_STREAM.
             if invalid_path {
-                return Err(h2::Error::from(h2::Reason::PROTOCOL_ERROR));
+                return Err(InvalidPath(
+                    h2.then(|| h2::Error::from(h2::Reason::PROTOCOL_ERROR)),
+                ));
             }
             let mut consumed = false;
             let response = match original {
@@ -692,7 +695,6 @@ pub async fn serve(
             Ok(reply)
         }
     });
-    let stream = TokioIo::new(stream);
     let connection = async move {
         if h2 {
             http2::Builder::new(TokioExecutor::new())
@@ -702,10 +704,12 @@ pub async fn serve(
                 .max_header_list_size(4608)
                 .max_concurrent_streams(128)
                 .max_frame_size(16384)
-                .serve_connection(stream, service)
+                .serve_connection(TokioIo::new(stream), service)
                 .await
+                .map_err(io::Error::other)
         } else {
-            http1::Builder::new()
+            let mut stream = stream;
+            let result = http1::Builder::new()
                 // No speculative read of the next request while the service
                 // is still completing a chunked upload.
                 .half_close(true)
@@ -713,8 +717,21 @@ pub async fn serve(
                 // Activity tracks both partial headers and idle connections.
                 .header_read_timeout(None)
                 .max_buf_size(8192)
-                .serve_connection(stream, service)
-                .await
+                .serve_connection(TokioIo::new(&mut stream), service)
+                .await;
+            match result {
+                // This service error occurs before Hyper writes a response.
+                // Match the fixed, close-delimited parse error, including for
+                // HEAD. Never append a response on other service or I/O errors.
+                Err(ref e)
+                    if std::error::Error::source(e)
+                        .is_some_and(|cause| cause.is::<InvalidPath>()) =>
+                {
+                    stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n400 Bad Request").await?;
+                    stream.shutdown().await
+                }
+                other => other.map_err(io::Error::other),
+            }
         }
     };
     let expiry = async move {
@@ -739,7 +756,7 @@ pub async fn serve(
         }
     };
     tokio::select! {
-        result = connection => result.map_err(io::Error::other),
+        result = connection => result,
         () = expiry => Ok(()),
     }
 }

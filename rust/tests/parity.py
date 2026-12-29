@@ -5887,11 +5887,24 @@ $GENERATE 1-2 new$ A (
                         c.request(method, path)
                         r = c.getresponse()
                         keys = ["Allow", "Content-Type", "X-Content-Type-Options", "Location"]
-                        if path != "/bad%zz":
-                            keys.append("Content-Length")
+                        keys.append("Content-Length")
                         results.append((r.status, [r.getheader(k) for k in keys], r.read()))
                     finally:
                         c.close()
+                # net/http rejects invalid percent escapes before dispatch.
+                # An earlier pipelined response must still arrive intact.
+                for method in ("GET", "HEAD", "POST"):
+                    with socket.create_connection(("127.0.0.1", port), timeout=3) as stream:
+                        stream.sendall(b"GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n" +
+                                       f"{method} /bad%zz HTTP/1.1\r\nHost: localhost\r\n\r\n".encode())
+                        with stream.makefile("rb") as reader:
+                            self.assertTrue(reader.readline().startswith(b"HTTP/1.1 404 "))
+                            while reader.readline().strip():
+                                pass
+                            self.assertEqual(reader.read(19), b"404 page not found\n")
+                            self.assertEqual(reader.read(), b"HTTP/1.1 400 Bad Request\r\n"
+                                             b"Content-Type: text/plain; charset=utf-8\r\n"
+                                             b"Connection: close\r\n\r\n400 Bad Request")
                 # Split the headers and body to exercise the case where
                 # routing completes before the POST body has arrived.
                 for path, expected in [("/dir", 307), ("/missing", 404), ("/endpoint", 405)]:
@@ -6203,6 +6216,14 @@ $GENERATE 1-2 new$ A (
                             self.assertEqual(reply(3), ("data", b"404 page not found\n"))
                 # Connect to the loopback socket using a trusted IP subject name.
                 ctx.set_alpn_protocols(["http/1.1"])
+                with socket.create_connection(("127.0.0.1", doh), 3) as raw:
+                    with ctx.wrap_socket(raw, server_hostname="resolver.test", suppress_ragged_eofs=False) as sock:
+                        self.assertEqual(sock.selected_alpn_protocol(), "http/1.1")
+                        sock.sendall(b"GET /bad%zz HTTP/1.1\r\nHost: resolver.test\r\n\r\n")
+                        with sock.makefile("rb") as reader:
+                            self.assertEqual(reader.read(), b"HTTP/1.1 400 Bad Request\r\n"
+                                             b"Content-Type: text/plain; charset=utf-8\r\n"
+                                             b"Connection: close\r\n\r\n400 Bad Request")
                 c = HTTPSConnection("127.0.0.1", doh, context=ctx, timeout=2)
                 try:
                     for path, code, location in [
