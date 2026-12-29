@@ -71,6 +71,10 @@
 
 Rust 在所有工作线程就绪后才报告加载事件，保留独立的标准错误就绪提示。API 启动事件在普通配置中保留地址原文，包括大小写、方括号、空端口和端口 0。对照 IPv4、主机名和可用时的 IPv6。Rust 另通过就绪提示中 `api bound` 后的数值地址发起状态页请求，检查实际端口、状态页开关与响应内容。启动失败时的日志和 dotenv 脱敏仍与 Go 有差异。另用 Rust 测试检查嵌套 dotenv 展开的子文件名、监听器标签和抽象套接字名称不会出现在成功启动的日志里。dotenv 对应的 API 事件只显示已绑定的数值地址。
 
+### TLS 主机名检查时机
+
+`test_upstream_invalid_name_at_connect` 在 tls、tls+pipeline、https、doq、quic 和 h3 中对照带空标签的上游名称。两端通过配置检查、正常启动，本地查询返回指定 IP，远端查询返回 SERVFAIL。Rust 在打开连接前拒绝无效的 TLS 名称，测试检查本地 TCP 或 UDP 接收端没有收到连接或数据。Go 可能先拨号，两端的失败时机和日志仍可能不同。`test_upstream_invalid_bootstrap_name` 另对照启用 bootstrap 时的主机名、独立拨号名称和无效版本号。Rust 不发送无法编码的引导查询，也不回退到系统解析。
+
 ### IPv6 上游与 DoH 查询参数
 
 `test_upstream_url_ipv6` 检查 7 种协议及 HTTP/3 选项组合下的 13 组地址，含方括号、末段为十六进制字母、映射地址、端口和查询参数。`test_upstream_ipv6_start` 对照命名与内联转发的配置检查和实际启动。`test_doh_upstream_paths` 另用 TLS 服务核对旧 dns 参数的替换、已有百分号转义及真实请求行。Go 在该例中原样发送查询参数内的空格，Rust 将空格转成 `%20` 以保留 HTTP 请求行格式。

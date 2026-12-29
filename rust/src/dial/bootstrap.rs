@@ -18,7 +18,7 @@ use super::NumericAddress;
 pub(super) struct Bootstrap {
     server: NumericAddress,
     logger: Option<Arc<Logger>>,
-    question: Query,
+    question: Option<Query>,
     next: Arc<Mutex<Instant>>,
     address: watch::Sender<Option<IpAddr>>,
 }
@@ -35,24 +35,33 @@ impl Bootstrap {
             6 => RecordType::AAAA,
             _ => anyhow::bail!("invalid bootstrap version"),
         };
-        let mut name = Name::from_ascii(host)?;
-        name.set_fqdn(true);
+        // As with system resolution, an unencodable hostname fails only
+        // the lookup. Retain this bootstrap route so it cannot fall back
+        // to the system resolver, and never send a partial question.
+        let question = Name::from_ascii(host).ok().map(|mut name| {
+            name.set_fqdn(true);
+            Query::query(name, ty)
+        });
         Ok(Self {
             server,
             logger,
-            question: Query::query(name, ty),
+            question,
             next: Arc::new(Mutex::new(Instant::now())),
             address: watch::Sender::new(None),
         })
     }
 
     pub(super) async fn get(&self) -> io::Result<IpAddr> {
+        let question = self
+            .question
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid bootstrap name"))?;
         if let Ok(mut next) = self.next.clone().try_lock_owned()
             && *next <= Instant::now()
         {
             let server = self.server.clone();
             let logger = self.logger.clone();
-            let question = self.question.clone();
+            let question = question.clone();
             let address = self.address.clone();
             tokio::spawn(async move {
                 let start = Instant::now();

@@ -7914,6 +7914,63 @@ $GENERATE 1-2 new$ A (
                                             proc.kill()
                                             proc.wait(timeout=3)
 
+    def test_upstream_invalid_name_at_connect(self):
+        # Go checks URL syntax before loading a plugin. A syntactically
+        # valid URL may have a hostname unsuitable for an authenticated
+        # connection. Verify that other rules are still usable.
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "config.json"
+            for scheme in ["tls", "tls+pipeline", "https", "doq", "quic", "h3"]:
+                kind = socket.SOCK_DGRAM if scheme in ("doq", "quic", "h3") else socket.SOCK_STREAM
+                with socket.socket(type=kind) as sink:
+                    sink.bind(("127.0.0.1", 0))
+                    if kind == socket.SOCK_STREAM:
+                        sink.listen()
+                    upstream = dict(addr=scheme + "://bad..example",
+                                    dial_addr=f"127.0.0.1:{sink.getsockname()[1]}")
+                    plugins = [dict(type="forward", tag="up",
+                                    args=dict(upstreams=[upstream], timeout_ms=200)),
+                               sequence("main", dict(matches="qname full:local.test",
+                                                     exec="black_hole 192.0.2.4"),
+                                        dict(matches="has_resp", exec="accept"), "$up")]
+                    path.write_text(json.dumps(dict(plugins=plugins)))
+                    for binary in (RUST, GO):
+                        with self.subTest(scheme=scheme, binary=binary):
+                            r = subprocess.run([binary, "config", "check", "-c", path],
+                                               capture_output=True, env=ENV, timeout=4)
+                            self.assertEqual(r.returncode, 0, r.stderr)
+                            replies = resolve(binary, plugins, [("local.test", 1), ("remote.test", 1)])
+                            self.assertEqual(replies[0][-1][-1], socket.inet_aton("192.0.2.4"))
+                            self.assertEqual(replies[1][0] & 15, 2)
+                            if binary == RUST:
+                                self.assertFalse(select.select([sink], [], [], 0)[0])
+
+    def test_upstream_invalid_bootstrap_name(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "config.json"
+            for addr, dial in [("https://bad..example", ""), ("tls://resolver.test", "bad..example")]:
+                for binary in (GO, RUST):
+                    with self.subTest(addr=addr, binary=binary), socket.socket(type=socket.SOCK_DGRAM) as ns:
+                        ns.bind(("127.0.0.1", 0))
+                        up = dict(addr=addr, bootstrap=f"127.0.0.1:{ns.getsockname()[1]}")
+                        if dial:
+                            up["dial_addr"] = dial
+                        plugins = [dict(type="forward", tag="up", args=dict(upstreams=[up], timeout_ms=200)),
+                                   sequence("main", dict(matches="qname full:local.test",
+                                                         exec="black_hole 192.0.2.4"),
+                                            dict(matches="has_resp", exec="accept"), "$up")]
+                        for version in [5, 4]:
+                            up["bootstrap_version"] = version
+                            path.write_text(json.dumps(dict(plugins=plugins)))
+                            p = subprocess.run([binary, "config", "check", "-c", path], env=ENV,
+                                               capture_output=True, timeout=4)
+                            self.assertEqual(p.returncode == 0, version == 4, p.stderr)
+                        replies = resolve(binary, plugins, [("local.test", 1), ("remote.test", 1)])
+                        self.assertEqual(replies[0][-1][-1], socket.inet_aton("192.0.2.4"))
+                        self.assertEqual(replies[1][0] & 15, 2)
+                        if binary == RUST:
+                            self.assertFalse(select.select([ns], [], [], 0)[0])
+
     def test_upstream_userinfo(self):
         # URL userinfo is never an authentication setting for forward.
         # Parse it before host validation, without forwarding or logging it.

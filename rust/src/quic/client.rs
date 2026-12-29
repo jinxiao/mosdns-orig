@@ -52,7 +52,6 @@ fn classify(e: ConnectionError) -> Fault {
 impl Client {
     pub fn new(host: &str, dial: Dial, idle: Duration, url: Option<&str>) -> Result<Self> {
         let prefix = url.map(secure::doh_prefix).transpose()?;
-        tokio_rustls::rustls::pki_types::ServerName::try_from(host.to_owned())?;
         let mut tls = secure::config()?;
         tls.alpn_protocols = vec![if prefix.is_some() {
             b"h3".to_vec()
@@ -76,6 +75,8 @@ impl Client {
         })
     }
     async fn connect(&self) -> Result<Session, Fault> {
+        tokio_rustls::rustls::pki_types::ServerName::try_from(self.host.as_str())
+            .map_err(|_| Fault::Certificate)?;
         let addresses = self.dial.addresses().await?;
         timeout(Duration::from_secs(3), self.handshake(addresses))
             .await

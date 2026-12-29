@@ -366,7 +366,8 @@ impl Target {
             // Go only re-parses an h3:// URL as strict HTTPS when
             // starting the transport. Offline checks use the original
             // scheme, where a bare IPv6 literal can pass validation.
-            if bare_v6 && h3_url && check {
+            if bare_v6 {
+                ensure!(h3_url && check, "expected bracketed HTTPS IPv6 address");
                 format!("https://[{identity}]{path}")
             } else if identity != host {
                 format!("https://[{identity}]:{port}{path}")

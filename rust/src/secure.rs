@@ -62,25 +62,29 @@ impl Service<Uri> for Dial {
 
 pub struct Dot {
     tls: TlsConnector,
-    name: ServerName<'static>,
+    host: String,
     dial: Dial,
     streams: Pool<TlsStream<Socket<TcpStream>>>,
 }
 
 impl Dot {
     pub fn new(host: &str, dial: Dial, idle: Duration) -> Result<Self> {
-        let name = ServerName::try_from(host.to_owned())?;
         Ok(Self {
             tls: TlsConnector::from(Arc::new(config()?)),
-            name,
+            host: host.to_owned(),
             dial,
             streams: Pool::new(idle),
         })
     }
 
     pub async fn connect(&self) -> io::Result<TlsStream<Socket<TcpStream>>> {
+        // URL validity is checked during configuration. A name that
+        // cannot be verified must fail before opening a socket, without
+        // preventing other upstreams or local rules from loading.
+        let name = ServerName::try_from(self.host.clone())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid TLS name"))?;
         let stream = self.dial.connect().await?;
-        self.tls.connect(self.name.clone(), stream).await
+        self.tls.connect(name, stream).await
     }
 
     pub async fn exchange(&self, q: &Query<'_>) -> Exchange {
@@ -116,6 +120,13 @@ impl Service<Uri> for ConnectHttps {
         self.0.poll_ready(cx)
     }
     fn call(&mut self, uri: Uri) -> Self::Future {
+        if !uri.host().is_some_and(|host| {
+            ServerName::try_from(host.trim_start_matches('[').trim_end_matches(']')).is_ok()
+        }) {
+            return Box::pin(async {
+                Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid HTTPS name").into())
+            });
+        }
         let connect = self.0.call(uri);
         let dial = self.1.clone();
         Box::pin(async move {
@@ -131,10 +142,10 @@ pub fn doh_prefix(addr: &str) -> Result<String> {
     let uri: Uri = addr
         .parse()
         .map_err(|_| anyhow::anyhow!("invalid HTTPS URL"))?;
-    let host = uri
-        .host()
-        .ok_or_else(|| anyhow::anyhow!("missing DoH host"))?;
-    ServerName::try_from(host.trim_start_matches('[').trim_end_matches(']'))?;
+    ensure!(
+        uri.host().is_some_and(|host| !host.is_empty()),
+        "missing DoH host"
+    );
     let mut prefix = format!(
         "https://{}{}?",
         uri.authority()

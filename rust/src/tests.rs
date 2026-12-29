@@ -319,7 +319,10 @@ fn check_upstream_dial_addresses() {
     assert!(config::compile(example).is_ok());
     assert!(
         config::compile(&example.replace("https://resolver.example", "https://bad..example"))
-            .is_err()
+            .is_ok()
+    );
+    assert!(
+        config::compile(&example.replace("https://resolver.example", "https://bad host")).is_err()
     );
     for bad in [
         "[]",
