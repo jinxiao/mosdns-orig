@@ -56,10 +56,13 @@ fn candidates(
     // and numbers, including hidden flags which must never be suggested.
     let mut flags = super::arguments::flags(if help { root } else { command });
     let root_level = std::ptr::eq(command, root);
+    // Cobra disables file suggestions on the completion group itself
+    // as well as its shell generators, even after an unrecognised word.
+    let completion_group = path == ["completion"];
     let shell = flags.iter().any(|a| a.get_id() == "no-descriptions");
     // Cobra checks for a pending value before parsing the preceding
     // words. For example, in "start -h -c <tab>" help is already set.
-    let context = value_context(&flags, args, prefix);
+    let (context, prefix) = value_context(&flags, args, prefix);
     let args = match context {
         ValueContext::Pending(rest) => rest,
         _ => args,
@@ -78,22 +81,25 @@ fn candidates(
                 trial.get_raw("args").map_or(0, |v| v.len())
                     > parsed.get_raw("args").map_or(0, |v| v.len())
             });
-    let flag = prefix.starts_with('-') && !terminated;
-    let prefix = match context {
+    let flag = prefix.starts_with('-') && !prefix.contains('=') && !terminated;
+    match context {
         ValueContext::Unknown if !terminated => return Ok(false),
-        // Cobra still calls the custom completion functions for "help"
-        // and shell generators after --, using only the value as prefix.
-        ValueContext::Inline(value) if terminated && (help || shell) => value,
-        ValueContext::Inline(_) | ValueContext::Pending(_) => return Ok(used("help")),
-        _ => prefix,
-    };
+        // Only the custom callbacks still run for an apparent flag value
+        // after --. The completion group and its shells disable files.
+        ValueContext::Inline | ValueContext::Pending(_)
+            if terminated && (completion_group || shell) =>
+        {
+            return Ok(true);
+        }
+        ValueContext::Inline | ValueContext::Pending(_) if !(terminated && help) => {
+            return Ok(used("help"));
+        }
+        _ => {}
+    }
     if used("help") {
         return Ok(true);
     }
     let positional = used("args");
-    if positional && !help && root_level {
-        return Ok(false);
-    }
     if !flag && shell {
         return Ok(true);
     }
@@ -127,7 +133,7 @@ fn candidates(
         }
         command = child;
     } else if positional {
-        return Ok(false);
+        return Ok(completion_group);
     }
     let root_level = std::ptr::eq(command, root);
     let mut children: Vec<_> = command
@@ -154,35 +160,48 @@ fn candidates(
 enum ValueContext<'a> {
     None,
     Pending(&'a [&'a str]),
-    Inline(&'a str),
+    Inline,
     Unknown,
 }
 
-fn value_context<'a>(flags: &[Arg], args: &'a [&'a str], prefix: &'a str) -> ValueContext<'a> {
-    let (key, context) = if prefix.starts_with('-') {
+fn value_context<'a>(
+    flags: &[Arg],
+    args: &'a [&'a str],
+    prefix: &'a str,
+) -> (ValueContext<'a>, &'a str) {
+    // For --=word Cobra keeps "word" as the prefix and looks for a
+    // possible flag in the preceding argument, even for a boolean.
+    let unnamed = prefix.strip_prefix("--=");
+    let (key, context, value) = if prefix.starts_with('-') && unnamed.is_none() {
         let Some((key, value)) = prefix.split_once('=') else {
-            return ValueContext::None;
+            return (ValueContext::None, prefix);
         };
-        (key, ValueContext::Inline(value))
+        (key, ValueContext::Inline, value)
     } else {
+        let value = unnamed.unwrap_or(prefix);
         let Some((last, rest)) = args.split_last() else {
-            return ValueContext::None;
+            return (ValueContext::None, value);
         };
         if !last.starts_with('-') || matches!(*last, "-" | "--") || last.contains('=') {
-            return ValueContext::None;
+            return (ValueContext::None, value);
         }
-        (*last, ValueContext::Pending(rest))
+        (*last, ValueContext::Pending(rest), value)
     };
-    // For grouped shorthands Cobra considers only the last letter.
-    match flags.iter().find(|a| match key.strip_prefix("--") {
-        Some(name) => a.get_long() == Some(name),
-        None => a.get_short() == key.chars().last(),
-    }) {
-        None => ValueContext::Unknown,
-        Some(a) if a.is_require_equals_set() && matches!(context, ValueContext::Pending(_)) => {
-            ValueContext::None
+    // Cobra resolves one-byte names as shorthands even after two dashes.
+    let option = flags.iter().find(|a| match key.strip_prefix("--") {
+        Some(name) if name.len() != 1 => a.get_long() == Some(name),
+        _ => a.get_short() == key.chars().last(),
+    });
+    match option {
+        None => (ValueContext::Unknown, prefix),
+        Some(a)
+            if unnamed.is_none()
+                && a.is_require_equals_set()
+                && matches!(context, ValueContext::Pending(_)) =>
+        {
+            (ValueContext::None, value)
         }
-        Some(_) => context,
+        Some(_) => (context, value),
     }
 }
 

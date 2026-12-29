@@ -3967,13 +3967,17 @@ class Parity(unittest.TestCase):
                 proc = subprocess.run([binary, mode], capture_output=True, timeout=4, env=env)
                 self.assertNotEqual(proc.returncode, 0)
                 self.assertFalse(proc.stdout)
-            for words in ["", "s", "unknown", "-", "--", "help ", "help config c", "help start ",
+            for words in ["", "s", "unknown", "-", "--", "- -", "- --", "help ", "help config c", "help start ",
                           "help unknown ", "help service -", "help -- config ", "help config -- check ",
                           "help -- config --help=c", "completion bash -- --no-descriptions=",
                           "start --help -c ", "start -h --cpu ", "start -h -c -",
                           "-c a config check -", "config -c a check -", "--cpu 3 start -",
                           "-i foo config conv -", "config --in=foo conv ", "-h config check -",
-                          "completion ", "completion bash ", "completion fish -",
+                          "completion ", "completion invalid ", "completion - ", "completion -- file -",
+                          "completion -- --help=", "completion -- --help=b", "completion -- b",
+                          "completion --bad ", "completion --=b", "completion -- --=b", "- --=--",
+                          "completion --bad=b", "help --=c", "-- --h=", "start -h --h=",
+                          "config conv -i --=c", "completion bash ", "completion fish -",
                           "completion bash --no-descriptions=1 -", "probe ", "probe pipeline ",
                           "service ", "service install -", "service install -c a --", "config ",
                           "config --", "config invalid ", "config check -", "config conv ",
