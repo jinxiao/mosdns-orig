@@ -113,9 +113,7 @@ async fn handle(
     match (action, method) {
         ("flush", Method::GET) => flush(cache, api).await.map(IntoResponse::into_response),
         ("dump", Method::GET) => export(cache, api).await,
-        ("load_dump", Method::POST) => import(cache, api, body)
-            .await
-            .map(IntoResponse::into_response),
+        ("load_dump", Method::POST) => import(cache, api, body).await,
         ("flush" | "dump" | "load_dump", _) => Err(StatusCode::METHOD_NOT_ALLOWED),
         _ => Err(StatusCode::NOT_FOUND),
     }
@@ -161,7 +159,7 @@ async fn export(cache: Arc<Cache>, api: Arc<Api>) -> Result<Response, StatusCode
         .into_response())
 }
 
-async fn import(cache: Arc<Cache>, api: Arc<Api>, mut body: Body) -> Result<(), StatusCode> {
+async fn import(cache: Arc<Cache>, api: Arc<Api>, mut body: Body) -> Result<Response, StatusCode> {
     let permit = api.permit()?;
     let file = tokio::task::spawn_blocking(tempfile::tempfile)
         .await
@@ -187,9 +185,20 @@ async fn import(cache: Arc<Cache>, api: Arc<Api>, mut body: Body) -> Result<(), 
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         file.rewind().map_err(|_| ERROR)?;
-        cache
-            .read_dump(BufReader::new(file), MAX_DECODED + 1)
-            .map_err(|_| StatusCode::BAD_REQUEST)
+        match cache.read_dump(BufReader::new(file), MAX_DECODED + 1) {
+            Ok(()) => Ok(StatusCode::OK.into_response()),
+            Err(e) => {
+                let message = e
+                    .downcast_ref::<super::dump::InvalidDump>()
+                    .map_or("invalid cache dump", |err| err.0.as_str());
+                Ok((
+                    StatusCode::BAD_REQUEST,
+                    [("x-content-type-options", "nosniff")],
+                    format!("{message}\n"),
+                )
+                    .into_response())
+            }
+        }
     })
     .await
     .map_err(|_| ERROR)?

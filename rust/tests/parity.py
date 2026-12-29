@@ -2905,6 +2905,73 @@ $GENERATE 1-2 new$ A (
             result = self.compare(plugins, [(f"q{i}.test", 1) for i in range(4)])
             self.assertEqual([r[0] & 15 for r in result], [0, 0, 5, 5])
 
+    def test_cache_import_responses(self):
+        import io
+
+        def dump(data, name="mosdns_cache_v3"):
+            stream = io.BytesIO()
+            with gzip.GzipFile(fileobj=stream, filename=name, mode="wb", mtime=0) as writer:
+                writer.write(data)
+            return stream.getvalue()
+
+        def length(n):
+            return struct.pack(">Q", n)
+
+        empty = dump(b"")
+        samples = [
+            b"", b"1", b"not a gzip", b"x"*26, empty[:10], empty[:21], empty[:-1], empty[:-9],
+            empty[:-8]+b"\x01"+empty[-7:], gzip.compress(b""), dump(b"", "v0"), dump(b"", "ø"),
+            empty, dump(b"1"), dump(b"1234567"), dump(length(0)), dump(length(1)),
+            dump(length(11)+b"00"), dump(length(1048577)), dump(length(1)+b"\xff"),
+            dump(length(2)+b"\x0a\x00"), empty+b"?", empty+empty,
+        ]
+        for n in [511, 512]:
+            samples.append(dump(b"", "a"*n))
+            # Insert FCOMMENT after the existing FNAME.
+            end = empty.index(b"\0", 10) + 1
+            samples.append(empty[:3] + bytes([empty[3] | 16]) + empty[4:end] + b"a"*n + b"\0" + empty[end:])
+        samples.extend(empty + data for data in samples[-4:])
+        samples.append(dump(length(1)[:3]) + dump(length(1)[3:] + b"\xff", "v2"))
+        question = bytes.fromhex("000000000001000000000000")
+        messages = [bytes(n) for n in range(13)] + [question]
+        messages += [question + tail for tail in (
+            b"\x03", b"\x02a", b"\0", b"\0\0", b"\0\0\x01", b"\0\0\x01\0", b"\0\0\x01\0\x01",
+            b"\xc0", b"\xc0\xff", b"\x80", b"\x40", b"\x01a\x40", b"\xc0\x0c",
+        )]
+        for msg in messages:
+            # CacheDumpBlock.entries[0].msg, without a usable key or expiration.
+            entry = bytes([10, len(msg)+2, 18, len(msg)]) + msg
+            samples.append(dump(length(len(entry)) + entry))
+
+        def run(binary):
+            rows = []
+            def check(port):
+                def call(path, data=None):
+                    c = HTTPConnection("127.0.0.1", port, timeout=3)
+                    try:
+                        c.request("GET" if data is None else "POST", "/plugins/store/"+path, data)
+                        r = c.getresponse()
+                        return r.status, r.getheader("Content-Type"), r.getheader("X-Content-Type-Options"), r.read()
+                    finally:
+                        c.close()
+                before = gzip.decompress(call("dump")[3])
+                self.assertIn(b"cached.test.", before)
+                for data in samples:
+                    status, mime, nosniff, message = call("load_dump", data)
+                    # Go protobuf alternates between a space and a non-breaking space.
+                    rows.append((status, mime, nosniff, message.replace(b"proto:\xc2\xa0", b"proto: ")))
+                self.assertEqual(gzip.decompress(call("dump")[3]), before)
+
+            plugins = [dict(type="cache", tag="store"),
+                       sequence("main", "$store", "black_hole 192.0.2.1")]
+            resolve(binary, plugins, [("cached.test", 1)], after=check)
+            return rows
+
+        go, rust = run(GO), run(RUST)
+        for i, (expected, actual) in enumerate(zip(go, rust, strict=True)):
+            with self.subTest(sample=i):
+                self.assertEqual(actual, expected)
+
     def test_cache_http_api(self):
         def plugins(ip):
             return [dict(type="cache", tag="team/store", args=dict(size=1024)),

@@ -7,13 +7,13 @@ use crate::{
     wire::{push_literal, word},
 };
 use anyhow::{Context, Result, ensure};
-use flate2::{Compression, GzBuilder, read::MultiGzDecoder};
+use flate2::{Compression, GzBuilder, GzHeader, bufread::GzDecoder};
 use hickory_proto::op::{MessageType, OpCode};
 use lru::LruCache;
 use prost::Message as Proto;
 use std::{
     fs::File,
-    io::{self, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Weak,
@@ -25,6 +25,114 @@ use tempfile::NamedTempFile;
 
 const NAME: &str = "mosdns_cache_v3";
 const MAX_BLOCK: usize = 1 << 20;
+
+// Only this error type is safe to return to a client. In particular, don't
+// expose filesystem errors, internal decoder details, or arbitrary filenames.
+#[derive(Debug)]
+pub(super) struct InvalidDump(pub(super) String);
+
+impl std::fmt::Display for InvalidDump {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InvalidDump {}
+
+fn oversized(h: &GzHeader) -> bool {
+    [h.filename(), h.comment()]
+        .into_iter()
+        .flatten()
+        .any(|s| s.len() >= 512)
+}
+
+// A block may span gzip members. Check every header before exposing its
+// payload, but only the first member carries the required version.
+struct Members<R>(Option<GzDecoder<R>>);
+
+impl<R: BufRead> Read for Members<R> {
+    fn read(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        while let Some(gz) = &mut self.0 {
+            let n = gz.read(dst)?;
+            if n != 0 || dst.is_empty() {
+                return Ok(n);
+            }
+            if gz.get_mut().fill_buf()?.is_empty() {
+                self.0 = None;
+                break;
+            }
+            let next = GzDecoder::new(self.0.take().unwrap().into_inner());
+            if next.header().is_some_and(oversized) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            self.0 = Some(next);
+        }
+        Ok(0)
+    }
+}
+
+fn decoder<R: BufRead>(mut reader: R) -> Result<Members<R>> {
+    if reader.fill_buf()?.is_empty() {
+        return Err(InvalidDump("failed to read gzip header, EOF".into()).into());
+    }
+    let mut gz = GzDecoder::new(reader);
+    let Some(header) = gz.header() else {
+        let detail = match gz.read(&mut [0]) {
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => "unexpected EOF",
+            _ => "gzip: invalid header",
+        };
+        return Err(InvalidDump(format!("failed to read gzip header, {detail}")).into());
+    };
+    let name = header.filename().unwrap_or_default();
+    if oversized(header) {
+        return Err(InvalidDump("failed to read gzip header, gzip: invalid header".into()).into());
+    }
+    if name != NAME.as_bytes() {
+        // RFC 1952 encodes FNAME as Latin-1. Bound the diagnostic and
+        // keep control characters out of the server log.
+        let name = if !name.iter().any(|&c| char::from(c).is_control()) {
+            name.iter().copied().map(char::from).collect::<String>()
+        } else {
+            "<invalid>".into()
+        };
+        return Err(InvalidDump(format!(
+            "invalid or old cache dump, header is {name}, want {NAME}"
+        ))
+        .into());
+    }
+    Ok(Members(Some(gz)))
+}
+
+// EOF is normal only on a block boundary. Distinguish missing data from a
+// short read, including when the gzip trailer is incomplete.
+fn read_part(reader: &mut impl Read, mut dst: &mut [u8], header: bool) -> Result<bool> {
+    let mut started = false;
+    while !dst.is_empty() {
+        let detail = match reader.read(dst) {
+            Ok(0) if !started && header => return Ok(false),
+            Ok(0) if !started => "EOF",
+            Ok(0) => "unexpected EOF",
+            Ok(n) => {
+                started = true;
+                dst = &mut dst[n..];
+                continue;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => "unexpected EOF",
+            Err(e) if e.kind() == io::ErrorKind::InvalidInput => {
+                if e.to_string().contains("checksum") {
+                    "gzip: invalid checksum"
+                } else {
+                    "gzip: invalid header"
+                }
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let part = if header { "header" } else { "data" };
+        return Err(InvalidDump(format!("failed to read block {part}, {detail}")).into());
+    }
+    Ok(true)
+}
 
 #[derive(Clone, Proto)]
 struct Cached {
@@ -106,6 +214,78 @@ impl<W: Write> Write for Limited<W> {
     fn flush(&mut self) -> io::Result<()> {
         self.0.flush()
     }
+}
+
+// Distinguish name errors for HTTP diagnostics without trusting offsets,
+// following unbounded pointer chains, or constructing an expanded name.
+#[cold]
+fn name_error(msg: &[u8], mut pos: usize) -> &'static str {
+    let mut pointers = 0;
+    let mut length = 0;
+    while let Some(&label) = msg.get(pos) {
+        pos += 1;
+        match label {
+            0 => return "bad rdata",
+            1..=63 => {
+                pos += usize::from(label);
+                if pos > msg.len() {
+                    break;
+                }
+                length += usize::from(label) + 1;
+                if length >= 255 {
+                    return "domain name exceeded 255 wire-format octets";
+                }
+            }
+            64..=191 => return "bad rdata",
+            _ => {
+                let Some(&lo) = msg.get(pos) else { break };
+                pointers += 1;
+                if pointers > 126 {
+                    return "too many compression pointers";
+                }
+                pos = usize::from(u16::from_be_bytes([label & 63, lo]));
+            }
+        }
+    }
+    "buffer size too small"
+}
+
+// Called only after the normal decoder rejects an entry. Go also accepts
+// header-only messages and questions ending exactly after a name or type.
+// These can never supply a usable cached answer.
+#[cold]
+fn check_incomplete_message(msg: &[u8]) -> Result<()> {
+    use hickory_proto::{
+        rr::Name,
+        serialize::binary::{BinDecodable, BinDecoder},
+    };
+    if msg.len() == 12 {
+        return Ok(());
+    }
+    let mut input = BinDecoder::new(msg);
+    input.read_slice(12)?;
+    for index in 0..word(msg, 4) {
+        let start = input.index();
+        if Name::read(&mut input).is_err() {
+            let detail = name_error(msg, start);
+            return Err(InvalidDump(format!(
+                "failed to decode dns msg, bad question name: dns: {detail}"
+            ))
+            .into());
+        }
+        for field in ["qtype", "qclass"] {
+            if input.is_empty() && index + 1 == word(msg, 4) && msg[6..12] == [0; 6] {
+                return Ok(());
+            }
+            if input.read_u16().is_err() {
+                return Err(InvalidDump(format!(
+                    "failed to decode dns msg, bad question {field}: dns: overflow unpacking uint16"
+                ))
+                .into());
+            }
+        }
+    }
+    Err(InvalidDump("failed to decode dns msg, dns: bad rdata".into()).into())
 }
 
 fn write_block(writer: &mut impl Write, block: &mut Block) -> Result<()> {
@@ -233,13 +413,34 @@ impl Cache {
     }
 
     fn parse_entry(&self, e: Cached, wall: i64, mono: Instant) -> Result<Option<(Vec<u8>, Entry)>> {
-        if e.expires <= wall || e.msg.len() > MAX_WIRE || e.key.len() < 6 || e.key[0] & !31 != 0 {
+        // Go decodes the DNS header even for expired or unkeyed entries.
+        if e.msg.len() < 12 {
+            let field = [
+                "id",
+                "bits",
+                "question count",
+                "answer count",
+                "ns count",
+                "extra count",
+            ][e.msg.len() / 2];
+            return Err(InvalidDump(format!(
+                "failed to decode dns msg, bad header {field}: dns: overflow unpacking uint16"
+            ))
+            .into());
+        }
+        if e.msg.len() > MAX_WIRE {
+            return Ok(None);
+        }
+        let Ok(mut msg) = crate::wire::decode_message(&e.msg) else {
+            check_incomplete_message(&e.msg)?;
+            return Ok(None);
+        };
+        if e.expires <= wall || e.key.len() < 6 || e.key[0] & !31 != 0 {
             return Ok(None);
         }
         let Some(partition) = Partition::from_key(&e.key) else {
             return Ok(None);
         };
-        let mut msg = crate::wire::decode_message(&e.msg)?;
         let scope = if msg.extensions_mut().take().is_some() {
             let Some(range) = crate::records::options(&e.msg) else {
                 return Ok(None);
@@ -350,13 +551,8 @@ impl Cache {
         )))
     }
 
-    pub(super) fn read_dump(&self, reader: impl Read, budget: u64) -> Result<()> {
-        let gz = MultiGzDecoder::new(reader);
-        ensure!(
-            gz.header().and_then(|h| h.filename()) == Some(NAME.as_bytes()),
-            "invalid cache dump version"
-        );
-        let mut gz = gz.take(budget);
+    pub(super) fn read_dump(&self, reader: impl BufRead, budget: u64) -> Result<()> {
+        let mut gz = decoder(reader)?.take(budget);
         let precise = SystemTime::now().duration_since(UNIX_EPOCH)?;
         let wall = precise.as_secs().try_into()?;
         let mono = Instant::now() - Duration::from_nanos(precise.subsec_nanos().into());
@@ -372,15 +568,24 @@ impl Cache {
         let mut bytes = Vec::new();
         loop {
             let mut len = [0; 8];
-            if gz.read(&mut len[..1])? == 0 {
+            if !read_part(&mut gz, &mut len, true)? {
                 break;
             }
-            gz.read_exact(&mut len[1..])?;
             let size = u64::from_be_bytes(len);
-            ensure!(size <= MAX_BLOCK as u64, "invalid cache block length");
+            if size > MAX_BLOCK as u64 {
+                return Err(
+                    InvalidDump(format!("invalid header, block length is big, {size}")).into(),
+                );
+            }
             bytes.resize(size as usize, 0);
-            gz.read_exact(&mut bytes)?;
-            for entry in Block::decode(bytes.as_slice())?.entries {
+            read_part(&mut gz, &mut bytes, false)?;
+            let block = Block::decode(bytes.as_slice()).map_err(|_| {
+                InvalidDump(
+                    "failed to decode block data, proto: cannot parse invalid wire-format data"
+                        .into(),
+                )
+            })?;
+            for entry in block.entries {
                 if let Some((key, entry)) = self.parse_entry(entry, wall, mono)? {
                     staged[self.index(&key)].put(key.into_boxed_slice(), entry);
                 }
@@ -509,6 +714,31 @@ mod tests {
                 .read_dump(&bytes[..bytes.len() - 2], u64::MAX)
                 .is_err()
         );
+        assert!(other.get(&q).is_none());
+        // A second block with a truncated question must roll back the
+        // staged, otherwise usable first block even if the bad entry expired.
+        let mut broken = GzBuilder::new()
+            .filename(NAME)
+            .write(bytes.clone(), Compression::fast());
+        let mut block = Block {
+            entries: vec![Cached {
+                msg: b"\0\0\0\0\0\x01\0\0\0\0\0\0\x03".to_vec(),
+                ..Cached::default()
+            }],
+        };
+        write_block(&mut broken, &mut block).unwrap();
+        let broken = broken.finish().unwrap();
+        let error = other.read_dump(&broken[..], u64::MAX).unwrap_err();
+        assert!(error.to_string().contains("bad question name"));
+        assert!(other.get(&q).is_none());
+        let mut long_header = GzBuilder::new()
+            .comment(vec![b'a'; 512])
+            .write(bytes.clone(), Compression::fast());
+        long_header.write_all(&0u64.to_be_bytes()).unwrap();
+        let error = other
+            .read_dump(&long_header.finish().unwrap()[..], u64::MAX)
+            .unwrap_err();
+        assert!(error.to_string().contains("gzip: invalid header"));
         assert!(other.get(&q).is_none());
         let mut corrupt = bytes.clone();
         corrupt.extend_from_slice(b"trailing junk");
