@@ -7,68 +7,16 @@ use std::{borrow::Cow, sync::LazyLock};
 pub(super) static GO_CAA: LazyLock<bool> =
     LazyLock::new(|| std::env::var_os("MOSDNS_GO_CAA").is_some_and(|v| v == "1"));
 
-// Go's URI target is a raw octet string in memory. Apply its escape
-// decoding once when serializing for the client or a cache snapshot.
-// Only called for validated URI replies without a client DO flag.
-// Re-encode names so any pointers following a shorter target stay valid.
-#[cold]
+// The cache stores the original, unescaped targets without an OPT.
+// Only rewrite URI targets here. Keep incomplete fields readable. The caller
+// has checked the original query's DO bit in the cache key.
 pub(crate) fn pack_uri(data: &[u8], spellings: Option<&crate::zone::Spellings>) -> Option<Vec<u8>> {
-    use hickory_proto::rr::{DNSClass, RData, rdata::NULL};
-    if !data.contains(&b'\\')
-        || word(data, 2) & 0xfa2f != 0x8000
-        || word(data, 8) != 0
-        || word(data, 10) > 1
-        || (word(data, 10) == 1 && !data.ends_with(b"\0\0\x29\x04\xb0\0\0\0\0\0\0"))
-    {
+    if data.len() < 17 || word(data, 4) != 1 || !data.contains(&b'\\') {
         return None;
     }
-    let mut msg = super::decode_message(data).ok()?;
-    if !msg.signature().is_empty() || !msg.additionals().is_empty() {
-        return None;
-    }
-    let [question] = msg.queries() else {
-        return None;
-    };
-    if u16::from(question.query_type()) != 256 || question.query_class() != DNSClass::IN {
-        return None;
-    }
-    let mut changed = false;
-    let mut saved = spellings.into_iter().flatten().peekable();
-    let mut ordinal = 0;
-    for record in msg.answers_mut() {
-        if record.dns_class() != DNSClass::IN {
-            return None;
-        }
-        match record.data_mut() {
-            RData::CNAME(_) => (),
-            RData::Unknown { code, rdata } if u16::from(*code) == 256 => {
-                // Text targets were unescaped by the zone scanner. A
-                // sibling RFC 3597 record still carries the original wire
-                // bytes. Ignore any CNAME prepended by a redirect.
-                let local = saved.next_if(|(i, _)| *i == ordinal);
-                ordinal += 1;
-                if matches!(local, Some((_, crate::zone::Spelling::Uri(_)))) {
-                    continue;
-                }
-                let (prefix, raw) = rdata.anything().split_at_checked(4)?;
-                if raw.len() > 1025 {
-                    return None;
-                }
-                if raw.contains(&b'\\') {
-                    let mut body = prefix.to_vec();
-                    body.extend(escaped_octets(raw).map(|(b, _)| b));
-                    *rdata = NULL::with(body);
-                    changed = true;
-                }
-            }
-            _ => return None,
-        }
-    }
-    if !changed {
-        return None;
-    }
-    let packed = super::encode_reply(&mut msg, data).ok()?;
-    (packed.len() <= data.len() && packed[4..12] == data[4..12]).then_some(packed)
+    let start = crate::records::after_name(data, 12)? + 4;
+    // Cached data contains no OPT. Reject one even if supplied directly.
+    pack_ordinary(data, start, &[], Destination::Snapshot, spellings)
 }
 
 // miekg/dns budgets a byte per absent domain, two per empty
@@ -119,7 +67,7 @@ impl Query<'_> {
         if count == 1 {
             let size = usize::from(word(head, 10));
             return size <= 2
-                || matches!(kind, 13 | 20 | 27 | 30 | 33 | 35 | 45 | 47 | 50 | 62)
+                || matches!(kind, 13 | 20 | 27 | 30 | 33 | 35 | 45 | 47 | 50 | 62 | 256)
                 || super::extra::fixed_padding(kind, size).is_some();
         }
         let stride = match kind {
@@ -139,23 +87,15 @@ impl Query<'_> {
     // a mandatory name (MX or SOA). Validate the whole answer even when
     // only a prefix fits. No retained name can depend on moved offsets.
     #[cold]
-    pub(super) fn pack_defaults(&self, data: &[u8], limit: usize) -> Option<Vec<u8>> {
-        let ordinary = |code| {
-            code != 46 && (super::extra::empty_len(code).is_some() || super::opaque_type(code))
-        };
-        let answers = usize::from(word(data, 6));
-        let authority = usize::from(word(data, 8));
-        let additional = usize::from(word(data, 10)).checked_sub(usize::from(self.edns))?;
-        let count = answers + authority + additional;
-        if !ordinary(self.qtype())
-            || count == 0
-            // All opcodes use the same field writer. TC describes the
-            // original response, not a partial field in a retained RR.
-            // Check the opcode again and keep authenticated bytes intact.
-            || data[2] & 0x78 != self.raw[2] & 0x78
-            || word(data, 2) & 0x8020 != 0x8000
-            || !self.matches_question(data)
-        {
+    pub(super) fn pack_defaults(
+        &self,
+        data: &[u8],
+        limit: usize,
+        spellings: Option<&crate::zone::Spellings>,
+    ) -> Option<Vec<u8>> {
+        // All opcodes use the same field writer. TC describes the
+        // original response, not a partial field in a retained RR.
+        if data[2] & 0x78 != self.raw[2] & 0x78 || !self.matches_question(data) {
             return None;
         }
         // DO asks for DNSSEC data. It does not authenticate an unsigned
@@ -167,132 +107,213 @@ impl Query<'_> {
         } else {
             &[]
         };
-        let udp = self.limit != usize::from(u16::MAX);
-        let mut budget = limit.checked_sub(self.end + tail.len())?;
-        let mut pos = self.end;
-        let mut keep = 0;
-        let mut edits = Vec::new();
-        let mut special = false;
-        for i in 0..count {
-            let start = pos;
-            let fields = crate::records::after_name(data, pos)?;
-            let head = data.get(fields..fields + 10)?;
-            let code = word(head, 0);
-            // Even a signature beyond the truncation point excludes
-            // the whole packet. RFC 3597 fields stay opaque.
-            if !ordinary(code) {
+        let destination = if self.limit == usize::from(u16::MAX) {
+            Destination::Stream(limit)
+        } else {
+            Destination::Udp(limit)
+        };
+        pack_ordinary(data, self.end, tail, destination, spellings)
+    }
+}
+
+enum Destination {
+    Udp(usize),
+    Stream(usize),
+    Snapshot,
+}
+
+#[cold]
+fn pack_ordinary(
+    data: &[u8],
+    start: usize,
+    tail: &[u8],
+    destination: Destination,
+    spellings: Option<&crate::zone::Spellings>,
+) -> Option<Vec<u8>> {
+    let limit = match destination {
+        Destination::Udp(n) | Destination::Stream(n) => n,
+        Destination::Snapshot => usize::from(u16::MAX),
+    };
+    let udp = matches!(destination, Destination::Udp(_));
+    let ordinary =
+        |code| code != 46 && (super::extra::empty_len(code).is_some() || super::opaque_type(code));
+    let answers = usize::from(word(data, 6));
+    let authority = usize::from(word(data, 8));
+    let additional = usize::from(word(data, 10)).checked_sub(usize::from(!tail.is_empty()))?;
+    let count = answers + authority + additional;
+    let qtype = word(data.get(..start)?, start - 4);
+    if !ordinary(qtype)
+        || count == 0
+        || word(data, 2) & 0x8020 != 0x8000
+        || (spellings.is_some() && qtype != 256)
+    {
+        return None;
+    }
+    let dnssec = tail.get(7).is_some_and(|flags| flags & 0x80 != 0);
+    let mut budget = limit.checked_sub(start + tail.len())?;
+    let mut pos = start;
+    let mut keep = 0;
+    let mut edits = Vec::new();
+    let mut special = false;
+    let mut saved = spellings.into_iter().flatten().peekable();
+    let mut ordinal = 0;
+    for i in 0..count {
+        let start = pos;
+        let fields = crate::records::after_name(data, pos)?;
+        let head = data.get(fields..fields + 10)?;
+        let code = word(head, 0);
+        // Even a signature beyond the truncation point excludes
+        // the whole packet. RFC 3597 fields stay opaque.
+        if !ordinary(code) {
+            return None;
+        }
+        let offset = fields + 10;
+        pos = offset + usize::from(word(head, 8));
+        let original = data.get(offset..pos)?;
+        // A redirect prepends CNAMEs before the original RRset.
+        let local = if i < answers && code != 5 {
+            let spelling = saved.next_if(|(n, _)| *n == ordinal);
+            ordinal += 1;
+            spelling
+        } else {
+            None
+        };
+        if matches!(destination, Destination::Snapshot) && (code != 256 || original.len() < 4) {
+            keep += 1;
+            continue;
+        }
+        let has_bitmap = match code {
+            30 | 47 => !original.is_empty(),
+            50 | 62 => original.len() >= 6,
+            _ => false,
+        };
+        let compact = if has_bitmap {
+            compact_bitmap(original, type_bitmap(code, original)?)?
+        } else {
+            Cow::Borrowed(original)
+        };
+        let body = compact.as_ref();
+        let missing = super::extra::missing_fields(code, body);
+        let mut padding = missing.unwrap_or(0);
+        let isdn = code == 20 && !body.is_empty();
+        if isdn {
+            if !super::extra::strings(20, body) {
                 return None;
             }
-            let offset = fields + 10;
-            pos = offset + usize::from(word(head, 8));
-            let original = data.get(offset..pos)?;
-            let has_bitmap = match code {
-                30 | 47 => !original.is_empty(),
-                50 | 62 => original.len() >= 6,
-                _ => false,
-            };
-            let compact = if has_bitmap {
-                compact_bitmap(original, type_bitmap(code, original)?)?
+            padding = usize::from(usize::from(body[0]) + 1 == body.len());
+        }
+        let mut cost = offset - start + body.len();
+        // rdata_overhead already includes an absent ISDN length.
+        if !udp || !isdn {
+            cost += padding;
+        }
+        if udp {
+            cost += crate::records::rdata_overhead(code, body);
+            let extra = if missing.is_some() || code == 50 {
+                missing_overhead(code, body)
+            } else if has_bitmap && type_bitmap(code, body)?.is_empty() {
+                // An empty bitmap without an omitted domain.
+                2
             } else {
-                Cow::Borrowed(original)
+                0
             };
-            let body = compact.as_ref();
-            let missing = super::extra::missing_fields(code, body);
-            let mut padding = missing.unwrap_or(0);
-            let isdn = code == 20 && !body.is_empty();
-            if isdn {
-                if !super::extra::strings(20, body) {
+            cost += extra;
+            special |= extra != 0;
+        }
+        // The wire URI target is serialized once, AFTER charging the
+        // original length against the UDP limit. Local text was decoded
+        // already, and is budgeted according to its source spelling.
+        let target = if code == 256 && body.len() >= 4 {
+            if let Some((_, crate::zone::Spelling::Uri(source))) = local {
+                if udp {
+                    cost += source.len().saturating_sub(body.len() - 4);
+                }
+                None
+            } else if !dnssec && body[4..].contains(&b'\\') {
+                Some(&body[4..])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let rewrite = padding != 0 || matches!(compact, Cow::Owned(_)) || target.is_some();
+        if i == keep && cost <= budget {
+            budget -= cost;
+            keep += 1;
+            if let Some(raw) = target {
+                if raw.len() > 1025 {
                     return None;
                 }
-                padding = usize::from(usize::from(body[0]) + 1 == body.len());
+                let mut bytes = body[..4].to_vec();
+                bytes.extend(escaped_octets(raw).map(|(byte, _)| byte));
+                edits.push((i, bytes));
+            } else if rewrite {
+                let mut bytes = compact.into_owned();
+                bytes.resize(bytes.len() + padding, 0);
+                edits.push((i, bytes));
             }
-            let mut cost = offset - start + body.len();
-            // rdata_overhead already includes an absent ISDN length.
-            if !udp || !isdn {
-                cost += padding;
-            }
-            if udp {
-                cost += crate::records::rdata_overhead(code, body);
-                let extra = if missing.is_some() || code == 50 {
-                    missing_overhead(code, body)
-                } else if has_bitmap && type_bitmap(code, body)?.is_empty() {
-                    // An empty bitmap without an omitted domain.
-                    2
-                } else {
-                    0
-                };
-                cost += extra;
-                special |= extra != 0;
-            }
-            let rewrite = padding != 0 || matches!(compact, Cow::Owned(_));
-            if i == keep && cost <= budget {
-                budget -= cost;
-                keep += 1;
-                if rewrite {
-                    let mut bytes = compact.into_owned();
-                    bytes.resize(bytes.len() + padding, 0);
-                    edits.push((i, bytes));
-                }
-            }
-            special |= rewrite;
         }
-        if data.get(pos..)? != tail
-            || (keep < count && !udp)
-            || (edits.is_empty() && (keep == count || !special))
-        {
-            return None;
-        }
-
-        // The original is the validated output of our own writer. Re-emit
-        // all names if an earlier RDATA grows: pointers in later owners and
-        // in complete RRs (e.g. MX exchanges) may need new offsets.
-        use hickory_proto::rr::{RData, rdata::NULL};
-        let mut parts = super::decode_message(data).ok()?.into_parts();
-        if !parts.sig0.is_empty()
-            || parts.answers.len() != answers
-            || parts.name_servers.len() != authority
-            || parts.additionals.len() != additional
-        {
-            return None;
-        }
-        // Go consumes a single prefix across Answer, Authority and
-        // Additional, reserving the final OPT separately.
-        let mut kept = keep;
-        let mut sections = [
-            &mut parts.answers,
-            &mut parts.name_servers,
-            &mut parts.additionals,
-        ];
-        let lengths = sections.each_mut().map(|section| {
-            section.truncate(kept);
-            kept -= section.len();
-            section.len()
-        });
-        if keep < count {
-            parts.header.set_truncated(true);
-        }
-        for (i, bytes) in edits {
-            let rr = if i < answers {
-                sections[0].get_mut(i)?
-            } else if i < answers + authority {
-                sections[1].get_mut(i - answers)?
-            } else {
-                sections[2].get_mut(i - answers - authority)?
-            };
-            rr.set_data(RData::Unknown {
-                code: rr.record_type(),
-                rdata: NULL::with(bytes),
-            });
-        }
-        let packed = super::encode_reply(&mut parts.into(), data).ok()?;
-        (packed.len() <= limit
-            && usize::from(word(&packed, 6)) == lengths[0]
-            && usize::from(word(&packed, 8)) == lengths[1]
-            && usize::from(word(&packed, 10)) == lengths[2] + usize::from(self.edns)
-            && packed.ends_with(tail))
-        .then_some(packed)
+        special |= rewrite;
+    }
+    if data.get(pos..)? != tail
+        || (keep < count && !udp)
+        || (edits.is_empty() && (keep == count || !special))
+    {
+        return None;
     }
 
+    // The original is the validated output of our own writer. Re-emit
+    // all names if an earlier RDATA grows: pointers in later owners and
+    // in complete RRs (e.g. MX exchanges) may need new offsets.
+    use hickory_proto::rr::{RData, rdata::NULL};
+    let mut parts = super::decode_message(data).ok()?.into_parts();
+    if !parts.sig0.is_empty()
+        || parts.answers.len() != answers
+        || parts.name_servers.len() != authority
+        || parts.additionals.len() != additional
+    {
+        return None;
+    }
+    // Go consumes a single prefix across Answer, Authority and
+    // Additional, reserving the final OPT separately.
+    let mut kept = keep;
+    let mut sections = [
+        &mut parts.answers,
+        &mut parts.name_servers,
+        &mut parts.additionals,
+    ];
+    let lengths = sections.each_mut().map(|section| {
+        section.truncate(kept);
+        kept -= section.len();
+        section.len()
+    });
+    if keep < count {
+        parts.header.set_truncated(true);
+    }
+    for (i, bytes) in edits {
+        let rr = if i < answers {
+            sections[0].get_mut(i)?
+        } else if i < answers + authority {
+            sections[1].get_mut(i - answers)?
+        } else {
+            sections[2].get_mut(i - answers - authority)?
+        };
+        rr.set_data(RData::Unknown {
+            code: rr.record_type(),
+            rdata: NULL::with(bytes),
+        });
+    }
+    let packed = super::encode_reply(&mut parts.into(), data).ok()?;
+    (packed.len() <= limit
+        && usize::from(word(&packed, 6)) == lengths[0]
+        && usize::from(word(&packed, 8)) == lengths[1]
+        && usize::from(word(&packed, 10)) == lengths[2] + usize::from(!tail.is_empty())
+        && packed.ends_with(tail))
+    .then_some(packed)
+}
+
+impl Query<'_> {
     // Only rewrite complete unsigned IN RRsets with owners pointing at the
     // question. Later records cannot depend on offsets in an earlier RDATA.
     // Failure anywhere, including a mixed or signed answer, keeps all bytes.
@@ -427,7 +448,7 @@ mod tests {
         for offset in [query.end - 3, query.end - 1] {
             let mut other = reply.clone();
             other[offset] = 0x61;
-            assert!(query.pack_defaults(&other, 512).is_none());
+            assert!(query.pack_defaults(&other, 512, None).is_none());
         }
     }
 
@@ -480,6 +501,15 @@ mod tests {
                 .unwrap()
                 .ends_with(b"\0\x05\0\x5c\0\x01a")
         );
+        // An oversized suffix outside the UDP budget does not prevent
+        // the retained target from being decoded.
+        let mut long = rr.repeat(2);
+        long[rr.len() + 10..rr.len() + 12].copy_from_slice(&1030u16.to_be_bytes());
+        long.extend([b'x'; 1022]);
+        let short = q.finish(q.records(2, &long));
+        assert_eq!(word(&short, 6), 1);
+        assert_ne!(short[2] & 2, 0);
+        assert!(short.ends_with(b"\0\x05\0\x5c\0\x01a"));
         let mut ad = reply.clone();
         ad[3] |= 0x20;
         assert!(pack_uri(&ad, None).is_none());
@@ -494,6 +524,20 @@ mod tests {
                 .ends_with(&[rr.as_slice(), &client[22..]].concat())
         );
         assert!(pack_uri(&dnssec.records(1, rr), None).is_none());
+        // A backslash outside the target must not trigger unrelated
+        // padding in a cache snapshot.
+        let short = b"\xc0\x0c\0\x14\0\x01\0\0\0\x5c\0\x02\x01x";
+        assert!(pack_uri(&q.records(1, short), None).is_none());
+        let mixed = q.records(2, &[short.as_slice(), rr].concat());
+        let packed = pack_uri(&mixed, None).unwrap();
+        assert!(packed[22..].starts_with(short));
+        assert!(packed.ends_with(b"\0\x05\0\x5c\0\x01a"));
+        for kind in [24u16, 46, 249, 250] {
+            let mut records = rr.repeat(32);
+            let offset = rr.len() * 31 + 2;
+            records[offset..offset + 2].copy_from_slice(&kind.to_be_bytes());
+            assert!(q.finish(q.records(32, &records))[22..].starts_with(rr));
+        }
         for kind in [1u16, 24, 46, 250, 257] {
             let mut records = rr.repeat(2);
             records[rr.len() + 2..rr.len() + 4].copy_from_slice(&kind.to_be_bytes());
@@ -520,7 +564,7 @@ mod tests {
             let mut records = rr.repeat(2);
             records[rr.len() + 12..].copy_from_slice(&invalid);
             let reply = query.records(2, &records);
-            assert!(query.pack_defaults(&reply, 512).is_none());
+            assert!(query.pack_defaults(&reply, 512, None).is_none());
         }
     }
 

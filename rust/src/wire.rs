@@ -912,9 +912,9 @@ impl<'a> Query<'a> {
             }
         }
         out[3] |= 128;
-        if spellings.is_none()
+        if (spellings.is_none() || self.qtype() == 256)
             && self.may_need_defaults(&out)
-            && let Some(packed) = self.pack_defaults(&out, limit)
+            && let Some(packed) = self.pack_defaults(&out, limit, spellings)
         {
             out = packed;
         }
@@ -944,12 +944,6 @@ impl<'a> Query<'a> {
             });
         }
         out[..2].copy_from_slice(&self.raw[..2]);
-        if self.qtype() == 256
-            && !self.dnssec
-            && let Some(packed) = pack_uri(&out, spellings)
-        {
-            return Ok(packed);
-        }
         Ok(out)
     }
     pub fn validate(&self, data: &[u8], sent: &[u8]) -> Option<Reply> {

@@ -1235,6 +1235,7 @@ class Parity(unittest.TestCase):
             (br"urn:a\\097", br"urn:a\097", b"urn:aa"),
             (br"urn:a\000\255\z", b"urn:a\0\xffz", b"urn:a\0\xffz"),
             (b"urn:a\\", b"urn:a", b"urn:a"), (b"urn:a", b"urn:a", b"urn:a"),
+            (br"urn:a\\097", br"urn:a\097", b"urn:aa"),  # mixed ANY answer
         ]
         for writer, reader in [(GO, GO), (RUST, GO), (GO, RUST), (RUST, RUST)]:
             with self.subTest(writer=writer, reader=reader), tempfile.TemporaryDirectory() as folder, \
@@ -1244,23 +1245,26 @@ class Parity(unittest.TestCase):
                 path = str(Path(folder) / "uri.dump")
                 def plugins(last):
                     return [dict(type="cache", tag="store", args=dict(dump_file=path)),
-                            dict(type="redirect", tag="alias", args=dict(rules=[f"{c}.src.test {c}.dst.test" for c in "abcde"])),
+                            dict(type="redirect", tag="alias", args=dict(rules=[f"{c}.src.test {c}.dst.test" for c in "abcdef"])),
                             sequence("main", "$alias", "$store", dict(matches="has_resp", exec="accept"), last)]
                 def check(client, addr, restored):
                     for i, (raw, once, twice) in enumerate(cases):
                         for seq, (host, extra) in enumerate([(b"dst", b""), (b"dst", opt), (b"src", b"")]):
                             name = b"\x01" + bytes([97+i]) + b"\x03" + host + b"\x04test\0"
-                            question = name + struct.pack("!HH", 256, 1)
+                            mixed = i == len(cases) - 1
+                            question = name + struct.pack("!HH", 255 if mixed else 256, 1)
                             packet = struct.pack("!6H", seq, 256, 1, 0, 0, bool(extra)) + question + extra
                             client.sendto(packet, addr)
                             if not restored and seq == 0:
                                 query, peer = up.recvfrom(4096)
                                 self.assertEqual(query[12:12+len(question)], question)
-                                answer = query[:2] + struct.pack("!5H", 0x8180, 1, 1, 0, 0) + question
+                                answer = query[:2] + struct.pack("!5H", 0x8180, 1, 1 + mixed, 0, 0) + question
+                                if mixed:
+                                    answer += struct.pack("!HHHIH4B", 0xc00c, 1, 1, 120, 4, 192, 0, 2, 1)
                                 rr = struct.pack("!HHHIH", 0xc00c, 256, 1, 120, len(prefix+raw))
                                 up.sendto(answer + rr + prefix + raw, peer)
                             reply = client.recv(4096)
-                            header = struct.pack("!6H", seq, 0x8180, 1, 1 + (host == b"src"), 0, bool(extra))
+                            header = struct.pack("!6H", seq, 0x8180, 1, 1 + mixed + (host == b"src"), 0, bool(extra))
                             self.assertTrue(reply.startswith(header + question), reply)
                             body = prefix + (twice if restored else once)
                             self.assertTrue(reply.endswith(struct.pack("!H", len(body)) + body + extra), reply)
@@ -1268,6 +1272,58 @@ class Parity(unittest.TestCase):
                 forward = f"forward 127.0.0.1:{up.getsockname()[1]}"
                 resolve(writer, plugins(forward), [], exchange=lambda c,a: check(c,a,False), dump_path=path)
                 resolve(reader, plugins("reject 5"), [], exchange=lambda c,a: check(c,a,True))
+
+    def test_uri_response_sections(self):
+        from itertools import product
+        # Preserve pointers to the first MX exchange after the preceding
+        # URI shrinks. The URI can occur in any of the three sections.
+        def run(binary):
+            rows = []
+            with socket.socket(type=socket.SOCK_DGRAM) as up:
+                up.bind(("127.0.0.1", 0))
+                up.settimeout(2)
+                plugins = [sequence("main", f"forward 127.0.0.1:{up.getsockname()[1]}")]
+                def rr(kind, cls, body):
+                    return struct.pack("!HHHIH", 0xc00c, kind, cls, 120, len(body)) + body
+                def exchange(client, addr):
+                    prefix = b"\0\x5c\0\1"
+                    uri = prefix + br"urn:\097\\b"
+                    once = prefix + br"urn:a\b"
+                    mx = rr(15, 1, b"\0\1\4mail\xc0\x0c")
+                    for op, klass, section, code in product((0, 4, 5), (1, 3), range(3), range(16)):
+                        seq = len(rows)
+                        q = b"\4test\0" + struct.pack("!HH", 255, klass)
+                        flags = (op << 11) | 0x100
+                        client.sendto(struct.pack("!6H", seq, flags, 1, 0, 0, 0)+q, addr)
+                        req, peer = up.recvfrom(2048)
+                        self.assertEqual(req[12:22], q)
+                        counts = [0, 0, 0]
+                        counts[section] = 4
+                        fields = struct.pack("!5H", flags | 0x80c0 | code, 1, *counts)
+                        first = rr(20, klass, b"\x01x") + rr(256, klass, uri)
+                        ptr = struct.pack("!H", 0xc000 | (22+len(first)+14))
+                        up.sendto(req[:2]+fields+q+first+mx+rr(15,1,b"\0\2"+ptr), peer)
+                        r = client.recv(2048)
+                        self.assertEqual(r[:22], struct.pack("!H", seq)+fields+q)
+                        pos = 22
+                        for k, value in [(20, b"\x01x\0"), (256, once), (15, b"\0\1"), (15, b"\0\2")]:
+                            owner, pos = self.read_wire_name(r, pos)
+                            self.assertEqual(owner, [b"test"])
+                            kind, cls, ttl, n = struct.unpack_from("!HHIH", r, pos)
+                            self.assertEqual((kind, cls, ttl), (k, 1 if k==15 else klass, 120))
+                            pos += 10
+                            end = pos+n
+                            self.assertEqual(r[pos:pos+len(value)], value, (binary, seq))
+                            pos += len(value)
+                            if k == 15:
+                                target, pos = self.read_wire_name(r, pos)
+                                self.assertEqual(target, [b"mail", b"test"])
+                            self.assertEqual(pos, end)
+                        self.assertEqual(pos, len(r))
+                        rows.append(tuple(counts))
+                resolve(binary, plugins, [], exchange=exchange)
+            return rows
+        self.assertEqual(run(GO), run(RUST))
 
     def test_caa_tag_octets(self):
         # The resolver relays properties without interpreting tag syntax.
@@ -3056,6 +3112,7 @@ class Parity(unittest.TestCase):
             (6, b"", bytes(20)),
             (20, b"\x01x", b"\x01x\0"),
             (44, b"\x01", b"\x01\0"),
+            (256, b"\0\1\0\2\\097", b"\0\1\0\2a"),
             (50, bytes.fromhex("01000000000000024000"), bytes.fromhex("010000000000000140")),
         ]
         def run(binary):

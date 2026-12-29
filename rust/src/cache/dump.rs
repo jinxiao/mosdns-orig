@@ -473,7 +473,7 @@ impl Cache {
                 let lifetime = msg.lifetime;
                 // Bit 2 records the original DO flag even though cached
                 // messages have their OPT removed. Do not rewrite such data.
-                let packed = if key[0] & 4 == 0 && word(&key, 1) == 256 {
+                let packed = if key[0] & 4 == 0 {
                     crate::wire::pack_uri(msg.message(), spellings.as_deref())
                 } else {
                     None
