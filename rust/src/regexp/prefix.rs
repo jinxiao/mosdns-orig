@@ -2,6 +2,7 @@
 //! instructions to UTF-8. A surrogate there becomes U+FFFD. Elsewhere
 //! the same code point cannot match valid UTF-8. Inspect the syntax before
 //! HIR simplification can discard empty groups or collapse character sets.
+mod loops;
 use anyhow::Result;
 use regex_syntax::{
     ast::{self, Ast, Flag, RepetitionKind as Rep, RepetitionRange as Range},
@@ -12,11 +13,13 @@ use std::ops::Range as Span;
 #[derive(Clone, Copy, Default)]
 struct Flags {
     fold: bool,
+    swap: bool,
     multi: bool,
     dot: bool,
 }
 impl Flags {
     fn set(&mut self, flags: &ast::Flags) {
+        self.swap = flags.flag_state(Flag::SwapGreed).unwrap_or(self.swap);
         self.fold = flags.flag_state(Flag::CaseInsensitive).unwrap_or(self.fold);
         self.multi = flags.flag_state(Flag::MultiLine).unwrap_or(self.multi);
         self.dot = flags
@@ -48,6 +51,9 @@ enum Step {
 // character must be distinct from both a (enter the group) and b (take
 // the suffix), though only a can start the group.
 struct Branches {
+    // A shortcut through adjacent quantifiers can require a non-choice
+    // successor. Propagate this requirement across enclosing branches.
+    plain_exit: bool,
     first: Vec<Rune>,
     nullable: bool,
     tail: Vec<Rune>,
@@ -313,6 +319,7 @@ impl Program<'_> {
             return self.emit(Step::Char(rune, pos, 1));
         }
         let mut choice = Branches {
+            plain_exit: false,
             first: vec![],
             nullable: false,
             tail: vec![],
@@ -350,6 +357,7 @@ impl Program<'_> {
             if choice.nullable && paths.nullable {
                 return None;
             }
+            choice.plain_exit |= paths.plain_exit;
             choice.nullable |= paths.nullable;
             choice.first.extend(paths.first);
             choice.tail.extend(paths.tail);
@@ -362,7 +370,7 @@ impl Program<'_> {
     }
 
     fn repeat(&mut self, expr: &Ast, r: &ast::Repetition, flags: &mut Flags) -> Option<()> {
-        let (min, max) = match r.op.kind {
+        let (mut min, mut max) = match r.op.kind {
             Rep::ZeroOrMore => (0, None),
             Rep::ZeroOrOne => (0, Some(1)),
             Rep::OneOrMore => (1, None),
@@ -374,12 +382,30 @@ impl Program<'_> {
             return self.emit(Step::Nop);
         }
         let (at, before) = (self.steps.len(), self.size);
-        self.visit(&r.ast, flags)?;
+        let mut plain_exit = false;
+        let cost;
+        if let Some((chain, part, mut local)) = loops::Chain::parse(expr, *flags) {
+            self.visit(part, &mut local)?;
+            cost = self.size - before;
+            let block = &self.steps[at..];
+            if matches!(block, [Step::Nop]) {
+                return Some(());
+            }
+            if !chain.deterministic(block, false) {
+                return None;
+            }
+            plain_exit = !chain.deterministic(block, true);
+            min = u32::from(chain.mandatory());
+            max = if chain.loops() { None } else { Some(1) };
+            self.size += chain.cost() - 1;
+        } else {
+            self.visit(&r.ast, flags)?;
+            cost = self.size - before;
+            self.size = before + cost * (max.unwrap_or(min.max(1)) as usize);
+        }
         if matches!(&self.steps[at..], [Step::Nop]) && min <= 1 && max.is_none_or(|n| n <= 1) {
             return Some(());
         }
-        let cost = self.size - before;
-        self.size = before + cost * (max.unwrap_or(min.max(1)) as usize);
         if self.size >= 1000 {
             return None;
         }
@@ -404,6 +430,14 @@ impl Program<'_> {
             return None;
         }
         let mut paths = self.paths(block)?;
+        if max != Some(1)
+            && paths.plain_exit
+            && (max != Some(min) || matches!(block.first(), Some(Step::Choice(_))))
+        {
+            // At least one copy exits directly into a loop or a choice
+            // between optional copies, or the next copy begins with one.
+            return None;
+        }
         if max != Some(1) && self.conflict(&paths.tail, &paths.first) {
             return None;
         }
@@ -423,6 +457,7 @@ impl Program<'_> {
         }
         self.size += max.map_or(0, |n| n - min - 1) as usize;
         paths.nullable = true;
+        paths.plain_exit |= plain_exit;
         self.emit(Step::Choice(paths))
     }
 
@@ -534,11 +569,12 @@ impl Program<'_> {
     // until the enclosing repetition or concatenation provides it.
     fn paths(&self, steps: &[Step]) -> Option<Branches> {
         let mut next = Branches {
+            plain_exit: false,
             first: vec![],
             nullable: true,
             tail: vec![],
         };
-        for step in steps.iter().rev() {
+        for (i, step) in steps.iter().enumerate().rev() {
             match step {
                 Step::Char(c, ..) => {
                     next.first.clear();
@@ -546,6 +582,13 @@ impl Program<'_> {
                     next.nullable = false;
                 }
                 Step::Choice(arms) => {
+                    if arms.plain_exit {
+                        match steps.get(i + 1) {
+                            Some(Step::Choice(_)) => return None,
+                            None => next.plain_exit = true,
+                            _ => {}
+                        }
+                    }
                     if self.conflict(&arms.tail, &next.first) {
                         return None;
                     }

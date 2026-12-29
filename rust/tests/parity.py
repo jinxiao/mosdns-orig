@@ -4809,6 +4809,40 @@ $GENERATE 1-2 new$ A (
         cases.append((r"^\x{d800}"+r"\pL"*210+"$", "�"+"a"*210))
         self.compare_surrogate_cases(cases)
 
+    def test_surrogate_nested_quantifiers(self):
+        # A lazy inner exit and a choice immediately after the enclosing
+        # loop may prevent Go from shortcutting the two skip edges.
+        cases = [(mode+r"^\x{d800}(?:"+unit+inner+")"+outer+tail+"$", "�"+value+suffix)
+                 for mode in ["", "(?U)"]
+                 for unit, value in [("a", "a"), ("(?:a?b)", "b"), (r"\x{d800}", "�")]
+                 for inner in ["?", "*", "+", "??", "*?", "+?"]
+                 for outer in ["?", "*", "+", "??", "*?", "+?"]
+                 for tail, suffix in [("", ""), ("c?", "c"), ("a", "a")]]
+        cases += [
+            (r"^(?:\x{d800}+)+$", "��"),
+            (r"^(?:\x{d800}{1,}){1,}$", "�"),
+            (r"^\x{d800}(?U:a?){0,1}b?$", "�ab"),
+            (r"^\x{d800}(?:a{0,1}){1,}b$", "�aab"),
+            (r"^\x{d800}(?:a{0,}){0,}b$", "�aab"),
+            (r"^\x{d800}(?:a??)?(b?)$", "�ab"),
+            (r"^\x{d800}(?:(?:a??)?|b)c?$", "�ac"),
+            (r"^\x{d800}(?:(?:a??)?|b)(c?)$", "�ac"),
+            (r"^\x{d800}(?:b(?:a??)?)*$", "�ba"),
+            (r"^\x{d800}(?:b((?:a??)?))*$", "�ba"),
+            (r"^\x{d800}(?:b(?:a??)?){2}$", "�baba"),
+            (r"^\x{d800}(?:b(?:a??)?){2,3}$", "�baba"),
+            (r"^\x{d800}(?:(?:a?b)?)+(c?)$", "�bc"),
+            (r"^\x{d800}(?:(?:a*)+)+?b?$", "�ab"),
+            (r"^\x{d800}(?:(?:a+)*)+$", "�a"),
+            (r"^\x{d800}(?:(?:(?:a?b)*)+)+?c$", "�bc"),
+            (r"^\x{d800}(?:(?:(?:a?)*)+)+?$", "�aa"),
+            (r"^x{991}\x{d800}(?:a?)+$", "x"*991+"�a"),
+            (r"^x{992}\x{d800}(?:a?)+$", "x"*992+"�a"),
+            (r"^x{990}\x{d800}(?:a??)*$", "x"*990+"�a"),
+            (r"^x{991}\x{d800}(?:a??)*$", "x"*991+"�a"),
+        ]
+        self.compare_surrogate_cases(cases)
+
     def test_surrogate_alternative_paths(self):
         # Check both orders of the empty arm and require disjoint choices
         # after factoring adjacent literals or skipping an optional suffix.
