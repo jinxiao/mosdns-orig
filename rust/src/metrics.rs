@@ -1,14 +1,17 @@
 //! Register metrics once at configuration time. The DNS path uses pre-bound
 //! counters, with no label lookups or assembly of exposition text.
+mod created;
+mod exposition;
 use crate::{cache::api::Caches, forward::Fault};
 use anyhow::{Result, ensure};
 use axum::{
-    http::{StatusCode, header},
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
 };
 use prometheus::{
-    Encoder, Histogram, HistogramOpts, IntCounter, IntGauge, Opts, Registry, TextEncoder,
+    Histogram, HistogramOpts, IntCounter, IntGauge, Opts, Registry,
     core::Collector,
+    proto::{MetricFamily, MetricType},
 };
 use std::{collections::HashMap, sync::Arc, time::Instant};
 
@@ -22,11 +25,27 @@ impl Scope<'_> {
         self.registry.register(Box::new(c.clone()))?;
         Ok(c)
     }
+    fn timed<T: Collector + Clone + 'static>(&self, c: T) -> Result<T> {
+        self.registry
+            .register(Box::new(created::Created::new(c.clone())?))?;
+        Ok(c)
+    }
     fn counter(&self, name: &str, help: &str) -> Result<IntCounter> {
-        self.register(IntCounter::with_opts(
+        let counter = IntCounter::with_opts(
             Opts::new(format!("mosdns_{}_{name}", self.prefix), help)
                 .const_labels(self.labels.clone()),
-        )?)
+        )?;
+        // Go exposes these four atomics via CounterFunc without a creation time.
+        if self.prefix == "forward"
+            && matches!(
+                name,
+                "all_failed_total" | "err_total" | "timeout_total" | "canceled_total"
+            )
+        {
+            self.register(counter)
+        } else {
+            self.timed(counter)
+        }
     }
     fn gauge(&self, name: &str, help: &str) -> Result<IntGauge> {
         self.register(IntGauge::with_opts(
@@ -35,7 +54,7 @@ impl Scope<'_> {
         )?)
     }
     fn latency(&self) -> Result<Histogram> {
-        self.register(Histogram::with_opts(
+        self.timed(Histogram::with_opts(
             HistogramOpts::new(
                 format!("mosdns_{}_response_latency_millisecond", self.prefix),
                 "The response latency in millisecond",
@@ -276,31 +295,48 @@ impl Drop for Connection {
 // counters only when diagnostics are requested, never per packet.
 pub type Workers = Arc<[std::sync::OnceLock<tokio::runtime::Handle>]>;
 
-fn worker_metrics(workers: &Workers, body: &mut String) {
-    use std::fmt::Write;
-    let mut series =
-        |name: &str, kind: &str, help: &str, get: fn(&tokio::runtime::RuntimeMetrics) -> f64| {
-            writeln!(body, "# HELP {name} {help}\n# TYPE {name} {kind}").unwrap();
-            for (index, worker) in workers.iter().enumerate() {
-                if let Some(handle) = worker.get() {
-                    writeln!(
-                        body,
-                        "{name}{{worker=\"{index}\"}} {}",
-                        get(&handle.metrics())
-                    )
-                    .unwrap();
+fn worker_metrics(workers: &Workers, families: &mut Vec<MetricFamily>) {
+    use prometheus::proto::{Counter, Gauge, LabelPair, Metric};
+    let mut series = |name: &str,
+                      kind: MetricType,
+                      help: &str,
+                      get: fn(&tokio::runtime::RuntimeMetrics) -> f64| {
+        let mut family = MetricFamily::new();
+        family.set_name(name.to_owned());
+        family.set_help(help.to_owned());
+        family.set_type(kind);
+        for (index, worker) in workers.iter().enumerate() {
+            if let Some(handle) = worker.get() {
+                let mut label = LabelPair::new();
+                label.set_name("worker".into());
+                label.set_value(index.to_string());
+                let mut metric = Metric::from_label(vec![label]);
+                let value = get(&handle.metrics());
+                if kind == MetricType::COUNTER {
+                    let mut counter = Counter::new();
+                    counter.set_value(value);
+                    metric.set_counter(counter);
+                } else {
+                    let mut gauge = Gauge::new();
+                    gauge.set_value(value);
+                    metric.set_gauge(gauge);
                 }
+                family.metric.push(metric);
             }
-        };
+        }
+        if !family.metric.is_empty() {
+            families.push(family);
+        }
+    };
     series(
         "tokio_alive_tasks",
-        "gauge",
+        MetricType::GAUGE,
         "Live tasks on the runtime.",
         |m| m.num_alive_tasks() as f64,
     );
     series(
         "tokio_global_queue_depth",
-        "gauge",
+        MetricType::GAUGE,
         "Tasks in the global scheduling queue.",
         |m| m.global_queue_depth() as f64,
     );
@@ -308,13 +344,13 @@ fn worker_metrics(workers: &Workers, body: &mut String) {
     {
         series(
             "tokio_worker_busy_seconds_total",
-            "counter",
+            MetricType::COUNTER,
             "Time processing scheduled tasks.",
             |m| m.worker_total_busy_duration(0).as_secs_f64(),
         );
         series(
             "tokio_worker_parks_total",
-            "counter",
+            MetricType::COUNTER,
             "Times the worker has parked.",
             |m| m.worker_park_count(0) as f64,
         );
@@ -342,7 +378,10 @@ impl Scraper {
             slots: Arc::new(tokio::sync::Semaphore::new(2)),
         }
     }
-    pub async fn scrape(self: Arc<Self>) -> Result<impl IntoResponse, StatusCode> {
+    pub async fn scrape(
+        self: Arc<Self>,
+        headers: HeaderMap,
+    ) -> Result<impl IntoResponse, StatusCode> {
         let permit = self
             .slots
             .clone()
@@ -353,15 +392,9 @@ impl Scraper {
             for cache in self.caches.values() {
                 cache.sample_size();
             }
-            let encoder = TextEncoder::new();
-            let mut body = encoder
-                .encode_to_string(&self.registry.gather())
-                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-            worker_metrics(&self.workers, &mut body);
-            Ok((
-                [(header::CONTENT_TYPE, encoder.format_type().to_owned())],
-                body,
-            ))
+            let mut families = self.registry.gather();
+            worker_metrics(&self.workers, &mut families);
+            exposition::render(&headers, &families).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
         })
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?

@@ -433,6 +433,87 @@ class Parity(unittest.TestCase):
                 return out
             self.assertEqual(run(GO), run(RUST))
 
+    def test_metrics_negotiation(self):
+        proto = "application/vnd.google.protobuf; proto=io.prometheus.client.MetricFamily; encoding="
+        cases = [(accept, "identity") for accept in [
+            "*/*", "text/plain; version=1.0.0", "text/plain; escaping=values",
+            "application/openmetrics-text", "text/plain; version=0.0.4; escaping=allow-utf-8",
+            "text/plain; version=1.0.0; escaping=dots", "text/plain; escaping=unknown",
+            "text/plain; version=2.0.0; escaping=dots", "application/vnd.google.protobuf",
+            proto + "text", proto + "compact-text", proto + "delimited",
+            "text/*;version=1.0.0;q=1, text/plain;version=0.0.4;q=0.2",
+            "*/*;version=1.0.0;q=1, " + proto + "delimited;q=0.5",
+            "*;version=1.0.0", "text/plain;\tversion=1.0.0",
+            proto + "compact-text;q=0", proto + "delimited; q=0.8, text/plain; q=0.9",
+            "text/plain;q=0.1, " + proto + "text; q=0.2; escaping=values",
+        ]]
+        cases += [("text/plain", encoding) for encoding in [
+            "gzip", "gzip,deflate,br,zstd", "identity, gzip", "gzip;q=0.1, zstd;q=0.8",
+            "zstd", "*", "GZip", "*;q=0.5, gzip", "gzip;q=0", "gzip; q=0.3, identity;q=0.3",
+            "br,\tgzip", "gzip,\tidentity", "deflate;q=bogus, gzip", "gzip; q=.5", "br, gzip;q=1.0, identity;q=0.9",
+        ]]
+        cases += [(proto + fmt, "gzip") for fmt in ("delimited", "text", "compact-text")]
+
+        def run(binary):
+            results = []
+            def scrape(port):
+                client = HTTPConnection("127.0.0.1", port, timeout=3)
+                try:
+                    for accept, encoding in cases:
+                        client.request("GET", "/metrics", headers={"Accept": accept, "Accept-Encoding": encoding})
+                        r = client.getresponse()
+                        body = r.read()
+                        self.assertEqual(r.status, 200)
+                        mime = r.getheader("Content-Type")
+                        compression = r.getheader("Content-Encoding")
+                        if compression == "gzip":
+                            body = gzip.decompress(body)
+                        results.append((mime, compression, r.getheader("Vary")))
+                        if "encoding=delimited" in mime:
+                            # Check all length prefixes and the name and label in the counter family.
+                            families = []
+                            pos = 0
+                            while pos < len(body):
+                                size = 0
+                                for shift in range(0, 35, 7):
+                                    byte = body[pos]
+                                    pos += 1
+                                    size |= (byte & 127) << shift
+                                    if byte < 128:
+                                        break
+                                self.assertGreater(size, 0)
+                                families.append(body[pos:pos+size])
+                                pos += size
+                            self.assertEqual(pos, len(body))
+                            counter, = [f for f in families if b"mosdns_metrics_collector_query_total" in f]
+                            self.assertIn(b"\x0a\x04name\x12\x05count", counter)
+                            self.assertIn(b"\x09" + struct.pack("<d", 0.), counter)
+                        elif mime.startswith("application/"):
+                            self.assertIn(b"mosdns_metrics_collector_query_total", body)
+                            self.assertRegex(body, rb'value:\s*"count"')
+                            self.assertRegex(body, rb'sample_count:\s*0')
+                            self.assertIn(b"created_timestamp", body)
+                            pretty = "encoding=text;" in mime
+                            self.assertEqual(b"\nhelp:" in body, pretty)
+                            sep = b"\n\n" if pretty else b"\n"
+                            self.assertTrue(body.endswith(sep))
+                            frames = body.removesuffix(sep).split(sep)
+                            self.assertGreater(len(frames), 3)
+                            for frame in frames:
+                                self.assertTrue(frame.startswith(b"name:"))
+                                self.assertNotIn(b"\nname:", frame)
+                        else:
+                            self.assertIn(b'mosdns_metrics_collector_query_total{name="count"} 0\n', body)
+                        if binary == RUST:
+                            self.assertIn(b"tokio_alive_tasks", body)
+                finally:
+                    client.close()
+            resolve(binary, [sequence("main", "metrics_collector count", "reject 3")], [], before=scrape)
+            return results
+        for case, expected, actual in zip(cases, run(GO), run(RUST), strict=True):
+            with self.subTest(case=case):
+                self.assertEqual(expected, actual)
+
     def test_metrics_collector(self):
         def run(binary):
             with socket.socket(type=socket.SOCK_DGRAM) as upstream:

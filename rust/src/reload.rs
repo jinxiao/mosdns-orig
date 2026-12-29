@@ -548,8 +548,10 @@ impl Background {
                 workers.clone(),
             ));
             let mut router =
-                help_routes(directory.clone(), local && self.registry.status.is_none())
-                    .route("/metrics", axum::routing::get(move || scraper.scrape()));
+                help_routes(directory.clone(), local && self.registry.status.is_none()).route(
+                    "/metrics",
+                    axum::routing::get(move |headers| scraper.scrape(headers)),
+                );
             if let Some(status) = self.registry.status {
                 router = router.merge(status.build().router());
             }
