@@ -1,7 +1,7 @@
 //! Viper dotenv configuration files. Never evaluate shell commands or
 //! install the parsed variables into the process environment.
 use anyhow::{Context, Result, ensure};
-use regex::Regex;
+use regex::bytes::Regex;
 use serde_yaml_ng::{Mapping, Value};
 use std::{borrow::Cow, collections::BTreeMap, fmt::Write, sync::LazyLock};
 
@@ -12,45 +12,47 @@ const MAX_LINE: usize = 65535;
 // gotenv accepts embedded quotes up to the last closing delimiter that
 // leaves only whitespace or a comment. Unquoted values stop at '#'.
 static ASSIGN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"\A(?:export[ \t\f\n]+)?([a-zA-Z0-9_.]+)(?:[ \t\f\n]*=[ \t\f\n]*|:[ \t\f\n]+?)('(?s:.*)'|"(?s:.*)"|[^#\n]*)[ \t\f\n]*(?:#.*)?\z"#).unwrap()
+    Regex::new(r#"(?-u)\A(?:export[ \t\f\n]+)?([a-zA-Z0-9_.]+)(?:[ \t\f\n]*=[ \t\f\n]*|:[ \t\f\n]+?)('(?s:.*)'|"(?s:.*)"|[^#\n]*)[ \t\f\n]*(?:#.*)?\z"#).unwrap()
 });
-static UNESCAPE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\([^$])").unwrap());
+static UNESCAPE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?-u)\\([^$])").unwrap());
 
-fn append(out: &mut String, s: &str, budget: &mut usize) -> Result<()> {
+type Fields = BTreeMap<String, Vec<u8>>;
+
+fn append(out: &mut Vec<u8>, s: &[u8], budget: &mut usize) -> Result<()> {
     *budget = budget
         .checked_sub(s.len())
         .context("dotenv expansion too large")?;
-    out.push_str(s);
+    out.extend_from_slice(s);
     Ok(())
 }
 
-fn expand(value: &str, previous: &BTreeMap<String, String>, budget: &mut usize) -> Result<String> {
-    let mut result = String::new();
+fn expand(value: &[u8], previous: &Fields, budget: &mut usize) -> Result<Vec<u8>> {
+    let mut result = Vec::new();
     let mut tail = value;
-    while let Some(dollar) = tail.find('$') {
+    while let Some(dollar) = tail.iter().position(|&b| b == b'$') {
         let before = &tail[..dollar];
         tail = &tail[dollar + 1..];
-        // A backslash quotes the dollar sign even without a variable
-        // name. Single-quoted values never reach this function.
-        if let Some(prefix) = before.strip_suffix('\\') {
+        if let Some(prefix) = before.strip_suffix(b"\\") {
             append(&mut result, prefix, budget)?;
-            append(&mut result, "$", budget)?;
+            append(&mut result, b"$", budget)?;
             continue;
         }
         append(&mut result, before, budget)?;
-        let name = tail.strip_prefix('{').unwrap_or(tail);
+        let name = tail.strip_prefix(b"{").unwrap_or(tail);
         let len = name
-            .bytes()
+            .iter()
+            .copied()
             .take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
             .count();
         if len == 0 {
-            append(&mut result, "$", budget)?;
+            append(&mut result, b"$", budget)?;
             continue;
         }
         let (key, rest) = name.split_at(len);
-        tail = rest.strip_prefix('}').unwrap_or(rest);
-        if let Ok(env) = std::env::var(key) {
-            append(&mut result, &env, budget)?;
+        let key = std::str::from_utf8(key)?;
+        tail = rest.strip_prefix(b"}").unwrap_or(rest);
+        if let Some(env) = std::env::var_os(key) {
+            append(&mut result, env.as_encoded_bytes(), budget)?;
         } else if let Some(local) = previous.get(key) {
             append(&mut result, local, budget)?;
         }
@@ -61,7 +63,7 @@ fn expand(value: &str, previous: &BTreeMap<String, String>, budget: &mut usize) 
 
 // The second result records whether the decoder has pending input at EOF.
 // transform.Reader returns those final decoded bytes and EOF together.
-fn text(bytes: &[u8]) -> Result<(Cow<'_, str>, bool)> {
+fn text(bytes: &[u8]) -> (Cow<'_, [u8]>, bool) {
     match bytes {
         [0xff, 0xfe, rest @ ..] | [0xfe, 0xff, rest @ ..] => {
             let (pairs, extra) = rest.as_chunks::<2>();
@@ -92,7 +94,7 @@ fn text(bytes: &[u8]) -> Result<(Cow<'_, str>, bool)> {
             if !extra.is_empty() {
                 result.push(char::REPLACEMENT_CHARACTER);
             }
-            Ok((Cow::Owned(result), pending))
+            (Cow::Owned(result.into_bytes()), pending)
         }
         // A BOM selects the x/text decoder, which replaces each maximal
         // invalid subsequence before gotenv measures the physical line.
@@ -105,48 +107,74 @@ fn text(bytes: &[u8]) -> Result<(Cow<'_, str>, bool)> {
                 0xf0..=0xf4 => true,
                 _ => false,
             });
-            Ok((String::from_utf8_lossy(rest), pending))
+            let decoded = match String::from_utf8_lossy(rest) {
+                Cow::Borrowed(s) => Cow::Borrowed(s.as_bytes()),
+                Cow::Owned(s) => Cow::Owned(s.into_bytes()),
+            };
+            (decoded, pending)
         }
-        _ => Ok((Cow::Borrowed(std::str::from_utf8(bytes)?), false)),
+        _ => (Cow::Borrowed(bytes), false),
     }
 }
 
-pub(super) fn read(path: &str) -> Result<Value> {
+fn read_fields(path: &str) -> Result<Fields> {
     use std::io::Read;
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
         .take((MAX_BYTES + 1) as u64)
         .read_to_end(&mut bytes)?;
-    decode(&bytes)
+    parse(&bytes)
+}
+
+// Only whitespace along the two edges can be trimmed. An invalid byte
+// is never whitespace, and must not change the decoded line length.
+fn trim(raw: &[u8]) -> &[u8] {
+    if let Ok(s) = std::str::from_utf8(raw) {
+        return s.trim().as_bytes();
+    }
+    let mut chunks = raw.utf8_chunks();
+    let first = chunks.next().unwrap().valid();
+    let start = first.len() - first.trim_start().len();
+    let last = chunks
+        .last()
+        .filter(|s| s.invalid().is_empty())
+        .map_or("", |s| s.valid());
+    &raw[start..raw.len() - (last.len() - last.trim_end().len())]
 }
 
 // gotenv detects a multiline assignment before parsing the actual key.
 // It looks for '=' anywhere on the first line, falling back to ':'.
-fn open_quote(line: &str) -> Option<char> {
-    let delimiter = line.find('=').or_else(|| line.find(':'))?;
-    let value = line[delimiter + 1..].trim();
-    let quote = value.chars().next()?;
-    if !matches!(quote, '\'' | '"') {
+fn open_quote(line: &[u8]) -> Option<u8> {
+    let delimiter = line
+        .iter()
+        .position(|&b| b == b'=')
+        .or_else(|| line.iter().position(|&b| b == b':'))?;
+    let value = trim(&line[delimiter + 1..]);
+    let &quote = value.first()?;
+    if !matches!(quote, b'\'' | b'"') {
         return None;
     }
-    let body = value[1..].trim();
-    if let Some(i) = body.rfind(quote)
-        && value.as_bytes()[i] != b'\\'
+    let body = trim(&value[1..]);
+    if let Some(i) = body.iter().rposition(|&b| b == quote)
+        && value[i] != b'\\'
     {
         return None;
     }
     Some(quote)
 }
 
-fn physical_lines(mut source: &str, pending: bool) -> impl Iterator<Item = Result<&str>> {
+fn physical_lines(mut source: &[u8], pending: bool) -> impl Iterator<Item = Result<&[u8]>> {
     std::iter::from_fn(move || {
         if source.is_empty() {
             return None;
         }
-        let end = source.find(['\r', '\n']).unwrap_or(source.len());
+        let end = source
+            .iter()
+            .position(|b| matches!(b, b'\r' | b'\n'))
+            .unwrap_or(source.len());
         let (line, rest) = source.split_at(end);
-        source = match rest.as_bytes() {
-            [] => "",
+        source = match rest {
+            [] => b"",
             [b'\r', b'\n', ..] => &rest[2..],
             _ => &rest[1..],
         };
@@ -161,26 +189,26 @@ fn physical_lines(mut source: &str, pending: bool) -> impl Iterator<Item = Resul
     })
 }
 
-fn decode(bytes: &[u8]) -> Result<Value> {
+fn parse(bytes: &[u8]) -> Result<Fields> {
     ensure!(bytes.len() <= MAX_BYTES, "dotenv file too large");
-    let (source, pending) = text(bytes)?;
+    let (source, pending) = text(bytes);
     let mut lines = physical_lines(&source, pending).enumerate();
     let mut env = BTreeMap::new();
     let mut budget = MAX_BYTES;
     let mut paths = 0;
     while let Some((idx, line)) = lines.next() {
-        let line = line?.trim();
-        if line.is_empty() || line.starts_with('#') {
+        let line = trim(line?);
+        if line.is_empty() || line.starts_with(b"#") {
             continue;
         }
         let mut line = Cow::Borrowed(line);
         if let Some(quote) = open_quote(&line) {
             loop {
                 let part = lines.next().context("unclosed dotenv quote")?.1?;
-                line.to_mut().push('\n');
-                line.to_mut().push_str(part);
-                if let Some(i) = part.rfind(quote)
-                    && !part[..i].ends_with('\\')
+                line.to_mut().push(b'\n');
+                line.to_mut().extend_from_slice(part);
+                if let Some(i) = part.iter().rposition(|&b| b == quote)
+                    && !part[..i].ends_with(b"\\")
                 {
                     break;
                 }
@@ -189,27 +217,33 @@ fn decode(bytes: &[u8]) -> Result<Value> {
         let fields = ASSIGN
             .captures(&line)
             .with_context(|| format!("invalid dotenv line {}", idx + 1))?;
-        let key = &fields[1];
+        let key = std::str::from_utf8(&fields[1])?;
         paths += key.split('.').count();
         ensure!(paths <= 100_000, "too many dotenv keys");
-        let raw = fields[2].trim();
-        let value = if let Some(inner) = raw.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
-            budget = budget
-                .checked_sub(inner.len())
-                .context("dotenv expansion too large")?;
-            inner.to_owned()
-        } else if let Some(inner) = raw.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-            if inner.contains('\\') {
-                let unquoted = inner.replace(r"\n", "\n").replace(r"\r", "\r");
-                expand(&UNESCAPE.replace_all(&unquoted, "$1"), &env, &mut budget)?
-            } else {
-                expand(inner, &env, &mut budget)?
+        let raw = trim(&fields[2]);
+        let value = match raw {
+            [b'\'', inner @ .., b'\''] => {
+                budget = budget
+                    .checked_sub(inner.len())
+                    .context("dotenv expansion too large")?;
+                inner.to_vec()
             }
-        } else {
-            expand(raw, &env, &mut budget)?
+            [b'"', inner @ .., b'"'] if inner.contains(&b'\\') => {
+                static NEWLINE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\n").unwrap());
+                static RETURN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\\r").unwrap());
+                let text = NEWLINE.replace_all(inner, &b"\n"[..]);
+                let text = RETURN.replace_all(&text, &b"\r"[..]);
+                expand(&UNESCAPE.replace_all(&text, &b"$1"[..]), &env, &mut budget)?
+            }
+            [b'"', inner @ .., b'"'] => expand(inner, &env, &mut budget)?,
+            _ => expand(raw, &env, &mut budget)?,
         };
         env.insert(key.to_owned(), value);
     }
+    Ok(env)
+}
+
+fn settings(env: Fields, mut leaf: impl FnMut(&str, Vec<u8>) -> Result<Value>) -> Result<Value> {
     let mut root = Mapping::new();
     for (key, val) in env {
         let mut node = &mut root;
@@ -224,7 +258,7 @@ fn decode(bytes: &[u8]) -> Result<Value> {
             );
             if path.peek().is_none() {
                 ensure!(
-                    node.insert(Value::String(field.into()), Value::String(val))
+                    node.insert(Value::String(field.into()), leaf(&lower, val)?)
                         .is_none(),
                     "conflicting dotenv paths"
                 );
@@ -238,6 +272,129 @@ fn decode(bytes: &[u8]) -> Result<Value> {
         }
     }
     Ok(Value::Mapping(root))
+}
+
+// A BOM-less dotenv value is a Go byte string. Let the destination
+// format decide how to represent invalid bytes, after interpolation.
+fn scalar(raw: Vec<u8>, target: &str) -> Result<Value> {
+    let err = match String::from_utf8(raw) {
+        Ok(text) => return Ok(Value::String(text)),
+        Err(err) => err,
+    };
+    match target {
+        "yaml" | "yml" => {
+            use base64::{Engine, engine::general_purpose::STANDARD};
+            use serde_yaml_ng::value::{Tag, TaggedValue};
+            Ok(Value::Tagged(Box::new(TaggedValue {
+                tag: Tag::new("binary"),
+                value: Value::String(STANDARD.encode(err.as_bytes())),
+            })))
+        }
+        "json" | "toml" => {
+            let mut result = String::new();
+            for chunk in err.as_bytes().utf8_chunks() {
+                result.push_str(chunk.valid());
+                for &byte in chunk.invalid() {
+                    result.push(if target == "json" {
+                        char::REPLACEMENT_CHARACTER
+                    } else {
+                        char::from(byte)
+                    });
+                }
+            }
+            Ok(Value::String(result))
+        }
+        _ => anyhow::bail!("invalid UTF-8 in dotenv value"),
+    }
+}
+
+pub(super) fn read(path: &str, target: &str) -> Result<Value> {
+    settings(read_fields(path)?, |_, bytes| scalar(bytes, target))
+}
+
+// serde_yaml_ng only emits local tags (!binary). Write the standard
+// !!binary tag at the relevant leaves, never by replacing user text.
+pub(super) fn yaml(value: &Value) -> Result<String> {
+    fn contains_binary(v: &Value) -> bool {
+        match v {
+            Value::Tagged(_) => true,
+            Value::Mapping(map) => map.values().any(contains_binary),
+            _ => false,
+        }
+    }
+    fn emit(out: &mut String, map: &Mapping, indent: &str) -> Result<()> {
+        for (key, value) in map {
+            let key = serde_yaml_ng::to_string(key)?;
+            let key = key.trim_end();
+            if key.len() > 1024 {
+                writeln!(out, "{indent}? {key}")?;
+                write!(out, "{indent}:")?;
+            } else {
+                write!(out, "{indent}{key}:")?;
+            }
+            match value {
+                Value::Mapping(child) => {
+                    out.push('\n');
+                    emit(out, child, &format!("{indent}  "))?;
+                }
+                // Keep text on one line. Indenting every embedded
+                // newline can multiply an expanded value by the depth.
+                Value::String(text) => {
+                    out.push_str(" \"");
+                    for c in text.chars() {
+                        match c {
+                            '"' | '\\' => {
+                                out.push('\\');
+                                out.push(c);
+                            }
+                            '\n' => out.push_str("\\n"),
+                            '\r' => out.push_str("\\r"),
+                            '\t' => out.push_str("\\t"),
+                            '\u{2028}' | '\u{2029}' | '\u{feff}' | '\u{fffe}' | '\u{ffff}' => {
+                                write!(out, "\\u{:04X}", c as u32)?;
+                            }
+                            c if c.is_control() => write!(out, "\\u{:04X}", c as u32)?,
+                            c => out.push(c),
+                        }
+                    }
+                    out.push_str("\"\n");
+                }
+                Value::Tagged(binary) => {
+                    let data = binary.value.as_str().context("invalid binary value")?;
+                    writeln!(out, " !!binary {data}")?;
+                }
+                _ => anyhow::bail!("invalid dotenv value"),
+            }
+        }
+        Ok(())
+    }
+    if !contains_binary(value) {
+        return Ok(serde_yaml_ng::to_string(value)?);
+    }
+    let mut out = String::new();
+    emit(&mut out, value.as_mapping().context("expected a map")?, "")?;
+    Ok(out)
+}
+
+// Rewriting a dotenv file keeps the expanded bytes. Validate the same
+// path hierarchy and flattened key collisions as for text-only inputs.
+pub(super) fn transcode(path: &str) -> Result<Vec<u8>> {
+    let mut flattened = BTreeMap::new();
+    settings(read_fields(path)?, |key, bytes| {
+        ensure!(
+            flattened.insert(key.replace('.', "_"), bytes).is_none(),
+            "duplicate flattened dotenv key"
+        );
+        Ok(Value::Null)
+    })?;
+    let mut result = Vec::new();
+    for (name, bytes) in flattened {
+        result.extend_from_slice(name.to_ascii_uppercase().as_bytes());
+        result.push(b'=');
+        result.extend_from_slice(&bytes);
+        result.push(b'\n');
+    }
+    Ok(result)
 }
 
 fn sorted(map: &Mapping) -> Result<BTreeMap<String, &Value>> {
@@ -430,9 +587,24 @@ mod tests {
     }
 
     #[test]
+    fn mixed_binary_yaml_bounds_multiline_output() {
+        let mut raw = b"B=\xff\n".to_vec();
+        raw.extend_from_slice("a.".repeat(63).as_bytes());
+        raw.extend_from_slice(b"m=\"");
+        raw.extend_from_slice("\\n".repeat(16_384).as_bytes());
+        raw.push(b'"');
+        let value = settings(parse(&raw).unwrap(), |_, bytes| scalar(bytes, "yaml")).unwrap();
+        let output = yaml(&value).unwrap();
+        assert!(output.contains("b: !!binary /w=="));
+        assert!(output.len() < 50_000);
+        assert!(output.contains(&format!("m: \"{}\"", "\\n".repeat(16_384))));
+    }
+
+    #[test]
     fn bound_expansion_and_keys() {
+        let decode = |bytes: &[u8]| settings(parse(bytes)?, |_, bytes| scalar(bytes, ""));
         let mut budget = 2;
-        assert!(append(&mut String::new(), "abc", &mut budget).is_err());
+        assert!(append(&mut Vec::new(), b"abc", &mut budget).is_err());
         assert!(decode(format!("{}b=value", "a.".repeat(MAX_DEPTH)).as_bytes()).is_err());
         assert!(decode(b"a=one\na.b=two").is_err());
         assert!(decode(b"a..b=value").is_err());

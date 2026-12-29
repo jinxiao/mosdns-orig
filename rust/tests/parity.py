@@ -3702,6 +3702,77 @@ class Parity(unittest.TestCase):
             compare(b"\xef\xbb\xbfK=" + b"A"*65530 + b"\xe1Z", "A"*65530 + "�Z")
             compare(b"\xef\xbb\xbfK=" + b"A"*65534 + b"\nK=\xe1", None)
 
+    def test_dotenv_raw_bytes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            env = dict(ENV, MOSDNS_RAW_SAMPLE=os.fsdecode(b"e\xffn"))
+            for key in ("MOSDNS_RAW_LOCAL", "X", "Y"):
+                env.pop(key, None)
+            def convert(binary, src, out, ok=True):
+                proc = subprocess.run([binary, "config", "conv", "-i", src, "-o", out],
+                                      capture_output=True, timeout=5, env=env)
+                self.assertEqual(proc.returncode == 0, ok, (binary, src.suffix, out.suffix))
+                self.assertEqual(out.exists(), ok)
+                if binary == RUST:
+                    self.assertNotIn(b"private-data", proc.stdout + proc.stderr)
+                    if ok:
+                        self.assertFalse(out.stat().st_mode & 0o077)
+
+            def compare(raw, ext, ok=True):
+                src = root / "input.env"
+                src.write_bytes(raw)
+                results = []
+                for binary in (GO, RUST):
+                    out = root / ("out." + ext)
+                    convert(binary, src, out, ok)
+                    if not ok:
+                        continue
+                    if ext in ("yaml", "yml", "toml"):
+                        # Go reads both files back. YAML binary data must
+                        # survive byte-for-byte, including in nested maps.
+                        check = root / "check.env"
+                        convert(GO, out, check)
+                        results.append(check.read_bytes())
+                        check.unlink()
+                    else:
+                        results.append(json.loads(out.read_bytes()) if ext == "json" else out.read_bytes())
+                    out.unlink()
+                if ok:
+                    self.assertEqual(*results)
+                    return results[0]
+
+            samples = [
+                b"K=\xf0\x90", b"K=\xed\xa0\x80", b"K='\xff#\\$raw'", b"K=\"\\\xfe\\n\xff\"",
+                b'K=\xc2\xa0\xff\xc2\xa0 # tail', b"#\xff\nK=value#\xfd", b"K=old\xff\nK=ok",
+                b"K=$MOSDNS_RAW_SAMPLE", b"MOSDNS_RAW_LOCAL=\xc3\nK=$MOSDNS_RAW_LOCAL\xa9",
+                b"K=" + bytes(range(128, 256)), b"K=\"\xff\n\x80\"", b"K=A\xf0\x9f\x98\x80\xfe",
+                b"nested.K=\xff\nnested.TEXT=\"line\\nx: !binary FF==\\n\\n\"\nother=ok",
+                b"TRUE.null=\xc0\xaf\nN.123=\xff\nK='!binary /w=='",
+            ]
+            for index, raw in enumerate(samples):
+                for ext in ("json", "dotenv", "env", "yaml", "yml", "toml"):
+                    with self.subTest(index=index, ext=ext):
+                        compare(raw, ext)
+            deep = b'B=\xff\nX="\\n"\nY=' + b'$X'*256 + b'\n' + b'a.'*63 + b'm=' + b'$Y'*64
+            self.assertIn(b"M=" + b"\n"*16384 + b"\n", compare(deep, "yaml"))
+            text = "a\u0085\u2028\u2029\ufeffb".encode()
+            result = compare(b'B=\xff\nV="a\\\\\\n\\"x\\r"\nT=' + text, "yaml")
+            self.assertIn(b"\nT=" + text + b"\n", result)
+            self.assertEqual(compare(b"K=\xf0\x90", "json"), {"k": "��"})
+            self.assertEqual(compare(b"K=\xff", "env"), b"K=\xff\n")
+            compare(b"K=" + b"\xff"*65533, "json")
+            compare(b"K=" + b"\xff"*65534, "json", False)
+            compare(b"\xff=private-data", "dotenv", False)
+            src = root / "input.env"
+            for raw in (b"a.b=\xff\na_b=value", b"a.b=value\nA=\xff", b"a..b=private-data"):
+                src.write_bytes(raw)
+                convert(RUST, src, root / "bad.env", False)
+            src.write_bytes(b"log.file=private-data\xff")
+            check = subprocess.run([RUST, "config", "check", "-c", src],
+                                   env=env, capture_output=True, timeout=5)
+            self.assertNotEqual(check.returncode, 0)
+            self.assertNotIn(b"private-data", check.stdout + check.stderr)
+
     def test_dotenv_runtime(self):
         for binary in (GO, RUST):
             result = resolve(binary, [sequence("main", "black_hole 192.0.2.71")],

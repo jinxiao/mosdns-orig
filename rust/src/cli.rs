@@ -24,9 +24,13 @@ pub fn is_dotenv(path: &str) -> bool {
 }
 
 pub fn read(path: &str) -> Result<Value> {
+    read_for(path, "")
+}
+
+fn read_for(path: &str, target: &str) -> Result<Value> {
     let ext = format(path);
     if matches!(ext.as_str(), "env" | "dotenv") {
-        return dotenv::read(path).with_context(|| format!("read dotenv {path}"));
+        return dotenv::read(path, target).with_context(|| format!("read dotenv {path}"));
     }
     let data = fs::read_to_string(path).with_context(|| format!("read {path}"))?;
     match ext.as_str() {
@@ -52,12 +56,18 @@ fn write(path: &str, mut value: Value, source: Option<&str>) -> Result<()> {
     ensure!(value.is_mapping(), "expected a configuration map");
     let data = match ext.as_str() {
         "" if replace => serde_yaml_ng::to_string(&value)?,
+        "yaml" | "yml" if source.is_some_and(is_dotenv) => dotenv::yaml(&value)?,
         "yaml" | "yml" => serde_yaml_ng::to_string(&value)?,
         "toml" => toml::to_string_pretty(&value)?,
         "json" => serde_json::to_string_pretty(&value)?,
         "env" | "dotenv" => dotenv::encode(&value, json)?,
         _ => bail!("expected a YAML, TOML, JSON or dotenv output file"),
     };
+    save(path, data.as_bytes(), source)
+}
+
+fn save(path: &str, data: &[u8], source: Option<&str>) -> Result<()> {
+    let replace = source.is_none();
     // Converted files may contain values expanded from the environment.
     use std::os::unix::fs::OpenOptionsExt;
     let mut options = fs::OpenOptions::new();
@@ -71,7 +81,7 @@ fn write(path: &str, mut value: Value, source: Option<&str>) -> Result<()> {
         .truncate(replace)
         .open(path)
         .with_context(|| format!("write {path}"))?;
-    file.write_all(data.as_bytes())?;
+    file.write_all(data)?;
     Ok(())
 }
 
@@ -279,7 +289,12 @@ pub fn parse(args: &[String]) -> Result<Option<Options>> {
                     )?,
                     "conv" => {
                         let source = value(opts, "in");
-                        write(value(opts, "out"), read(source)?, Some(source))?
+                        let target = value(opts, "out");
+                        if is_dotenv(source) && is_dotenv(target) {
+                            save(target, &dotenv::transcode(source)?, Some(source))?;
+                        } else {
+                            write(target, read_for(source, &format(target))?, Some(source))?;
+                        }
                     }
                     _ => bail!("unknown config command"),
                 },
