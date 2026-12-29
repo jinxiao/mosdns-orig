@@ -799,7 +799,7 @@ impl<'a> Query<'a> {
         spellings: Option<&crate::zone::Spellings>,
     ) -> Result<Vec<u8>, PackError> {
         if options.is_empty() || !self.edns {
-            let out = self.finish_limit(out, self.limit, spellings, true)?;
+            let out = self.finish_limit(out, self.limit, spellings)?;
             if self.qtype() == 257
                 && *octet_reply::GO_CAA
                 && let Some(repacked) = self.pack_caa(&out, self.limit, spellings)
@@ -812,12 +812,12 @@ impl<'a> Query<'a> {
             return Ok(self.error(2));
         }
         if self.end + 11 + options.len() > self.limit {
-            let mut out = self.finish_limit(out, self.limit, spellings, false)?;
+            let mut out = self.finish_limit(out, self.limit, spellings)?;
             out[2] |= 2;
             return Ok(out);
         }
         // Reserve the client-facing options once, before walking any records.
-        let mut out = self.finish_limit(out, self.limit - options.len(), spellings, false)?;
+        let mut out = self.finish_limit(out, self.limit - options.len(), spellings)?;
         let end = out.len();
         if end < 11 || out[end - 11..end - 8] != [0, 0, 41] || word(&out, end - 2) != 0 {
             return Ok(self.error(2));
@@ -834,7 +834,7 @@ impl<'a> Query<'a> {
     ) -> Vec<u8> {
         if crate::records::rcode(&out) <= 15 {
             return self
-                .finish_limit(out, self.limit, spellings, true)
+                .finish_limit(out, self.limit, spellings)
                 .unwrap_or_default();
         }
         // The diagnostic entry has no client OPT. Its synthetic 11-byte
@@ -855,8 +855,7 @@ impl<'a> Query<'a> {
 
     #[cfg(test)]
     pub fn finish(&self, out: Vec<u8>) -> Vec<u8> {
-        self.finish_limit(out, self.limit, None, true)
-            .unwrap_or_default()
+        self.finish_limit(out, self.limit, None).unwrap_or_default()
     }
 
     fn finish_limit(
@@ -864,7 +863,6 @@ impl<'a> Query<'a> {
         mut out: Vec<u8>,
         limit: usize,
         spellings: Option<&crate::zone::Spellings>,
-        pad_isdn: bool,
     ) -> Result<Vec<u8>, PackError> {
         // Match the Go entry handler: this server provides recursion even
         // when the selected upstream omits RA.
@@ -880,15 +878,9 @@ impl<'a> Query<'a> {
             }
         }
         out[3] |= 128;
-        if out.len() >= self.end + 11
-            && (self.end == 17
-                || word(&out, 8) != 0
-                || word(&out, 10) > u16::from(self.edns)
-                || matches!(self.qtype(), 13 | 20 | 27 | 33 | 35)
-                || (word(&out, 6) > 1 && !matches!(self.qtype(), 1 | 16 | 28))
-                || (out.len() >= self.end + 12 && word(&out, self.end + 10) <= 2))
-            && spellings.is_none()
-            && let Some(packed) = self.pack_defaults(&out, limit, pad_isdn)
+        if spellings.is_none()
+            && self.may_need_defaults(&out)
+            && let Some(packed) = self.pack_defaults(&out, limit)
         {
             out = packed;
         }

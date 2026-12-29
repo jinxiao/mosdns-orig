@@ -83,35 +83,67 @@ fn missing_overhead(kind: u16) -> usize {
 }
 
 impl Query<'_> {
+    // Inspect the actual answer types, not just the question. In
+    // particular, an A or AAAA answer can precede a short SOA. Keep
+    // ordinary address sets and single, complete answers on the fast path.
+    pub(super) fn may_need_defaults(&self, data: &[u8]) -> bool {
+        if word(data, 8) != 0 || word(data, 10) > u16::from(self.edns) {
+            return true;
+        }
+        let count = usize::from(word(data, 6));
+        if count == 0 {
+            return false;
+        }
+        let Some(head) = data.get(self.end..self.end + 12) else {
+            return true;
+        };
+        if head[..2] != [192, 12] {
+            return true;
+        }
+        let kind = word(head, 2);
+        if count == 1 {
+            return word(head, 10) <= 2 || matches!(kind, 13 | 20 | 27 | 33 | 35);
+        }
+        let stride = match kind {
+            1 => 16,
+            28 => 28,
+            _ => return true,
+        };
+        let end = self.end + count * stride;
+        data.len() != end + usize::from(self.edns) * 11
+            || data[self.end..end]
+                .chunks_exact(stride)
+                .any(|rr| rr[..4] != head[..4] || usize::from(word(rr, 10)) != stride - 12)
+    }
+
     // Go emits zero-valued fixed fields for empty RDATA. Keep original
     // bytes for cache reads and redirects: the padded form may still lack
     // a mandatory name (MX or SOA). Validate the whole answer even when
     // only a prefix fits. No retained name can depend on moved offsets.
     #[cold]
-    pub(super) fn pack_defaults(
-        &self,
-        data: &[u8],
-        limit: usize,
-        pad_isdn: bool,
-    ) -> Option<Vec<u8>> {
-        let kind = self.qtype();
-        super::extra::empty_len(kind)?;
+    pub(super) fn pack_defaults(&self, data: &[u8], limit: usize) -> Option<Vec<u8>> {
+        let ordinary = |code| {
+            code != 46 && (super::extra::empty_len(code).is_some() || super::opaque_type(code))
+        };
         let answers = usize::from(word(data, 6));
         let authority = usize::from(word(data, 8));
         let additional = usize::from(word(data, 10)).checked_sub(usize::from(self.edns))?;
         let count = answers + authority + additional;
-        if kind == 46
+        if !ordinary(self.qtype())
             || count == 0
-            || self.dnssec
             || self.raw[2] & 0x78 != 0
-            // NOERROR and NXDOMAIN responses may both carry a negative
-            // answer with an SOA in the authority section.
-            || !matches!(word(data, 2) & 0xfa6f, 0x8000 | 0x8003)
+            // All four-bit response codes use the same record writer.
+            // Leave truncated, authenticated and non-query packets intact.
+            || word(data, 2) & 0xfa60 != 0x8000
             || !self.matches_question(data)
         {
             return None;
         }
-        let tail = if self.edns {
+        // DO asks for DNSSEC data. It does not authenticate an unsigned
+        // answer. Preserve the flag and still check every RR for signatures.
+        let tail = if self.dnssec {
+            b"\0\0\x29\x04\xb0\0\0\x80\0\0\0".as_slice()
+        } else if self.edns {
             b"\0\0\x29\x04\xb0\0\0\0\0\0\0".as_slice()
         } else {
             &[]
@@ -122,34 +154,19 @@ impl Query<'_> {
         let mut keep = 0;
         let mut edits = Vec::new();
         let mut special = false;
-        let mut terminal = false;
         for i in 0..count {
             let start = pos;
             let fields = crate::records::after_name(data, pos)?;
             let head = data.get(fields..fields + 10)?;
             let code = word(head, 0);
-            // The allowlist excludes SIG, TSIG, TKEY and opaque private
-            // types. Never trim a signed suffix before checking it.
-            super::extra::empty_len(code)?;
-            if code == 46 || word(head, 2) != self.qclass() {
+            // Even a signature beyond the truncation point excludes
+            // the whole packet. RFC 3597 fields stay opaque.
+            if !ordinary(code) {
                 return None;
             }
             let offset = fields + 10;
             pos = offset + usize::from(word(head, 8));
             let body = data.get(offset..pos)?;
-            if i < answers {
-                if code == 5 && !body.is_empty() && !terminal {
-                    // A redirect can prepend one or more aliases.
-                    if crate::records::after_name(data, offset)? != pos {
-                        return None;
-                    }
-                } else {
-                    if kind != 255 && code != kind {
-                        return None;
-                    }
-                    terminal = true;
-                }
-            }
             let missing = super::extra::missing_fields(code, body);
             let mut padding = missing.unwrap_or(0);
             let isdn = code == 20 && !body.is_empty();
@@ -157,7 +174,7 @@ impl Query<'_> {
                 if !super::extra::strings(20, body) {
                     return None;
                 }
-                padding = usize::from(pad_isdn && usize::from(body[0]) + 1 == body.len());
+                padding = usize::from(usize::from(body[0]) + 1 == body.len());
             }
             let mut cost = pos - start;
             // string_overhead already includes an absent ISDN length.
@@ -322,12 +339,12 @@ mod tests {
         assert_eq!(word(&packed, 6), 14);
         assert_eq!(word(&packed, query.end + 10), 20);
         assert_eq!(packed[2] & 2, 2);
-        for flag in [2, 0x20, 0x200, 0x800] {
+        for flag in [0x20, 0x40, 0x200, 0x800] {
             let mut copy = reply.clone();
             copy[2..4].copy_from_slice(&(word(&reply, 2) | flag).to_be_bytes());
             assert_eq!(query.finish(copy.clone()), copy);
         }
-        for kind in [1u16, 5, 24, 46, 250] {
+        for kind in [24u16, 46, 249, 250] {
             let mut mixed = reply.clone();
             let n = mixed.len();
             mixed[n - 10..n - 8].copy_from_slice(&kind.to_be_bytes());
@@ -339,11 +356,12 @@ mod tests {
         client[11] = 1;
         client.extend_from_slice(b"\0\0\x29\x04\xb0\0\0\x80\0\0\0");
         let dnssec = Query::parse(&client).unwrap();
-        assert!(
-            dnssec
-                .pack_defaults(&dnssec.records(1, rr), 1200, true)
-                .is_none()
-        );
+        let padded = dnssec.finish(dnssec.records(1, rr));
+        assert_eq!(padded.len(), raw.len() + 32 + 11);
+        assert_eq!(&padded[padded.len() - 11..], &client[raw.len()..]);
+        let mut signed = dnssec.records(2, &rr.repeat(2));
+        signed[query.end + rr.len() + 3] = 46;
+        assert_eq!(dnssec.finish(signed.clone()), signed);
         client[29] = 0;
         let plain = Query::parse(&client).unwrap();
         assert_eq!(
@@ -363,7 +381,7 @@ mod tests {
         for offset in [query.end - 3, query.end - 1] {
             let mut other = reply.clone();
             other[offset] = 0x61;
-            assert!(query.pack_defaults(&other, 512, true).is_none());
+            assert!(query.pack_defaults(&other, 512).is_none());
         }
     }
 
@@ -379,14 +397,7 @@ mod tests {
         assert_eq!(packed[6..12], [0, 0, 0, 14, 0, 0]);
         assert_eq!(packed[2] & 2, 2);
         assert_eq!(packed.len(), query.end + 14 * 32);
-        for (kind, class) in [
-            (24u16, 1u16),
-            (46, 1),
-            (249, 1),
-            (250, 1),
-            (65001, 1),
-            (6, 3),
-        ] {
+        for (kind, class) in [(24u16, 1u16), (46, 1), (249, 1), (250, 1), (46, 3)] {
             let mut mixed = reply.clone();
             let n = mixed.len();
             mixed[n - 10..n - 8].copy_from_slice(&kind.to_be_bytes());
@@ -446,12 +457,12 @@ mod tests {
             let mut records = rr.repeat(2);
             records[rr.len() + 12..].copy_from_slice(&invalid);
             let reply = query.records(2, &records);
-            assert!(query.pack_defaults(&reply, 512, true).is_none());
+            assert!(query.pack_defaults(&reply, 512).is_none());
         }
     }
 
     #[test]
-    fn preserve_octets_with_response_options() {
+    fn pad_isdn_with_response_options() {
         let raw =
             b"\0\x01\x01\0\0\x01\0\0\0\0\0\x01\x04test\0\0\x14\0\x01\0\0\x29\x02\0\0\0\0\0\0\0";
         let query = Query::parse(raw).unwrap();
@@ -467,7 +478,13 @@ mod tests {
                 .finish_with_options(reply.clone(), &opt, None)
                 .unwrap();
             assert_eq!(out[2] & 2 != 0, n == 500);
-            assert_eq!(&out[query.end..query.end + rr.len()], rr);
+            let mut expected = rr.to_vec();
+            expected[11] += 1;
+            expected.push(0);
+            assert_eq!(&out[query.end..query.end + expected.len()], expected);
+            if n == 1 {
+                assert!(out.ends_with(&opt));
+            }
         }
     }
 

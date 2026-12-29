@@ -2139,6 +2139,75 @@ class Parity(unittest.TestCase):
             with self.subTest(code=go[0], ns=go[1], ar=go[2]):
                 self.assertEqual(go, rust)
 
+    def test_mixed_short_responses(self):
+        # An RR's type determines its default fields even when the query
+        # type or class differs. The DO bit and echoed options must survive.
+        samples = json.loads((Path(__file__).parent / "testdata" / "zone.json").read_text())
+        short = [(int(k), 1, b"") for k in samples if k not in ("24", "46")]
+        short += [(13, 1, b"\x01x"), (20, 1, b"\x01X"), (27, 1, b"\x01Y"),
+                  (33, 1, b"\0\1"), (35, 1, bytes(4)+b"\x01a"), (256, 1, b"\0\1"), (257, 1, b"\x80")]
+        custom = struct.pack("!HH", 65001, 3) + b"opt"
+        address = (1, 1, b"\xc0\0\x02\x01")
+        cases = []
+        for kind, cls, body in short:
+            for count in (1, 42):
+                records = [(kind, cls, body)] * count
+                cases.extend([
+                    (1, [address]+records, None, b"", 0),
+                    (28, records+[(28, 1, bytes(16))], False, b"", 0),
+                    (kind, [(kind, 3, body)]*count, None, b"", 0),
+                    (65001, [(65001, 1, b"\xc0\x0c")]+records, False, b"", 0),
+                    (kind, records, False, custom, 0),
+                    (kind, records, True, b"", 0),
+                    (kind, records, True, custom, 0),
+                ])
+        cases += [(6, [(6, 1, b"")]*count, None, b"", code) for count in (1, 42) for code in range(16)]
+        def run(binary):
+            rows = []
+            with socket.socket(type=socket.SOCK_DGRAM) as up:
+                up.bind(("127.0.0.1", 0))
+                up.settimeout(2)
+                plugins = [sequence("main", "forward_edns0opt 65001", f"forward 127.0.0.1:{up.getsockname()[1]}")]
+                def check(client, addr):
+                    for i, (kind, records, do, body, rcode) in enumerate(cases):
+                        def opt(size):
+                            if do is None:
+                                return b""
+                            return struct.pack("!BHHIH", 0, 41, size, 0x8000 if do else 0, len(body)) + body
+                        q = b"\x04test\0" + struct.pack("!HH", kind, 1)
+                        ar = do is not None
+                        client.sendto(struct.pack("!6H", i, 256, 1, 0, 0, ar)+q+opt(512), addr)
+                        req, peer = up.recvfrom(4096)
+                        self.assertEqual(req[12:22], q)
+                        hdr = req[:2] + struct.pack("!5H", 0x8180 | rcode, 1, len(records), 0, ar)
+                        data = b"".join(struct.pack("!HHHIH", 0xc00c, k, c, 120, len(b))+b for k, c, b in records)
+                        up.sendto(hdr+q+data+opt(512), peer)
+                        r = client.recv(4096)
+                        self.assertLessEqual(len(r), 512)
+                        n = int.from_bytes(r[6:8], "big")
+                        self.assertTrue(0 < n <= len(records))
+                        flags = (0x8380 if n < len(records) else 0x8180) | rcode
+                        self.assertEqual(r[:22], struct.pack("!6H", i, flags, 1, n, 0, ar)+q)
+                        pos, values = 22, []
+                        for code, cls, original in records[:n]:
+                            owner, pos = self.read_wire_name(r, pos)
+                            self.assertEqual(owner, [b"test"])
+                            typ, actual, ttl, size = struct.unpack_from("!HHIH", r, pos)
+                            self.assertEqual((typ, actual, ttl), (code, cls, 120))
+                            pos += 10
+                            value = r[pos:pos+size]
+                            self.assertEqual(len(value), size)
+                            self.assertEqual(value, original.ljust(size, b"\0"))
+                            values.append(value)
+                            pos += size
+                        self.assertEqual(r[pos:], opt(1200))
+                        rows.append(values)
+                resolve(binary, plugins, [], exchange=check)
+            return rows
+        for i, (go, rust) in enumerate(zip(run(GO), run(RUST), strict=True)):
+            with self.subTest(i=i, kind=cases[i][0]):
+                self.assertEqual(go, rust)
+
     def test_short_answer_chains(self):
         samples = json.loads((Path(__file__).parent / "testdata" / "zone.json").read_text())
         # 5 is the alias itself, 24 and 46 are signatures.
@@ -2152,6 +2221,9 @@ class Parity(unittest.TestCase):
         mix = [(1, b"\xc0\0\2\1"), (6, b""), (15, mx), (33, b""), (13, b"\x01X")]
         cases += [(255, mix), (255, mix[::-1]), (15, [(15, b""), (15, mx), (15, mx)]),
                   (15, [(15, mx), (15, b"")]), (15, [(15, mx), (15, b"")]*18)]
+        # Re-emit pointers into MX exchanges after earlier defaults grow.
+        cases += [(1, mix + [(15, mx)]), (28, mix[::-1] + [(15, mx)]),
+                  (16, [(16, b"\x01a"), (6, b""), (15, mx), (15, mx)]*12)]
         def run(binary):
             rows = []
             with socket.socket(type=socket.SOCK_DGRAM) as up:
