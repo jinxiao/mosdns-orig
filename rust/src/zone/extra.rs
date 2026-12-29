@@ -79,12 +79,12 @@ fn prefix(value: &str, out: &mut Vec<u8>) -> Result<()> {
 // Go splits a long segment after decoding escapes. Do not split a \DDD
 // sequence at the 255-octet boundary or lose explicitly empty strings.
 fn character_strings(input: &str) -> Result<Vec<u8>> {
-    Ok(string_chunks(input)?.0)
+    Ok(string_chunks(input, usize::from(u16::MAX))?.0)
 }
 
 // Track escape costs separately for the first chunk and all later
 // chunks. HINFO and ISDN apply the packer's source limit per field.
-fn string_chunks(input: &str) -> Result<(Vec<u8>, [usize; 2])> {
+fn string_chunks(input: &str, limit: usize) -> Result<(Vec<u8>, [usize; 2])> {
     let mut extra = [0; 2];
     let mut out = Vec::new();
     let mut tail = input.as_bytes();
@@ -109,17 +109,14 @@ fn string_chunks(input: &str) -> Result<(Vec<u8>, [usize; 2])> {
             }
         }
         // Every segment, including an empty one, needs a length byte.
-        ensure!(out.len() < usize::from(u16::MAX), "record data too long");
+        ensure!(out.len() < limit, "record data too long");
         let mut start = out.len();
         out.push(0);
         let mut raw = &tail[..end];
         let mut before = raw.len();
         while let Some((byte, _)) = crate::wire::next_octet(&mut raw) {
             let bytes = if out[start] == 255 { 2 } else { 1 };
-            ensure!(
-                out.len() + bytes <= usize::from(u16::MAX),
-                "record data too long"
-            );
+            ensure!(out.len() + bytes <= limit, "record data too long");
             if bytes == 2 {
                 start = out.len();
                 out.push(0);
@@ -141,52 +138,54 @@ fn string_chunks(input: &str) -> Result<(Vec<u8>, [usize; 2])> {
 }
 
 fn hinfo_or_isdn(input: &str) -> Result<(Vec<u8>, Option<super::Spelling>)> {
-    let (bytes, [first_extra, second_extra]) = string_chunks(input)?;
-    let mut fields = Vec::new();
-    let mut remaining = bytes.as_slice();
-    while let Some((&n, rest)) = remaining.split_first() {
-        let (text, tail) = rest
-            .split_at_checked(usize::from(n))
-            .context("invalid HINFO or ISDN field")?;
-        fields.push(text);
-        remaining = tail;
-    }
-    // Split a single quoted field before unescaping decimal octets:
-    // a literal space separates address from subaddress, but \032 does not.
-    let decoded;
-    if fields.len() == 1 {
+    // These chunks are temporary. Each input byte can produce at most
+    // one decoded byte and one length byte. Enforce RDLENGTH only on
+    // the actual wire representation, as we do for a long X25 field.
+    let (mut out, [first_extra, second_extra]) =
+        string_chunks(input, input.len().saturating_mul(2))?;
+    let first_end = usize::from(out[0]) + 1;
+    if out.len() == first_end {
+        // Split a single quoted field before unescaping decimal octets:
+        // a literal space separates address from subaddress, but \032 does not.
         let token = input.trim();
         let raw = token
             .strip_prefix('"')
             .and_then(|s| s.strip_suffix('"'))
             .unwrap_or(token);
-        if raw.split_whitespace().nth(1).is_some() {
-            decoded = raw
-                .split_whitespace()
-                .map(|part| {
-                    crate::wire::escaped_octets(part.as_bytes())
-                        .map(|(byte, _)| byte)
-                        .collect::<Vec<_>>()
-                })
-                .collect::<Vec<_>>();
-            fields = decoded.iter().map(Vec::as_slice).collect();
+        let mut parts = raw.split_whitespace();
+        if let (Some(first), Some(next)) = (parts.next(), parts.next()) {
+            let rest = std::iter::once(next)
+                .chain(parts)
+                .collect::<Vec<_>>()
+                .join(" ");
+            out.clear();
+            for part in [first, rest.as_str()] {
+                let start = out.len();
+                out.push(0);
+                out.extend(crate::wire::escaped_octets(part.as_bytes()).map(|(byte, _)| byte));
+                out[start] = u8::try_from(out.len() - start - 1)?;
+            }
+        } else {
+            out.push(0);
         }
-    }
-    let mut out = Vec::new();
-    let (address, rest) = fields
-        .split_first()
-        .context("missing HINFO or ISDN field")?;
-    let sub = rest.join(&b' ');
-    out.push(u8::try_from(address.len())?);
-    out.extend_from_slice(address);
-    if let Ok(n) = u8::try_from(sub.len()) {
-        out.push(n);
-        out.extend_from_slice(&sub);
         return Ok((out, None));
     }
-    // Preserve a complete in-memory RR. Never send the placeholder
-    // or write it to a snapshot if this record survives truncation.
-    out.push(0);
+    // Reuse the chunk lengths as separators. In particular, a run of
+    // empty strings must not allocate a vector of slices per token.
+    let mut pos = first_end + 1 + usize::from(out[first_end]);
+    while pos < out.len() {
+        let n = usize::from(out[pos]);
+        out[pos] = b' ';
+        pos += 1 + n;
+    }
+    if let Ok(n) = u8::try_from(out.len() - first_end - 1) {
+        out[first_end] = n;
+        return Ok((out, None));
+    }
+    // Never send the empty placeholder or write it to a snapshot.
+    out[first_end] = 0;
+    let sub = out.split_off(first_end + 1);
+    out.shrink_to_fit();
     Ok((
         out,
         Some(super::Spelling::OversizedPair {
@@ -490,8 +489,13 @@ mod tests {
         assert_eq!(character_strings(&text).unwrap().len(), 65535);
         text.push_str(r#""""#);
         assert!(character_strings(&text).is_err());
-        for kind in ["ISDN", "UINFO"] {
-            assert!(encode(&Zonefile::new(), kind, &text).is_err());
-        }
+        assert!(encode(&Zonefile::new(), "UINFO", &text).is_err());
+        let (wire, spelling) = hinfo_or_isdn(&text).unwrap();
+        assert_eq!(wire, [0, 0]);
+        let Some(super::super::Spelling::OversizedPair { second, .. }) = spelling else {
+            panic!("missing joined field");
+        };
+        assert_eq!(second.len(), 65534);
+        assert!(second.iter().all(|&byte| byte == b' '));
     }
 }

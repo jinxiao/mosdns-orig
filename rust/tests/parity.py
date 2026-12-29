@@ -963,6 +963,19 @@ class Parity(unittest.TestCase):
                     self.assertEqual((e["level"], e["rcode"], e["error"]),
                                      ("error", 0, "dns: string exceeded 255 bytes in txt"))
 
+    def test_large_joined_string_config(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "pairs.json"
+            for label in ("HINFO", "ISDN"):
+                for fields in ('"a" "' + "x"*70000 + '"', '""'*65536):
+                    rule = f"test. 120 IN {label} {fields}"
+                    path.write_text(json.dumps(dict(plugins=[dict(type="arbitrary", args=dict(rules=[rule]))])))
+                    for binary in (GO, RUST):
+                        with self.subTest(binary=binary, label=label, size=len(fields)):
+                            result = subprocess.run([binary, "config", "check", "-c", path], env=ENV,
+                                                    capture_output=True, timeout=10)
+                            self.assertEqual(result.returncode, 0, result.stderr[:200])
+
     def test_joined_string_limits(self):
         # The source spelling of the first field costs four bytes. Go
         # inserts a space after every 255 decoded octets in a long token.
