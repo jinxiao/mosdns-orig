@@ -550,7 +550,7 @@ impl Drop for Active {
             state.busy -= 1;
             if state
                 .headers
-                .as_mut()
+                .as_ref()
                 .is_some_and(deadlines::Headers::buffered)
             {
                 state.header_deadline = Some(Instant::now() + Duration::from_secs(1));
@@ -597,7 +597,7 @@ pub async fn serve(
     let reads = active.clone();
     let read_deadline = || Instant::now() + Duration::from_secs(1);
     let mut preface = h2.then(deadlines::Preface::default);
-    let stream = line::Inspect::new(stream, move |data: &mut [u8]| {
+    let mut stream = line::Inspect::new(stream, move |data: &mut [u8]| {
         let mut accepted = data.len();
         if let Some(p) = preface.as_mut() {
             let mut complete = false;
@@ -611,8 +611,9 @@ pub async fn serve(
             }
         } else if !h2 && !data.is_empty() {
             reads.send_if_modified(|state| {
-                accepted = state.headers.as_mut().unwrap().receive(data);
-                if state.busy == 0 && state.header_deadline.is_none() {
+                let headers = state.headers.as_mut().unwrap();
+                accepted = headers.receive(data);
+                if headers.buffered() && state.busy == 0 && state.header_deadline.is_none() {
                     state.header_deadline = Some(read_deadline());
                     true
                 } else {
@@ -695,7 +696,7 @@ pub async fn serve(
             Ok(reply)
         }
     });
-    let connection = async move {
+    let connection = async {
         if h2 {
             http2::Builder::new(TokioExecutor::new())
                 .timer(TokioTimer::new())
@@ -704,11 +705,11 @@ pub async fn serve(
                 .max_header_list_size(4608)
                 .max_concurrent_streams(128)
                 .max_frame_size(16384)
-                .serve_connection(TokioIo::new(stream), service)
+                .serve_connection(TokioIo::new(&mut stream), service)
                 .await
+                .map(|()| false)
                 .map_err(io::Error::other)
         } else {
-            let mut stream = stream;
             let result = http1::Builder::new()
                 // No speculative read of the next request while the service
                 // is still completing a chunked upload.
@@ -727,10 +728,9 @@ pub async fn serve(
                     if std::error::Error::source(e)
                         .is_some_and(|cause| cause.is::<InvalidTarget>()) =>
                 {
-                    stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n400 Bad Request").await?;
-                    stream.shutdown().await
+                    Ok(true)
                 }
-                other => other.map_err(io::Error::other),
+                other => other.map(|()| false).map_err(io::Error::other),
             }
         }
     };
@@ -747,16 +747,33 @@ pub async fn serve(
                 }
             };
             if let Some(deadline) = deadline {
-                if !matches!(timeout_at(deadline, rx.changed()).await, Ok(Ok(()))) {
-                    break;
+                match timeout_at(deadline, rx.changed()).await {
+                    Err(_) => {
+                        let state = rx.borrow();
+                        return state.busy == 0
+                            && state.header_deadline == Some(deadline)
+                            && state
+                                .headers
+                                .as_ref()
+                                .is_some_and(deadlines::Headers::incomplete_line);
+                    }
+                    Ok(Err(_)) => return false,
+                    Ok(Ok(())) => (),
                 }
             } else if rx.changed().await.is_err() {
-                break;
+                return false;
             }
         }
     };
-    tokio::select! {
-        result = connection => result,
-        () = expiry => Ok(()),
+    let bad_request = tokio::select! {
+        result = connection => result?,
+        bad_request = expiry => bad_request,
+    };
+    if bad_request && !stream.unflushed() {
+        timeout_at(read_deadline(), async {
+            stream.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\n\r\n400 Bad Request").await?;
+            stream.shutdown().await
+        }).await??;
     }
+    Ok(())
 }

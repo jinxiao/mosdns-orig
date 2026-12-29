@@ -11,7 +11,8 @@ pub(super) struct Headers {
     after_post: bool,
     newline: bool,
     chunked: bool,
-    buffered: bool,
+    reused: bool,
+    buffered: usize,
 }
 
 impl Headers {
@@ -58,7 +59,7 @@ impl Headers {
         }
         if !self.chunked {
             self.line.inspect(&mut data[skip..n]);
-            self.buffered |= n > skip;
+            self.buffered = self.buffered.saturating_add(n - skip);
         }
         n
     }
@@ -72,16 +73,17 @@ impl Headers {
     ) -> Result<Option<String>, ()> {
         // Like net/http, tolerate up to four extra CR or LF bytes
         // immediately after a POST, including across fragmented reads.
-        let allowed = if self.after_post { 4 } else { 0 };
-        let leading = std::mem::take(&mut self.leading);
+        let excessive = self.excess_leading();
+        self.leading = 0;
         self.after_post = post;
         self.remaining = length.unwrap_or_default();
         self.chunked = length.is_none();
-        self.buffered = false;
+        self.reused = true;
+        self.buffered = 0;
         self.started = false;
         self.newline = false;
         let original = self.line.finish(target)?;
-        if leading > allowed {
+        if excessive {
             return Err(());
         }
         Ok(original)
@@ -90,10 +92,20 @@ impl Headers {
     pub fn body_complete(&mut self) {
         self.newline = false;
         self.chunked = false;
+        self.buffered = self.leading;
     }
 
-    pub fn buffered(&mut self) -> bool {
-        self.buffered
+    pub fn buffered(&self) -> bool {
+        // net/http waits under the idle timeout for Peek(4) on reuse.
+        self.buffered >= if self.reused { 4 } else { 1 }
+    }
+
+    fn excess_leading(&self) -> bool {
+        self.leading > if self.after_post { 4 } else { 0 }
+    }
+
+    pub fn incomplete_line(&self) -> bool {
+        self.buffered() && (self.excess_leading() || self.started && self.line.incomplete())
     }
 }
 

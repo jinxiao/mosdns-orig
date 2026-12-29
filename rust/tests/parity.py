@@ -4229,6 +4229,53 @@ $GENERATE 1-2 new$ A (
                                                               listen=f"127.0.0.1:{port}"))]
                 resolve(binary, plugins, [], exchange=exercise)
 
+    def test_http_partial_request_lines(self):
+        from contextlib import ExitStack
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        plugins = [sequence("main", "reject 3"), dict(type="http_server",
+                   args=dict(listen=f"127.0.0.1:{port}", idle_timeout=-1,
+                             entries=[dict(path="/dns", exec="main")]))]
+        request = b"GET /missing HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        error = (b"HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\n"
+                 b"Connection: close\r\n\r\n400 Bad Request")
+
+        def check(*_):
+            def read_first(reader):
+                self.assertTrue(reader.readline().startswith(b"HTTP/1.1 404 "))
+                while reader.readline().strip():
+                    pass
+                self.assertEqual(reader.read(19), b"404 page not found\n")
+
+            with ExitStack() as stack:
+                readers = []
+                for previous in (b"", request):
+                    for part in (b"GET", b"GET ", b"\n"*5, b"GET /dns", b"GET /dns HTTP/1.",
+                                 b"GET /bad%zz HTTP/1.1", b"GET /dns?x=%zz HTTP/1.1",
+                                 b"GET /dns HTTP/1.1", b"GET /dns HTTP/1.1\r", b"GET /dns HTTP/1.1\r\n"):
+                        client = stack.enter_context(socket.create_connection(("127.0.0.1", port), 3))
+                        client.sendall(previous + part)
+                        reader = stack.enter_context(client.makefile("rb"))
+                        if previous:
+                            read_first(reader)
+                        readers.append((client, reader, previous, part))
+                time.sleep(1.25)
+                for client, reader, previous, part in readers:
+                    if previous and len(part) < 4:
+                        # The idle limit is disabled. A three-byte prefix on
+                        # reuse must not start the one-second header timer.
+                        client.sendall(request[len(part):])
+                        read_first(reader)
+                    else:
+                        silent = part in (b"GET /dns HTTP/1.1", b"GET /dns HTTP/1.1\r\n",
+                                          b"GET /dns?x=%zz HTTP/1.1")
+                        expected = b"" if silent else error
+                        self.assertEqual(reader.read(), expected, (previous, part))
+
+        for binary in (GO, RUST):
+            resolve(binary, plugins, [], exchange=check)
+
     def test_http_server_idle_deadlines(self):
         from contextlib import ExitStack
         packet = struct.pack("!6H", 12, 256, 1, 0, 0, 0) + b"\x04test\0\0\1\0\1"
