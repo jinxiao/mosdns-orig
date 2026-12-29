@@ -160,7 +160,7 @@ fn process(
     peer: Peer,
     immediate: impl FnOnce(Peer, Vec<u8>),
 ) {
-    let Some(mut q) = Query::parse(packet) else {
+    let Some(mut q) = Query::parse_client(packet) else {
         return;
     };
     q.client = peer.ip();

@@ -2204,12 +2204,66 @@ class Parity(unittest.TestCase):
                     with self.subTest(binary=binary, kind=kind, prefix=prefix):
                         resolve(binary, plugins, [], exchange=lambda c, a: exchange(c, a, kind, prefix))
 
+    def test_client_dns_trailing_data(self):
+        with socket.socket() as tcp, socket.socket() as http:
+            tcp.bind(("127.0.0.1", 0))
+            http.bind(("127.0.0.1", 0))
+            addr = tcp.getsockname()
+            port = http.getsockname()[1]
+        plugins = [
+            sequence("main", "black_hole 192.0.2.1"),
+            dict(type="tcp_server", args=dict(entry="main", listen=f"127.0.0.1:{addr[1]}")),
+            dict(type="http_server", args=dict(listen=f"127.0.0.1:{port}",
+                                               entries=[dict(path="/dns", exec="main")])),
+        ]
+        opt = bytes.fromhex("00002904d0000000000000")
+        extra = bytes.fromhex("c00c0001000100000005000401020304")
+        def run(binary):
+            results = []
+            def send(client, udp):
+                with socket.create_connection(addr, timeout=2) as stream, stream.makefile("rb") as reader:
+                    web = HTTPConnection("127.0.0.1", port, timeout=3)
+                    try:
+                        for record in (b"", opt, extra):
+                            base = (struct.pack("!6H", 13, 256, 1, 0, 0, int(bool(record)))
+                                    + b"\x03abc\0\0\1\0\1" + record)
+                            for suffix in (b"", b"\0", opt, extra, b"discard-this-data"):
+                                packet = base + suffix
+                                client.sendto(packet, udp)
+                                answer = client.recv(2048)
+                                stream.sendall(struct.pack("!H", len(packet)) + packet)
+                                size, = struct.unpack("!H", reader.read(2))
+                                replies = [answer, reader.read(size)]
+                                wire = base64.urlsafe_b64encode(packet).rstrip(b"=").decode()
+                                for method in ("GET", "POST"):
+                                    if method == "GET":
+                                        web.request(method, "/dns?dns=" + wire,
+                                                    headers={"Accept": "application/dns-message"})
+                                    else:
+                                        web.request(method, "/dns", packet,
+                                                    {"Content-Type": "application/dns-message"})
+                                    response = web.getresponse()
+                                    self.assertEqual(response.status, 200)
+                                    replies.append(response.read())
+                                for reply in replies:
+                                    self.assertIn(socket.inet_aton("192.0.2.1"), reply)
+                                    self.assertNotIn(b"discard-this-data", reply)
+                                    self.assertEqual(reply[11], int(record == opt))
+                                    # Allow either a pointer or full owner name.
+                                    results.append((reply[:21], reply[-25:] if record == opt else reply[-14:]))
+                    finally:
+                        web.close()
+            resolve(binary, plugins, [], exchange=send)
+            return results
+        self.assertEqual(run(GO), run(RUST))
+
     def test_single_additional_record(self):
         original = b"\x05LoCal\x04TeSt\0"
         fields = bytes.fromhex("00010001")
         additional = struct.pack("!HHIH", 1, 1, 60, 4) + socket.inet_aton("192.0.2.23")
         cname = b"\x01b\0" + struct.pack("!HHI", 5, 1, 60)
         cases = [(b"\xc0\x0c" + additional, original + additional),
+                 (b"\xc0\x0c" + additional + b"discard-this-data", original + additional),
                  (cname + b"\0\x02\xc0\x0c", cname + struct.pack("!H", len(original)) + original)]
         # An absent ISDN subaddress is serialized as a second empty string.
         for kind, payload, expected_data in [

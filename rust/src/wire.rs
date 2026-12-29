@@ -301,7 +301,7 @@ impl Query<'static> {
 // RFC 3597 types carry opaque, compression-free RDATA. Never rewrite a
 // signed transaction.
 #[cold]
-fn ordinary_additional(packet: &[u8], end: usize) -> Option<Cow<'_, [u8]>> {
+fn ordinary_additional(packet: &[u8], end: usize, allow_trailing: bool) -> Option<Cow<'_, [u8]>> {
     use domain::{
         base::{ParsedRecord, ToName, rdata::ComposeRecordData},
         rdata::ZoneRecordData,
@@ -310,6 +310,11 @@ fn ordinary_additional(packet: &[u8], end: usize) -> Option<Cow<'_, [u8]>> {
     let mut decoder = Parser::from_ref(packet);
     decoder.advance(end).ok()?;
     let rr = ParsedRecord::parse(&mut decoder).ok()?;
+    if allow_trailing && decoder.remaining() != 0 {
+        // Reparse the record against the declared frame so no name
+        // pointer can reference discarded bytes. Only retry once.
+        return ordinary_additional(&packet[..packet.len() - decoder.remaining()], end, false);
+    }
     let kind = rr.rtype().to_int();
     if decoder.remaining() != 0
         || matches!(kind, 41 | 249 | 250)
@@ -423,6 +428,17 @@ fn ordinary_additional(packet: &[u8], end: usize) -> Option<Cow<'_, [u8]>> {
 
 impl<'a> Query<'a> {
     pub fn parse(b: &'a [u8]) -> Option<Self> {
+        Self::parse_frame(b, false)
+    }
+
+    // Like dns.Msg.Unpack, consume only the sections declared by the client.
+    // Trim before caching, forwarding, or interpreting any EDNS options.
+    // Internally generated probe queries still require exact sizes.
+    pub fn parse_client(b: &'a [u8]) -> Option<Self> {
+        Self::parse_frame(b, true)
+    }
+
+    fn parse_frame(b: &'a [u8], allow_trailing: bool) -> Option<Self> {
         // Like the Go entry handler, accept single-question requests,
         // including non-QUERY opcodes, but no answer or authority RRs. A first
         // QNAME cannot legitimately reference an earlier name in the packet.
@@ -446,22 +462,31 @@ impl<'a> Query<'a> {
         let end = p + 4;
         let tail = b.get(end..)?;
         let edns = b[11] != 0 && tail.starts_with(&[0, 0, 41]);
-        let mut raw = Cow::Borrowed(b);
+        let raw;
         let mut limit = 512;
         let mut dnssec = false;
         if edns {
-            if tail.len() < 11 || tail.len() != 11 + word(tail, 9) as usize {
+            if tail.len() < 11 {
                 return None;
             }
+            let size = 11 + usize::from(word(tail, 9));
+            if !allow_trailing && tail.len() != size {
+                return None;
+            }
+            let tail = tail.get(..size)?;
+            raw = Cow::Borrowed(&b[..end + size]);
             limit = limit.max(word(tail, 3) as usize).min(65507);
             dnssec = tail[7] & 128 != 0;
             if !crate::edns::valid(&tail[11..]) {
                 return None;
             }
         } else if b[11] != 0 {
-            raw = ordinary_additional(b, end)?;
-        } else if !tail.is_empty() {
-            return None;
+            raw = ordinary_additional(b, end, allow_trailing)?;
+        } else {
+            if !allow_trailing && !tail.is_empty() {
+                return None;
+            }
+            raw = Cow::Borrowed(&b[..end]);
         }
         Some(Self {
             raw,
@@ -481,7 +506,7 @@ impl<'a> Query<'a> {
         // OPT advertises UDP capacity only. TCP frames have a 16-bit length.
         Some(Self {
             limit: u16::MAX as usize,
-            ..Self::parse(b)?
+            ..Self::parse_client(b)?
         })
     }
     pub fn into_owned(self) -> Query<'static> {
@@ -1322,6 +1347,41 @@ mod tests {
             packet.extend(data);
             assert!(Query::parse(&packet).is_none(), "{kind} {data:?}");
         }
+    }
+
+    #[test]
+    fn client_discards_only_undeclared_bytes() {
+        let mut packet = b"\0\x01\x01\0\0\x01\0\0\0\0\0\0\x01A\0\0\x01\0\x01".to_vec();
+        let opt = [0, 0, 41, 4, 208, 0, 0, 0, 0, 0, 4, 0, 12, 0, 0];
+        let extra = [192, 12, 0, 1, 0, 1, 0, 0, 0, 5, 0, 4, 1, 2, 3, 4];
+        for record in [&[][..], &opt, &extra] {
+            packet.truncate(19);
+            packet[11] = u8::from(!record.is_empty());
+            packet.extend_from_slice(record);
+            for length in 0..packet.len() {
+                assert!(Query::parse_client(&packet[..length]).is_none());
+            }
+            let expected = Query::parse(&packet).unwrap().into_owned();
+            packet.extend_from_slice(b"discard-this-data");
+            assert!(Query::parse(&packet).is_none());
+            for q in [Query::parse_client(&packet), Query::parse_stream(&packet)] {
+                let q = q.unwrap();
+                assert_eq!(q.raw, expected.raw);
+                assert_eq!(q.client_options(), expected.client_options());
+                assert_eq!(q.flight_key(), expected.flight_key());
+                assert_eq!(
+                    q.cache_key(&mut [0; 278], Default::default()),
+                    expected.cache_key(&mut [0; 278], Default::default())
+                );
+            }
+        }
+        // An owner pointer into a trailing label must not make that label
+        // part of the declared frame.
+        packet.truncate(19);
+        packet.extend_from_slice(&extra);
+        packet[20] = packet.len() as u8;
+        packet.extend_from_slice(b"\x01b\0");
+        assert!(Query::parse_client(&packet).is_none());
     }
 
     #[test]

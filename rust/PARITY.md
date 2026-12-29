@@ -63,6 +63,10 @@
 
 [Rust CI](../.github/workflows/rust.yml) 对 GNU 和 musl 两种目标分别执行单测、Go 参考测试、启动检查与两组集成测试。Go 源码和依赖、Rust 代码与共享状态页资源变更都会触发。Linux 上可以用 `cargo test --locked systemd_offline -- --ignored` 独立复测生成的 systemd 单元，所有 systemctl 调用都使用临时根目录。
 
+### DNS 客户端请求边界
+
+`test_client_dns_trailing_data` 在 UDP、TCP、DoH GET 和 POST 上分别对照无附加记录、OPT、普通附加记录三种请求，每种测试五种尾部内容。只处理 DNS 头声明的记录，额外字节不会成为 EDNS 选项。重定向后核对上游实际收到的请求。单测还检查缓存键、并发合并键、截断的记录和指向多余字节的属主名指针。
+
 ### 序列规则参数
 
 逐项对照 260 组内联匹配器和动作的 `config check` 结果。包括带符号整数、溢出、TTL 范围、十六进制浮点、空参数和多余参数。与 Go 相同，空 qname 不匹配任何名称，_true、_false、has_resp、has_wanted_ans、accept、return、drop_resp、prefer_ipv4 和 prefer_ipv6 忽略额外参数，query_trace 仍拒绝额外参数。双端查询验证稀疏和密集的 qtype 列表、值越界时不截断、带符号零、确定性概率、匹配后的响应处理与跳转返回。另用 Rust 单测逐项核对六种列表在全部 65,536 个字段值上的匹配结果。另对照 162 组分隔符、反向匹配和插件引用，实际查询检查带空格的跳转标签、参数内的制表符、命名插件的额外参数及状态图展示。
