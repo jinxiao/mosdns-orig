@@ -405,6 +405,15 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
         ) {
             ensure!(stack.len() < budget.max_depth, "YAML nesting too deep");
         }
+        // go-yaml decodes collections by their node kind regardless of
+        // scalar tags. Remove just the tag before the typed pass, leaving
+        // anchors, children and their own tags for normal validation.
+        if matches!(
+            event,
+            Event::MappingStart { tag: Some(_), .. } | Event::SequenceStart { tag: Some(_), .. }
+        ) {
+            edits.replace(span.tag_span().context("missing YAML collection tag")?, "")?;
+        }
         if let Some(tree) = &mut text
             && (idx >= budget.max_nodes
                 || stack.len() + 1 >= budget.max_depth
@@ -446,6 +455,11 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
             Role::Value
         };
         match event {
+            Event::DocumentStart {
+                version: Some(v), ..
+            } => {
+                ensure!(v.major == 1 && v.minor == 1, "incompatible YAML version");
+            }
             // Go's yaml.Unmarshal consumes a single document. Use its
             // actual parser boundary so --- in a quoted or block scalar
             // remains data and subsequent documents cannot affect settings.

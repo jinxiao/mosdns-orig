@@ -251,6 +251,8 @@ JSON、YAML 和 TOML 的配置键转为小写，列表以外的点分路径可�
 
 `test_yaml_large_text_runtime` 对照包含 4,098 条 hosts 规则的 YAML 文件，验证首尾规则、引号、转义、末尾布尔值和重复键。加载至少 16 KiB 的纯文本配置时，Rust 复用第一次扫描得到的字符串。含类型转换、别名、标签或合并的配置仍由完整解析器处理。
 
+`test_yaml_collection_tags` 对照 17 组配置的检查和 JSON 转换。显式版本声明只接受 YAML 1.1。映射和列表按实际结构读取，保留锚点、合并和子项的标量类型检查。重复键和无效整数仍会报错。
+
 `test_yaml_document_boundary` 比较多个文档、空文档、文档结束标记、不完整的后续文档、CRLF 和标量内的分隔符。首个文档出错时仍拒绝。`test_yaml_document_controls` 检查后续原文中禁用的控制字符，与合法转义区分。另用 `test_yaml_document_runtime` 通过 include 加载含两条不同地址的两个文档，核对只返回第一个文档指定的地址。
 
 `test_yaml_scalar_tags` 检查自定义标签随标量保留文本、单独的 `!` 保留隐式类型推断，以及标签指令、别名、合并键、空值和带标签的列表。集合标签不会让列表元素全部变成字符串。

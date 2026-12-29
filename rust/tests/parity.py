@@ -6004,6 +6004,44 @@ plugins:
                     result = resolve(binary, [], [("a.test", 1)], settings=dict(include=[str(src)]))
                     self.assertEqual(result[0][-1][-1], socket.inet_aton("192.0.2.1"))
 
+    def test_yaml_collection_tags(self):
+        # Only scalar nodes use a scalar tag to select their type.
+        cases = [
+            ("!!str {plugins: []}", True),
+            ("plugins: !!map []", True),
+            ("plugins: !!str\n  - type: hosts\n    tag: local", True),
+            ("plugins: !!int [!!bool {type: hosts, tag: local}]", True),
+            ("plugins: !!null [!!binary {type: hosts, tag: local}]", True),
+            ("plugins: !!seq [!!map {type: hosts, tag: local}]", True),
+            ("plugins: &list !!str [&item !!int {type: hosts, tag: local}]", True),
+            ("plugins: !!timestamp [!!int {<<: !!bool {type: hosts}, tag: local}]", True),
+            ("plugins: !!str [{type: hosts, args: !!seq {entries: !!float ['x.test 192.0.2.1']}}]", True),
+            ("plugins: !!binary [{type: hosts, tag: local, tag: second}]", False),
+            ("plugins: !!int [{type: hosts, tag: !!int never}]", False),
+            ("%TAG !g! tag:yaml.org,2002:\n---\nplugins: !g!int [!g!bool {type: hosts}]", True),
+            ("log: !!str\n  level: info\nplugins: []", True),
+            ("%YAML 1.1\n---\nplugins: []", True),
+            ("%YAML 1.2\n---\nplugins: []", False),
+            ("plugins: []\n...\n%YAML 1.2\n---\nplugins: []", True),
+            ("# %YAML 1.2\nplugins: [{type: hosts, tag: '%YAML 1.2'}]", True),
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "test.yml"
+            for index, (text, valid) in enumerate(cases):
+                src.write_text(text + "\n")
+                results = []
+                for i, binary in enumerate((GO, RUST)):
+                    dest = src.with_name(f"out{index}-{i}.json")
+                    for args in [("check", "-c", src), ("conv", "-i", src, "-o", dest)]:
+                        with self.subTest(case=index, binary=binary, cmd=args[0]):
+                            result = subprocess.run([binary, "config", *args], env=ENV,
+                                                    capture_output=True, timeout=5)
+                            self.assertEqual(result.returncode == 0, valid, result.stderr)
+                    if valid:
+                        results.append(json.loads(dest.read_bytes()))
+                if valid:
+                    self.assertEqual(*results, text)
+
     def test_yaml_scalar_tags(self):
         with tempfile.TemporaryDirectory() as folder:
             src = Path(folder) / "values.yml"
