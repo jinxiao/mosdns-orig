@@ -43,6 +43,65 @@ pub fn integer(text: &str) -> Option<i128> {
     })
 }
 
+// Go's default %v for float64 uses shortest, round-to-even digits and
+// switches to scientific notation outside decimal exponents -4..=5.
+// Reuse Ryū's digits rather than rounding the mantissa a second time.
+pub fn float(out: &mut String, value: f64) {
+    use std::fmt::Write;
+    if value.is_nan() {
+        out.push_str("NaN");
+        return;
+    }
+    if value.is_sign_negative() {
+        out.push('-');
+    }
+    if value.is_infinite() {
+        out.push_str(if value.is_sign_negative() {
+            "Inf"
+        } else {
+            "+Inf"
+        });
+        return;
+    }
+    let mut buffer = ryu::Buffer::new();
+    let text = buffer.format_finite(value.abs());
+    let text = text.strip_suffix(".0").unwrap_or(text);
+    if let Some((digits, exp)) = text.split_once('e') {
+        out.push_str(digits);
+        out.push('e');
+        let sign = if exp.starts_with('-') { '-' } else { '+' };
+        out.push(sign);
+        let exp = exp.trim_start_matches(['-', '+']);
+        if exp.len() == 1 {
+            out.push('0');
+        }
+        out.push_str(exp);
+    } else if let Some(digits) = text.strip_prefix("0.0000") {
+        // Ryū uses fixed-point notation down to 1e-5.
+        out.push_str(&digits[..1]);
+        if digits.len() > 1 {
+            out.push('.');
+            out.push_str(&digits[1..]);
+        }
+        out.push_str("e-05");
+    } else if value.abs() >= 1e6 {
+        let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+        let rest = whole[1..].trim_end_matches('0');
+        out.push_str(&whole[..1]);
+        if !fraction.is_empty() {
+            out.push('.');
+            out.push_str(&whole[1..]);
+            out.push_str(fraction);
+        } else if !rest.is_empty() {
+            out.push('.');
+            out.push_str(rest);
+        }
+        write!(out, "e+{:02}", whole.len() - 1).unwrap();
+    } else {
+        out.push_str(text);
+    }
+}
+
 // encoding/json uses the shortest round-tripping digits, with fixed-point
 // notation for 1e-6 <= |x| < 1e21. Ryū uses different cutoffs, so shift
 // its decimal point without rounding the significand a second time.

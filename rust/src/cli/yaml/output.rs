@@ -313,7 +313,7 @@ fn node(out: &mut String, v: &Value, depth: usize, step: usize) -> Result<()> {
                     ".inf"
                 });
             } else {
-                super::super::dotenv::float(out, f);
+                crate::scalar::float(out, f);
             }
         }
         Value::Number(n) => write!(out, "{n}")?,

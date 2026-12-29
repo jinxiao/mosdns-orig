@@ -666,6 +666,12 @@ class Parity(unittest.TestCase):
                                 self.assertNotIn(b"\nname:", frame)
                         else:
                             self.assertIn(b'mosdns_metrics_collector_query_total{name="count"} 0\n', body)
+                            # Compare the exact spelling for the inherited memory limit,
+                            # including the unlimited sentinel, in both text versions.
+                            if sys.platform == "linux" and os.access("/proc/self/limits", os.R_OK):
+                                limit, = [line for line in body.splitlines()
+                                          if line.startswith(b"process_virtual_memory_max_bytes ")]
+                                results[-1] += (limit,)
                         if binary == RUST:
                             self.assertIn(b"tokio_alive_tasks", body)
                 finally:

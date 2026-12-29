@@ -33,7 +33,7 @@ impl Format {
 
     fn encode(self, families: &[MetricFamily], data: &mut impl Write) -> anyhow::Result<()> {
         match self {
-            Self::Plain(_) => TextEncoder::new().encode(families, data)?,
+            Self::Plain(_) => plain(families, data)?,
             Self::Binary => ProtobufEncoder::new().encode(families, data)?,
             Self::Text | Self::Compact => {
                 for family in families {
@@ -47,6 +47,58 @@ impl Format {
         }
         Ok(())
     }
+}
+
+// Keep prometheus's escaping and histogram layout. Its text encoder prints
+// floats in fixed notation, while expfmt uses strconv's shortest %g form.
+// Reuse scratch space across families, including when streaming into gzip.
+fn plain(families: &[MetricFamily], data: &mut impl Write) -> anyhow::Result<()> {
+    let encoder = TextEncoder::new();
+    let mut text = String::new();
+    let mut number = String::new();
+    for family in families {
+        text.clear();
+        encoder.encode_utf8(std::slice::from_ref(family), &mut text)?;
+        let mut written = 0;
+        let mut offset = 0;
+        for line in text.split_inclusive('\n') {
+            let start = offset;
+            offset += line.len();
+            let Some((prefix, value)) = sample_value(line) else {
+                continue;
+            };
+            // Most counters and buckets are already short decimal integers.
+            if value.len() <= 6 && value.bytes().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let value_f64 = value.parse::<f64>()?;
+            number.clear();
+            if value_f64 == 0. {
+                number.push('0');
+            } else {
+                crate::scalar::float(&mut number, value_f64);
+            }
+            if number != value {
+                let pos = start + prefix.len();
+                data.write_all(&text.as_bytes()[written..pos])?;
+                data.write_all(number.as_bytes())?;
+                written = pos + value.len();
+            }
+        }
+        data.write_all(&text.as_bytes()[written..])?;
+    }
+    Ok(())
+}
+
+// A label value may itself contain spaces and closing braces. The final
+// closing brace always belongs to the label set. Leave timestamps alone.
+fn sample_value(line: &str) -> Option<(&str, &str)> {
+    if line.starts_with('#') {
+        return None;
+    }
+    let end = line.rfind("} ").map(|i| i + 1).or_else(|| line.find(' '))?;
+    let (prefix, fields) = line.split_at(end + 1);
+    Some((prefix, fields.split_ascii_whitespace().next()?))
 }
 
 fn second(tail: &str, delimiter: char) -> Option<&str> {
@@ -206,4 +258,48 @@ pub(super) fn render(headers: &HeaderMap, families: &[MetricFamily]) -> anyhow::
         );
     }
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use prometheus::{GaugeVec, Opts, core::Collector};
+
+    #[test]
+    fn plain_sample_numbers() {
+        let gauges = GaugeVec::new(Opts::new("sample", "Includes 1000000"), &["name"]).unwrap();
+        let mut expected = vec![];
+        for (i, (n, text)) in [
+            (0.0001, "0.0001"),
+            (0.00001, "1e-05"),
+            (999999., "999999"),
+            (1e6, "1e+06"),
+            (1.25e10, "1.25e+10"),
+            (-0., "0"),
+            (f64::INFINITY, "+Inf"),
+            (f64::NEG_INFINITY, "-Inf"),
+            (f64::NAN, "NaN"),
+            (u64::MAX as f64, "1.8446744073709552e+19"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let name = format!("a }} 1000000 {i}");
+            gauges.with_label_values(&[&name]).set(n);
+            expected.push(format!("sample{{name=\"{name}\"}} {text} 1234567890"));
+        }
+        let mut families = gauges.collect();
+        for metric in &mut families[0].metric {
+            metric.set_timestamp_ms(1234567890);
+        }
+        let mut buf = Vec::new();
+        plain(&families, &mut buf).unwrap();
+        let output = String::from_utf8(buf).unwrap();
+        let mut lines = output.lines();
+        assert_eq!(lines.next(), Some("# HELP sample Includes 1000000"));
+        assert_eq!(lines.next(), Some("# TYPE sample gauge"));
+        let mut samples: Vec<_> = lines.collect();
+        samples.sort_unstable();
+        assert_eq!(samples, expected);
+    }
 }
