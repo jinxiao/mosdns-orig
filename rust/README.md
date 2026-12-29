@@ -175,7 +175,7 @@ TCP 和 DoT 配置 enable_pipeline 为 true，或使用 tcp+pipeline:// 和 tls+
 
 用 `GET /metrics` 抓取指标。命名缓存按 tag 统计，forward 为插件统计整体失败次数，并为有标签的上游按 tag 和 upstream 统计连接、请求、超时、取消、健康状态与延迟。把 `metrics_collector incoming` 放在序列开头，可按 name 统计后续规则的请求量、处理中的请求数、失败数和有应答请求的毫秒延迟分布。Linux 还提供进程指标。Tokio 运行时按 worker 暴露 tokio_alive_tasks 和 tokio_global_queue_depth，支持 64 位原子操作的平台还提供 tokio_worker_busy_seconds_total 和 tokio_worker_parks_total。
 
-`/metrics` 默认返回 Prometheus 0.0.4 文本。通过 `Accept` 也可以请求 1.0.0 文本或 `application/vnd.google.protobuf; proto=io.prometheus.client.MetricFamily; encoding=delimited`。Protobuf 还支持 `encoding=text` 和 `encoding=compact-text`。需要压缩时发送 `Accept-Encoding: gzip`。同时请求多种格式时，建议显式指定版本和权重。超过 12 项且带有冲突权重的通配符列表可能与 Go 选择不同。
+`/metrics` 默认返回 Prometheus 0.0.4 文本。通过 `Accept` 也可以请求 1.0.0 文本或 `application/vnd.google.protobuf; proto=io.prometheus.client.MetricFamily; encoding=delimited`。Protobuf 还支持 `encoding=text` 和 `encoding=compact-text`。需要压缩时发送 `Accept-Encoding: gzip`。同时请求多种格式时，建议显式指定版本和权重。通配符与权重发生冲突时，按 Go 1.27.5 和 goautoneg 的比较顺序选择。已对照包含最多 90 项的 HTTP 请求。排序代码改编自 Go 标准库，分发时请保留 [Go 许可声明](GO-SORT-LICENSE)。
 
 在支持 64 位原子操作的 Linux 上，设置 `MOSDNS_PPROF=1` 并将 `api.http` 绑定到回环地址，可从本机打开 `/debug/pprof/`。它会暴露启动参数、函数名称和地址，请只在可信的本地环境按需开启，避免通过代理公开。musl 静态版提供工作线程追踪与启动参数。Linux GNU 的 x86-64 和 AArch64 构建还支持以下采样功能。CPU 采样独占 SIGPROF 和 ITIMER_PROF，请勿与使用同一信号或计时器的其他分析器同时运行。
 
