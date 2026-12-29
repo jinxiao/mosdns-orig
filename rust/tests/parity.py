@@ -848,6 +848,17 @@ class Parity(unittest.TestCase):
                     self.assertIn(";; ANSWER SECTION:", expected[i*2+1])
                     self.assertEqual(actual[i*2:i*2+2], expected[i*2:i*2+2])
 
+    def test_caa_tag_octets(self):
+        # The resolver relays properties without interpreting tag syntax.
+        # Include tags outside the issuer parser's ASCII / 15 byte limit.
+        tags = [b"issue", b"IssueWild", b"x-vendor-tag", b"", b"a"*15,
+                b"a"*16, b"a"*255, b"\xff\x00", b"example.org"]
+        cases = [(257, bytes([flag, len(tag)]) + tag + b"example.test")
+                 for tag in tags for flag in (0, 128, 255)]
+        self.compare_debug_print_records(cases, check_body=True)
+        # Use opaque values in all three sections and a non-standard tag.
+        self.check_target_case(257, b"\x80\x0cx-vendor-tag", [b""] * 3)
+
     def test_caa_response_octets(self):
         opt = bytes.fromhex("00002904b0000000000000")
         dnssec = bytes.fromhex("00002904b0000080000000")
@@ -1373,7 +1384,9 @@ class Parity(unittest.TestCase):
             for binary in (GO, RUST):
                 for kind, prefix in [(256, struct.pack("!HH", 1, 2)),
                                      (257, b"\x80\x05issue"),
-                                     (257, b"\0\x09IssueWild")]:
+                                     (257, b"\0\x09IssueWild"),
+                                     (257, b"\x80\x0cx-vendor-tag"),
+                                     (257, b"\x01\x02\xff\0")]:
                     with self.subTest(binary=binary, kind=kind, prefix=prefix):
                         resolve(binary, plugins, [], exchange=lambda c, a: exchange(c, a, kind, prefix))
 

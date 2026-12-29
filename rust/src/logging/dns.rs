@@ -122,6 +122,12 @@ pub(super) fn message(
                 .ok()?;
                 continue;
             }
+            if kind == 257 {
+                write!(out, "{}\tCAA\t", class_name(rr.class().to_int())).ok()?;
+                rdata::caa(&mut out, data)?;
+                out.push('\n');
+                continue;
+            }
             let record = rr.to_record::<ZoneRecordData<_, _>>().ok()??;
             if crate::wire::opaque_type(kind) && matches!(record.data(), ZoneRecordData::Unknown(_))
             {

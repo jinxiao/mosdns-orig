@@ -287,6 +287,16 @@ fn ordinary_additional(packet: &[u8], end: usize) -> Option<Cow<'_, [u8]>> {
         out.resize(out.len() + len, 0);
         return Some(Cow::Owned(out));
     }
+    if kind == 257 {
+        // The zone parser restricts CAA tags to alphanumeric text. The
+        // DNS wire format carries a length-prefixed byte string instead.
+        extra::caa_fields(data)?;
+        let mut out = Vec::with_capacity(packet.len());
+        out.extend_from_slice(&packet[..end]);
+        rr.owner().compose(&mut out).ok()?;
+        out.extend_from_slice(&packet[packet.len() - data.len() - 10..]);
+        return (out.len() + 11 <= usize::from(u16::MAX)).then_some(Cow::Owned(out));
+    }
     let record = rr.to_record::<ZoneRecordData<_, _>>().ok()??;
     // Transparent data must be relocatable or opaque to the reference decoder.
     let opaque = matches!(record.data(), ZoneRecordData::Unknown(_));
@@ -1131,6 +1141,8 @@ mod tests {
             (109, &[0; 9]),
             (128, &[0]),
             (256, &[0; 3]),
+            (257, &[0]),
+            (257, &[0, 2, 65]),
             (260, &[0, 0x83, 192, 12]),
             (260, &[0, 1, 127, 0, 0]),
             (260, &[0, 4, 0]),

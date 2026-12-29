@@ -1,4 +1,4 @@
-//! A DNS forwarder treats NAPTR flags and ALPN identifiers as octets.
+//! A DNS forwarder treats CAA tags, NAPTR flags and ALPN identifiers as octets.
 //! Go relays these even outside Hickory's accepted character set.
 //! Keep Hickory's normal message decoder on the common path.
 use super::word;
@@ -96,6 +96,17 @@ fn read_octets(src: &mut BinDecoder<'_>) -> Option<Record> {
         return None;
     }
     let value = match kind {
+        RecordType::CAA => {
+            // A forwarding resolver need not recognize an issuer property.
+            // Keep flags, tag and value verbatim. These fields cannot contain
+            // DNS name pointers, but the length octet must fit this RDATA.
+            let body = src.read_slice(size).ok()?.unverified();
+            super::extra::caa_fields(body)?;
+            RData::Unknown {
+                code: kind,
+                rdata: NULL::with(body.to_vec()),
+            }
+        }
         RecordType::NAPTR => read_naptr(src, size)?,
         RecordType::SVCB | RecordType::HTTPS => {
             let body = src.read_slice(size).ok()?.unverified();
@@ -246,6 +257,19 @@ mod tests {
             invalid.extend((value.len() as u16).to_be_bytes());
             invalid.extend(value);
             assert!(binding(&invalid, true).is_none());
+        }
+    }
+
+    #[test]
+    fn caa_tags_are_bounded_by_their_record() {
+        let mut data = b"\0\x01\x81\x80\0\x01\0\x01\0\0\0\x01\x01A\0\x01\x01\0\x01".to_vec();
+        data.extend_from_slice(b"\xc0\x0c\x01\x01\0\x01\0\0\0\x3c\0\x05\x80\x03x-y");
+        let end = data.len();
+        data.extend_from_slice(b"\0\0\x29\x04\xb0\0\0\0\0\0\0");
+        assert_eq!(decode_message(&data).unwrap().to_vec().unwrap(), data);
+        for n in [4, 5, 15, 255] {
+            data[end - 4] = n;
+            assert!(decode_message(&data).is_err());
         }
     }
 

@@ -48,6 +48,12 @@ pub(crate) fn empty_len(kind: u16) -> Option<usize> {
     })
 }
 
+// Forwarders do not need to recognize the property name. Bound both
+// fields by this record, with no interpretation of the policy value.
+pub(crate) fn caa_fields(data: &[u8]) -> Option<(&[u8], &[u8])> {
+    data.get(2..)?.split_at_checked(usize::from(data[1]))
+}
+
 pub(super) fn rrset_sig(data: &[u8]) -> bool {
     let Some(rest) = data.get(18..) else {
         return false;

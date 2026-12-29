@@ -348,13 +348,6 @@ pub(super) fn special(
                 write!(out, "{b:02x}").ok()?;
             }
         }
-        257 if data.len() >= 2 => {
-            let (tag, value) = data[2..].split_at_checked(usize::from(data[1]))?;
-            write!(out, "{} ", data[0]).ok()?;
-            escaped(out, tag, Quoting::Text);
-            out.push_str(" \"");
-            quoted_octets(out, value);
-        }
         256 if data.len() >= 4 => {
             write!(out, "{} {} \"", word(data, 0), word(data, 2)).ok()?;
             let target = match spelling {
@@ -366,6 +359,15 @@ pub(super) fn special(
         _ => return Some(false),
     }
     Some(true)
+}
+
+pub(super) fn caa(out: &mut String, data: &[u8]) -> Option<()> {
+    let (tag, value) = crate::wire::extra::caa_fields(data)?;
+    write!(out, "{} ", data[0]).ok()?;
+    escaped(out, tag, Quoting::Text);
+    out.push_str(" \"");
+    quoted_octets(out, value);
+    Some(())
 }
 
 // Go presents CAA values and URI targets as escaped octet strings.
