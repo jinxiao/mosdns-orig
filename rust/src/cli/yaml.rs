@@ -1,0 +1,274 @@
+//! Resolve exceptional Go YAML spellings before Serde discards scalar style.
+//! Use the same parser as serde-saphyr. Only splice complete, unescaped plain
+//! tokens and generate numeric literals or escaped strings, never YAML syntax.
+use anyhow::{Result, ensure};
+use serde_saphyr::granit_parser::{Event, Parser, ScalarStyle, Span};
+use serde_yaml_ng::Value;
+use std::{borrow::Cow, collections::HashMap};
+
+enum Number {
+    Integer(i128),
+    Float(f64),
+    Text,
+}
+
+fn number(raw: &str) -> Option<Number> {
+    use crate::scalar;
+    let clean: Cow<'_, str> = match raw.as_bytes().first()? {
+        // A leading dot goes directly through strconv.ParseFloat, which
+        // only accepts separators between digits. Other numbers in Go
+        // yaml/v3 have all underscores stripped before type resolution.
+        b'.' => scalar::float_literal(raw)?.1,
+        b'0'..=b'9' | b'+' | b'-' if raw.contains('_') => raw.replace('_', "").into(),
+        b'0'..=b'9' | b'+' | b'-' => raw.into(),
+        _ => return None,
+    };
+    let integer = scalar::integer(&clean).or_else(|| {
+        // yaml/v3 retries binary and octal with the prefix stripped.
+        let (digits, radix) = clean
+            .strip_prefix("0b")
+            .map(|s| (s, 2))
+            .or_else(|| clean.strip_prefix("0o").map(|s| (s, 8)))?;
+        i64::from_str_radix(digits, radix).ok().map(i128::from)
+    });
+    if let Some(n) = integer
+        && (i64::try_from(n).is_ok() || (!clean.starts_with('+') && u64::try_from(n).is_ok()))
+    {
+        return Some(Number::Integer(n));
+    }
+    // Failed octal (08, 09) and overflowing decimals fall back to float.
+    // Never treat Rust's inf or NaN spellings as decimal floats.
+    if clean
+        .bytes()
+        .all(|b| matches!(b, b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'))
+    {
+        let n: f64 = clean.parse().ok()?;
+        return Some(if n.is_finite() {
+            Number::Float(n)
+        } else {
+            Number::Text
+        });
+    }
+    let digits = clean.strip_prefix(['-', '+']).unwrap_or(&clean);
+    let radix = match digits.as_bytes() {
+        [b'0', b'x' | b'X', ..] => 16,
+        [b'0', b'o' | b'O', ..] => 8,
+        [b'0', b'b' | b'B', ..] => 2,
+        _ => return None,
+    };
+    (digits.len() > 2 && digits[2..].chars().all(|c| c.is_digit(radix))).then_some(Number::Text)
+}
+
+fn literal(raw: &str, int: bool, float: bool) -> Result<Option<String>> {
+    if !int && !float && matches!(raw, "true" | "True" | "TRUE" | "false" | "False" | "FALSE") {
+        return Ok(Some(raw.to_lowercase()));
+    }
+    let n = number(raw);
+    if int {
+        ensure!(
+            matches!(n, Some(Number::Integer(_))),
+            "invalid YAML integer"
+        );
+    }
+    Ok(match n {
+        Some(Number::Integer(n)) if float => {
+            // Go accepts a signed integer as !!float but rejects uint64.
+            ensure!(i64::try_from(n).is_ok(), "invalid YAML float");
+            Some(ryu::Buffer::new().format_finite(n as f64).to_owned())
+        }
+        Some(Number::Integer(n)) => Some(n.to_string()),
+        Some(Number::Float(n)) => Some(ryu::Buffer::new().format_finite(n).to_owned()),
+        Some(Number::Text) if !float => Some(serde_json::to_string(raw)?),
+        _ if float => {
+            ensure!(
+                matches!(raw, ".nan" | ".NaN" | ".NAN")
+                    || matches!(
+                        raw.strip_prefix(['+', '-']).unwrap_or(raw),
+                        ".inf" | ".Inf" | ".INF"
+                    ),
+                "invalid YAML float"
+            );
+            None
+        }
+        _ => None,
+    })
+}
+
+struct Edits<'a> {
+    data: &'a str,
+    output: String,
+    last: usize,
+    bytes: usize,
+}
+
+impl Edits<'_> {
+    fn charge(&mut self, count: usize) -> Result<()> {
+        ensure!(count <= self.bytes, "YAML scalar budget exceeded");
+        self.bytes -= count;
+        Ok(())
+    }
+
+    fn replace(&mut self, span: Span, new: &str) -> Result<()> {
+        let Some(range) = span.byte_range() else {
+            anyhow::bail!("missing YAML source range");
+        };
+        ensure!(
+            range.start >= self.last && span.slice(self.data).is_some(),
+            "invalid YAML source range"
+        );
+        self.output.push_str(&self.data[self.last..range.start]);
+        self.output.push_str(new);
+        // For literal and folded blocks the parser spans the body, its
+        // final line break and even the indentation of the next field.
+        // Leave all trailing layout in the source stream.
+        self.last = range.start
+            + self.data[range]
+                .trim_end_matches([' ', '\t', '\r', '\n'])
+                .len();
+        Ok(())
+    }
+}
+
+// Resolve merges at parse time, while a plain << key can still be
+// distinguished from quoted text. Keep Go's booleans and octal integers.
+// Do not include a configuration excerpt in parser diagnostics.
+fn read_yaml(data: &str) -> Result<Value> {
+    let options = serde_saphyr::options! {
+        // Long sequences can legitimately reuse the same scalar hundreds
+        // of times. Keep the absolute alias, replay, byte and depth limits.
+        budget: serde_saphyr::budget! { enforce_alias_anchor_ratio: false },
+        strict_booleans: true,
+        legacy_octal_numbers: true,
+        with_snippet: false,
+        non_finite_float_policy: serde_saphyr::NonFiniteFloatPolicy::PassThrough,
+    };
+    // Go checks duplicate keys before expanding merges, including quoted
+    // or escaped spellings of the same key. Expansion consumes the << key.
+    // An explicit !!merge tag can also mark an escaped quoted scalar.
+    if data.contains("<<") || (data.contains('!') && data.contains('\\')) {
+        let mut literal = options.clone();
+        literal.merge_keys = serde_saphyr::MergeKeyPolicy::AsOrdinary;
+        serde_saphyr::from_str_with_options::<Value>(data, literal)?;
+    }
+    Ok(serde_saphyr::from_str_with_options(data, options)?)
+}
+
+pub(crate) fn parse(data: &str) -> Result<Value> {
+    let budget = serde_saphyr::Budget::default();
+    let mut edits = Edits {
+        data,
+        output: String::new(),
+        last: 0,
+        bytes: budget.max_total_scalar_bytes,
+    };
+    let mut aliases = 0;
+    let mut anchors: HashMap<usize, (bool, String)> = HashMap::new();
+    let mut depth = 0;
+    let mut key = false;
+    for (idx, item) in Parser::new_from_str(data).enumerate() {
+        ensure!(idx < budget.max_events, "too many YAML events");
+        let (event, span) = item.map_err(|_| anyhow::anyhow!("invalid YAML"))?;
+        if depth == 1 && event.is_node() {
+            key = !key;
+        }
+        let root_key = depth == 1 && key;
+        match event {
+            Event::MappingStart { .. } | Event::SequenceStart { .. } => depth += 1,
+            Event::MappingEnd { .. } | Event::SequenceEnd { .. } => depth -= 1,
+            Event::Alias { anchor_id, .. } => {
+                aliases += 1;
+                ensure!(aliases <= budget.max_aliases, "too many YAML aliases");
+                if let Some((is_key, other)) = anchors.get(&anchor_id)
+                    && *is_key != root_key
+                {
+                    edits.charge(other.len())?;
+                    edits.replace(span, other)?;
+                }
+            }
+            Event::Scalar {
+                value,
+                tag,
+                style,
+                anchor_id,
+                ..
+            } => {
+                edits.charge(value.len())?;
+                let int = tag
+                    .as_ref()
+                    .is_some_and(|t| t.is_yaml_core_schema_tag("int"));
+                let float = tag
+                    .as_ref()
+                    .is_some_and(|t| t.is_yaml_core_schema_tag("float"));
+                let plain = matches!(
+                    style,
+                    ScalarStyle::Plain {
+                        implicit: false,
+                        ..
+                    }
+                );
+                if !int
+                    && !float
+                    && (tag.is_some() || !plain || span.slice(data) != Some(value.as_ref()))
+                {
+                    continue;
+                }
+                // Leave the common short decimal spellings to serde-saphyr.
+                if !root_key
+                    && anchor_id == 0
+                    && !int
+                    && !float
+                    && value.len() < 19
+                    && !value.contains(['_', 'e', 'E'])
+                    && !value
+                        .strip_prefix(['+', '-'])
+                        .unwrap_or(&value)
+                        .starts_with('0')
+                {
+                    continue;
+                }
+                let Some(literal) = literal(&value, int, float)? else {
+                    continue;
+                };
+                // Viper reads the root into map[string]any. Only scalar
+                // aliases crossing that boundary need a different spelling.
+                // Keep collections and all other aliases in the YAML parser.
+                let (new, other) = if root_key {
+                    (serde_json::to_string(&value)?, Some(literal))
+                } else {
+                    (
+                        literal,
+                        (anchor_id != 0)
+                            .then(|| serde_json::to_string(&value))
+                            .transpose()?,
+                    )
+                };
+                if anchor_id != 0
+                    && let Some(other) = other
+                {
+                    ensure!(anchors.len() < budget.max_anchors, "too many YAML anchors");
+                    anchors.insert(anchor_id, (root_key, other));
+                }
+                if root_key && let Some(tag) = span.tag_span() {
+                    edits.replace(tag, "")?;
+                }
+                if span.slice(data) != Some(&new) {
+                    edits.charge(new.len().saturating_sub(value.len()))?;
+                    edits.replace(span, &new)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    let input = if edits.last == 0 {
+        data
+    } else {
+        edits.output.push_str(&data[edits.last..]);
+        &edits.output
+    };
+    let mut value = read_yaml(input)?;
+    if let Some(map) = value.as_mapping_mut() {
+        // A null key cannot be decoded into Go's string-keyed root.
+        map.remove(Value::Null);
+    }
+    Ok(value)
+}

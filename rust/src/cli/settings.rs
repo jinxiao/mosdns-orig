@@ -13,6 +13,7 @@ const MAX_PARENTS: usize = 100_000;
 pub(crate) enum Target {
     Load,
     Yaml,
+    Json,
     Toml,
     Other,
 }
@@ -35,8 +36,15 @@ pub(crate) fn lowercase(map: &mut Mapping) -> Result<()> {
     }
     let mut normalized = Mapping::with_capacity(map.len());
     for (key, value) in std::mem::take(map) {
-        let Value::String(mut key) = key else {
-            anyhow::bail!("expected a configuration key");
+        // Nested YAML keys are resolved before Viper converts them to
+        // strings. This also applies when a key is a scalar alias.
+        let mut key = match key {
+            Value::String(s) => s,
+            Value::Bool(b) => b.to_string(),
+            Value::Null => String::new(),
+            Value::Number(n) if n.is_f64() => n.as_f64().unwrap().to_string(),
+            Value::Number(n) => n.to_string(),
+            _ => anyhow::bail!("expected a configuration key"),
         };
         if key.is_ascii() {
             key.make_ascii_lowercase();
@@ -121,6 +129,12 @@ fn visit(
             for child in seq {
                 visit(child, target, json, false, depth + 1, remaining)?;
             }
+        }
+        Value::Number(n) if target == Target::Json && n.is_f64() => {
+            ensure!(
+                n.as_f64().is_some_and(f64::is_finite),
+                "non-finite JSON number"
+            );
         }
         Value::Number(n) if target == Target::Yaml && n.is_f64() => {
             // Go writes -0 as an integer in YAML. Both decoders read

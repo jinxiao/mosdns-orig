@@ -4406,6 +4406,121 @@ class Parity(unittest.TestCase):
                     values = json.loads(convert(reader, converted, "json"), parse_int=float)
                     self.assertEqual(values["numbers"], [float(2**53),float(2**64),"9007199254740993"])
 
+    def test_yaml_numeric_scalars(self):
+        samples = (
+            "00 010 -010 08 -09 09 00_18 +012 0xFF -0X11 0b11 0o12 0O12 1_000 0_100 "
+            "1.0 0.1 .2 +.1 0.00 1e2 1.0e+2 1_2.3_4 1_2e+3 01.2 08.3 0.1_23 0Xf 1. "
+            "1.2.3 true True TrUe TRUE false fAlSe FALSE null Null NULL NuLL yes Yes YES "
+            "no No NO off Off OFF on On ON y Y n N 1:30 192.0.2.1 2001:db8::1 1/2 . -foo +bar "
+            "abc foo.bar 1_2_ 1__2 .5_0 ._1 .1_ 1_.0 1e_2 1_e1 0x_F 0_xF -_8 0b+100 "
+            "0b-10 0o-5 1e999 -1e999 18446744073709551615 +18446744073709551615 "
+            "18446744073709551616 -9223372036854775809 12345678901234567890123 "
+            "012345678901234567890 001233456701234567012345670 0x10000000000000000"
+        ).split()
+        items = samples + [f"'{s}'" for s in samples]
+        src = "prefix: 中文\r\nvalues:\r\n" + "".join(f"  - {s}\r\n" for s in items)
+        src += ("refs: &refs {val: &n 08, str: !!str 08, tagged: !!float 1_2.0, integer: !!int 12_}\n"
+                "nested: {<<: *refs, copy: *n, literal: \"08\"}\nblock: |-\n  1_2.3_4\n")
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            path = root / "in.yaml"
+            path.write_bytes(src.encode())
+            def convert(binary, source, output):
+                p = subprocess.run([binary, "config", "conv", "-i", source, "-o", output],
+                                   capture_output=True, env=ENV, timeout=5)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                return output
+            def read(path):
+                return json.loads(path.read_bytes(), parse_int=float)
+            reference = read(convert(GO, path, root / "go.json"))
+            self.assertEqual(reference["values"][len(samples):], samples)
+            self.assertEqual(reference["nested"], dict(val=8, copy=8, str="08", literal="08", tagged=12, integer=12))
+            self.assertEqual(reference["block"], "1_2.3_4")
+            rust_json = convert(RUST, path, root / "rust.json")
+            actual = read(rust_json)
+            for out in (rust_json, root / "go.json"):
+                self.assertEqual(json.loads(out.read_bytes())["values"][samples.index("18446744073709551615")],
+                                 2**64 - 1)
+            # Dump again to distinguish numeric zero and one from booleans.
+            self.assertEqual(json.dumps(actual, sort_keys=True), json.dumps(reference, sort_keys=True))
+            saved = convert(RUST, path, root / "rust.yml")
+            restored = read(convert(GO, saved, root / "restored.json"))
+            self.assertEqual(json.dumps(restored, sort_keys=True), json.dumps(reference, sort_keys=True))
+
+    def test_yaml_numeric_keys(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "in.yml"
+            src.write_text("&a 01: *a\n&other 1: *other\nnull: ignored\n012: root\n08: other\n&root 001: *root\nnumber: &n 09\n*n : alias\n"
+                           "refs: [{&k 012: *k}, {&b True: *b}, {*n : *n}]\n"
+                           "key: [{012: oct, 08: dec, 0xff: hex, 1e8: exp, "
+                           ".5: half, true: yes, ~: null-key, '09': literal}]\n")
+            for index, binary in enumerate((GO, RUST)):
+                out = src.with_name(f"answer{index}.json")
+                p = subprocess.run([binary, "config", "conv", "-i", src, "-o", out],
+                                   capture_output=True, env=ENV, timeout=4)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertEqual(json.loads(out.read_bytes()), {
+                    "01": 1, "1": 1, "001": 1, "number": 9, "09": "alias", "refs": [{"10": 10}, {"true": True}, {"9": 9}],
+                    "012": "root", "08": "other", "key": [{"10": "oct", "8": "dec", "255": "hex",
+                    "100000000": "exp", "0.5": "half", "true": "yes", "": "null-key", "09": "literal"}]})
+
+    def test_yaml_numeric_tags(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "in.yml"
+            for value, ok in [
+                ("!!int 08", False), ("!!int 1_2", True), ("!!float 08", True),
+                ("!!float 9223372036854775807", True), ("!!float 9223372036854775808", False),
+                ("!!float 0x8000000000000000", False), ('!!float "9223372036854775808"', False),
+                ("!!float 18446744073709551616", True), ('!!float "1_2.0"', True),
+                ("!!float 1e999", False), ("!!float 0x10000000000000000", False),
+                ("!!float +.nan", False), ("!!float .nan", True), ("!!float -.Inf", True),
+                ("!!int 18446744073709551615", True), ("!!int 18446744073709551616", False),
+            ]:
+                path.write_text(f"plugins: [{{type: hosts, tag: {value}}}]\n")
+                for binary in (GO, RUST):
+                    with self.subTest(value=value, binary=binary):
+                        p = subprocess.run([binary, "config", "check", "-c", path],
+                                           capture_output=True, env=ENV, timeout=4)
+                        self.assertEqual(p.returncode == 0, ok, p.stderr)
+
+    def test_yaml_numeric_blocks(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "in.yaml"
+            for end in ("\n", "\r\n"):
+                for tag, style, raw, expected in (("!!int", "|-", "1", 1), ("!!float", ">-", "1_2.5", 12.5)):
+                    text = (f"plugins:\n- type: hosts\n  tag: {tag} {style}\n    {raw}\n  args: {{}}\n"
+                            f"- type: hosts\n  tag: {tag} {style}\n    3\n- type: hosts\n  tag: last\n")
+                    path.write_bytes(text.replace("\n", end).encode())
+                    for binary in (GO, RUST):
+                        with self.subTest(binary=binary, end=end, tag=tag), tempfile.TemporaryDirectory() as d:
+                            output = Path(d) / "out.json"
+                            p = subprocess.run([binary, "config", "check", "-c", path],
+                                               capture_output=True, env=ENV, timeout=4)
+                            self.assertEqual(p.returncode, 0, p.stderr)
+                            p = subprocess.run([binary, "config", "conv", "-i", path, "-o", output],
+                                               capture_output=True, env=ENV, timeout=4)
+                            self.assertEqual(p.returncode, 0, p.stderr)
+                            plugins = json.loads(output.read_bytes())["plugins"]
+                            self.assertEqual([v["tag"] for v in plugins], [expected, 3, "last"])
+                            self.assertEqual(plugins[0]["args"], {})
+
+    def test_nonfinite_config_json(self):
+        for ext, template, numbers in (
+            ("yaml", "rows: [{{v: {}}}]", [".inf", "+.Inf", "-.INF", ".NaN"]),
+            ("toml", "rows = [{{v = {}}}]", ["inf", "+inf", "-inf", "nan"]),
+        ):
+            for number in numbers:
+                for binary in (GO, RUST):
+                    with self.subTest(binary=binary, ext=ext, number=number), tempfile.TemporaryDirectory() as d:
+                        path = Path(d) / f"in.{ext}"
+                        out = Path(d) / "out.json"
+                        path.write_text(template.format(number) + "\n")
+                        p = subprocess.run([binary, "config", "conv", "-i", path, "-o", out],
+                                           capture_output=True, env=ENV, timeout=4)
+                        self.assertNotEqual(p.returncode, 0)
+                        if binary == RUST:
+                            self.assertFalse(out.exists())
+
     def test_yaml_merge_conversion(self):
         samples = [
             ("base: &b {tag: base, type: hosts}\nmerged: {<<: *b, tag: actual}",

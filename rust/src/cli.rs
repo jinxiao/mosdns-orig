@@ -6,6 +6,7 @@ use std::{fs, io::Write, path::Path};
 mod dotenv;
 mod service;
 pub(crate) mod settings;
+mod yaml;
 use clap::{Arg, ArgMatches, Command, ValueHint};
 
 fn format(path: &str) -> String {
@@ -41,29 +42,7 @@ fn read_for(path: &str, target: &str) -> Result<Value> {
     }
 }
 
-// Resolve merges at parse time, while a plain << key can still be
-// distinguished from quoted text. Keep Go's booleans and octal integers.
-// Do not include a configuration excerpt in parser diagnostics.
-pub(crate) fn yaml(data: &str) -> Result<Value> {
-    let options = serde_saphyr::options! {
-        // Long sequences can legitimately reuse the same scalar hundreds
-        // of times. Keep the absolute alias, replay, byte and depth limits.
-        budget: serde_saphyr::budget! { enforce_alias_anchor_ratio: false },
-        strict_booleans: true,
-        legacy_octal_numbers: true,
-        with_snippet: false,
-        non_finite_float_policy: serde_saphyr::NonFiniteFloatPolicy::PassThrough,
-    };
-    // Go checks duplicate keys before expanding merges, including quoted
-    // or escaped spellings of the same key. Expansion consumes the << key.
-    // An explicit !!merge tag can also mark an escaped quoted scalar.
-    if data.contains("<<") || (data.contains('!') && data.contains('\\')) {
-        let mut literal = options.clone();
-        literal.merge_keys = serde_saphyr::MergeKeyPolicy::AsOrdinary;
-        serde_saphyr::from_str_with_options::<Value>(data, literal)?;
-    }
-    Ok(serde_saphyr::from_str_with_options(data, options)?)
-}
+pub(crate) use yaml::parse as yaml;
 
 fn write(path: &str, mut value: Value, source: Option<&str>) -> Result<()> {
     let replace = source.is_none();
@@ -73,6 +52,7 @@ fn write(path: &str, mut value: Value, source: Option<&str>) -> Result<()> {
         let target = match ext.as_str() {
             "yaml" | "yml" => settings::Target::Yaml,
             "toml" => settings::Target::Toml,
+            "json" => settings::Target::Json,
             _ => settings::Target::Other,
         };
         settings::prepare(&mut value, target, json)?;
