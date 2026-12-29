@@ -61,7 +61,9 @@ pub(super) fn normalize(kind: u16, data: &[u8]) -> Option<Cow<'_, [u8]>> {
     let valid = match kind {
         10 => true,
         31 | 32 | 34 | 49 | 103 => !data.is_empty(),
-        18 | 21 | 23 | 26 | 30 | 36 | 55 | 58 | 107 | 260 => names(kind, data).is_some(),
+        18 | 21 | 23 | 26 | 30 | 36 | 55 | 58 | 107 => names(kind, data).is_some(),
+        260 if data.len() == 1 => return Some(Cow::Owned(vec![data[0], 0])),
+        260 => amtrelay_len(data)? == data.len(),
         19 | 20 | 27 | 56 | 99 | 100 | 258 | 261 => strings(kind, data),
         25 | 57 | 256 | 32768 | 32769 => data.len() >= 4,
         29 => data.len() == 16,
@@ -106,6 +108,26 @@ pub(super) fn strings(kind: u16, mut data: &[u8]) -> bool {
     }
 }
 
+// Go's AMTRELAY unpacker stops after the type if the record ends
+// there. Only the unflagged gateway types consume more bytes. A packet
+// must consume the entire RR, while zone text in generic form need not.
+pub(crate) fn amtrelay_len(data: &[u8]) -> Option<usize> {
+    if data.len() <= 2 {
+        return Some(data.len());
+    }
+    let mut src = Parser::from_ref(data);
+    src.advance(2).ok()?;
+    match data[1] {
+        1 => src.advance(4).ok()?,
+        2 => src.advance(16).ok()?,
+        3 => {
+            domain::base::Name::parse(&mut src).ok()?;
+        }
+        _ => {}
+    }
+    Some(src.pos())
+}
+
 fn names(kind: u16, data: &[u8]) -> Option<()> {
     let mut src = Parser::from_ref(data);
     let parse_name = |src: &mut Parser<'_, [u8]>| domain::base::Name::parse(src).ok().map(drop);
@@ -117,16 +139,6 @@ fn names(kind: u16, data: &[u8]) -> Option<()> {
             src.advance(usize::from(hit) + usize::from(key)).ok()?;
             while src.remaining() > 0 {
                 parse_name(&mut src)?;
-            }
-        }
-        260 => {
-            src.advance(1).ok()?;
-            match src.parse_u8().ok()? & 127 {
-                0 => {}
-                1 => src.advance(4).ok()?,
-                2 => src.advance(16).ok()?,
-                3 => parse_name(&mut src)?,
-                _ => return None,
             }
         }
         _ => {

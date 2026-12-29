@@ -107,7 +107,7 @@ SVCB 和 HTTPS 的 ALPN 字段按两层转义解析，先处理区域文件中�
 
 Go DNS 库注册的 88 个类型码中，去掉 0、65535、OPT、TKEY、TSIG 和五个仅用于提问的类型，剩余 78 个类型各有一条[配置和应答样例](tests/testdata/zone.json)。其中 NULL、ATMA、UNSPEC、NXNAME 使用 RFC 3597 通用写法，其余 74 个使用对应类型的文本写法。Rust 测试直接读取 Go 类型清单并核对样例编号。两端启动后逐条比较实际应答和 debug_print 完整查询、应答文本，允许记录属主名使用压缩指针。另对照多个记录类型中引用当前域的 `@`、转义后的 `\@` 和 IPv4 映射地址。SOA 与 MINFO 的两个域名解压后再做比较。单条样例通过不代表全部字段组合都一致。
 
-另补充 X25、NSAP-PTR、SIG、KEY、GPOS、LOC、NXT、EID、NIMLOC、HIP、RKEY 和 AMTRELAY 的文本解析。AMTRELAY 的发现标志为 1 时，Go 的打包器省略后续网关，Rust 按 RFC 8777 保留网关。对照样例使用标志 0，标志 1 另用 Rust 单测覆盖四种网关。对照还覆盖 LOC 的南北纬、东西经、零度、负海拔和精度，以及 IPSECKEY、AMTRELAY 的空网关、IPv4、IPv6 和域名。NULL、X25 和 GPOS 的日志对非打印字节使用十进制转义，防止写入额外的日志行。
+另补充 X25、NSAP-PTR、SIG、KEY、GPOS、LOC、NXT、EID、NIMLOC、HIP、RKEY 和 AMTRELAY 的文本解析。AMTRELAY 本地文本配置按 Go 的方式解析和打包。发现标志为 1 时，调试日志保留配置的网关，应答只写入优先级和类型这两个字节。对照 13 组文本、22 组 RFC 3597 十六进制记录，另检查混合记录集在重定向和内存缓存命中后的日志。作为请求附加记录时，核对 9 组短记录在三种操作码下的应答与转发。原始报文必须完整消耗 RDATA，区域文件的十六进制格式允许解析后还有剩余字节。对照还覆盖 LOC 的南北纬、东西经、零度、负海拔和精度，以及 IPSECKEY、AMTRELAY 的空网关、IPv4、IPv6 和域名。NULL、X25 和 GPOS 的日志对非打印字节使用十进制转义，防止写入额外的日志行。
 
 新增 27 种文本格式的 Go 对照，包括 AFSDB、ISDN、RT、PX、KX、CERT、APL、DHCID、SMIMEA、NINFO、TALINK、CSYNC、SPF、UINFO、UID、GID、NID、L32、L64、LP、EUI48、EUI64、URI、AVC、RESINFO、TA 和 DLV。测试从同一配置启动两个服务，逐项核对问题、应答数量、类型、类别、TTL、数据长度、记录内容和 debug_print 的应答文本。49 个样例包括第二个 `$ORIGIN`、`$GENERATE`、`@` 引用与转义、括号连接、ISDN 转义空格，以及六类字符串记录在 255 和 256 字节处的分段。另对照本地 SMIMEA 证书的混合大小写、分段、1024 字符边界及 URI 的转义点、反斜杠、空格、分号、引号和不可打印字节。测试经过两层 CNAME 重定向和主备选择，验证重复查询实际命中内存缓存并逐条比较 debug_print 应答。也验证了替换应答与 drop_resp 后不会沿用之前的文本。内存缓存保存本地记录的原始写法，Go v3 缓存文件只保存序列化记录，重新加载后无法恢复这些文本细节。只验证了所列样例，尚不能保证所有区域文件的语法和错误处理一致。
 

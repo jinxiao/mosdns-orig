@@ -1249,6 +1249,12 @@ class Parity(unittest.TestCase):
             h = struct.pack("!HHI", kind, 1, 60)
             cases.append((b"\xc0\x0c" + h + struct.pack("!H", len(payload)) + payload,
                           original + h + struct.pack("!H", len(expected_data)) + expected_data))
+        for raw in ("2a", "2a01", "2a02", "2a03", "2a04", "2a81", "2a82", "2a83", "2aff"):
+            payload = bytes.fromhex(raw)
+            expected_data = payload.ljust(2, b"\0")
+            h = struct.pack("!HHI", 260, 1, 60)
+            cases.append((b"\xc0\x0c" + h + struct.pack("!H", len(payload)) + payload,
+                          original + h + struct.pack("!H", len(expected_data)) + expected_data))
         for kind, payload in [(11,bytes.fromhex("c00002010680")),(22,b"\x47\x00"),
                               (38,b"\0" + socket.inet_pton(socket.AF_INET6, "2001:db8::1")),
                               (40,b"\0\x01\xc0\x0c"),(54,b"\xc0\x0c"),(66,b"\xc0\x0c"),(98,b""),(99,b"\x03spf\x02ok"),
@@ -2626,6 +2632,27 @@ class Parity(unittest.TestCase):
                 self.assertIn("\tCNAME\t",a)
                 self.assertEqual(a,b)
         return expected
+
+    def test_amtrelay_discovery(self):
+        for discovery in (0, 1):
+            for family, target in enumerate([".", "192.0.2.1", "2001:db8::1", "gateway"]):
+                with self.subTest(discovery=discovery, family=family):
+                    self.compare_zone_samples({260: f"AMTRELAY 42 {discovery} {family} {target}"})
+        for family, target in [(129, "192.0.2.1"), (130, "2001:db8::1"), (131, "@"),
+                               (4, "."), (255, "unused")]:
+            with self.subTest(family=family):
+                self.compare_zone_samples({260: f"AMTRELAY 42 0 {family} {target}"})
+        for form in ("AMTRELAY", "TYPE260"):
+            for raw in ["", "2a", "2a01", "2a02", "2a03", "2a04", "2a81c0000201",
+                        "2a820000", "2a83016100", "2a01c0000201ff", "2a03016100ff"]:
+                with self.subTest(form=form, raw=raw):
+                    self.compare_zone_samples({260: f"{form} \\# {len(raw)//2} {raw}"})
+        rules = ["target.test. 300 IN AMTRELAY " + record for record in (
+            "42 0 1 192.0.2.5", "43 1 1 192.0.2.1", "44 1 2 2001:db8::1",
+            "45 1 3 MiXeD.example.", "46 0 3 end.example.")]
+        for log in self.compare_zone_redirect(rules, [260]):
+            self.assertIn("43 1 1 192.0.2.1", log)
+            self.assertIn("45 1 3 MiXeD.example.", log)
 
     def test_arbitrary_record_inventory(self):
         # Choose owners with no common suffix with RDATA names. This makes the

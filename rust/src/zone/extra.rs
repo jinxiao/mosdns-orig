@@ -239,7 +239,17 @@ pub(super) fn encode(parser: &Zonefile, kind: &str, mut input: &str) -> Result<O
     let mut data = Vec::new();
     let mut spelling = None;
     match code {
-        19 | 23 | 27 | 29 | 31 | 32 | 55 | 260 => data = legacy::encode(parser, code, input)?,
+        19 | 23 | 27 | 29 | 31 | 32 | 55 => data = legacy::encode(parser, code, input)?,
+        260 => {
+            data = legacy::encode(parser, code, input)?;
+            // Match main's AMTRELAY packer, which switches on the whole
+            // gateway byte. Do this only for local presentation records.
+            if data[1] & 0x80 != 0 && data.len() > 2 {
+                let header = data[..2].to_vec();
+                spelling = Some(super::Spelling::AmtRelay(data.into_boxed_slice()));
+                data = header;
+            }
+        }
         24 => data = equivalent(parser, "RRSIG", input)?,
         25 | 57 => data = equivalent(parser, "DNSKEY", input)?,
         30 => {

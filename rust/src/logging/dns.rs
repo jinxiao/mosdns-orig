@@ -146,7 +146,7 @@ pub(super) fn message(
                 // A redirect may prepend CNAMEs and drop records
                 // from the tail. Count only the original RRset.
                 let spelling =
-                    if label == answer && matches!(kind, 50 | 52 | 53 | 55 | 63..=65 | 256) {
+                    if label == answer && matches!(kind, 50 | 52 | 53 | 55 | 63..=65 | 256 | 260) {
                         let hint = saved.next_if(|(i, _)| *i == ordinal);
                         ordinal += 1;
                         hint.map(|(_, text)| text)

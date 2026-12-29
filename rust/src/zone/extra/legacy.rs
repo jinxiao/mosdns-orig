@@ -170,17 +170,17 @@ pub(super) fn encode(parser: &Zonefile, code: u16, mut input: &str) -> Result<Ve
             let kind = u8::try_from(number(field(&mut input)?)?)?;
             let target = field(&mut input)?;
             out.extend([priority, discovery | kind]);
-            // RFC 8777: the discovery bit never removes the relay
-            // address. Some Go versions omit it when the bit is set.
-            match kind {
+            // The text parser uses the low seven bits, even if the
+            // numeric gateway type already contains the discovery bit.
+            match kind & 127 {
                 0 => ensure!(target == ".", "expected empty AMTRELAY gateway"),
-                1 | 2 => match (kind, target.parse::<IpAddr>()?.to_canonical()) {
+                1 | 2 => match (kind & 127, target.parse::<IpAddr>()?.to_canonical()) {
                     (1, IpAddr::V4(ip)) => out.extend(ip.octets()),
                     (2, IpAddr::V6(ip)) => out.extend(ip.octets()),
                     _ => bail!("AMTRELAY gateway family mismatch"),
                 },
                 3 => name(parser, target, &mut out)?,
-                _ => bail!("invalid AMTRELAY gateway type"),
+                _ => {} // Go accepts reserved types without interpreting the token.
             }
         }
         _ => bail!("unknown record type"),

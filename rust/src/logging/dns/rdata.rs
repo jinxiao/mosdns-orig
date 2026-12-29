@@ -260,7 +260,17 @@ pub(super) fn special(
         }
         29 if data.len() == 16 => location(out, data)?,
         31 | 32 => hex(out, data, true),
-        45 | 260 => gateway(out, kind, data)?,
+        45 | 260 => {
+            let fields = match spelling {
+                Some(Spelling::AmtRelay(full))
+                    if kind == 260 && data.len() == 2 && full.starts_with(data) =>
+                {
+                    full
+                }
+                _ => data,
+            };
+            gateway(out, kind, fields)?;
+        }
         55 => hip(out, data, spelling)?,
         63 if data.len() >= 6 => {
             write!(out, "{} {} {} ", ttl(data, 0), data[4], data[5]).ok()?;
@@ -499,6 +509,15 @@ fn gateway(out: &mut String, kind: u16, data: &[u8]) -> Option<()> {
         write!(out, "{precedence} {code} {alg} ").ok()?;
         code
     };
+    if kind == 260 && src.remaining() == 0 {
+        // Short wire records have no presentation data, including after a disk restore.
+        match family {
+            1 | 2 => out.push_str("<nil>"),
+            3 => {}
+            _ => out.push('.'),
+        }
+        return Some(());
+    }
     match family {
         0 => out.push('.'),
         1 => write!(out, "{}", Ipv4Addr::from(src.parse_u32_be().ok()?)).ok()?,

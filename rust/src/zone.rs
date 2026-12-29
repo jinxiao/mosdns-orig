@@ -25,6 +25,9 @@ pub struct Options {
 pub enum Spelling {
     StringOverhead(usize),
     LocalCaa,
+    // The Go text parser retains the gateway for debug_print even when
+    // its wire encoder emits only precedence and the discovery/type byte.
+    AmtRelay(Box<[u8]>),
     Binding {
         keys: Box<[u16]>,
         mandatory: Box<[u16]>,
@@ -128,7 +131,21 @@ impl Zone {
                     })
                 }
             };
-            record.compose(&mut builder.wire)?;
+            if let ZoneRecordData::Unknown(raw) = record.data()
+                && record.rtype().to_int() == 260
+            {
+                use domain::base::{Record, rdata::UnknownRecordData};
+                let data: &[u8] = raw.data().as_ref();
+                let n =
+                    crate::wire::extra::amtrelay_len(data).context("invalid AMTRELAY gateway")?;
+                let short = [data.first().copied().unwrap_or(0), 0];
+                let body = if n < 2 { &short[..] } else { &data[..n] };
+                let raw = UnknownRecordData::from_octets(record.rtype(), body)?;
+                Record::new(record.owner(), record.class(), record.ttl(), raw)
+                    .compose(&mut builder.wire)?;
+            } else {
+                record.compose(&mut builder.wire)?;
+            }
             ensure!(
                 builder.wire.as_target().len() + 11 <= usize::from(u16::MAX),
                 "zone response exceeds DNS frame limit"
@@ -273,6 +290,9 @@ mod tests {
             "x. EID xyz",
             "x. NIMLOC 123",
             "x. AMTRELAY 0 3 0 .",
+            r"x. TYPE260 \# 3 2a0101",
+            "x. AMTRELAY 0 1 1 ::1",
+            "x. AMTRELAY 0 0 130 192.0.2.1",
             "x. AMTRELAY 0 0 1 ::1",
             "x. AMTRELAY 0 0 2 ::ffff:192.0.2.1",
             "x. MX 10 @",
