@@ -37,13 +37,18 @@ enum Rune {
     Unknown,
 }
 
+struct Edit {
+    pos: Span<usize>,
+    replacement: String,
+}
+
 enum Step {
     Start,
     End,
     Nop,
     Capture,
     Assertion,
-    Char(Rune, Span<usize>, usize),
+    Char(Rune, Span<usize>, Vec<Edit>),
     Choice(Branches),
 }
 
@@ -126,7 +131,7 @@ impl Program<'_> {
             Ast::Alternation(a) => self.alternatives(a, flags),
             Ast::Repetition(r) => self.repeat(expr, r, flags),
             Ast::Literal(l) if !flags.fold => {
-                self.emit(Step::Char(Rune::Literal(l.c), span(expr), 1))
+                self.emit(Step::Char(Rune::Literal(l.c), span(expr), vec![]))
             }
             _ => self.rune(expr, *flags),
         }
@@ -196,7 +201,7 @@ impl Program<'_> {
                     // Keep the original span of an unchanged literal so
                     // it can still factor with a longer adjacent branch.
                     if !matches!(rune, Rune::Literal(_)) {
-                        steps[0] = Step::Char(rune, pos.clone(), 1);
+                        steps[0] = Step::Char(rune, pos.clone(), vec![]);
                     }
                 }
             }
@@ -316,7 +321,7 @@ impl Program<'_> {
             ranges.sort_unstable();
             ranges.dedup();
             let rune = self.set(ranges.into_iter(), false);
-            return self.emit(Step::Char(rune, pos, 1));
+            return self.emit(Step::Char(rune, pos, vec![]));
         }
         let mut choice = Branches {
             plain_exit: false,
@@ -383,10 +388,10 @@ impl Program<'_> {
         }
         let (at, before) = (self.steps.len(), self.size);
         let mut plain_exit = false;
-        let cost;
+        let mut body = &*r.ast;
         if let Some((chain, part, mut local)) = loops::Chain::parse(expr, *flags) {
             self.visit(part, &mut local)?;
-            cost = self.size - before;
+            body = part;
             let block = &self.steps[at..];
             if matches!(block, [Step::Nop]) {
                 return Some(());
@@ -400,7 +405,7 @@ impl Program<'_> {
             self.size += chain.cost() - 1;
         } else {
             self.visit(&r.ast, flags)?;
-            cost = self.size - before;
+            let cost = self.size - before;
             self.size = before + cost * (max.unwrap_or(min.max(1)) as usize);
         }
         if matches!(&self.steps[at..], [Step::Nop]) && min <= 1 && max.is_none_or(|n| n <= 1) {
@@ -413,19 +418,17 @@ impl Program<'_> {
             return Some(());
         }
         let block = &self.steps[at..];
-        let has_marker = block
+        let marker = block
             .iter()
-            .any(|s| matches!(s, Step::Char(Rune::Surrogate(_), ..)));
-        // Editing a source position edits every copy. A fixed repeat
-        // containing a marker must fit entirely inside the literal prefix.
-        if has_marker
-            && min > 0
-            && block.len() > 1
-            && (max != Some(min)
-                || block.iter().any(|s| {
-                    !matches!(s, Step::Char(Rune::Literal(c), ..) if *c != '�')
-                        && !matches!(s, Step::Char(Rune::Surrogate(_), ..))
-                }))
+            .position(|s| matches!(s, Step::Char(Rune::Surrogate(_), ..)));
+        // All mandatory copies of a marked block must fit in the
+        // literal prefix. Otherwise the second marker stays unreachable.
+        if marker.is_some()
+            && min > 1
+            && block.iter().any(|s| {
+                !matches!(s, Step::Char(Rune::Literal(c), ..) if *c != '�')
+                    && !matches!(s, Step::Char(Rune::Surrogate(_), ..))
+            })
         {
             return None;
         }
@@ -449,11 +452,32 @@ impl Program<'_> {
         }
         if min == 0 {
             self.steps.truncate(at);
-        } else if let [Step::Char(Rune::Surrogate(_), pos, copies)] = &mut self.steps[at..] {
-            // Only the mandatory prefix of + is encoded as UTF-8.
-            // Further copies remain unreachable on scalar input.
-            *copies = cost * min as usize;
-            *pos = span(expr);
+        } else if let Some(index) = marker {
+            // Go encodes only the mandatory copies. Extra iterations
+            // would need an actual surrogate, impossible in UTF-8. Keep
+            // the group's syntax and constrain its quantifiers only if
+            // we actually rewrite the mandatory marker in the prefix.
+            let Step::Char(_, _, limits) = &mut self.steps[at + index] else {
+                return None;
+            };
+            let mut node = expr;
+            while !std::ptr::eq(node, body) {
+                match node {
+                    Ast::Repetition(rep) => {
+                        limits.push(Edit {
+                            pos: rep.ast.span().end.offset..rep.span.end.offset,
+                            replacement: if min == 1 {
+                                String::new()
+                            } else {
+                                format!("{{{min}}}")
+                            },
+                        });
+                        node = &rep.ast;
+                    }
+                    Ast::Group(g) => node = &g.ast,
+                    _ => return None,
+                }
+            }
         }
         self.size += max.map_or(0, |n| n - min - 1) as usize;
         paths.nullable = true;
@@ -502,7 +526,7 @@ impl Program<'_> {
                 _ => Rune::Unknown,
             }
         };
-        self.emit(Step::Char(rune, pos, 1))
+        self.emit(Step::Char(rune, pos, vec![]))
     }
 
     fn set(
@@ -655,30 +679,38 @@ fn rewrite(out: String, markers: &[(usize, u32)], ast: Ast) -> Result<String> {
     if program.visit(&ast, &mut Flags::default()).is_none() || !program.one_pass() {
         return Ok(out);
     }
-    let mut start = 0;
-    let mut result = String::new();
+    let mut edits = Vec::new();
     for step in program
         .steps
-        .iter()
+        .into_iter()
         .skip(1)
         .skip_while(|s| matches!(s, Step::Nop))
     {
         match step {
-            Step::Char(Rune::Surrogate(_), pos, copies) => {
-                use std::fmt::Write;
-                result.push_str(&out[start..pos.start]);
-                result.push('�');
-                if *copies > 1 {
-                    write!(result, "{{{copies}}}").unwrap();
-                }
-                start = pos.end;
+            Step::Char(Rune::Surrogate(_), pos, limits) => {
+                edits.push(Edit {
+                    pos,
+                    replacement: "�".into(),
+                });
+                edits.extend(limits);
             }
-            Step::Char(Rune::Literal(c), ..) if *c != '�' => (),
+            Step::Char(Rune::Literal(c), ..) if c != '�' => (),
             _ => break,
         }
     }
-    if start == 0 {
+    if edits.is_empty() {
         return Ok(out);
+    }
+    edits.sort_unstable_by_key(|edit| edit.pos.start);
+    let mut start = 0;
+    let mut result = String::with_capacity(out.len());
+    for edit in edits {
+        let Some(prefix) = out.get(start..edit.pos.start) else {
+            return Ok(out);
+        };
+        result.push_str(prefix);
+        result.push_str(&edit.replacement);
+        start = edit.pos.end;
     }
     result.push_str(&out[start..]);
     Ok(result)

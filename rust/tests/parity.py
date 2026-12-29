@@ -4854,6 +4854,29 @@ $GENERATE 1-2 new$ A (
         cases.append((r"^\x{d800}"+r"\pL"*210+"$", "�"+"a"*210))
         self.compare_surrogate_cases(cases)
 
+    def test_surrogate_repeated_prefix(self):
+        # Extra iterations would read a literal surrogate after Go's
+        # UTF-8 prefix. Rewriting the entire quantified atom as a single
+        # replacement character would also lose its other instructions.
+        units = [(r"\x{d800}a", "�a"), (r"a\x{d800}", "a�"),
+                 (r"\x{d800}a\x{dc00}", "�a�"), (r"\x{d800}{2}a", "��a"),
+                 (r"\x{d800}(a)", "�a"), (r"\x{d800}(?i:a)", "�A"),
+                 (r"\x{d800}a?", "�a"), (r"\x{d800}[ab]", "�b"),
+                 (r"\x{d800}�", "��"), (r"(?:\x{d800}a){2}", "�a�a")]
+        cases = [("^(?:"+body+")"+quant+end+"$", value*n+end)
+                 for body, value in units
+                 for quant in ["+", "+?", "{1,2}", "{2,}", "{2,3}", "{2}", "?"]
+                 for n in range(4)
+                 for end in ["", "a", "z"]]
+        cases += [
+            (r"^(?:(?:\x{d800}a)+)+$", "�a"),
+            (r"^(?:(?:\x{d800}a)+)+$", "�a�a"),
+            (r"^(?:a\x{d800}){2,3}?\x{dc00}?$", "a�a�"),
+            (r"^\x{d800}(?:\x{dc00}b)+$", "��b"),
+            (r"^\x{d800}(?:\x{dc00}b)+$", "��b�b"),
+        ]
+        self.compare_surrogate_cases(cases)
+
     def test_surrogate_nested_quantifiers(self):
         # A lazy inner exit and a choice immediately after the enclosing
         # loop may prevent Go from shortcutting the two skip edges.
