@@ -57,14 +57,14 @@ fn base64_padding(size: usize) -> usize {
 // IPSECKEY uses len(GatewayHost)+1 rather than domainNameLen.
 // Count the escapes in the absolute presentation name. A literal root
 // has one presentation character plus the extra byte charged by Go.
-fn gateway_size(data: &[u8]) -> Option<(usize, usize)> {
-    let mut pos = 3;
+fn gateway_size(data: &[u8], start: usize) -> Option<(usize, usize)> {
+    let mut pos = start;
     let mut extra = 0;
     loop {
         let len = usize::from(*data.get(pos)?);
         pos += 1;
         if len == 0 {
-            return Some((pos, extra + usize::from(pos == 4)));
+            return Some((pos, extra + usize::from(pos == start + 1)));
         }
         if len > 63 {
             return None;
@@ -96,10 +96,13 @@ pub(crate) fn rdata_overhead(kind: u16, data: &[u8]) -> usize {
             let (end, extra) = match data[1] {
                 1 => (7, 0),
                 2 => (19, 0),
-                3 => gateway_size(data).unwrap_or((data.len(), 0)),
+                3 => gateway_size(data, 3).unwrap_or((data.len(), 0)),
                 _ => (3, 0),
             };
             return extra + base64_padding(data.len().saturating_sub(end));
+        }
+        260 if data.len() > 2 && data[1] == 3 => {
+            return gateway_size(data, 2).map_or(0, |(_, extra)| extra);
         }
         49 | 61 => return base64_padding(data.len()),
         // HIP includes the public key length but may end at the header.

@@ -588,6 +588,7 @@ fn gateway(out: &mut String, kind: u16, data: &[u8]) -> Option<()> {
             .ok()?;
         }
         3 => name(out, &mut src)?,
+        _ if kind == 45 => out.push('.'),
         _ => return None,
     }
     if kind == 45 {

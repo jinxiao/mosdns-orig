@@ -9,7 +9,7 @@ use hickory_proto::{
 
 pub(super) fn legacy_name(record: &Record) -> bool {
     matches!(record.data(), RData::Unknown { code, .. }
-        if matches!(u16::from(*code), 3 | 4 | 7..=9 | 14 | 17 | 18 | 21 | 23 | 26 | 30 | 36 | 39 | 47 | 55 | 58 | 107))
+        if matches!(u16::from(*code), 3 | 4 | 7..=9 | 14 | 17 | 18 | 21 | 23 | 26 | 30 | 36 | 39 | 45 | 47 | 55 | 58 | 107 | 260))
 }
 
 // Hickory carries these names as opaque RDATA. Resolve them in the
@@ -48,7 +48,14 @@ pub(super) fn expand_legacy(data: &[u8], msg: Message) -> Option<Message> {
         if !legacy_name(rr) {
             continue;
         }
-        let flat = expand_body(kind, &data[..pos], start)?;
+        let flat = if matches!(kind, 45 | 260) {
+            match super::extra::gateway(kind, &data[..pos], start).ok()? {
+                std::borrow::Cow::Borrowed(_) => continue,
+                std::borrow::Cow::Owned(flat) => flat,
+            }
+        } else {
+            expand_body(kind, &data[..pos], start)?
+        };
         if flat != body {
             rr.set_data(RData::Unknown {
                 code: rr.record_type(),

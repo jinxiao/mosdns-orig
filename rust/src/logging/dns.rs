@@ -170,7 +170,7 @@ pub(super) fn message(
             if (response || label == "ADDITIONAL")
                 && (no_salt
                     || kind == 63 && data.len() >= 6
-                    || kind == 45 && data.len() == 3
+                    || kind == 45 && data.len() >= 3
                     || kind == 55 && data.len() == 4
                     || matches!(kind, 50 | 51) && (missing.is_some() || data.len() == 5))
             {

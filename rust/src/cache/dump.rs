@@ -222,6 +222,14 @@ impl<W: Write> Write for Limited<W> {
 fn field_error(kind: u16, msg: &[u8], start: usize) -> Option<String> {
     use crate::wire::extra;
     let body = msg.get(start..)?;
+    if matches!(kind, 45 | 260) {
+        let detail = extra::gateway(kind, msg, start).err()?;
+        if detail == "bad rdlength" {
+            return Some("dns: bad rdlength".into());
+        }
+        let record = if kind == 45 { "IPSECKEY" } else { "AMTRELAY" };
+        return Some(format!("{record}.GatewayHost: dns: {detail}"));
+    }
     if kind == 55 && body.len() > 4 {
         let hit_end = 4 + usize::from(body[0]);
         if hit_end > body.len() {

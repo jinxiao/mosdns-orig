@@ -2561,6 +2561,42 @@ class Parity(unittest.TestCase):
             for binary in (GO, RUST):
                 resolve(binary, plugins, [], exchange=check)
 
+    @staticmethod
+    def gateway_cases():
+        valid, bad = [], []
+        for kind in (45, 260):
+            for t in (0, 1, 2, 3, 7, 129, 130, 131):
+                header = bytes([1, t])+(b"\2" if kind == 45 else b"")
+                for tail in (b"", b"\1", b"\1A", b"\1A\0", bytes(4), bytes(16),
+                             b"\xc0\x0c", b"\xc0\x0ckey"):
+                    # The header alone is legal. With a payload the
+                    # gateway must fit. Only IPSECKEY can have a key.
+                    width = {1: 4, 2: 16}.get(t, 0)
+                    if t == 3 and tail:
+                        width = {0: 1, 1: 3, 192: 2}[tail[0]]
+                    ok = not tail or (len(tail) >= width if kind == 45 else len(tail) == width)
+                    (valid if ok else bad).append((kind, header+tail))
+        return valid, bad
+
+    def test_gateway_fields(self):
+        valid, bad = self.gateway_cases()
+        def expanded(body, name):
+            if body[1] == 3:
+                pos = 3 if body.startswith(b"\1\3\2") else 2
+                if body[pos:pos+2] == b"\xc0\x0c":
+                    return body[:pos]+name+body[pos+2:]
+            return body
+        self.compare_forwarded_fields(valid, expanded=expanded)
+        self.compare_debug_print_records(valid)
+        self.compare_forwarded_fields(bad, range(len(bad)))
+
+    def test_amtrelay_gateway_budget(self):
+        # Use enough answers for the root and escaped host length
+        # estimates to affect the number that fit before the OPT.
+        cases = [(260, b"\1\3"+host) for host in
+                 (b"\0", b"\1.\0", b"\1\0\0", b"\1@\0", b"\3a b\0", b"\2ab\0")]
+        self.compare_short_budget(cases, (1, 42))
+
     def test_short_additional_fields(self):
         # Preserve the original owner and next name when redirecting the
         # question. Compare the complete upstream packet except its ID.
@@ -2592,6 +2628,7 @@ class Parity(unittest.TestCase):
             (36, b"\0\1"), (58, b""), (107, b"\0\1")) for t in (b"\xc0\x0c", b"\1a\0")]
         cases += [(k, prefix+t) for k, prefix in ((26, b"\0\1"), (58, b""))
                   for t in (b"\xc0\x0c\xc0\x0c", b"\1b\0\xc0\x0c", b"\xc0\x0c\1A\0")]
+        cases.extend(self.gateway_cases()[0])
         name = b"\1a\0"
         fields = b"\0\1\0\1"
         target = b"\x04long\x04test\0"+fields
@@ -4422,6 +4459,8 @@ $GENERATE 1-2 new$ A (
         valid_hip, bad_hip = self.hip_rendezvous_cases()
         fields += valid_hip + bad_hip
         fields += [(55, self.hip_pointer_chain(34, n)) for n in (126, 127)]
+        valid_gateways, bad_gateways = self.gateway_cases()
+        fields += valid_gateways + bad_gateways
         for i, (kind, body) in enumerate(fields):
             q = b"\x04test\0"+struct.pack("!HH", kind, 1)
             rr = struct.pack("!HHHIH", 0xc00c, kind, 1, 120, len(body))+body

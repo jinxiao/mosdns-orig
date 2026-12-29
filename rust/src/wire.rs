@@ -320,6 +320,8 @@ fn ordinary_additional(packet: &[u8], end: usize) -> Option<Cow<'_, [u8]>> {
         // At the exact end of a length field, Go permits an absent
         // payload. ZONEMD's digest has no length field on the wire.
         Some(Cow::Borrowed(data))
+    } else if matches!(kind, 45 | 260) {
+        Some(extra::gateway(kind, packet, packet.len() - data.len()).ok()?)
     } else if matches!(kind, 18 | 21 | 23 | 26 | 36 | 55 | 58 | 107) {
         Some(Cow::Owned(legacy::expand_body(
             kind,
@@ -1277,6 +1279,9 @@ mod tests {
             (256, &[0; 3]),
             (256, &[0]),
             (257, &[0, 2, 65]),
+            (45, &[0, 1, 1, 127]),
+            (45, &[0, 2, 1, 127]),
+            (45, &[0, 3, 1, 192, 255]),
             (260, &[0, 0x83, 192, 12]),
             (260, &[0, 1, 127, 0, 0]),
             (260, &[0, 4, 0]),

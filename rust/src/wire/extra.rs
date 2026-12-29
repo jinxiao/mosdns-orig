@@ -193,7 +193,6 @@ pub(super) fn normalize(kind: u16, data: &[u8]) -> Option<Cow<'_, [u8]>> {
     let valid = match kind {
         10 => true,
         31 | 32 | 49 => !data.is_empty(),
-        260 => amtrelay_len(data)? == data.len(),
         19 | 20 | 27 | 56 | 99 | 100 | 258 | 261 => strings(kind, data),
         25 | 57 | 32768 | 32769 => data.len() >= 4,
         29 => data.len() == 16,
@@ -235,6 +234,49 @@ pub(super) fn strings(kind: u16, mut data: &[u8]) -> bool {
         27 => n == 3,
         _ => n > 0,
     }
+}
+
+// IPSECKEY and AMTRELAY share the gateway format. Only IPSECKEY
+// can carry bytes after the gateway. Go uses the whole relay type
+// (including its discovery bit) for decoding.
+pub(crate) fn gateway(
+    kind: u16,
+    packet: &[u8],
+    start: usize,
+) -> Result<Cow<'_, [u8]>, &'static str> {
+    let data = packet.get(start..).ok_or("bad rdlength")?;
+    let prefix = if kind == 45 { 3 } else { 2 };
+    if data.len() <= prefix {
+        return Ok(Cow::Borrowed(data));
+    }
+    let width = match data[1] {
+        1 => 4,
+        2 => 16,
+        3 => {
+            let mut flat = data[..prefix].to_vec();
+            let end = super::walk_name(packet, start + prefix, |s| flat.extend_from_slice(s))?;
+            if kind == 260 && end != packet.len() {
+                return Err("bad rdlength");
+            }
+            flat.extend_from_slice(&packet[end..]);
+            if flat.len() > usize::from(u16::MAX) {
+                return Err("bad rdlength");
+            }
+            return Ok(Cow::Owned(flat));
+        }
+        _ => 0,
+    };
+    if data.len() < prefix + width {
+        return Err(if width == 4 {
+            "overflow unpacking a"
+        } else {
+            "overflow unpacking aaaa"
+        });
+    }
+    if kind == 260 && data.len() != prefix + width {
+        return Err("bad rdlength");
+    }
+    Ok(Cow::Borrowed(data))
 }
 
 // Go's AMTRELAY unpacker stops after the type if the record ends
