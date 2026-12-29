@@ -1,5 +1,6 @@
 //! The arbitrary plugin matches exact (name, type, class) questions.
 //! Compile record data once, preserving order and per-record TTLs.
+mod empty;
 mod extra;
 mod source;
 use crate::wire::{Query, word};
@@ -76,17 +77,13 @@ impl Zone {
     pub fn new(opts: Options) -> Result<Self> {
         let mut zone = Builders::new();
         for (i, rule) in opts.rules.iter().enumerate() {
-            source::parse(rule.as_bytes(), |parser, spelling| {
-                Self::load(&mut zone, parser, spelling)
-            })
-            .with_context(|| format!("read arbitrary rule {i}"))?;
+            source::parse(rule.as_bytes(), &mut zone)
+                .with_context(|| format!("read arbitrary rule {i}"))?;
         }
         for file in opts.files {
             let input = File::open(&file).with_context(|| format!("open {file}"))?;
-            source::parse(std::io::BufReader::new(input), |parser, spelling| {
-                Self::load(&mut zone, parser, spelling)
-            })
-            .with_context(|| format!("parse {file}"))?;
+            source::parse(std::io::BufReader::new(input), &mut zone)
+                .with_context(|| format!("parse {file}"))?;
         }
         Ok(Self(
             zone.into_iter()
@@ -107,6 +104,15 @@ impl Zone {
     }
 
     fn load(zone: &mut Builders, parser: &mut Zonefile, spelling: Option<Spelling>) -> Result<()> {
+        Self::load_records(zone, parser, spelling, None)
+    }
+
+    fn load_records(
+        zone: &mut Builders,
+        parser: &mut Zonefile,
+        spelling: Option<Spelling>,
+        mut empty_type: Option<u16>,
+    ) -> Result<()> {
         let mut wire = Vec::new();
         while let Some(entry) = parser.next_entry()? {
             let Entry::Record(record) = entry else {
@@ -126,7 +132,15 @@ impl Zone {
             let mut padded = None;
             if let ZoneRecordData::Unknown(raw) = record.data() {
                 let data: &[u8] = raw.data().as_ref();
-                if matches!(record.rtype().to_int(), 256 | 257) {
+                if let Some(code) = empty_type.take() {
+                    // Only source::parse can supply a synthesized empty
+                    // record. Ordinary raw records always go through validation.
+                    ensure!(
+                        record.rtype().to_int() == code && data.is_empty(),
+                        "expected empty record"
+                    );
+                    padded = Some(empty::data(code));
+                } else if matches!(record.rtype().to_int(), 256 | 257) {
                     if let std::borrow::Cow::Owned(body) =
                         crate::wire::extra::octet_data(record.rtype().to_int(), data)
                             .context("invalid octet record")?
@@ -183,6 +197,7 @@ impl Zone {
             );
             builder.count += 1;
         }
+        ensure!(empty_type.is_none(), "missing empty record");
         if let Some(spelling) = spelling {
             let rr = zone.get_mut(&wire).context("missing zone record")?;
             rr.spellings.push((rr.count - 1, spelling));

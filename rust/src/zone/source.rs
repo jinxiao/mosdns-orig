@@ -1,5 +1,6 @@
 //! Normalize Go zone syntax before handing complete records to the parser.
 //! Normalize TTL fields and records missing a native text scanner.
+use super::{Builders, Zone};
 use anyhow::{Context, Result, bail, ensure};
 use domain::zonefile::inplace::Zonefile;
 use std::io::BufRead;
@@ -123,11 +124,10 @@ fn expand_origin<'a>(line: &'a str, parser: &Zonefile) -> Result<std::borrow::Co
         let Some(field) = next_field(&mut rest) else {
             return Ok(Cow::Borrowed(line));
         };
-        if field.as_bytes()[0].is_ascii_digit() {
+        if is_ttl(field) || is_class(field) {
             continue;
         }
         break match field.to_ascii_uppercase().as_str() {
-            "IN" | "CH" | "HS" => continue,
             "NS" | "MD" | "MF" | "CNAME" | "MB" | "MG" | "MR" | "PTR" | "DNAME" | "NSEC" => (0, 0),
             "MINFO" | "RP" | "SOA" => (0, 1),
             "MX" | "SVCB" | "HTTPS" => (1, 1),
@@ -321,7 +321,20 @@ fn check_labels(owner: &str) -> Result<()> {
     Ok(())
 }
 
-fn is_class(field: &str) -> bool {
+// Some units may have an implicit zero multiplier. Type and class
+// mnemonics made entirely of units are classified before TTLs.
+pub(super) fn is_ttl(field: &str) -> bool {
+    field.as_bytes()[0].is_ascii_digit()
+        || matches!(
+            field.as_bytes()[0].to_ascii_lowercase(),
+            b'w' | b'd' | b'h' | b'm' | b's'
+        ) && !["DS", "MD", "HS"]
+            .iter()
+            .any(|s| field.eq_ignore_ascii_case(s))
+            && ttl(field).is_ok()
+}
+
+pub(super) fn is_class(field: &str) -> bool {
     ["IN", "CH", "HS", "CS", "NONE", "ANY"]
         .iter()
         .any(|name| field.eq_ignore_ascii_case(name))
@@ -382,12 +395,15 @@ fn header(line: &str, parser: &mut Zonefile) -> Result<(usize, Option<super::Spe
     let mut length = line.len() + 1;
     let mut input = line;
     let mut written = 0;
-    let mut emit_ttl = |field: &str, remaining: usize| -> Result<()> {
+    let mut normalize = |field: &str, remaining: usize, class: bool| -> Result<()> {
         if !field.bytes().all(|b| b.is_ascii_digit()) {
-            ensure!(field.as_bytes()[0].is_ascii_digit(), "invalid TTL");
             let end = line.len() - remaining;
             parser.extend_from_slice(&line.as_bytes()[written..end - field.len()]);
-            let normalized = ttl(field)?.to_string();
+            let normalized = if class {
+                "CLASS2".to_owned()
+            } else {
+                ttl(field)?.to_string()
+            };
             length = length - field.len() + normalized.len();
             parser.extend_from_slice(normalized.as_bytes());
             written = end;
@@ -409,16 +425,15 @@ fn header(line: &str, parser: &mut Zonefile) -> Result<(usize, Option<super::Spe
             .is_some_and(|f| f.eq_ignore_ascii_case("$TTL"))
             && let Some(field) = next_field(&mut input)
         {
-            emit_ttl(field, input.len())?;
+            normalize(field, input.len(), false)?;
         }
     } else {
         while let Some(field) = next_field(&mut input) {
-            if field.as_bytes()[0].is_ascii_digit() {
-                emit_ttl(field, input.len())?;
-            } else if !["IN", "CH", "HS"]
-                .iter()
-                .any(|c| field.eq_ignore_ascii_case(c))
-            {
+            if field.eq_ignore_ascii_case("CS") {
+                normalize(field, input.len(), true)?;
+            } else if is_ttl(field) {
+                normalize(field, input.len(), false)?;
+            } else if !is_class(field) {
                 if field.eq_ignore_ascii_case("SOA") {
                     soa = true;
                 } else {
@@ -437,7 +452,7 @@ fn header(line: &str, parser: &mut Zonefile) -> Result<(usize, Option<super::Spe
                 break;
             }
             if index >= 3 {
-                emit_ttl(field, input.len())?;
+                normalize(field, input.len(), false)?;
             }
         }
     }
@@ -469,11 +484,15 @@ struct LogicalLine {
     data: String,
     quoted: bool,
     depth: usize,
+    // EOF has a pending comment token even after a continuation. A
+    // physical LF classifies the final field using only its own line.
     commented: bool,
+    trailing_comment: bool,
 }
 
 impl LogicalLine {
     fn append(&mut self, line: &str) -> Result<bool> {
+        self.trailing_comment = false;
         let mut chars = line.chars();
         while let Some(c) = chars.next() {
             match c {
@@ -489,6 +508,7 @@ impl LogicalLine {
                 '"' => self.quoted = !self.quoted,
                 ';' if !self.quoted => {
                     self.commented = true;
+                    self.trailing_comment = true;
                     // The comment ends the preceding token even if its
                     // newline is inside parentheses.
                     if self.depth != 0 {
@@ -526,10 +546,7 @@ fn zonefile() -> Zonefile {
     parser
 }
 
-pub(super) fn parse(
-    mut input: impl BufRead,
-    mut load: impl FnMut(&mut Zonefile, Option<super::Spelling>) -> Result<()>,
-) -> Result<()> {
+pub(super) fn parse(mut input: impl BufRead, zone: &mut Builders) -> Result<()> {
     let mut parser = zonefile();
     let mut record = LogicalLine::default();
     let mut generated = 0usize;
@@ -548,6 +565,25 @@ pub(super) fn parse(
             continue;
         }
         let line = &record.data;
+        // $TTL requires a plain token. At a separator DS and MD are
+        // record types, and HS before a blank is a class. A comment or
+        // EOF directly after the same letters leaves them as TTL units.
+        if line.starts_with('$') {
+            let mut fields = line.as_str();
+            if next_field(&mut fields).is_some_and(|key| key.eq_ignore_ascii_case("$TTL"))
+                && let Some(field) = next_field(&mut fields)
+            {
+                let blank = !fields.is_empty();
+                if blank || (terminated && !record.trailing_comment) {
+                    ensure!(
+                        !(field.eq_ignore_ascii_case("DS")
+                            || field.eq_ignore_ascii_case("MD")
+                            || blank && field.eq_ignore_ascii_case("HS")),
+                        "expected TTL units"
+                    );
+                }
+            }
+        }
         if !terminated && !record.commented && incomplete_header(line, &parser)? {
             break;
         }
@@ -559,7 +595,7 @@ pub(super) fn parse(
         {
             // A nested generator inherits the current origin, but has its
             // own default TTL and does not change the parent's last owner.
-            load(&mut parser, None)?;
+            Zone::load(zone, &mut parser, None)?;
             let mut child = zonefile();
             if let Ok(origin) = parser.origin() {
                 child.set_origin(origin);
@@ -581,33 +617,57 @@ pub(super) fn parse(
                 generated = generated.saturating_add(size);
                 ensure!(generated <= 64 << 20, "$GENERATE exceeds 64 MiB");
                 if spelling.is_some() {
-                    load(&mut child, spelling)?;
+                    Zone::load(zone, &mut child, spelling)?;
                 }
             }
-            load(&mut child, None)?;
-        } else if !has_owner && line.starts_with([' ', '\t']) && !line.trim().is_empty() {
+            Zone::load(zone, &mut child, None)?;
+        } else {
+            let unnamed = !has_owner && line.starts_with([' ', '\t']) && !line.trim().is_empty();
             // Until the first explicit owner, Go stores indented records
             // under the empty string. No query, even for ".", can match it.
             // Validate through the normal loader and retain the parser's
             // TTL state, but never insert the temporary owner in the zone.
-            load(&mut parser, None)?;
-            let (_, spelling) = header(&format!(".{line}"), &mut parser)?;
-            super::Zone::load(&mut super::Builders::new(), &mut parser, spelling)?;
-        } else {
-            if !line.is_empty() && !line.starts_with([' ', '\t', '$']) {
-                has_owner = true;
-            }
-            let (_, spelling) = header(line, &mut parser)?;
-            // Flush on a saved spelling so it always belongs to the last
-            // record, even with directives and raw TYPE records intermixed.
-            if spelling.is_some()
-                || line
-                    .split_ascii_whitespace()
-                    .next()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("$ORIGIN"))
-            {
-                // Resolve relative names for extra record scanners as well.
-                load(&mut parser, spelling)?;
+            let mut ignored;
+            let owned;
+            let (line, target) = if unnamed {
+                Zone::load(zone, &mut parser, None)?;
+                owned = format!(".{line}");
+                ignored = Builders::new();
+                (owned.as_str(), &mut ignored)
+            } else {
+                if !line.is_empty() && !line.starts_with([' ', '\t', '$']) {
+                    has_owner = true;
+                }
+                (line.as_str(), &mut *zone)
+            };
+            if let Some((prefix, code)) = super::empty::record(
+                line,
+                terminated,
+                if terminated {
+                    record.trailing_comment
+                } else {
+                    record.commented
+                },
+                &mut input,
+            )? {
+                // Isolate the generated record from any pending raw input.
+                Zone::load(target, &mut parser, None)?;
+                header(&format!(r"{prefix}TYPE{code} \# 0"), &mut parser)?;
+                Zone::load_records(target, &mut parser, None, Some(code))?;
+            } else {
+                let (_, spelling) = header(line, &mut parser)?;
+                // Flush on a saved spelling so it always belongs to the last
+                // record, even with directives and raw TYPE records intermixed.
+                if unnamed
+                    || spelling.is_some()
+                    || line
+                        .split_ascii_whitespace()
+                        .next()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("$ORIGIN"))
+                {
+                    // Resolve relative names for extra record scanners as well.
+                    Zone::load(target, &mut parser, spelling)?;
+                }
             }
         }
         record.data.clear();
@@ -617,7 +677,7 @@ pub(super) fn parse(
         record.depth == 0 && !record.quoted,
         "unterminated zone record"
     );
-    load(&mut parser, None)
+    Zone::load(zone, &mut parser, None)
 }
 
 #[cfg(test)]

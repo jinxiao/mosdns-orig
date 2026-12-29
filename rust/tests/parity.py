@@ -7779,6 +7779,104 @@ date: 2026-12-01
                                            capture_output=True, env=ENV, timeout=5)
                         self.assertNotEqual(p.returncode, 0)
 
+    def test_arbitrary_omitted_data(self):
+        # Query every type separately, preserving zero-length responses
+        # and the fixed-width fields in otherwise empty records.
+        samples = [
+            ("A", 1, 0), ("NS", 2, 0), ("MD", 3, 0), ("MF", 4, 0),
+            ("CNAME", 5, 0), ("SOA", 6, 20), ("MB", 7, 0), ("MG", 8, 0),
+            ("MR", 9, 0), ("NULL", 10, 0), ("PTR", 12, 0), ("HINFO", 13, 2),
+            ("MINFO", 14, 0), ("MX", 15, 2), ("TXT", 16, 0), ("RP", 17, 0),
+            ("AFSDB", 18, 2), ("X25", 19, 1), ("ISDN", 20, 2), ("RT", 21, 2),
+            ("NSAP-PTR", 23, 0), ("SIG", 24, 18), ("KEY", 25, 4), ("PX", 26, 2),
+            ("GPOS", 27, 3), ("AAAA", 28, 0), ("LOC", 29, 16), ("NXT", 30, 0),
+            ("EID", 31, 0), ("NIMLOC", 32, 0), ("SRV", 33, 6), ("ATMA", 34, 0),
+            ("NAPTR", 35, 7), ("KX", 36, 2), ("CERT", 37, 5), ("DNAME", 39, 0),
+            ("APL", 42, 0), ("DS", 43, 4), ("SSHFP", 44, 2), ("IPSECKEY", 45, 3),
+            ("RRSIG", 46, 18), ("NSEC", 47, 0), ("DNSKEY", 48, 4), ("DHCID", 49, 0),
+            ("NSEC3", 50, 6), ("NSEC3PARAM", 51, 5), ("TLSA", 52, 3), ("SMIMEA", 53, 3),
+            ("HIP", 55, 4), ("NINFO", 56, 0), ("RKEY", 57, 4), ("TALINK", 58, 0),
+            ("CDS", 59, 4), ("CDNSKEY", 60, 4), ("OPENPGPKEY", 61, 0), ("CSYNC", 62, 6),
+            ("ZONEMD", 63, 6), ("SVCB", 64, 2), ("HTTPS", 65, 2), ("SPF", 99, 0),
+            ("UINFO", 100, 1), ("UID", 101, 4), ("GID", 102, 4), ("UNSPEC", 103, 0),
+            ("NID", 104, 10), ("L32", 105, 2), ("L64", 106, 10), ("LP", 107, 2),
+            ("EUI48", 108, 6), ("EUI64", 109, 8), ("NXNAME", 128, 0), ("TKEY", 249, 16),
+            ("IXFR", 251, 0), ("AXFR", 252, 0), ("MAILB", 253, 0), ("MAILA", 254, 0),
+            ("URI", 256, 4), ("CAA", 257, 2), ("AVC", 258, 0), ("AMTRELAY", 260, 2),
+            ("RESINFO", 261, 0), ("TA", 32768, 4), ("DLV", 32769, 4), ("TYPE65280", 65280, 0),
+        ]
+        rules = [f"test. 40 IN {name} " for name, _, _ in samples]
+        plugins = [dict(type="arbitrary", tag="zone", args=dict(rules=rules)), sequence("main", "$zone")]
+
+        def exchange(client, addr):
+            for name, code, size in samples:
+                q = b"\x04test\0" + struct.pack("!HH", code, 1)
+                client.sendto(struct.pack("!6H", 1, 256, 1, 0, 0, 0) + q, addr)
+                data = client.recv(2048)
+                self.assertEqual(struct.unpack_from("!HH", data, 4), (1, 1), name)
+                pos = 12 + len(q)
+                pos += 2 if data[pos] == 192 else 6
+                self.assertEqual(struct.unpack_from("!HHIH", data, pos), (code, 1, 40, size), name)
+                self.assertEqual(data[pos+10:], bytes(size), name)
+
+        for binary in (GO, RUST):
+            with self.subTest(binary=binary):
+                resolve(binary, plugins, [], exchange=exchange)
+
+        with tempfile.TemporaryDirectory() as folder:
+            src, zone = Path(folder) / "cfg.json", Path(folder) / "data.zone"
+            for tail, ok in (("A", False), ("A ", True), ("A\n", True), ("A \n", False),
+                             ("A ;note", False), ("TXT ;note", True), ("TXT\n", True),
+                             ("A\nnext. A 192.0.2.1", False), ("A\t", True), ("TYPE1\n", False),
+                             ("TYPE1 ", True), ("DS ", True), ("MD ", True), ("MX ", True),
+                             ("ANY\n", True), ("ANY ", False), ("A\n()", True),
+                             ("A\n\r", True), ("A\n(())", True), ("A\n(", False),
+                             ("A wrong", False), ("TYPE1 \\# 1 ff\ntest. 40 IN A ", False)):
+                text = "keep. 30 IN A 192.0.2.2\ntest. 40 IN " + tail
+                zone.write_text(text)
+                for args in (dict(rules=[text]), dict(files=[str(zone)])):
+                    src.write_text(json.dumps(dict(plugins=[dict(type="arbitrary", args=args)])))
+                    for binary in (GO, RUST):
+                        with self.subTest(binary=binary, tail=tail, args=args):
+                            p = subprocess.run([binary, "config", "check", "-c", src], cwd=folder,
+                                               capture_output=True, env=ENV, timeout=5)
+                            self.assertEqual(p.returncode == 0, ok, p.stderr)
+
+        plugins = [dict(type="arbitrary", tag="zone", args=dict(
+            rules=["zero. h IN A 192.0.2.1", "minute. IN h1m A 192.0.2.2"])), sequence("main", "$zone")]
+        zero, minute = self.compare(plugins, [("zero", 1), ("minute", 1)])
+        self.assertEqual((zero[-1][0][2], minute[-1][0][2]), (0, 60))
+
+    def test_arbitrary_header_units_and_classes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "cfg.json"
+            for rule, ok in (("$TTL DS", True), ("$TTL MD;note", True), ("$TTL HS\n", True),
+                             ("$TTL DS\n", False), ("$TTL MD \n", False), ("$TTL HS \n", False),
+                             ("$TTL (;note\nDS)\nx. A 192.0.2.1", False),
+                             ("x. IN (;note\nA)\n", True), ("x. IN (;note\nA);last\n", False),
+                             ("$TTL h\nx. A 192.0.2.1", True), ("x. ANY A ", False),
+                             ("x. ANY A\n", False), ("x. ANY\n", True), ("x. CS MD ", True),
+                             ("x. SOA ns. mb. 1 h md hs ds", True)):
+                src.write_text(json.dumps(dict(plugins=[dict(type="arbitrary", args=dict(rules=[rule]))])))
+                for binary in (GO, RUST):
+                    with self.subTest(binary=binary, rule=rule):
+                        p = subprocess.run([binary, "config", "check", "-c", src], cwd=folder,
+                                           capture_output=True, env=ENV, timeout=5)
+                        self.assertEqual(p.returncode == 0, ok, p.stderr)
+        plugins = [dict(type="arbitrary", tag="zone", args=dict(rules=["test. h1m CS A 192.0.2.6"])),
+                   sequence("main", "$zone")]
+
+        def exchange(client, addr):
+            q = b"\x04test\0" + struct.pack("!HH", 1, 2)
+            client.sendto(struct.pack("!6H", 1, 256, 1, 0, 0, 0) + q, addr)
+            reply = client.recv(2048)
+            self.assertEqual(struct.unpack_from("!HHIH", reply, len(reply)-14), (1, 2, 60, 4))
+            self.assertEqual(reply[-4:], socket.inet_aton("192.0.2.6"))
+
+        for binary in (GO, RUST):
+            with self.subTest(binary=binary):
+                resolve(binary, plugins, [], exchange=exchange)
+
     def test_arbitrary_zone(self):
         with tempfile.TemporaryDirectory() as folder:
             zone = Path(folder) / "data.zone"

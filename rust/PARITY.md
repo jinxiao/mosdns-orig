@@ -374,6 +374,10 @@ Rust 的 `pretty` 用 Go 正则字符表判断文本是否需要转义，`consol
 
 `test_arbitrary_initial_indentation` 检查首个显式名称之前的缩进记录。这些记录会被校验，也会影响默认 TTL，但查询根域名、当前源域名或上一条独立规则的名称均不能命中它们。另核对带缩进的 $GENERATE 指令会被拒绝。
 
+`test_arbitrary_omitted_data` 对照 83 种类型名及一个数字类型在末尾空格后省略数据的情况。逐项检查应答记录数、类型、类别、TTL 和数据字节。另比较内联规则和区域文件的行结束符、注释、错误数据及前一条记录的校验。
+
+`test_arbitrary_header_units_and_classes` 核对 TTL 中省略数值的时间单位、末尾分隔符对 DS、MD、HS 和 ANY 的影响，以及 CS 类别的实际应答。
+
 ## 本地记录的十六进制与 Base32 日志
 
 在 arbitrary 的 TLSA、SMIMEA 和 ZONEMD 记录及 HIP 的主机标识中，debug_print 按原始文本显示十六进制字母的大小写。NSEC3 的下一所有者哈希也保留 Base32hex 大小写，盐值按大写显示。仅在大小写与默认显示不同时保留位图，每个字符占一位，值从应答报文读取。对照多行记录、同一记录集的不同拼写、重定向和内存缓存命中。RFC 3597 格式的证书、摘要和 HIP 主机标识按报文字节输出小写十六进制，NSEC3 的下一所有者哈希输出大写 Base32hex。另用单测检查 SMIMEA 每 512 字节分段和恰好整段时的尾随空格。
