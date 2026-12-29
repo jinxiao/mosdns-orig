@@ -472,6 +472,7 @@ impl Cache {
             || msg.truncated()
             || msg.queries().len() != 1
             || !msg.signature().is_empty()
+            || !crate::wire::valid_response_records(&msg)
             || (e.key[0] & 8 != 0) != msg.recursion_desired()
         {
             return Ok(None);
@@ -657,6 +658,27 @@ mod tests {
         plain.key[0] &= !16;
         plain.key.drain(5..11);
         assert!(parse(plain).is_none());
+    }
+
+    #[test]
+    fn reject_partial_integers_in_restored_records() {
+        let cache = Cache::new(Options::default()).unwrap();
+        let raw = b"\0\x01\x01\0\0\x01\0\0\0\0\0\0\x04test\0\0\x19\0\x01";
+        let q = Query::parse(raw).unwrap();
+        for n in 0..=4 {
+            let mut rr = b"\xc0\x0c\0\x19\0\x01\0\0\0\x78\0".to_vec();
+            rr.push(n);
+            rr.resize(rr.len() + usize::from(n), 1);
+            let entry = Cached {
+                key: b"\x08\0\x19\0\x01test.".to_vec(),
+                msg: q.records(1, &rr),
+                expires: 1120,
+                saved: 1000,
+                fresh: 1120,
+            };
+            let restored = cache.parse_entry(entry, 1001, Instant::now()).unwrap();
+            assert_eq!(restored.is_some(), n != 1);
+        }
     }
 
     #[test]

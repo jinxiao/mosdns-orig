@@ -161,6 +161,42 @@ pub(super) fn message(
                 out.push('\n');
                 continue;
             }
+            // The presentation parser requires a full ZONEMD digest
+            // and payloads after nonzero length fields. A wire record
+            // can end at the preceding field boundary in Go.
+            if response
+                && (kind == 63 && data.len() >= 6
+                    || kind == 45 && data.len() == 3
+                    || kind == 55 && data.len() == 4
+                    || matches!(kind, 50 | 51) && (missing.is_some() || data.len() == 5))
+            {
+                write!(
+                    out,
+                    "{}\t{}\t",
+                    class_name(rr.class().to_int()),
+                    type_name(kind)
+                )
+                .ok()?;
+                match kind {
+                    50 | 51 => {
+                        write!(out, "{} {} {} ", data[0], data[1], word(data, 2)).ok()?;
+                        if rr.rdlen() > 5 && data[4] != 0 {
+                            rdata::hex(&mut out, data.get(5..5 + usize::from(data[4]))?, true);
+                        } else {
+                            out.push('-');
+                        }
+                        if kind == 50 {
+                            out.push(' ');
+                        }
+                    }
+                    55 => write!(out, "{}  ", data[1]).ok()?,
+                    _ => {
+                        rdata::special(&mut out, kind, data, spelling)?;
+                    }
+                }
+                out.push('\n');
+                continue;
+            }
             if kind == 257 {
                 write!(out, "{}\tCAA\t", class_name(rr.class().to_int())).ok()?;
                 rdata::caa(&mut out, data, spelling)?;

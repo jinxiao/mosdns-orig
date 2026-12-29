@@ -1010,26 +1010,8 @@ impl<'a> Query<'a> {
         {
             return None;
         }
-        // Hickory treats these types as opaque. Reject a partial
-        // integer or an overlong character string before caching.
-        for record in m
-            .answers()
-            .iter()
-            .chain(m.name_servers())
-            .chain(m.additionals())
-        {
-            if let hickory_proto::rr::RData::Unknown { code, rdata } = record.data() {
-                let body = rdata.anything();
-                let kind = u16::from(*code);
-                match kind {
-                    20 if !body.is_empty() && !extra::strings(20, body) => return None,
-                    27 => {
-                        extra::missing_fields(kind, body)?;
-                    }
-                    256 if matches!(body.len(), 1 | 3) => return None,
-                    _ => (),
-                }
-            }
+        if !valid_response_records(&m) {
+            return None;
         }
         let rcode = u16::from(m.response_code());
         // An upstream may supply ECS even for a plain query. Remember it
@@ -1055,6 +1037,35 @@ impl<'a> Query<'a> {
             rcode,
         })
     }
+}
+
+// Apply the same checks to network responses and restored snapshots.
+pub(crate) fn valid_response_records(m: &Message) -> bool {
+    // Hickory treats these types as opaque. Reject a partial
+    // integer or an overlong character string before caching.
+    for record in m
+        .answers()
+        .iter()
+        .chain(m.name_servers())
+        .chain(m.additionals())
+    {
+        if let hickory_proto::rr::RData::Unknown { code, rdata } = record.data() {
+            let body = rdata.anything();
+            let kind = u16::from(*code);
+            match kind {
+                20 if !body.is_empty() && !extra::strings(20, body) => return false,
+                27 => {
+                    if extra::missing_fields(kind, body).is_none() {
+                        return false;
+                    }
+                }
+                256 if matches!(body.len(), 1 | 3) => return false,
+                _ if !extra::valid_fields(kind, body) => return false,
+                _ => (),
+            }
+        }
+    }
+    true
 }
 
 #[cfg(test)]

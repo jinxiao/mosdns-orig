@@ -361,6 +361,7 @@ pub(super) fn special(
                 hex(out, pair, kind == 106);
             }
         }
+        105 if data.len() == 2 => write!(out, "{}", word(data, 0)).ok()?,
         105 if data.len() == 6 => {
             write!(out, "{} {}", word(data, 0), Ipv4Addr::from(ttl(data, 2))).ok()?
         }
@@ -559,12 +560,15 @@ fn gateway(out: &mut String, kind: u16, data: &[u8]) -> Option<()> {
         write!(out, "{precedence} {code} {alg} ").ok()?;
         code
     };
-    if kind == 260 && src.remaining() == 0 {
+    if src.remaining() == 0 {
         // Short wire records have no presentation data, including after a disk restore.
         match family {
             1 | 2 => out.push_str("<nil>"),
             3 => {}
             _ => out.push('.'),
+        }
+        if kind == 45 {
+            out.push(' ');
         }
         return Some(());
     }

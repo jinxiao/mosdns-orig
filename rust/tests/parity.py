@@ -2156,6 +2156,7 @@ class Parity(unittest.TestCase):
                     (1, [address]+records, None, b"", 0),
                     (28, records+[(28, 1, bytes(16))], False, b"", 0),
                     (kind, [(kind, 3, body)]*count, None, b"", 0),
+                    (1, [address]+[(kind, 3, body)]*count, True, custom, 0),
                     (65001, [(65001, 1, b"\xc0\x0c")]+records, False, b"", 0),
                     (kind, records, False, custom, 0),
                     (kind, records, True, b"", 0),
@@ -2402,10 +2403,75 @@ class Parity(unittest.TestCase):
             for binary in (GO, RUST):
                 resolve(binary, plugins, [], exchange=check)
 
+    @staticmethod
+    def fixed_prefixes():
+        # Width of each full header and all legal *nonempty* prefixes.
+        # L32 can omit its locator. NID and L64 append eight zeroes.
+        return {
+            25: (4, (2, 3)), 29: (16, (1, 2, 3, 4, 8, 12)), 37: (5, (2, 4)),
+            43: (4, (2, 3)), 44: (2, (1,)), 45: (3, (1, 2)), 48: (4, (2, 3)),
+            50: (6, (1, 2, 4, 5)), 51: (5, (1, 2, 4)), 52: (3, (1, 2)), 53: (3, (1, 2)),
+            55: (4, (1, 2)), 57: (4, (2, 3)), 59: (4, (2, 3)), 60: (4, (2, 3)),
+            62: (6, (4,)), 63: (6, (4, 5)), 101: (4, ()), 102: (4, ()),
+            104: (10, (2,)), 105: (6, (2,)), 106: (10, (2,)), 108: (6, ()), 109: (8, ()),
+            260: (2, (1,)), 32768: (4, (2, 3)), 32769: (4, (2, 3)),
+        }
+
+    def test_fixed_short_responses(self):
+        valid = []
+        for kind, (_, ends) in self.fixed_prefixes().items():
+            for n in ends:
+                raw = bytes(range(1, n+1))
+                if kind in (45, 50, 51, 55):
+                    raw = bytes([kind != 55])+bytes(n-1)
+                valid.append((kind, raw))
+        # Nonzero length fields without the corresponding data, omitted
+        # gateways, and a short ZONEMD digest exercise the log formatter.
+        valid += [(63, b"\1\2\3\4\1\1"+bytes(n)) for n in (0, 1, 2, 48)]
+        valid += [(45, bytes([1, t])+bytes(n)) for t in (0, 1, 2, 3, 7) for n in (0, 1)]
+        valid += [(260, bytes([2, t])) for t in (0, 1, 2, 3, 7, 129, 130, 131)]
+        valid += [(50, b"\1\0\0\1\1"), (51, b"\1\0\0\1\1"), (55, b"\1"),
+                  (55, b"\1\2"), (55, b"\1\2\0\0")]
+        self.compare_forwarded_fields(valid)
+        self.compare_debug_print_records(valid)
+        self.compare_short_budget(valid, (48,))
+
+    def test_nsec3_length_boundaries(self):
+        cases = []
+        for salt in (b"", b"\xab", b"\xca\xfe", bytes(range(16))):
+            base = b"\1\0\0\1"+bytes([len(salt)])+salt
+            cases.append((51, base))
+            for n in (0, 1, 20):
+                head = base + bytes([n])
+                cases.append((50, head))
+                if n:
+                    cases.append((50, head+bytes(range(n))))
+                cases.append((50, head+bytes(range(n))+b"\0\1\x40"))
+        self.compare_forwarded_fields(cases)
+        self.compare_debug_print_records(cases)
+        self.compare_short_budget(cases, (48,))
+        # A missing length after the salt, an incomplete salt or next
+        # owner and a partially read bitmap must all fail before caching.
+        header = b"\1\0\0\1"
+        bad = [(50, header + tail) for tail in (b"\1x", b"\2x", b"\0\2x", b"\0\0\0\1")]
+        bad.extend((51, header + tail) for tail in (b"\2x", b"\1xy"))
+        self.compare_forwarded_fields(bad, range(len(bad)))
+
+    def test_fixed_incomplete_integers(self):
+        cases = [(kind, bytes(n)) for kind, (size, ends) in self.fixed_prefixes().items()
+                 for n in range(1, size) if n not in ends]
+        cases += [(kind, bytes(self.fixed_prefixes()[kind][0]+1))
+                  for kind in (29, 101, 102, 104, 105, 106, 108, 109)]
+        self.compare_forwarded_fields(cases, range(len(cases)))
+
     def test_empty_forwarded_budget(self):
         samples = json.loads((Path(__file__).parent / "testdata" / "zone.json").read_text())
-        cases = [(name, int(k), n, opt) for k in samples if k not in ("24", "46")
-                 for name in (b"\0", b"\x04test\0") for n in (1, 48)
+        records = [(int(k), b"") for k in samples if k not in ("24", "46")]
+        self.compare_short_budget(records, (1, 48))
+
+    def compare_short_budget(self, records, counts):
+        cases = [(name, kind, data, n, opt) for kind, data in records
+                 for name in (b"\0", b"\x04test\0") for n in counts
                  for opt in (b"", bytes.fromhex("0000290200000000000000"))]
         def run(binary):
             rows = []
@@ -2414,9 +2480,9 @@ class Parity(unittest.TestCase):
                 up.settimeout(2)
                 plugins = [sequence("main", f"forward 127.0.0.1:{up.getsockname()[1]}")]
                 def check(client, addr):
-                    for i, (name, kind, count, opt) in enumerate(cases):
+                    for i, (name, kind, data, count, opt) in enumerate(cases):
                         q = name + struct.pack("!HH", kind, 1)
-                        rr = struct.pack("!HHHIH", 0xc00c, kind, 1, 120, 0)
+                        rr = struct.pack("!HHHIH", 0xc00c, kind, 1, 120, len(data))+data
                         client.sendto(struct.pack("!6H", i, 256, 1, 0, 0, bool(opt)) + q + opt, addr)
                         p, peer = up.recvfrom(4096)
                         self.assertEqual(p[12:12+len(q)], q)
@@ -2437,7 +2503,7 @@ class Parity(unittest.TestCase):
                             code, cls, ttl, size = struct.unpack_from("!HHIH", r, pos)
                             self.assertEqual((code, cls, ttl), (kind, 1, 120))
                             pos += 10
-                            self.assertEqual(r[pos:pos+size], bytes(size))
+                            self.assertEqual(r[pos:pos+size], data.ljust(size, b"\0"))
                             sizes.add(size)
                             pos += size
                         self.assertEqual(r[pos:], bytes.fromhex("00002904b0000000000000") if opt else b"")

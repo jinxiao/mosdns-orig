@@ -72,12 +72,26 @@ pub(crate) fn pack_uri(data: &[u8], spellings: Option<&crate::zone::Spellings>) 
 
 // miekg/dns budgets a byte per absent domain, two per empty
 // type bitmap and two more for NSEC3 salt/hash.
-fn missing_overhead(kind: u16) -> usize {
+fn missing_overhead(kind: u16, body: &[u8]) -> usize {
     match kind {
         2..=5 | 7..=9 | 12 | 15 | 18 | 21 | 23 | 33 | 35 | 36 | 39 | 64 | 65 | 107 => 1,
         6 | 14 | 17 | 26 | 58 | 62 => 2,
         30 | 47 => 3,
-        50 => 4,
+        // Go reserves a gateway even when the wire record ends just
+        // before it. The high discovery bit is part of AMTRELAY's type.
+        45 | 260 => match body.get(1) {
+            Some(1) => 4,
+            Some(2) => 16,
+            Some(3) => 1,
+            _ => 0,
+        },
+        // Go budgets the unpadded base32hex text of the next owner
+        // instead of the binary length. Both length octets cost an
+        // additional byte and an empty type bitmap costs another two.
+        50 => {
+            let (next, bitmap) = super::extra::nsec3_tail(body).unwrap_or_default();
+            2 + (next.len() * 8).div_ceil(5) - next.len() + 2 * usize::from(bitmap.is_empty())
+        }
         _ => 0,
     }
 }
@@ -102,7 +116,10 @@ impl Query<'_> {
         }
         let kind = word(head, 2);
         if count == 1 {
-            return word(head, 10) <= 2 || matches!(kind, 13 | 20 | 27 | 33 | 35);
+            let size = usize::from(word(head, 10));
+            return size <= 2
+                || matches!(kind, 13 | 20 | 27 | 33 | 35 | 45 | 50)
+                || super::extra::fixed_padding(kind, size).is_some();
         }
         let stride = match kind {
             1 => 16,
@@ -183,8 +200,8 @@ impl Query<'_> {
             }
             if udp {
                 cost += crate::records::string_overhead(code, body);
-                if missing.is_some() {
-                    let extra = missing_overhead(code);
+                if missing.is_some() || code == 50 {
+                    let extra = missing_overhead(code, body);
                     cost += extra;
                     special |= extra != 0;
                 }

@@ -48,6 +48,64 @@ pub(crate) fn empty_len(kind: u16) -> Option<usize> {
     })
 }
 
+// An unsigned response may stop after a complete integer. Keep the
+// received bytes until client packing. In particular L32's missing
+// locator emits no bytes, whereas NID and L64 emit an eight-byte zero.
+pub(super) fn fixed_padding(kind: u16, size: usize) -> Option<usize> {
+    let end = match (kind, size) {
+        (25 | 43 | 48 | 57 | 59 | 60 | 32768 | 32769, 2 | 3) => 4,
+        (29, 1..=4 | 8 | 12) => 16,
+        (37, 2 | 4) => 5,
+        (44 | 260, 1) => 2,
+        (45 | 52 | 53, 1 | 2) => 3,
+        (50, 1 | 2 | 4 | 5) => 6,
+        (51, 1 | 2 | 4) => 5,
+        (55, 1 | 2) => 4,
+        (62, 4) | (63, 4 | 5) => 6,
+        (104 | 106, 2) => 10,
+        (105, 2) => 2,
+        _ => return None,
+    };
+    Some(end - size)
+}
+
+// Return the actual next-owner octets and the type bitmap. Go accepts
+// EOF directly after HashLength, but never partway through a nonempty
+// payload. At this point a full salt and HashLength must be present.
+pub(super) fn nsec3_tail(body: &[u8]) -> Option<(&[u8], &[u8])> {
+    let pos = 5 + usize::from(*body.get(4)?);
+    let (&n, rest) = body.get(pos..)?.split_first()?;
+    if rest.is_empty() {
+        return Some((&[], &[]));
+    }
+    rest.split_at_checked(usize::from(n))
+}
+
+// Hickory stores several fixed-format records as opaque RDATA. Do not
+// accept a partial integer as a complete field or cache those bytes.
+pub(super) fn valid_fields(kind: u16, body: &[u8]) -> bool {
+    let size = body.len();
+    if size == 0 {
+        return true;
+    }
+    let complete = match kind {
+        50 if size > 5 => {
+            nsec3_tail(body).is_some_and(|(_, bitmap)| windows(bitmap, |_, _| {}).is_some())
+        }
+        51 if size > 5 => size == 5 + usize::from(body[4]),
+        29 => size == 16,
+        101 | 102 => size == 4,
+        104 | 106 => size == 10,
+        105 | 108 => size == 6,
+        109 => size == 8,
+        25 | 37 | 43..=45 | 48 | 50..=53 | 55 | 57 | 59 | 60 | 62 | 63 | 260 | 32768 | 32769 => {
+            empty_len(kind).is_some_and(|end| size >= end)
+        }
+        _ => return true,
+    };
+    complete || fixed_padding(kind, size).is_some()
+}
+
 // A short miekg/dns record may end *between* fields, never halfway
 // through an integer, character string or domain. Return the number of
 // zero octets emitted for absent fields. An absent name emits no bytes.
@@ -63,9 +121,11 @@ pub(crate) fn missing_fields(kind: u16, body: &[u8]) -> Option<usize> {
         (35, 4..) => (&body[4..], 3),
         (13, _) => (body, 2),
         (27, _) => (body, 3),
+        (45, 3) | (260, 2) => return Some(0),
+        (50, 6..) if body.len() == 6 + usize::from(body[4]) => return Some(0),
         (256, 2) => return Some(2),
         (257, 1) => return Some(1),
-        _ => return None,
+        _ => return fixed_padding(kind, body.len()),
     };
     while let Some(&n) = fields.first() {
         if remaining == 0 {
