@@ -42,6 +42,7 @@ pub(crate) fn lowercase(map: &mut Mapping) -> Result<()> {
             Value::String(s) => s,
             Value::Bool(b) => b.to_string(),
             Value::Null => String::new(),
+            Value::Number(n) if n.as_f64() == Some(f64::INFINITY) => "+inf".to_owned(),
             Value::Number(n) if n.is_f64() => n.as_f64().unwrap().to_string(),
             Value::Number(n) => n.to_string(),
             _ => anyhow::bail!("expected a configuration key"),

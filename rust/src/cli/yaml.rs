@@ -109,13 +109,41 @@ struct Edits<'a> {
 }
 
 impl Edits<'_> {
+    // Spanned keys refer to their definition in the normalized input,
+    // including those replayed through a mapping alias.
+    fn position(&self, span: Span) -> Result<usize> {
+        let start = span
+            .start
+            .byte_offset()
+            .context("missing YAML key offset")?;
+        Ok(self.output.len()
+            + start
+                .checked_sub(self.last)
+                .context("overlapping YAML key")?)
+    }
+
+    fn defer_error(&mut self, span: Span, keys: &mut value::KeyInfo) -> Result<()> {
+        let tag = "!<tag:yaml.org,2002:str>";
+        self.charge(tag.len())?;
+        self.replace(span.tag_span().context("missing YAML scalar tag")?, tag)?;
+        keys.invalid.insert(self.position(span)?);
+        Ok(())
+    }
+
     fn charge(&mut self, count: usize) -> Result<()> {
         ensure!(count <= self.bytes, "YAML scalar budget exceeded");
         self.bytes -= count;
         Ok(())
     }
 
-    fn binary(&mut self, span: Span, value: &str, target: &str, key: bool) -> Result<()> {
+    fn binary(
+        &mut self,
+        span: Span,
+        value: &str,
+        target: &str,
+        key: bool,
+        keys: &mut value::KeyInfo,
+    ) -> Result<()> {
         use base64::{
             Engine, alphabet,
             engine::general_purpose::{GeneralPurpose, PAD, STANDARD},
@@ -126,9 +154,9 @@ impl Edits<'_> {
             &alphabet::STANDARD,
             PAD.with_decode_allow_trailing_bits(true),
         );
-        let raw = GO
-            .decode(value.replace(['\r', '\n'], ""))
-            .context("invalid YAML binary data")?;
+        let Ok(raw) = GO.decode(value.replace(['\r', '\n'], "")) else {
+            return self.defer_error(span, keys);
+        };
         if raw.is_empty() {
             return Ok(());
         }
@@ -214,10 +242,10 @@ impl Edits<'_> {
     }
 }
 
-// Resolve merges at parse time, while a plain << key can still be
-// distinguished from quoted text. Keep Go's booleans and octal integers.
+// Resolve merges after parsing, using positions of actual merge keys
+// recorded before scalar normalization. Quoted << remains ordinary text.
 // Do not include a configuration excerpt in parser diagnostics.
-fn read_yaml(data: &str) -> Result<Value> {
+fn read_yaml(data: &str, keys: &value::KeyInfo) -> Result<Value> {
     let options = serde_saphyr::options! {
         // Long sequences can legitimately reuse the same scalar hundreds
         // of times. Keep the absolute alias, replay, byte and depth limits.
@@ -225,12 +253,13 @@ fn read_yaml(data: &str) -> Result<Value> {
         // Key spelling was already checked on the original events. Go
         // assigns later entries when distinct spellings resolve identically.
         duplicate_keys: serde_saphyr::DuplicateKeyPolicy::PassThrough,
+        merge_keys: serde_saphyr::MergeKeyPolicy::AsOrdinary,
         strict_booleans: true,
         legacy_octal_numbers: true,
         with_snippet: false,
         non_finite_float_policy: serde_saphyr::NonFiniteFloatPolicy::PassThrough,
     };
-    Ok(serde_saphyr::from_str_with_options::<value::Resolved>(data, options)?.0)
+    serde_saphyr::from_str_with_options::<value::Resolved>(data, options)?.resolve(keys)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -249,6 +278,7 @@ enum Key<'a> {
 }
 #[derive(Default)]
 struct Keys<'a> {
+    pos: usize,
     key: bool,
     seen: HashSet<Key<'a>>,
 }
@@ -262,14 +292,22 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
         bytes: budget.max_total_scalar_bytes,
         markers: Vec::new(),
     };
+    let mut keys = value::KeyInfo::default();
     let mut end = data.len();
     let mut aliases = 0;
-    let mut anchors: HashMap<usize, (bool, String)> = HashMap::new();
+    let mut merge_anchors = HashSet::new();
+    let mut merge_key = None;
+    let mut anchors: HashMap<usize, (bool, String, String)> = HashMap::new();
     let mut stack: Vec<Option<Keys<'_>>> = Vec::new();
     let mut date_anchors: HashMap<usize, (Role, String, String)> = HashMap::new();
     for (idx, item) in Parser::new_from_str(data).enumerate() {
         ensure!(idx < budget.max_events, "too many YAML events");
         let (event, span) = item.map_err(|_| anyhow::anyhow!("invalid YAML"))?;
+        if let Some(pos) = merge_key.take()
+            && matches!(event, Event::Alias { .. })
+        {
+            keys.merge_aliases.insert(pos);
+        }
         let key = if let Some(Some(current)) = stack.last_mut()
             && event.is_node()
         {
@@ -282,7 +320,9 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
                     }
                     _ => anyhow::bail!("expected a scalar YAML key"),
                 };
-                ensure!(current.seen.insert(name), "duplicate YAML key");
+                if !current.seen.insert(name) {
+                    keys.duplicates.insert(current.pos);
+                }
             }
             current.key
         } else {
@@ -307,7 +347,10 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
                     .context("missing YAML document boundary")?;
                 break;
             }
-            Event::MappingStart { .. } => stack.push(Some(Keys::default())),
+            Event::MappingStart { .. } => stack.push(Some(Keys {
+                pos: edits.position(span)?,
+                ..Keys::default()
+            })),
             Event::SequenceStart { .. } => stack.push(None),
             Event::MappingEnd { .. } | Event::SequenceEnd { .. } => {
                 stack.pop();
@@ -315,14 +358,37 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
             Event::Alias { anchor_id, .. } => {
                 aliases += 1;
                 ensure!(aliases <= budget.max_aliases, "too many YAML aliases");
+                if key && merge_anchors.contains(&anchor_id) {
+                    // An alias referencing a merge key is a literal key.
+                    edits.charge(4)?;
+                    edits.replace(span, "'<<'")?;
+                }
                 if let Some((original, raw, stamp)) = date_anchors.get(&anchor_id)
                     && *original != role
                 {
+                    if root_key {
+                        edits.charge(raw.len())?;
+                        keys.root_typed.insert(raw.clone());
+                    }
+                    if role == Role::Key {
+                        let pos = edits.position(span)?;
+                        edits.charge(raw.len())?;
+                        keys.names.insert(pos, raw.clone());
+                        keys.typed.insert(pos);
+                    }
                     edits.date(span, role, raw, stamp, false)?;
                 }
-                if let Some((is_key, other)) = anchors.get(&anchor_id)
+                if let Some((is_key, other, raw)) = anchors.get(&anchor_id)
                     && *is_key != root_key
                 {
+                    if root_key {
+                        edits.charge(raw.len())?;
+                        keys.root_typed.insert(raw.clone());
+                    }
+                    if role == Role::Key {
+                        edits.charge(raw.len())?;
+                        keys.names.insert(edits.position(span)?, raw.clone());
+                    }
                     edits.charge(other.len())?;
                     edits.replace(span, other)?;
                 }
@@ -362,7 +428,25 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
                             tag = None;
                         }
                         Some("binary") => {
-                            edits.binary(span, &value, target, key)?;
+                            if key || anchor_id != 0 {
+                                keys.typed.insert(edits.position(span)?);
+                            }
+                            edits.binary(span, &value, target, key, &mut keys)?;
+                            continue;
+                        }
+                        Some("bool")
+                            if !matches!(
+                                value.as_ref(),
+                                "true" | "True" | "TRUE" | "false" | "False" | "FALSE"
+                            ) =>
+                        {
+                            edits.defer_error(span, &mut keys)?;
+                            continue;
+                        }
+                        Some("null")
+                            if !matches!(value.as_ref(), "null" | "Null" | "NULL" | "~" | "") =>
+                        {
+                            edits.defer_error(span, &mut keys)?;
                             continue;
                         }
                         Some("int" | "float" | "bool" | "null" | "str" | "timestamp") => {}
@@ -371,10 +455,16 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
                             let token = "!<tag:yaml.org,2002:str>";
                             edits.charge(token.len())?;
                             edits.replace(span.tag_span().context("missing scalar tag")?, token)?;
+                            if (key || anchor_id != 0) && kind.as_deref() != Some("merge") {
+                                keys.typed.insert(edits.position(span)?);
+                            }
                             continue;
                         }
                     }
                 }
+                let boolean = tag
+                    .as_ref()
+                    .is_some_and(|t| t.is_yaml_core_schema_tag("bool"));
                 let int = tag
                     .as_ref()
                     .is_some_and(|t| t.is_yaml_core_schema_tag("int"));
@@ -388,6 +478,35 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
                         ..
                     }
                 );
+                if key || anchor_id != 0 {
+                    let pos = edits.position(span)?;
+                    if key
+                        && value == "<<"
+                        && ((plain && tag.is_none())
+                            || tag.as_ref().is_some_and(|t| {
+                                t.suffix_in_namespace("tag:yaml.org,2002:").as_deref()
+                                    == Some("merge")
+                            }))
+                    {
+                        keys.merges.insert(pos);
+                        merge_key = Some(pos);
+                        if anchor_id != 0 {
+                            merge_anchors.insert(anchor_id);
+                        }
+                    } else if !root_key
+                        && (matches!(
+                            value.as_ref(),
+                            "true" | "True" | "TRUE" | "false" | "False" | "FALSE"
+                        ) || matches!(
+                            value.as_bytes().first(),
+                            Some(b'0'..=b'9' | b'+' | b'-' | b'.')
+                        ))
+                    {
+                        // Preserve potential numbers and booleans. For actual
+                        // strings the decoded text already has this spelling.
+                        keys.names.insert(pos, value.to_string());
+                    }
+                }
                 let timestamp = tag.as_ref().is_some_and(|t| {
                     t.suffix_in_namespace("tag:yaml.org,2002:").as_deref() == Some("timestamp")
                 });
@@ -404,6 +523,14 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
                             date_anchors
                                 .insert(anchor_id, (role, value.to_string(), stamp.clone()));
                         }
+                        if root_key {
+                            keys.root_typed.insert(value.to_string());
+                        }
+                        if role == Role::Key {
+                            let pos = edits.position(span)?;
+                            keys.names.insert(pos, value.to_string());
+                            keys.typed.insert(pos);
+                        }
                         edits.date(
                             span,
                             role,
@@ -416,9 +543,13 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
                         )?;
                         continue;
                     }
-                    ensure!(!timestamp, "invalid YAML timestamp");
+                    if timestamp {
+                        edits.defer_error(span, &mut keys)?;
+                        continue;
+                    }
                 }
                 if !int
+                    && !boolean
                     && !float
                     && (tag.is_some() || !plain || span.slice(data) != Some(value.as_ref()))
                 {
@@ -438,13 +569,22 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
                 {
                     continue;
                 }
-                let Some(literal) = literal(&value, int, float)? else {
-                    continue;
+                let literal = match literal(&value, int, float) {
+                    Ok(Some(text)) => text,
+                    Ok(None) => continue,
+                    Err(_) if int || float => {
+                        edits.defer_error(span, &mut keys)?;
+                        continue;
+                    }
+                    Err(e) => return Err(e),
                 };
                 // Viper reads the root into map[string]any. Only scalar
                 // aliases crossing that boundary need a different spelling.
                 // Keep collections and all other aliases in the YAML parser.
                 let (new, other) = if root_key {
+                    if !literal.starts_with('"') {
+                        keys.root_typed.insert(value.to_string());
+                    }
                     (serde_json::to_string(&value)?, Some(literal))
                 } else {
                     (
@@ -458,7 +598,7 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
                     && let Some(other) = other
                 {
                     ensure!(anchors.len() < budget.max_anchors, "too many YAML anchors");
-                    anchors.insert(anchor_id, (root_key, other));
+                    anchors.insert(anchor_id, (root_key, other, value.to_string()));
                 }
                 if root_key
                     && tag.is_some()
@@ -491,7 +631,7 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
         edits.output.push_str(&data[edits.last..]);
         &edits.output
     };
-    let mut value = read_yaml(input)?;
+    let mut value = read_yaml(input, &keys)?;
     if !edits.markers.is_empty() {
         let mut mask = edits.output.into_bytes();
         for offset in edits.markers {
@@ -501,7 +641,7 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
                 _ => anyhow::bail!("invalid scalar marker location"),
             };
         }
-        let shadow = read_yaml(std::str::from_utf8(&mask)?)?;
+        let shadow = read_yaml(std::str::from_utf8(&mask)?, &keys)?;
         time::resolve(&mut value, &shadow, target)?;
     }
     if let Some(map) = value.as_mapping_mut() {

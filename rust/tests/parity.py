@@ -4885,6 +4885,80 @@ date: 2026-12-01
                         self.assertEqual(p.returncode, 0, p.stderr)
                         self.assertEqual(json.loads(dest.read_bytes()), expected)
 
+    def test_yaml_merge_key_types(self):
+        cases = [
+            ("<<: {out: {<<: {01: a, 1: b}}}", {"01": "a", "1": "b"}),
+            ("out: {<<: {01: a, 1: b}, !!timestamp '2024-01-01': time}",
+             {"1": "a", "2024-01-01 00:00:00 +0000 utc": "time"}),
+            ("out: {<<: {!!timestamp '2024-01-01': time}}", {"2024-01-01": "time"}),
+            ("out: {<<: {null: x, 01: a, 1: b}}", {"01": "a", "1": "b"}),
+            ("out: {<<: {01: a, 1: b}, !custom name: x}", {"1": "a", "name": "x"}),
+            ("out: {<<: {01: a, 1: b}, !!binary Zm9v: x}", {"1": "a", "foo": "x"}),
+            ("out: {<<: {01: a, 1: b}, .inf: x}", {"1": "a", "+inf": "x"}),
+            ("out: {<<: {!!int '010': a, 8: b}}", {"010": "a", "8": "b"}),
+            ("out: {<<: {'<<': quote, other: good}}", {"other": "good"}),
+            ("x: {&k <<: {a: b}}\nout: {*k : {c: d}}", {"<<": {"c": "d"}}),
+            ("x: &k 2024-01-01\nout: {<<: {*k : v}}", {"2024-01-01": "v"}),
+            ("&k 01: a\nout: {<<: {*k : v, 1: b}}", {"01": "v", "1": "b"}),
+            ("out: {<<: {01: a, 1: b}}", {"01": "a", "1": "b"}),
+            ("out: {<<: {01: a, 1: b}, other: x}", {"01": "a", "1": "b", "other": "x"}),
+            ("out: {<<: {01: a, 1: b}, 2: x}", {"1": "a", "2": "x"}),
+            ("out: {<<: {01: a, 1: b}, 1: local}", {"1": "local"}),
+            ("out: {<<: {01: a, 1: b}, '1': local}", {"01": "a", "1": "local"}),
+            ("base: &b {01: a, 1: b}\nout: [*b, {<<: *b}, {<<: *b, 2: c}]",
+             [{"1": "b"}, {"01": "a", "1": "b"}, {"1": "a", "2": "c"}]),
+            ("base: &b {01: a, 1: b}\nout: {<<: [*b, {1: c, 0x01: d}]}",
+             {"01": "a", "1": "b", "0x01": "d"}),
+            ("out: {<<: {08: first, 8.0: second, 1_0: ten}}",
+             {"08": "first", "8": {"0": "second"}, "1_0": "ten"}),
+            ("out: {<<: {0x10: a, 16: b, 010: c, 0o10: d}}",
+             {"0x10": "a", "16": "b", "010": "c", "0o10": "d"}),
+            ("x: &x {01: a, 1: b}\ny: &y {<<: *x, 1: local}\nout: {<<: *y}",
+             {"01": "a", "1": "local"}),
+            ('out: {!!merge "\\x3c\\x3c": {01: a, 1: b}}', {"01": "a", "1": "b"}),
+        ]
+        for raw, expected in cases:
+            for binary in (GO, RUST):
+                with self.subTest(binary=binary, raw=raw), tempfile.TemporaryDirectory() as folder:
+                    src, dest = Path(folder) / "in.yml", Path(folder) / "out.json"
+                    src.write_text("prefix: 多字节\n" + raw + "\n")
+                    p = subprocess.run([binary, "config", "conv", "-i", src, "-o", dest],
+                                       capture_output=True, env=ENV, timeout=4)
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    self.assertEqual(json.loads(dest.read_bytes())["out"], expected)
+
+    def test_yaml_merge_overrides(self):
+        cases = [
+            ("01: local\n<<: {01: source}", {"01": "source"}),
+            ("'01': local\n<<: {01: source}", {"01": "local"}),
+            ("!!str 01: local\n<<: {01: source}", {"01": "local"}),
+            ("!!int '01': local\n<<: {01: source}", {"01": "source"}),
+            ("01: local\n<<: [{01: first}, {01: second}]", {"01": "first"}),
+            ("key: &k 01\n*k : local\n<<: {01: source}", {"key": 1, "01": "source"}),
+            ("TRUE: local\n<<: {TRUE: source}", {"true": "source"}),
+            ("!!bool TRUE: local\n<<: {TRUE: source}", {"true": "source"}),
+            ("2024-01-01: local\n<<: {2024-01-01: source}", {"2024-01-01": "source"}),
+        ]
+        for bad in ("!!int bad", "!!float bad", "!!bool bad", "!!timestamp bad",
+                    "!!null bad", "!!binary broken", "{x: one, x: two}"):
+            head = "plugins: [{<<: {tag: &bad " + bad + "}, type: hosts"
+            cases.append((head + ", tag: local}]", {"plugins": [{"type": "hosts", "tag": "local"}]}))
+            cases.append((head + "}]", None))
+            cases.append((head + ", tag: local}]\nused: *bad", None))
+        for raw, expected in cases:
+            for binary in (GO, RUST):
+                with self.subTest(binary=binary, raw=raw), tempfile.TemporaryDirectory() as folder:
+                    src, dest = Path(folder) / "in.yml", Path(folder) / "out.json"
+                    src.write_text(raw + "\n")
+                    p = subprocess.run([binary, "config", "conv", "-i", src, "-o", dest],
+                                       capture_output=True, env=ENV, timeout=4)
+                    if expected is None:
+                        self.assertNotEqual(p.returncode, 0)
+                        self.assertFalse(dest.exists())
+                    else:
+                        self.assertEqual(p.returncode, 0, p.stderr)
+                        self.assertEqual(json.loads(dest.read_bytes()), expected)
+
     def test_yaml_merge_conversion(self):
         samples = [
             ("base: &b {tag: base, type: hosts}\nmerged: {<<: *b, tag: actual}",
@@ -4909,6 +4983,9 @@ date: 2026-12-01
             ("merged: {<<: 1}", None), ("merged: {<<: [{name: ok}, bogus]}", None),
             ("merged: {<<: *missing}", None), ("merged: &m {<<: *m}", None),
             ("k: &k value\nmerged: {<<: *k}", None),
+            ("l: &l [{a: b}]\nmerged: {<<: *l}", None),
+            ("k: &k [1, 2]\nmerged: {<<: {*k : x}}", None),
+            ("k: &k {f: val}\nmerged: {<<: {*k : x}}", None),
         ]
         for raw, expected in samples:
             for binary in (GO, RUST):
