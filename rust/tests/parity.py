@@ -1003,7 +1003,8 @@ class Parity(unittest.TestCase):
                         rule = f'test. 120 IN {fields} "{value}"'
                         plugins = [dict(tag="zone", type="arbitrary", args=dict(rules=[rule])),
                                    dict(tag="store", type="cache", args=dict(size=32)),
-                                   sequence("main", "$store", dict(matches="has_resp", exec="accept"), "$zone")]
+                                   sequence("main", "$store", dict(matches="has_resp", exec="debug_print hit"),
+                                            dict(matches="has_resp", exec="accept"), "$zone")]
                         def check(client, addr):
                             for i in range(2):
                                 q = b"\x04test\0" + struct.pack("!HH", kind, 1)
@@ -1013,7 +1014,11 @@ class Parity(unittest.TestCase):
                                 self.assertEqual(r[:12], struct.pack("!6H", i, flags, 1, int(delta<=0), 0, bool(extra)))
                         for binary in (GO, RUST):
                             with self.subTest(binary=binary, fields=fields, delta=delta, multiline=multiline, opt=bool(extra)):
-                                resolve(binary, plugins, [], exchange=check)
+                                with tempfile.TemporaryDirectory() as folder:
+                                    log = Path(folder) / "budget.log"
+                                    resolve(binary, plugins, [], exchange=check, log=log)
+                                    events = [json.loads(line) for line in log.read_text().splitlines()]
+                                    self.assertEqual(sum(e["msg"] == "hit" and "response" in e for e in events), 1)
 
     def test_caa_mixed_sources(self):
         rules = [r'test. 60 IN CAA 0 issue "a\\b"', r'test. 60 IN TYPE257 \# 11 000569737375655c303937']
