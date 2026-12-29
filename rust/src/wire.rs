@@ -21,7 +21,7 @@ pub struct Reply {
 
 pub struct Meta {
     pub server_name: String,
-    pub url_path: String,
+    pub url_path: Vec<u8>,
 }
 
 #[derive(Clone)]

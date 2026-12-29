@@ -248,7 +248,7 @@ impl Service {
         q.client = Some(peer.ip().to_canonical());
         q.meta = Some(Arc::new(Meta {
             server_name: String::new(),
-            url_path: entry.path.clone(),
+            url_path: entry.path.as_bytes().to_vec(),
         }));
         let recorder = Arc::new(Recorder::default());
         let start = Instant::now();

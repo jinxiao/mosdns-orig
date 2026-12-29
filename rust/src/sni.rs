@@ -64,7 +64,7 @@ pub async fn accept<S: AsyncRead + AsyncWrite + Unpin>(
         let server_name = original(&wire, name).ok_or(io::ErrorKind::InvalidData)?;
         Some(Arc::new(Meta {
             server_name,
-            url_path: String::new(),
+            url_path: Vec::new(),
         }))
     } else {
         None

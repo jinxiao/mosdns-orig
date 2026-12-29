@@ -5846,6 +5846,48 @@ $GENERATE 1-2 new$ A (
             with self.subTest(case=case):
                 self.assertEqual(expected, actual)
 
+    def test_serve_mux_path_bytes(self):
+        packet = struct.pack("!6H", 13, 256, 1, 0, 0, 0) + b"\x03abc\0\0\1\0\1"
+        def run(binary, patterned):
+            with socket.socket() as probe:
+                probe.bind(("127.0.0.1", 0))
+                port = probe.getsockname()[1]
+            entries = [dict(path="/group/", exec="main")]
+            if patterned:
+                entries += [dict(path="POST /group/%FF", exec="opaque"),
+                            dict(path="/group/{item}", exec="main")]
+            plugins = [
+                sequence("main",
+                         dict(matches="string_exp url_path eq /group/�", exec="black_hole 192.0.2.1"),
+                         dict(matches="has_resp", exec="accept"),
+                         dict(matches="string_exp url_path regexp ^/group/��$", exec="black_hole 192.0.2.2"),
+                         dict(matches="has_resp", exec="accept"),
+                         dict(matches="string_exp url_path contains /inner/", exec="black_hole 192.0.2.3"),
+                         dict(matches="has_resp", exec="accept"),
+                         dict(matches="string_exp url_path prefix /group/", exec="black_hole 192.0.2.4")),
+                sequence("opaque", "black_hole 192.0.2.5"),
+                dict(type="http_server", args=dict(listen=f"127.0.0.1:{port}", entries=entries)),
+            ]
+            results = []
+            def check(*_):
+                c = HTTPConnection("127.0.0.1", port, timeout=3)
+                try:
+                    for path in ("/group/%FF", "/group/%ff", "/group/%E2%82", "/group/%EF%BF%BD",
+                                 "/group/%E2%82%AC", "/group/%a0/inner/%aa", "/group//%a0", "/%ab"):
+                        c.request("POST", path, packet, {"Content-Type": "application/dns-message"})
+                        r = c.getresponse()
+                        body = r.read()
+                        results.append((r.status, r.getheader("Location"), body[-4:]))
+                finally:
+                    c.close()
+            resolve(binary, plugins, [], exchange=check)
+            return results
+        for patterned in (False, True):
+            with self.subTest(patterned=patterned):
+                expected = run(GO, patterned)
+                self.assertEqual([r[2][-1] for r in expected[:6]], [5 if patterned else 4]*2+[2, 1, 4, 3])
+                self.assertEqual(run(RUST, patterned), expected)
+
     def test_serve_mux(self):
         wire = struct.pack("!6H", 13, 256, 1, 0, 0, 0) + b"\4test\0\0\1\0\1"
         def check(_, __):

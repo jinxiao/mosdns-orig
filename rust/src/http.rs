@@ -124,24 +124,21 @@ pub fn valid_encoding(s: &str) -> bool {
     })
 }
 
-fn route_key(path: &str) -> Result<std::borrow::Cow<'_, str>, StatusCode> {
+fn route_key(path: &str) -> std::borrow::Cow<'_, str> {
     if !path.contains('%') {
-        return Ok(path.into());
+        return path.into();
     }
     let mut key = String::with_capacity(path.len());
     for part in path.split('/').skip(1) {
         key.push('/');
-        let decoded = percent_decode_str(part)
-            .decode_utf8()
-            .map_err(|_| StatusCode::BAD_REQUEST)?;
-        // Configured literal paths cannot contain '%'.
-        if decoded.contains('/') {
-            key.push('%');
-        } else {
-            key.push_str(&decoded);
+        // No configured literal segment can contain '%' or invalid UTF-8.
+        // Keep a nonmatching segment so a parent subtree can still match.
+        match percent_decode_str(part).decode_utf8() {
+            Ok(decoded) if !decoded.contains('/') => key.push_str(&decoded),
+            _ => key.push('%'),
         }
     }
-    Ok(key.into())
+    key.into()
 }
 
 // Match net/url.Query().Get("dns") and encoding/base64.RawURLEncoding.
@@ -378,7 +375,7 @@ async fn handle(
         clean(raw)
     };
     let choice = if routes.patterns.is_empty() {
-        let key = route_key(&cleaned)?;
+        let key = route_key(&cleaned);
         if !routes.entries.contains_key(key.as_ref()) && routes.subtrees.contains(key.as_ref()) {
             Choice::Redirect
         } else if let Some(rules) = routes.lookup(&key) {
@@ -406,10 +403,7 @@ async fn handle(
         Choice::Missing(allow) => return route_error(req.method(), allow),
         Choice::Redirect => unreachable!("handled above"),
     };
-    let path = percent_decode_str(raw)
-        .decode_utf8()
-        .map_err(|_| BAD)?
-        .into_owned();
+    let path = std::borrow::Cow::<[u8]>::from(percent_decode_str(raw)).into_owned();
     let mut client = peer;
     if let Some(header) = &routes.header
         && let Some(value) = req.headers().get(header)

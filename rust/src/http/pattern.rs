@@ -12,7 +12,7 @@ use std::{
 
 #[derive(PartialEq, Eq)]
 enum Segment {
-    Literal(String),
+    Literal(Vec<u8>),
     Single,
     Tail,
 }
@@ -61,10 +61,10 @@ impl Pattern {
                 if last {
                     Segment::Tail
                 } else {
-                    Segment::Literal(String::new())
+                    Segment::Literal(Vec::new())
                 }
             } else if s == "{$}" && last {
-                Segment::Literal("/".into())
+                Segment::Literal(b"/".to_vec())
             } else if s.contains('{') {
                 let Some(name) = s.strip_prefix('{').and_then(|v| v.strip_suffix('}')) else {
                     anyhow::bail!("invalid wildcard segment");
@@ -85,9 +85,9 @@ impl Pattern {
                 }
             } else {
                 Segment::Literal(if valid_encoding(s) {
-                    percent_decode_str(s).decode_utf8()?.into_owned()
+                    percent_decode_str(s).collect()
                 } else {
-                    s.to_owned()
+                    s.as_bytes().to_vec()
                 })
             };
             parts.push(part);
@@ -134,8 +134,8 @@ impl Pattern {
                 (a, b) if a == b => (),
                 (Tail, _) => broader = true,
                 (_, Tail) => narrower = true,
-                (Single, Literal(s)) if s != "/" => broader = true,
-                (Literal(s), Single) if s != "/" => narrower = true,
+                (Single, Literal(s)) if s != b"/" => broader = true,
+                (Literal(s), Single) if s != b"/" => narrower = true,
                 _ => return false,
             }
         }
@@ -161,14 +161,14 @@ impl Pattern {
         })
     }
 
-    fn matches(&self, host: &str, path: &[Cow<'_, str>]) -> bool {
+    fn matches(&self, host: &str, path: &[Cow<'_, [u8]>]) -> bool {
         (self.host.is_empty() || self.host == host)
             && (self.path.len() == path.len()
                 || self.path.len() < path.len() && self.path.last() == Some(&Segment::Tail))
             && self.path.iter().zip(path).all(|(seg, s)| match seg {
-                Segment::Literal(v) if v.is_empty() => s != "/",
-                Segment::Literal(v) => v == s,
-                Segment::Single => s != "/",
+                Segment::Literal(v) if v.is_empty() => s.as_ref() != b"/",
+                Segment::Literal(v) => v.as_slice() == s.as_ref(),
+                Segment::Single => s.as_ref() != b"/",
                 Segment::Tail => true,
             })
     }
@@ -185,7 +185,7 @@ fn raw_path(rest: &str) -> Result<(&str, &str)> {
 // bucket and the patterns beginning with a wildcard can be relevant.
 #[derive(Default)]
 pub(super) struct Index {
-    literals: HashMap<String, Vec<Pattern>>,
+    literals: HashMap<Vec<u8>, Vec<Pattern>>,
     wildcards: Vec<Pattern>,
 }
 
@@ -246,14 +246,14 @@ pub(super) fn select<'a>(
     host: &str,
     path: &str,
 ) -> Result<Choice<'a>, StatusCode> {
-    let mut parts = Vec::new();
+    let mut parts: Vec<Cow<'_, [u8]>> = Vec::new();
     let bad = StatusCode::BAD_REQUEST;
     for s in path.strip_prefix('/').ok_or(bad)?.split('/') {
-        parts.push(percent_decode_str(s).decode_utf8().map_err(|_| bad)?);
+        parts.push(percent_decode_str(s).into());
     }
     let slash = path.ends_with('/');
     if slash {
-        *parts.last_mut().unwrap() = Cow::Borrowed("/");
+        *parts.last_mut().unwrap() = Cow::Borrowed(b"/");
     }
     let groups = [
         index
@@ -262,7 +262,7 @@ pub(super) fn select<'a>(
             .map_or(&[][..], Vec::as_slice),
         &index.wildcards,
     ];
-    let find = |parts: &[Cow<'_, str>]| {
+    let find = |parts: &[Cow<'_, [u8]>]| {
         groups
             .into_iter()
             .filter_map(|group| {
@@ -277,7 +277,7 @@ pub(super) fn select<'a>(
     };
     let found = find(&parts);
     if !slash && found.is_none_or(|p| p.path.last() == Some(&Segment::Tail)) {
-        parts.push(Cow::Borrowed("/"));
+        parts.push(Cow::Borrowed(b"/"));
         if find(&parts).is_some_and(|p| p.path.len() == parts.len()) {
             return Ok(Choice::Redirect);
         }
@@ -287,7 +287,7 @@ pub(super) fn select<'a>(
         return Ok(Choice::Rules(&p.rules));
     }
     let mut allowed = BTreeSet::new();
-    let mut collect = |parts: &[Cow<'_, str>]| {
+    let mut collect = |parts: &[Cow<'_, [u8]>]| {
         for p in groups.into_iter().flatten() {
             if !p.method.is_empty() && p.matches(host, parts) {
                 allowed.insert(p.method.as_str());
@@ -299,7 +299,7 @@ pub(super) fn select<'a>(
     };
     collect(&parts);
     if !slash {
-        parts.push(Cow::Borrowed("/"));
+        parts.push(Cow::Borrowed(b"/"));
         collect(&parts);
     }
     Ok(Choice::Missing(

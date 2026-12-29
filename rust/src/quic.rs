@@ -129,7 +129,7 @@ async fn accept(conn: Connection, listener: Arc<Listener>) {
         .unwrap_or_default();
     let meta = Arc::new(Meta {
         server_name: name,
-        url_path: String::new(),
+        url_path: Vec::new(),
     });
     let mut wait = READ_TIMEOUT;
     while let Ok(Ok((mut send, mut recv))) = timeout(wait, conn.accept_bi()).await {
