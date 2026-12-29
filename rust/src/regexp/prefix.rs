@@ -42,13 +42,23 @@ struct Edit {
     replacement: String,
 }
 
+// Go factors alternatives before simplifying repetitions. Keep the
+// original form and effective flags even when the compiled runes match.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Form {
+    Plain(bool),
+    Fixed(u32, bool, bool),
+    Opaque,
+}
+
 enum Step {
     Start,
     End,
     Nop,
+    Zero(Option<(char, bool, bool)>),
     Capture,
     Assertion,
-    Char(Rune, Span<usize>, Vec<Edit>),
+    Char(Rune, Span<usize>, Vec<Edit>, Form),
     Choice(Branches),
 }
 
@@ -64,13 +74,53 @@ struct Branches {
     tail: Vec<Rune>,
 }
 
+#[derive(PartialEq, Eq)]
 struct Set {
-    ranges: Box<[(char, char)]>,
-    surrogate: bool,
+    // Include non-scalar code points when Go combines singleton
+    // surrogate alternatives into a class.
+    ranges: Box<[(u32, u32)]>,
+    wildcard: bool,
 }
+impl Set {
+    // A standalone class is simplified at the end of a group or
+    // alternative. The same class followed by a literal keeps its class
+    // opcode and cannot factor with a dot, even if the ranges coincide.
+    fn simplify_wildcard(&mut self, folded: &mut bool) {
+        if matches!(*self.ranges, [(0, 0x10ffff)] | [(0, 9), (11, 0x10ffff)]) {
+            self.wildcard = true;
+            *folded = false;
+        }
+    }
+
+    fn contains(&self, c: u32) -> bool {
+        self.ranges
+            .get(self.ranges.partition_point(|&(_, h)| h < c))
+            .is_some_and(|&(l, _)| l <= c)
+    }
+
+    fn fold_pair(&self) -> bool {
+        use regex_syntax::hir::{ClassUnicode, ClassUnicodeRange};
+        let left = match *self.ranges {
+            [(a, b), (c, d)] if a == b && c == d => a,
+            [(a, b)] if a + 1 == b => a,
+            _ => return false,
+        };
+        let Some(left) = char::from_u32(left) else {
+            return false;
+        };
+        let mut class = ClassUnicode::new([ClassUnicodeRange::new(left, left)]);
+        class.case_fold_simple();
+        class
+            .iter()
+            .map(|r| (r.start() as u32, r.end() as u32))
+            .eq(self.ranges.iter().copied())
+    }
+}
+
 struct Program<'a> {
     sets: Vec<Set>,
     ranges_left: usize,
+    steps_left: usize,
     source: &'a str,
     markers: &'a [(usize, u32)],
     steps: Vec<Step>,
@@ -83,6 +133,7 @@ fn span(expr: &Ast) -> Span<usize> {
 
 impl Program<'_> {
     fn emit(&mut self, step: Step) -> Option<()> {
+        self.steps_left = self.steps_left.checked_sub(1)?;
         self.size += 1;
         if self.size >= 1000 {
             return None;
@@ -117,7 +168,9 @@ impl Program<'_> {
                 if let Some(options) = g.flags() {
                     local.set(options);
                     let before = self.size;
+                    let at = self.steps.len();
                     self.visit(&g.ast, &mut local)?;
+                    self.clean_class(at);
                     if self.size == before {
                         return self.emit(Step::Nop);
                     }
@@ -130,10 +183,19 @@ impl Program<'_> {
             }
             Ast::Alternation(a) => self.alternatives(a, flags),
             Ast::Repetition(r) => self.repeat(expr, r, flags),
-            Ast::Literal(l) if !flags.fold => {
-                self.emit(Step::Char(Rune::Literal(l.c), span(expr), vec![]))
-            }
+            Ast::Literal(l) if !flags.fold => self.emit(Step::Char(
+                Rune::Literal(l.c),
+                span(expr),
+                vec![],
+                Form::Plain(false),
+            )),
             _ => self.rune(expr, *flags),
+        }
+    }
+
+    fn clean_class(&mut self, at: usize) {
+        if let [Step::Char(Rune::Set(i), _, _, Form::Plain(folded))] = &mut self.steps[at..] {
+            self.sets[*i].simplify_wildcard(folded);
         }
     }
 
@@ -141,77 +203,102 @@ impl Program<'_> {
     // input character can select the branch. For a|aa the suffix is |a,
     // so its first set must also be disjoint from the following atom.
     fn alternatives(&mut self, a: &ast::Alternation, flags: &mut Flags) -> Option<()> {
-        fn strip_group(mut part: &Ast) -> &Ast {
-            while let Ast::Group(g) = part {
-                if g.is_capturing() {
-                    break;
-                }
-                part = &g.ast;
-            }
-            part
-        }
-        fn singleton(steps: &[Step], parts: &[Ast]) -> Option<Rune> {
-            match (steps, parts) {
-                ([Step::Char(r, ..)], [p]) if !matches!(strip_group(p), Ast::Repetition(_)) => {
-                    Some(*r)
-                }
-                _ => None,
-            }
-        }
+        // Check each arm independently. Shared instructions are charged
+        // only once after factoring, before enforcing the program limit.
+        let mut combined = self.size;
         let mut arms = Vec::new();
         for branch in &a.asts {
-            let parts = match branch {
-                Ast::Concat(c) => c.asts.as_slice(),
-                _ => std::slice::from_ref(branch),
-            };
+            self.size = 0;
             let at = self.steps.len();
             self.visit(branch, flags)?;
+            self.clean_class(at);
             // Account for empty suffixes after factoring. Go coalesces
             // adjacent empty alternatives into one instruction.
-            if matches!(self.steps[at..], [Step::Nop])
-                && matches!(strip_group(branch), Ast::Empty(_) | Ast::Flags(_))
-            {
+            if matches!(self.steps[at..], [Step::Nop]) {
                 self.steps.pop();
                 self.size -= 1;
             }
-            arms.push((self.steps.split_off(at), parts));
+            combined += self.size;
+            arms.push(self.steps.split_off(at));
             if arms.len() >= 1000 {
                 return None;
             }
         }
+        self.size = combined;
         if arms.len() < 2 {
             return None;
         }
-        // The Go parser merges adjacent character alternatives as it
-        // reads '|', before looking for shared prefixes. In b|a|ab this
-        // leaves [ab]|ab, which cannot dispatch on the first character.
+        // Before looking for common prefixes, the Go parser merges
+        // adjacent single characters. Thus b|a|ab is [ab]|ab.
         let pos = a.span.start.offset..a.span.end.offset;
         let mut merged = Vec::new();
-        let mut iter = arms.into_iter().peekable();
-        while let Some((mut steps, parts)) = iter.next() {
-            if let Some(first) = singleton(&steps, parts) {
-                let mut run = vec![first];
-                while let Some(next) = iter.peek().and_then(|(s, p)| singleton(s, p)) {
-                    run.push(next);
-                    iter.next();
+        let mut i = 0;
+        while i < arms.len() {
+            let mut end = i + 1;
+            if Self::singleton(&arms[i]).is_some() {
+                while end < arms.len() && Self::singleton(&arms[end]).is_some() {
+                    end += 1;
                 }
-                if run.len() > 1 {
-                    self.size -= run.len() - 1;
-                    let rune = self.union(&run);
-                    // Keep the original span of an unchanged literal so
-                    // it can still factor with a longer adjacent branch.
-                    if !matches!(rune, Rune::Literal(_)) {
-                        steps[0] = Step::Char(rune, pos.clone(), vec![]);
+            }
+            if end == i + 1 {
+                merged.push(std::mem::take(&mut arms[i]));
+            } else {
+                merged.push(vec![self.collapse(&mut arms[i..end], pos.clone())?]);
+            }
+            i = end;
+        }
+        if merged.len() == 1 {
+            self.steps.append(&mut merged[0]);
+        } else {
+            self.factor(&mut merged, pos)?;
+        }
+        (self.size < 1000).then_some(())
+    }
+
+    fn singleton(steps: &[Step]) -> Option<Rune> {
+        match steps {
+            [Step::Char(r, .., Form::Plain(_))] => Some(*r),
+            _ => None,
+        }
+    }
+
+    fn collapse(&mut self, arms: &mut [Vec<Step>], pos: Span<usize>) -> Option<Step> {
+        let run: Vec<_> = arms
+            .iter()
+            .map(|arm| Self::singleton(arm))
+            .collect::<Option<_>>()?;
+        self.size -= arms.len() - 1;
+        let rune = self.union(&run);
+        if matches!(rune, Rune::Literal(_) | Rune::Surrogate(_)) {
+            Self::share_markers(arms, 1);
+            arms[0].pop()
+        } else {
+            let mut folded = matches!(&arms[0][0], Step::Char(.., Form::Plain(true)));
+            if let Rune::Set(i) = rune {
+                self.sets[i].simplify_wildcard(&mut folded);
+            }
+            Some(Step::Char(rune, pos, vec![], Form::Plain(folded)))
+        }
+    }
+
+    // Factoring leaves only one instruction. If it is part of the
+    // converted literal prefix, rewrite the corresponding source span in
+    // every branch, including spans from earlier factorizations.
+    fn share_markers(arms: &mut [Vec<Step>], count: usize) {
+        let (first, others) = arms.split_first_mut().unwrap();
+        for (i, step) in first.iter_mut().take(count).enumerate() {
+            if let Step::Char(Rune::Surrogate(_), _, edits, _) = step {
+                for arm in others.iter_mut() {
+                    if let Step::Char(_, pos, other, _) = &mut arm[i] {
+                        edits.push(Edit {
+                            pos: pos.clone(),
+                            replacement: "�".into(),
+                        });
+                        edits.append(other);
                     }
                 }
             }
-            merged.push((steps, parts));
         }
-        if merged.len() == 1 {
-            self.steps.append(&mut merged[0].0);
-            return Some(());
-        }
-        self.factor(&mut merged, *flags, pos)
     }
 
     fn union(&mut self, run: &[Rune]) -> Rune {
@@ -219,109 +306,63 @@ impl Program<'_> {
             return run[0];
         }
         let mut ranges = Vec::new();
-        let mut surrogate = false;
         for &rune in run {
             match rune {
-                Rune::Literal(c) => ranges.push((c, c)),
-                Rune::Surrogate(_) => surrogate = true,
+                Rune::Literal(c) => ranges.push((c as u32, c as u32)),
+                Rune::Surrogate(c) => ranges.push((c, c)),
                 Rune::Set(i) => {
-                    surrogate |= self.sets[i].surrogate;
                     ranges.extend_from_slice(&self.sets[i].ranges);
                 }
                 Rune::Unknown => return Rune::Unknown,
             }
         }
-        ranges.sort_unstable();
-        let mut n = 0;
-        for i in 0..ranges.len() {
-            let (lo, hi) = ranges[i];
-            if n > 0 && ranges[n - 1].1 >= lo {
-                ranges[n - 1].1 = ranges[n - 1].1.max(hi);
-            } else {
-                ranges[n] = (lo, hi);
-                n += 1;
-            }
-        }
-        ranges.truncate(n);
-        self.set(ranges.into_iter(), surrogate)
+        self.set(ranges)
     }
 
-    fn factor(
-        &mut self,
-        arms: &mut [(Vec<Step>, &[Ast])],
-        flags: Flags,
-        pos: Span<usize>,
-    ) -> Option<()> {
-        // Match each leading instruction to its original syntax. Go
-        // factors before simplifying counted copies and case flags.
-        let key = |arm: &(Vec<Step>, &[Ast]), i: usize| {
-            let part = arm.1.get(i)?;
-            let (part, counted) = match part {
-                Ast::Repetition(r) => {
-                    let n = match r.op.kind {
-                        Rep::Range(Range::Exactly(n)) => n,
-                        Rep::Range(Range::Bounded(n, m)) if n == m => n,
-                        _ => return None,
-                    };
-                    (&*r.ast, Some((n, r.greedy)))
+    fn same(&self, a: &Step, b: &Step) -> bool {
+        match (a, b) {
+            (Step::Zero(Some(a)), Step::Zero(Some(b))) => a == b,
+            (Step::Char(left, _, _, f), Step::Char(right, _, _, g))
+                if f == g && *f != Form::Opaque =>
+            {
+                match (left, right) {
+                    (Rune::Set(i), Rune::Set(j)) => self.sets[*i] == self.sets[*j],
+                    (Rune::Unknown, _) => false,
+                    _ => left == right,
                 }
-                part => (part, None),
-            };
-            let folded = flags.fold && matches!(part, Ast::Literal(_));
-            // a{0}|a{0} factors as a{0} followed by an empty match.
-            // a{0}| has two distinct empty paths before simplification.
-            match (arm.0.get(i)?, part, counted) {
-                (Step::Nop, Ast::Literal(l), Some((0, _))) => Some((l.c, counted, folded)),
-                (Step::Char(Rune::Literal(c), loc, _), _, None | Some((1, _)))
-                    if span(part) == *loc
-                        && !matches!(part, Ast::Group(_) | Ast::Repetition(_)) =>
-                {
-                    Some((*c, counted, folded))
-                }
-                _ => None,
             }
-        };
+            _ => false,
+        }
+    }
+
+    fn factor(&mut self, arms: &mut [Vec<Step>], pos: Span<usize>) -> Option<()> {
         let mut common = 0;
-        while let Some(k) = key(&arms[0], common) {
-            if !arms.iter().all(|arm| key(arm, common) == Some(k)) {
+        while let Some(first) = arms[0].get(common) {
+            if !arms[1..]
+                .iter()
+                .all(|arm| arm.get(common).is_some_and(|s| self.same(first, s)))
+            {
                 break;
             }
+            // A fixed repeat can stand for multiple rune instructions.
+            let cost = match first {
+                Step::Char(_, _, _, Form::Fixed(n, ..)) => *n as usize,
+                _ => 1,
+            };
+            self.size -= cost * (arms.len() - 1);
             common += 1;
         }
         if common > 0 {
-            self.size -= common * (arms.len() - 1);
-            self.steps.extend(arms[0].0.drain(..common));
-            if common == 1
-                && !matches!(arms[0].1[0], Ast::Repetition(_))
-                && arms[0].0.is_empty()
-                && arms[1..].iter().all(|arm| arm.0.len() == 1)
-            {
-                return Some(());
-            }
+            Self::share_markers(arms, common);
+            self.steps.extend(arms[0].drain(..common));
             for arm in &mut arms[1..] {
-                arm.0.drain(..common);
-            }
-            for arm in arms.iter_mut() {
-                arm.1 = &arm.1[common..];
+                arm.drain(..common);
             }
         }
-        if arms
-            .iter()
-            .all(|arm| arm.0.len() == 1 && key(arm, 0).is_some_and(|k| k.1.is_none()))
-        {
-            // All suffixes fit in one character class.
-            self.size -= arms.len();
-            let mut ranges: Vec<_> = arms
-                .iter()
-                .map(|arm| {
-                    let c = key(arm, 0).unwrap().0;
-                    (c, c)
-                })
-                .collect();
-            ranges.sort_unstable();
-            ranges.dedup();
-            let rune = self.set(ranges.into_iter(), false);
-            return self.emit(Step::Char(rune, pos, vec![]));
+        if arms.iter().all(|arm| Self::singleton(arm).is_some()) {
+            let step = self.collapse(arms, pos)?;
+            self.steps.push(step);
+            return Some(());
         }
         let mut choice = Branches {
             plain_exit: false,
@@ -333,27 +374,29 @@ impl Program<'_> {
         let mut i = 0;
         while i < arms.len() {
             let mut end = i + 1;
-            let paths = if arms[i].0.is_empty() {
-                while end < arms.len() && arms[end].0.is_empty() {
+            let paths = if arms[i].is_empty() {
+                while end < arms.len() && arms[end].is_empty() {
                     end += 1;
                 }
                 if i == 0 && end == arms.len() {
-                    return self.emit(Step::Nop);
+                    self.size += 1;
+                    self.steps.push(Step::Nop);
+                    return Some(());
                 }
                 self.size += 1;
                 self.paths(&[])?
             } else {
                 // Only adjacent arms can factor together, as in aa|ab|b.
-                if let Some(k) = key(&arms[i], 0) {
-                    while end < arms.len() && key(&arms[end], 0) == Some(k) {
-                        end += 1;
-                    }
+                while end < arms.len()
+                    && arms[end].first().is_some_and(|s| self.same(&arms[i][0], s))
+                {
+                    end += 1;
                 }
                 if end == i + 1 {
-                    self.paths(&arms[i].0)?
+                    self.paths(&arms[i])?
                 } else {
                     let at = self.steps.len();
-                    self.factor(&mut arms[i..end], flags, pos.clone())?;
+                    self.factor(&mut arms[i..end], pos.clone())?;
                     let paths = self.paths(&self.steps[at..])?;
                     self.steps.truncate(at);
                     paths
@@ -369,9 +412,9 @@ impl Program<'_> {
             count += 1;
             i = end;
         }
-        // N arms use N-1 alternation instructions, including emit.
-        self.size += count - 2;
-        self.emit(Step::Choice(choice))
+        self.size += count - 1;
+        self.steps.push(Step::Choice(choice));
+        Some(())
     }
 
     fn repeat(&mut self, expr: &Ast, r: &ast::Repetition, flags: &mut Flags) -> Option<()> {
@@ -384,7 +427,11 @@ impl Program<'_> {
             Rep::Range(Range::AtLeast(n)) => (n, None),
         };
         if max == Some(0) {
-            return self.emit(Step::Nop);
+            let key = match &*r.ast {
+                Ast::Literal(l) => Some((l.c, flags.fold, r.greedy != flags.swap)),
+                _ => None,
+            };
+            return self.emit(Step::Zero(key));
         }
         let (at, before) = (self.steps.len(), self.size);
         let mut plain_exit = false;
@@ -393,7 +440,8 @@ impl Program<'_> {
             self.visit(part, &mut local)?;
             body = part;
             let block = &self.steps[at..];
-            if matches!(block, [Step::Nop]) {
+            if matches!(block, [Step::Nop | Step::Zero(_)]) {
+                self.steps[at] = Step::Zero(None);
                 return Some(());
             }
             if !chain.deterministic(block, false) {
@@ -408,11 +456,25 @@ impl Program<'_> {
             let cost = self.size - before;
             self.size = before + cost * (max.unwrap_or(min.max(1)) as usize);
         }
-        if matches!(&self.steps[at..], [Step::Nop]) && min <= 1 && max.is_none_or(|n| n <= 1) {
-            return Some(());
+        if matches!(&self.steps[at..], [Step::Nop | Step::Zero(_)]) {
+            // A quantified empty branch is not a syntactically empty
+            // alternative, even when simplification produces a Nop.
+            self.steps[at] = Step::Zero(None);
+            if min <= 1 && max.is_none_or(|n| n <= 1) {
+                return Some(());
+            }
         }
         if self.size >= 1000 {
             return None;
+        }
+        let single = self.steps.len() == at + 1;
+        if let Some(Step::Char(_, _, _, form)) = self.steps.get_mut(at) {
+            *form = match *form {
+                Form::Plain(folded) if single && max == Some(min) => {
+                    Form::Fixed(min, r.greedy != flags.swap, folded)
+                }
+                _ => Form::Opaque,
+            };
         }
         if max == Some(1) && min == 1 {
             return Some(());
@@ -457,7 +519,7 @@ impl Program<'_> {
             // would need an actual surrogate, impossible in UTF-8. Keep
             // the group's syntax and constrain its quantifiers only if
             // we actually rewrite the mandatory marker in the prefix.
-            let Step::Char(_, _, limits) = &mut self.steps[at + index] else {
+            let Step::Char(_, _, limits, _) = &mut self.steps[at + index] else {
                 return None;
             };
             let mut node = expr;
@@ -518,22 +580,47 @@ impl Program<'_> {
                             .ranges()
                             .iter()
                             .any(|r| r.start() <= '\u{d7ff}' && r.end() >= '\u{e000}');
-                    self.set(
-                        class.ranges().iter().map(|r| (r.start(), r.end())),
-                        surrogate,
-                    )
+                    let mut ranges: Vec<_> = class
+                        .ranges()
+                        .iter()
+                        .map(|r| (r.start() as u32, r.end() as u32))
+                        .collect();
+                    if surrogate {
+                        ranges.push((0xd800, 0xdfff));
+                    }
+                    self.set(ranges)
                 }
                 _ => Rune::Unknown,
             }
         };
-        self.emit(Step::Char(rune, pos, vec![]))
+        // Go clears FoldCase on singleton classes, but sets it when
+        // a bracket class represents a complete two-rune fold cycle.
+        let folded = match rune {
+            Rune::Literal(_) => flags.fold && matches!(expr, Ast::Literal(_)),
+            Rune::Surrogate(_) => flags.fold && text == super::SURROGATE,
+            Rune::Set(i) if matches!(expr, Ast::Dot(_)) => {
+                self.sets[i].wildcard = true;
+                false
+            }
+            Rune::Set(i) => flags.fold || self.sets[i].fold_pair(),
+            Rune::Unknown => false,
+        };
+        self.emit(Step::Char(rune, pos, vec![], Form::Plain(folded)))
     }
 
-    fn set(
-        &mut self,
-        ranges: impl ExactSizeIterator<Item = (char, char)>,
-        surrogate: bool,
-    ) -> Rune {
+    fn set(&mut self, mut ranges: Vec<(u32, u32)>) -> Rune {
+        ranges.sort_unstable();
+        let mut n = 0;
+        for i in 0..ranges.len() {
+            let (lo, hi) = ranges[i];
+            if n > 0 && ranges[n - 1].1 + 1 >= lo {
+                ranges[n - 1].1 = ranges[n - 1].1.max(hi);
+            } else {
+                ranges[n] = (lo, hi);
+                n += 1;
+            }
+        }
+        ranges.truncate(n);
         // Exhausting the budget only affects decisions involving this
         // class. A long sequence with no choice still has a literal prefix.
         let Some(left) = self.ranges_left.checked_sub(ranges.len()) else {
@@ -541,8 +628,8 @@ impl Program<'_> {
         };
         self.ranges_left = left;
         self.sets.push(Set {
-            ranges: ranges.collect(),
-            surrogate,
+            ranges: ranges.into_boxed_slice(),
+            wildcard: false,
         });
         Rune::Set(self.sets.len() - 1)
     }
@@ -553,18 +640,10 @@ impl Program<'_> {
             (Unknown, _) | (_, Unknown) => true,
             (Literal(a), Literal(b)) => a == b,
             (Surrogate(a), Surrogate(b)) => a == b,
-            (Surrogate(_), Set(i)) | (Set(i), Surrogate(_)) => self.sets[i].surrogate,
-            (Literal(c), Set(i)) | (Set(i), Literal(c)) => {
-                let ranges = &self.sets[i].ranges;
-                ranges
-                    .get(ranges.partition_point(|&(_, h)| h < c))
-                    .is_some_and(|&(l, _)| l <= c)
-            }
+            (Surrogate(c), Set(i)) | (Set(i), Surrogate(c)) => self.sets[i].contains(c),
+            (Literal(c), Set(i)) | (Set(i), Literal(c)) => self.sets[i].contains(c as u32),
             (Set(i), Set(j)) => {
                 let (a, b) = (&self.sets[i], &self.sets[j]);
-                if a.surrogate && b.surrogate {
-                    return true;
-                }
                 // Unicode properties contain hundreds of ranges. Walk both
                 // lists in order instead of comparing their Cartesian product.
                 let (mut left, mut right) = (&a.ranges[..], &b.ranges[..]);
@@ -670,8 +749,10 @@ fn rewrite(out: String, markers: &[(usize, u32)], ast: Ast) -> Result<String> {
     let mut program = Program {
         source: &out,
         sets: Vec::new(),
+        // Bound work before merging duplicate alternatives.
+        steps_left: 8192,
         // Limit retained class data to one MiB per analysis.
-        ranges_left: (1 << 20) / std::mem::size_of::<(char, char)>(),
+        ranges_left: (1 << 20) / std::mem::size_of::<(u32, u32)>(),
         markers,
         steps: Vec::new(),
         size: 2,
@@ -684,10 +765,10 @@ fn rewrite(out: String, markers: &[(usize, u32)], ast: Ast) -> Result<String> {
         .steps
         .into_iter()
         .skip(1)
-        .skip_while(|s| matches!(s, Step::Nop))
+        .skip_while(|s| matches!(s, Step::Nop | Step::Zero(_)))
     {
         match step {
-            Step::Char(Rune::Surrogate(_), pos, limits) => {
+            Step::Char(Rune::Surrogate(_), pos, limits, _) => {
                 edits.push(Edit {
                     pos,
                     replacement: "�".into(),

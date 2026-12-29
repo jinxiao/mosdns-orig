@@ -4911,6 +4911,45 @@ $GENERATE 1-2 new$ A (
         ]
         self.compare_surrogate_cases(cases)
 
+    def test_surrogate_shared_prefixes(self):
+        # A fixed count contributes its full instruction cost, even when
+        # its source span contains only one literal. All source copies of
+        # a common surrogate prefix must be rewritten together.
+        arms = ["a{2}a|a{2,2}b", "a{2}a|a{2}?b", "a{1}a|ab", "a+a|ab",
+                "[ab]a|[ba]b", "[ab]a|[a-b]b", "[ab]a|[ac]b",
+                "a(?:b)|ab", "(?:a|ab)|ac", "(?:a|b)a|[ab]b", "a[ab]|aa",
+                "(?i:ax|Ay)", "(?i:3x|[3]y)", "(?i:3x|3y)",
+                r"\x{d800}a|\x{d800}b", r"\x{d800}a|\x{dc00}b",
+                r"\x{d800}|\x{d800}|\x{d800}a"]
+        cases = [(r"^\x{d800}(?:"+body+")$", "�"+value)
+                 for body in arms
+                 for value in ["", "a", "aa", "ba", "ab", "ac", "aaa", "aab",
+                               "Ax", "ay", "3x", "�", "�a", "�b"]]
+        cases += [
+            (r"^x{991}\x{d800}(?:a{2}a|a{2}b)$", "x"*991+"�aab"),
+            (r"^x{992}\x{d800}(?:a{2}a|a{2}b)$", "x"*992+"�aab"),
+            (r"^\x{d800}(?:a{0})?$", "�"),
+            (r"^\x{d800}(?:(?:)*|)$", "�"),
+            (r"^\x{d800}(?:(?:a{0})?|a{0})$", "�"),
+            (r"^\x{d800}(?:(?i:[ab])x|[AaBb]y)$", "�ax"),
+            (r"(?i)^\x{d800}(?:\x{d800}x|[\x{d800}]y)$", "��x"),
+            (r"^\x{d800}(?:(?i:a)x|[Aa]y)$", "�ax"),
+        ]
+        sets = [r"(?:a|\x{d800})", r"(?:a|\x{dc00})", r"(?:b|\x{d800})",
+                r"(?:\x{dc00}|b)", r"(?:a|\x{d800}|\x{dc00})"]
+        cases += [(r"^\x{d800}(?:"+left+"b|"+right+"c)$", "�"+value)
+                  for left in sets for right in sets for value in ["ab", "ac", "bb", "bc"]]
+        dots = [".", "(?i:.)", r"[^\n]", r"(?:[^\n])", "(?s:.)",
+                r"\p{Any}", r"(?i:\p{Any})"]
+        cases += [(r"^\x{d800}(?:"+left+"a|"+right+"b)$", "�"+value)
+                  for left in dots for right in dots for value in ["xa", "xb", "\na", "\nb"]]
+        cases += [(r"^\x{d800}(?:"+left+a+"|"+right+b+")$", "�"+value)
+                  for left in dots for right in dots
+                  for a, b in [("a", ""), ("", "a")] for value in ["x", "xa"]]
+        # Case-folding the entire Unicode range is expensive in debug
+        # builds. Keep startup within the normal five-second limit.
+        self.compare_surrogate_cases(cases, batch_size=20)
+
     def test_surrogate_alternative_paths(self):
         # Check both orders of the empty arm and require disjoint choices
         # after factoring adjacent literals or skipping an optional suffix.
@@ -5038,11 +5077,11 @@ $GENERATE 1-2 new$ A (
         ]
         self.compare_surrogate_cases(cases)
 
-    def compare_surrogate_cases(self, cases):
+    def compare_surrogate_cases(self, cases, batch_size=150):
         # Limit per-process environment size and keep query names short.
         observed = set()
-        for start in range(0, len(cases), 150):
-            batch = cases[start:start+150]
+        for start in range(0, len(cases), batch_size):
+            batch = cases[start:start+batch_size]
             env = dict(ENV)
             steps, queries = [], []
             for i, (pattern, value) in enumerate(batch):
