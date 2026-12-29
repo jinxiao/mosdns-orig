@@ -38,6 +38,22 @@ for index, (flags, qd, an, ns, ar, answer) in enumerate(results):
           else socket.inet_pton(socket.AF_INET6, "2001:db8:1::44"))
     assert answer == ((1 if index % 2 == 0 else 28, 1, 300, len(ip)), ip), answer
 
+# A successful ipset send can be followed by a kernel rejection. Go
+# continues the sequence in that case. nftset instead reports an error.
+for action in ("ipset missing4,inet,24 missing6,inet6,64",
+               "nftset inet,dns,missing4,ipv4_addr,24 inet,dns,missing6,ipv6_addr,64"):
+    rules = sequence("main", "black_hole 192.0.2.45 2001:db8:1::45", action, "ttl 99")
+    results = resolve(binary, [rules], [("test", 1), ("test", 28)] * 2)
+    print(mode, action.split()[0], "missing set", results)
+    for index, (flags, qd, an, ns, ar, answer) in enumerate(results):
+        if action.startswith("ipset "):
+            assert (flags, qd, an, ns, ar) == (0x8180, 1, 1, 0, 0), results
+            ip = (socket.inet_aton("192.0.2.45") if index % 2 == 0
+                  else socket.inet_pton(socket.AF_INET6, "2001:db8:1::45"))
+            assert answer == ((1 if index % 2 == 0 else 28, 1, 99, len(ip)), ip), answer
+        else:
+            assert (flags, qd, an, ns, ar, answer) == (0x8182, 1, 0, 0, 0, None), results
+
 with socket.socket(type=socket.SOCK_DGRAM) as upstream:
     upstream.bind(("127.0.0.1", 0))
     upstream.settimeout(2)

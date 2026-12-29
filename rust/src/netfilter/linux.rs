@@ -15,6 +15,7 @@ use tokio::sync::oneshot::Sender;
 
 const REQUEST: u16 = 1;
 const ACK: u16 = 4;
+const CAPPED: u16 = 0x100; // NLM_F_CAPPED on NLMSG_ERROR replies
 const CREATE: u16 = 0x400;
 const NESTED: u16 = 0x8000;
 const NETWORK: u16 = 0x4000;
@@ -170,7 +171,7 @@ enum Expected {
     Set(usize),
     Ack(u16),
 }
-fn response(packet: &[u8], seq: u32, expected: Expected) -> Result<bool> {
+fn response(packet: &[u8], seq: u32, expected: Expected, request: &[u8]) -> Result<bool> {
     ensure!(packet.len() >= 20, "short netfilter response");
     let len = u32::from_ne_bytes(packet[..4].try_into()?) as usize;
     ensure!((20..=packet.len()).contains(&len), "invalid netlink length");
@@ -179,7 +180,7 @@ fn response(packet: &[u8], seq: u32, expected: Expected) -> Result<bool> {
     ensure!(id == seq, "unexpected netlink sequence");
     if ty == ERROR {
         let errno = i32::from_ne_bytes(packet[16..20].try_into()?);
-        if errno != 0 {
+        if errno != 0 && !(errno < 0 && matches!(expected, Expected::Ack(IPSET_ADD))) {
             bail!("netfilter rejected request ({errno})");
         }
         let Expected::Ack(op) = expected else {
@@ -193,6 +194,29 @@ fn response(packet: &[u8], seq: u32, expected: Expected) -> Result<bool> {
                 && u32::from_ne_bytes(echo[8..12].try_into()?) == seq,
             "unexpected netlink acknowledgement"
         );
+        if errno < 0 {
+            // NLMSG_ERROR echoes the rejected request unless the kernel
+            // explicitly capped the reply to the original header.
+            let flags = u16::from_ne_bytes(packet[6..8].try_into()?);
+            let original = if flags & CAPPED != 0 {
+                request.get(..16).context("short netlink request")?
+            } else {
+                request
+            };
+            ensure!(
+                packet[20..len] == *original,
+                "incomplete or mismatched netlink error"
+            );
+            // Go's ipset plugin reports only send errors. Drain and validate
+            // our acknowledgements, but don't discard a DNS answer because
+            // the kernel rejected an already submitted ipset operation.
+            static WARN: std::sync::Once = std::sync::Once::new();
+            WARN.call_once(|| {
+                diagnostic!(
+                    "warning: kernel rejected ipset update ({errno}), continuing DNS processing"
+                )
+            });
+        }
         return Ok(false);
     }
     ensure!(ty == NFT_NEWSET, "unexpected netfilter response");
@@ -258,7 +282,7 @@ impl Session {
             from.is_some_and(|src| src.pid() == 0 && src.groups() == 0),
             "non-kernel netlink response"
         );
-        response(&self.buf[..n], seq, expected).context(match expected {
+        response(&self.buf[..n], seq, expected, request).context(match expected {
             Expected::Ack(IPSET_ADD) => "add ipset element",
             Expected::Ack(_) => "add nftables elements",
             Expected::Set(_) => "query nftables set",
@@ -407,11 +431,11 @@ mod tests {
         assert!(interval_flag(&data[8..], 4).is_err());
         let mut packet = vec![];
         message(&mut packet, NFT_NEWSET, 0, 4, 1, &data);
-        assert!(response(&packet, 4, Expected::Set(16)).unwrap());
-        assert!(response(&packet, 4, Expected::Set(4)).is_err());
-        assert!(response(&packet, 5, Expected::Set(16)).is_err());
+        assert!(response(&packet, 4, Expected::Set(16), &[]).unwrap());
+        assert!(response(&packet, 4, Expected::Set(4), &[]).is_err());
+        assert!(response(&packet, 5, Expected::Set(16), &[]).is_err());
         for end in 0..packet.len() {
-            assert!(response(&packet[..end], 4, Expected::Set(16)).is_err());
+            assert!(response(&packet[..end], 4, Expected::Set(16), &[]).is_err());
         }
         let mut mark = Vec::new();
         for (kind, value) in [(3, 0u32), (4, 19), (5, 4)] {
@@ -423,18 +447,37 @@ mod tests {
         message(&mut sent, IPSET_ADD, ACK, 5, 2, &[]);
         message(&mut packet, ERROR, 0, 5, 0, &sent[..16]);
         let expected = Expected::Ack(IPSET_ADD);
-        assert!(response(&packet, 5, expected).is_ok());
-        assert!(response(&packet, 5, Expected::Ack(NFT_NEWSETELEM)).is_err());
+        assert!(response(&packet, 5, expected, &sent).is_ok());
+        assert!(response(&packet, 5, Expected::Ack(NFT_NEWSETELEM), &sent).is_err());
         for end in 20..36 {
             let mut partial = packet[..end].to_vec();
             partial[..4].copy_from_slice(&(end as u32).to_ne_bytes());
-            assert!(response(&partial, 5, expected).is_err());
+            assert!(response(&partial, 5, expected, &sent).is_err());
         }
         packet[28..32].copy_from_slice(&42u32.to_ne_bytes());
-        assert!(response(&packet, 5, expected).is_err());
+        assert!(response(&packet, 5, expected, &sent).is_err());
         packet[28..32].copy_from_slice(&5u32.to_ne_bytes());
         packet[16..20].copy_from_slice(&(-1i32).to_ne_bytes());
-        assert!(response(&packet, 5, expected).is_err());
+        assert!(response(&packet, 5, expected, &sent).is_err());
+        packet[6..8].copy_from_slice(&CAPPED.to_ne_bytes());
+        assert!(response(&packet, 5, expected, &sent).is_ok());
+        packet.clear();
+        message(&mut packet, ERROR, 0, 5, 0, &sent);
+        packet[16..20].copy_from_slice(&(-2i32).to_ne_bytes());
+        assert!(response(&packet, 5, expected, &sent).is_ok());
+        packet[36] ^= 1;
+        assert!(response(&packet, 5, expected, &sent).is_err());
+        packet[36] ^= 1;
+        assert!(response(&packet, 6, expected, &sent).is_err());
+        packet[28..32].copy_from_slice(&42u32.to_ne_bytes());
+        assert!(response(&packet, 5, expected, &sent).is_err());
+        packet[28..32].copy_from_slice(&5u32.to_ne_bytes());
+        packet[24..26].copy_from_slice(&NFT_NEWSETELEM.to_ne_bytes());
+        assert!(response(&packet, 5, expected, &sent).is_err());
+        assert!(response(&packet, 5, Expected::Ack(NFT_NEWSETELEM), &sent).is_err());
+        packet[24..26].copy_from_slice(&IPSET_ADD.to_ne_bytes());
+        packet[16..20].copy_from_slice(&1i32.to_ne_bytes());
+        assert!(response(&packet, 5, expected, &sent).is_err());
     }
     #[test]
     fn single_transaction_or_no_request() {
