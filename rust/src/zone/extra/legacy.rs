@@ -98,7 +98,7 @@ pub(super) fn encode(parser: &Zonefile, code: u16, mut input: &str) -> Result<Ve
     match code {
         19 => {
             let addr = field(&mut input)?;
-            ensure!(!addr.contains('"'), "expected an unquoted X25 address");
+            ensure!(!addr.starts_with('"'), "expected an unquoted X25 address");
             let bytes = super::character_strings(addr)?;
             ensure!(
                 usize::from(bytes[0]) + 1 == bytes.len(),

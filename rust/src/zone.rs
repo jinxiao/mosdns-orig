@@ -38,6 +38,7 @@ pub enum Spelling {
     // One bit per hex or base32 digit. Always render the value from the wire.
     CaseMask(Box<[u8]>),
     Uri(Box<str>),
+    X25(Box<str>),
 }
 // Sparse, ordered indices within a single arbitrary RRset.
 pub type Spellings = Vec<(u16, Spelling)>;

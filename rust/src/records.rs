@@ -126,6 +126,9 @@ pub fn truncate(
                 Some((_, crate::zone::Spelling::LocalCaa { tag, value })) if rr.kind == 257 => {
                     (2 + tag.len() + value.len()).saturating_sub(cursor.pos - (rr.ttl + 6))
                 }
+                Some((_, crate::zone::Spelling::X25(address))) if rr.kind == 19 => {
+                    (1 + address.len()).saturating_sub(cursor.pos - (rr.ttl + 6))
+                }
                 Some((_, crate::zone::Spelling::Uri(target))) if rr.kind == 256 => {
                     (4 + target.len()).saturating_sub(cursor.pos - (rr.ttl + 6))
                 }

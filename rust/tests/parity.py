@@ -848,6 +848,36 @@ class Parity(unittest.TestCase):
                     self.assertIn(";; ANSWER SECTION:", expected[i*2+1])
                     self.assertEqual(actual[i*2:i*2+2], expected[i*2:i*2+2])
 
+    def test_x25_text_and_wire_escapes(self):
+        raw = [b"\x01" + bytes([ch]) for ch in (34, 92)]
+        cases = [(19, item) for item in raw]
+        for item in raw:
+            cases.extend([(27, item), (27, b"\0" + item + b"\0"), (27, b"\0\0" + item)])
+        self.compare_debug_print_records(cases)
+
+        # A local textual address retains its original spelling, but
+        # generic data in the same RRset uses the wire decoder's escaping.
+        rules = [r'a\097', r'a\"b', r'a\\b', r'\034', r'\032', r'x\ y', '中', r'\;z',
+                 r'\# 2 0122', r'\# 2 015c']
+        plugins = [dict(tag="zone", type="arbitrary", args=dict(
+                       rules=[f"dst.test. 120 IN X25 {rule}" for rule in rules])),
+                   dict(tag="alias", type="redirect", args=dict(rules=["src.test dst.test"])),
+                   sequence("child", "$alias", "$zone"),
+                   sequence("main", "cache 1024", dict(matches="has_resp", exec="debug_print hit"),
+                            dict(matches="!has_resp", exec="$child"), "debug_print packet")]
+        for binary in (GO, RUST):
+            with self.subTest(binary=binary), tempfile.TemporaryDirectory() as folder:
+                log = Path(folder) / "x25.log"
+                resolve(binary, plugins, [("src.test", 19)]*2, log=log)
+                events = [json.loads(s) for s in log.read_text().splitlines()]
+                self.assertEqual(sum(e["msg"] == "hit" and "response" in e for e in events), 1)
+                answers = [e["response"] for e in events if e["msg"] == "packet" and "response" in e]
+                self.assertEqual(len(answers), 2)
+                for answer in answers:
+                    self.assertIn("\tCNAME\tdst.test.", answer)
+                    values = [line.split("\t")[-1] for line in answer.splitlines() if "\tX25\t" in line]
+                    self.assertEqual(values, rules[:-2] + [r'\"', r'\\'])
+
     def test_short_answer_debug_print(self):
         samples = json.loads((Path(__file__).parent / "testdata" / "zone.json").read_text())
         cases = [(int(k), b"") for k in samples if k not in ("24", "46")]

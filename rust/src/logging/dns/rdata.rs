@@ -262,7 +262,12 @@ pub(super) fn special(
                     out.push(' ');
                 }
                 let len = src.parse_u8().ok()?;
-                printable(out, src.parse_octets(usize::from(len)).ok()?);
+                let field = src.parse_octets(usize::from(len)).ok()?;
+                if let (19, Some(Spelling::X25(address))) = (kind, spelling) {
+                    out.push_str(address);
+                } else {
+                    escaped(out, field, Quoting::Text);
+                }
             }
             if src.remaining() != 0 {
                 return None;
