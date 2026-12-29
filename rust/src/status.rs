@@ -2,6 +2,7 @@
 //! server. Only the diagnostic request collects events and answer provenance.
 mod assets;
 mod graph;
+mod media;
 use crate::{
     config::{Listener, Rule},
     forward::Forward,
@@ -55,6 +56,7 @@ fn json_response(value: Value) -> Response {
     )
         .into_response()
 }
+#[cfg(all(target_os = "linux", target_has_atomic = "64"))]
 pub(crate) fn same_origin(h: &HeaderMap) -> bool {
     if let Some(site) = h.get("sec-fetch-site") {
         return site == "same-origin" || site == "none";
@@ -65,6 +67,10 @@ pub(crate) fn same_origin(h: &HeaderMap) -> bool {
     let Some(host) = h.get(header::HOST) else {
         return false;
     };
+    matches_host(origin, host)
+}
+
+fn matches_host(origin: &header::HeaderValue, host: &header::HeaderValue) -> bool {
     let Ok(uri) = origin
         .to_str()
         .unwrap_or_default()
@@ -75,9 +81,52 @@ pub(crate) fn same_origin(h: &HeaderMap) -> bool {
     matches!(uri.scheme_str(), Some("http" | "https"))
         && uri.authority().is_some_and(|a| host == a.as_str())
 }
+fn trace_denial(h: &HeaderMap) -> Option<&'static str> {
+    // net/http treats an empty field like an absent field. Do not let
+    // an empty first field mask another Origin or Sec-Fetch-Site.
+    const BAD_SITE: &str = "cross-origin request detected from Sec-Fetch-Site header\n";
+    const BAD_ORIGIN: &str = "cross-origin request detected, and/or browser is out of date: Sec-Fetch-Site is missing, and Origin does not match Host\n";
+    let mut sites = h.get_all("sec-fetch-site").iter();
+    if let Some(site) = sites.next() {
+        if sites.next().is_some() {
+            return Some(BAD_SITE);
+        }
+        if !site.is_empty() {
+            return (site != "same-origin" && site != "none").then_some(BAD_SITE);
+        }
+    }
+    let mut origins = h.get_all(header::ORIGIN).iter();
+    let origin = origins.next()?;
+    let valid = origin.is_empty()
+        || h.get(header::HOST)
+            .is_some_and(|host| matches_host(origin, host));
+    (origins.next().is_some() || !valid).then_some(BAD_ORIGIN)
+}
+
+#[test]
+fn ambiguous_trace_origins_are_denied() {
+    let mut headers = HeaderMap::new();
+    headers.insert(header::HOST, "local.test".parse().unwrap());
+    headers.insert(header::ORIGIN, "https://outside.test".parse().unwrap());
+    headers.insert("sec-fetch-site", "".parse().unwrap());
+    headers.append("sec-fetch-site", "same-origin".parse().unwrap());
+    assert!(trace_denial(&headers).is_some());
+    headers.remove("sec-fetch-site");
+    headers.insert(header::ORIGIN, "".parse().unwrap());
+    headers.append(header::ORIGIN, "https://outside.test".parse().unwrap());
+    assert!(trace_denial(&headers).is_some());
+}
+
 async fn protect(req: Request, next: Next) -> Response {
-    if req.method() == Method::POST && !same_origin(req.headers()) {
-        return StatusCode::FORBIDDEN.into_response();
+    if req.method() == Method::POST
+        && let Some(reason) = trace_denial(req.headers())
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            [("x-content-type-options", "nosniff")],
+            reason,
+        )
+            .into_response();
     }
     let mut resp = next.run(req).await;
     for (name, val) in [
@@ -159,11 +208,10 @@ impl Service {
         ConnectInfo(peer): ConnectInfo<SocketAddr>,
         req: Request,
     ) -> Result<Response, (StatusCode, &'static str)> {
-        if req
+        if !req
             .headers()
             .get(header::CONTENT_TYPE)
-            .and_then(|h| h.to_str().ok()?.parse::<mime::Mime>().ok())
-            .is_none_or(|m| m.essence_str() != "application/json")
+            .is_some_and(media::is_json)
         {
             return Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, "请使用 JSON 请求\n"));
         }

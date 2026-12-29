@@ -322,6 +322,54 @@ class Parity(unittest.TestCase):
                     self.assertNotIn(b'"plugins"', self.status_request(port, "/graph")[2])
                 resolve(binary, plugins, [], after=disabled)
 
+    def test_status_trace_headers(self):
+        cases = [{"Content-Type": value} for value in (
+            "application/json", "text/json", "APPLICATION/json", "application/json; charset=UTF-8",
+            "application/json; charset", "application/json; charset=",
+            "application/json; charset=UTF-8; charset=utf-8", "application/json; a=1; A=1",
+            "application/json; a=1; A=2", "application/json;;", "application/json;",
+            "application/json ; foo=bar", "application/json ; foo==bar", "application/ json",
+            "application /json", "application/json\t;\tfoo=1", 'application/json; x="a b"',
+            r'application/json; x="a\"b"', 'application/json; x="bad', "application/json; a=1; a=2; c",
+            "application/json, text/plain", "application/json; charset=GBK",
+            'application/json; x="a;b"; x="b"', "application/json; abc*0=a; abc*1=b",
+            r'application/json; x="a\;b"; x="a;b"', 'application/json; a="";a=1',
+            'application/json; a="\xe9";a="\xf1"', 'application/json; a="\xe9";a="\xe9"',
+            'application/json; \xe9=4', 'application/json; x="a"; bad; x=b', 'application/json; x*0=a; X*0=b',
+        )]
+        cases += [{"Sec-Fetch-Site": v} for v in ("none", "same-origin", "cross-site", "same-site", "bad", "")]
+        cases += [{"Origin": v} for v in ("null", "https://outside.test", "")]
+        cases += [{"Sec-Fetch-Site": "", "Origin": "https://outside.test"}]
+        def run(binary):
+            results = []
+            def check(port):
+                for h in cases:
+                    code, headers, body = self.status_request(port, "/trace", dict(entry=0, name="test"), h)
+                    if code == 200:
+                        body = json.loads(body)
+                        body.pop("elapsedMs")
+                    keys = ("content-type", "x-content-type-options", "cache-control",
+                            "content-security-policy", "referrer-policy")
+                    results.append((code, [headers.get(k) for k in keys], body))
+                client = HTTPConnection("127.0.0.1", port, timeout=3)
+                try:
+                    body = b'{"entry":0,"name":"test"}'
+                    client.putrequest("POST", "/status/trace")
+                    client.putheader("Content-Type", "application/json")
+                    client.putheader("Content-Length", str(len(body)))
+                    client.putheader("Origin", "https://outside.test")
+                    client.putheader("Sec-Fetch-Site", "")
+                    client.putheader("Sec-Fetch-Site", "same-origin")
+                    client.endheaders(body)
+                    self.assertEqual(client.getresponse().status, 403)
+                finally:
+                    client.close()
+            resolve(binary, [sequence("main", "reject 3")], [], before=check, api_options=dict(status=True))
+            return results
+        for case, expected, actual in zip(cases, run(GO), run(RUST), strict=True):
+            with self.subTest(case=case):
+                self.assertEqual(expected, actual)
+
     def test_status_trace_json_fields(self):
         cases = [
             (200, dict(Entry=0, NAME="local.test", tyPe="AAAA")),

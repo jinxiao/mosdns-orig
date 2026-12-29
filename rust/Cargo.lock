@@ -1244,7 +1244,6 @@ dependencies = [
  "jiff",
  "lru",
  "mappings",
- "mime",
  "nix 0.31.4",
  "octseq",
  "percent-encoding",
