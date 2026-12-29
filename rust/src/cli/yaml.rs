@@ -2,6 +2,7 @@
 //! Use the same parser as serde-saphyr to locate complete plain or explicitly
 //! tagged scalars. Only generate numeric literals and escaped strings.
 use anyhow::{Context, Result, ensure};
+mod breaks;
 mod output;
 mod text;
 mod time;
@@ -319,6 +320,8 @@ fn alias_keys<'a>(data: &'a str, budget: &serde_saphyr::Budget) -> Result<Cow<'a
     let Cow::Owned(probe) = KEY.replace_all(data, "$1 :") else {
         return Ok(data.into());
     };
+    // A quoted continuation before an alias must not stop the probe.
+    let probe = breaks::mask_continuations(&probe);
     let mut candidates = KEY.find_iter(data).enumerate().peekable();
     let mut out = String::new();
     let mut last = 0;
@@ -362,7 +365,8 @@ fn alias_keys<'a>(data: &'a str, budget: &serde_saphyr::Budget) -> Result<Cow<'a
 pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
     let budget = serde_saphyr::Budget::default();
     let normalized = alias_keys(data, &budget)?;
-    let data = normalized.as_ref();
+    let quoted = breaks::normalize(&normalized, &budget)?;
+    let data = quoted.as_ref();
     let mut edits = Edits {
         data,
         output: String::new(),

@@ -160,11 +160,43 @@ fn indent(out: &mut String, n: usize) {
 }
 
 fn string(out: &mut String, s: &str, depth: usize, step: usize) -> Result<()> {
-    if s.chars().any(|c| {
-        matches!(c, '\u{2028}' | '\u{2029}') || (!printable(c) && !matches!(c, '\n' | '\t'))
-    }) {
+    if s.contains(['\u{2028}', '\u{2029}']) {
+        // Go writes layout spaces after a literal LS or PS. Quote with
+        // escapes when the adjacent whitespace belongs to the value.
+        if s.contains(['\n', '\t'])
+            || s.chars().any(|c| !printable(c))
+            || [" \u{2028}", " \u{2029}", "\u{2028} ", "\u{2029} "]
+                .iter()
+                .any(|p| s.contains(p))
+            || s.matches(['\u{2028}', '\u{2029}'])
+                .count()
+                .saturating_mul(depth)
+                > s.len().saturating_mul(4).max(4096)
+        {
+            return escaped(out, s);
+        }
+        out.push('\'');
+        let mut after_break = false;
+        for c in s.chars() {
+            let separator = matches!(c, '\u{2028}' | '\u{2029}');
+            if after_break && !separator {
+                indent(out, depth);
+            }
+            if c == '\'' {
+                out.push('\'');
+            }
+            out.push(c);
+            after_break = separator;
+        }
+        out.push('\'');
+        return Ok(());
+    }
+    if s.chars()
+        .any(|c| !printable(c) && !matches!(c, '\n' | '\t'))
+    {
         return escaped(out, s);
     }
+
     if s.contains('\n') {
         // Go's fixed |4 indicator can eat characters after a sequence
         // marker, which adds only two columns. Never risk losing text.

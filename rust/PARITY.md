@@ -233,6 +233,8 @@ X25 文本地址使用单个未加引号的字段。未转义的双引号和额�
 
 `test_yaml_output_bytes` 将 14 组 JSON、YAML、TOML、ENV、DOTENV 分别转换为 YAML 和 YML，逐字节核对键的数字排序、嵌套缩进、引号、转义、日期、长键、二进制和浮点数。`test_yaml_output_string_roundtrip` 另将多行值交给两个程序读回。Go 的四列缩进提示在部分序列内可能导致内容截断或读取失败。Rust 在这些位置、特殊换行符以及逐行缩进会使文本过度膨胀时改用转义字符串。特别长的数字键按完整数字段计算排序值，极端溢出时的顺序可能不同。
 
+`test_yaml_quoted_line_breaks` 对照引号内原始 NEL、行分隔符和段落分隔符，覆盖缩进、显式转义、连续换行、锚点和别名。`test_yaml_separator_alias_keys` 对照续行前后的别名键和带引号的同形文本。`test_yaml_unicode_separator_layout` 将含分隔符的字符串和键转换为 YAML，逐字节比较并让两端分别回读。分隔符相邻的空格属于原值时使用转义。未覆盖普通标量、块标量和文档结构中的全部 Unicode 换行行为。
+
 `test_config_template_bytes` 在已存在的文件上生成模板，逐字节对照六种扩展名、无后缀文件和两个隐藏文件。两端再把生成的 YAML、YML、TOML、JSON 转成 JSON，确认插件及字段取值一致。YAML、TOML 模板保存在 examples 目录。
 
 `test_config_filename_reading` 对照 23 组输入文件名和内容，含隐藏文件、点号目录、大小写和不支持的后缀。`test_config_filename_writing` 对照 12 种文件名下的模板生成、YAML 与 dotenv 转换。`test_config_discovery_order` 检查 8 个候选名称与 config.yaml、config.env 共存时的优先级及显式 include。模板生成允许无扩展名，检查和启动时需要支持的扩展名。Go 写未注册编码器的格式时可能留下空文件，Rust 在打开文件前拒绝。

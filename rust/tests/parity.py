@@ -4976,6 +4976,70 @@ Time = 2026-01-01T01:02:03-00:00
                             outputs.append(dest.read_bytes())
                         self.assertEqual(*outputs)
 
+    def test_yaml_quoted_line_breaks(self):
+        # Raw NEL folds like LF. LS and PS survive, but the indentation
+        # added by the Go emitter is layout. Escapes always stay literal.
+        cases = [
+            ("'a\u2028    b'", "a\u2028b"),
+            ('"a \u2029 \tb"', "a\u2029b"),
+            ("'it''s\u2028   fine\\here'", "it's\u2028fine\\here"),
+            ("'one\x85  two\x85 \x85three'", "one two\nthree"),
+            ('"a\x85\u2028b\u2029\x85c"', "a\u2028b\u2029\nc"),
+            ('"a\\L   b\\P   c\\N  d"', "a\u2028   b\u2029   c\x85  d"),
+            ('"a\\t \u2028   \\t\\u0020b"', "a\t\u2028\t b"),
+            ("'a\u2028\n  b'", "a\u2028\nb"),
+            ('"a\\\u2028   b"', "ab"),
+            ("'start\u2029  \u2028   end'", "start\u2029\u2028end"),
+            ("!!str 'a\u2028   b'", "a\u2028b"),
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "in.yaml"
+            for i, (token, expected) in enumerate(cases):
+                src.write_text("rows: [&x " + token + ", *x]\n")
+                for j, exe in enumerate((GO, RUST)):
+                    with self.subTest(i=i, exe=exe):
+                        out = src.with_name(f"out{i}-{j}.json")
+                        subprocess.run([exe, "config", "conv", "-i", src, "-o", out],
+                                       env=ENV, capture_output=True, timeout=5, check=True)
+                        self.assertEqual(json.loads(out.read_bytes()), {"rows": [expected] * 2})
+
+    def test_yaml_separator_alias_keys(self):
+        for sep in ("\x85", "\u2028", "\u2029"):
+            line = 'v: "a\\' + sep + '  b"\n'
+            for i, body in enumerate((line + "*k: world\n", "*k: world\n" + line)):
+                with tempfile.TemporaryDirectory() as folder:
+                    src = Path(folder) / "in.yaml"
+                    src.write_text("name: &k hello\n" + body + "other: '*k: text'\n")
+                    for j, exe in enumerate((GO, RUST)):
+                        with self.subTest(sep=ord(sep), order=i, exe=exe):
+                            out = src.with_name(f"out{j}.json")
+                            subprocess.run([exe, "config", "conv", "-i", src, "-o", out],
+                                           env=ENV, capture_output=True, timeout=5, check=True)
+                            self.assertEqual(json.loads(out.read_bytes()), {
+                                "name": "hello", "hello": "world", "v": "ab", "other": "*k: text",
+                            })
+
+    def test_yaml_unicode_separator_layout(self):
+        values = [" x\u2028", " x\u2029", "x\u2028y", "x\u2029y", "\u2028", "\u2029",
+                  "x\u2028\u2029y", "it's\u2028here", "a \u2029b", "a\u2028 b"]
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "in.json"
+            data = {"data": values, "nested": [{v: v} for v in values]}
+            src.write_text(json.dumps(data))
+            outputs = []
+            for i, writer in enumerate((GO, RUST)):
+                out = src.with_name(f"out{i}.yaml")
+                subprocess.run([writer, "config", "conv", "-i", src, "-o", out],
+                               env=ENV, capture_output=True, timeout=5, check=True)
+                outputs.append(out.read_bytes())
+                for j, reader in enumerate((GO, RUST)):
+                    with self.subTest(writer=writer, reader=reader):
+                        back = src.with_name(f"back{i}-{j}.json")
+                        subprocess.run([reader, "config", "conv", "-i", out, "-o", back],
+                                       env=ENV, capture_output=True, timeout=5, check=True)
+                        self.assertEqual(json.loads(back.read_bytes()), data)
+            self.assertEqual(*outputs)
+
     def test_yaml_output_string_roundtrip(self):
         # Some indentation indicators emitted by go-yaml in a sequence
         # make its own reader reject or change the original scalar.
