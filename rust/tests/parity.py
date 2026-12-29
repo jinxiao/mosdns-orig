@@ -1756,6 +1756,11 @@ class Parity(unittest.TestCase):
                     resolve(binary, plugins, [], exchange=check)
 
     def test_legacy_name_relocation(self):
+        for counts in [(8, 0, 0), (1, 1, 6), (0, 2, 6)]:
+            with self.subTest(counts=counts):
+                self.check_legacy_name_relocation(counts)
+
+    def check_legacy_name_relocation(self, counts):
         # An empty SOA grows by 20 octets, moving the following NS
         # target. MD, MF, MB, MG, MR and both MINFO names point at it.
         with socket.socket(type=socket.SOCK_DGRAM) as up:
@@ -1779,11 +1784,11 @@ class Parity(unittest.TestCase):
                     if not i:
                         p, peer = up.recvfrom(4096)
                         self.assertEqual(p[12:22], q)
-                        up.sendto(p[:2] + struct.pack("!5H", 0x8180, 1, 8, 0, 0) + q + records, peer)
+                        up.sendto(p[:2] + struct.pack("!5H", 0x8180, 1, *counts) + q + records, peer)
                     self.assertEqual(select.select([client, up], [], [], 2)[0], [client])
                     r = client.recv(4096)
                     kinds = ([5] if host == src else []) + [6, 2] + types
-                    header = struct.pack("!6H", i, 0x8180, 1, len(kinds), 0, 0) + q
+                    header = struct.pack("!6H", i, 0x8180, 1, counts[0]+(host == src), *counts[1:]) + q
                     self.assertTrue(r.startswith(header))
                     pos = len(header)
                     for k in kinds:
@@ -1806,6 +1811,60 @@ class Parity(unittest.TestCase):
             for binary in (GO, RUST):
                 with self.subTest(binary=binary):
                     resolve(binary, plugins, [], exchange=check)
+
+    def test_short_record_sections(self):
+        samples = json.loads((Path(__file__).parent / "testdata" / "zone.json").read_text())
+        records = [(int(k), b"") for k in samples if k not in ("24", "46")]
+        records += [(13, b"\x01x"), (20, b"\x01a"), (27, b"\x01x"), (33, b"\0\x01"),
+                    (35, b"\0\x01\0\x02\x01x"), (256, b"\0\x01"), (257, b"\x80")]
+        def run(binary):
+            rows = []
+            with socket.socket(type=socket.SOCK_DGRAM) as up:
+                up.bind(("127.0.0.1", 0))
+                up.settimeout(2)
+                plugins = [sequence("main", f"forward 127.0.0.1:{up.getsockname()[1]}")]
+                def check(client, addr):
+                    name = b"\x04test\0"
+                    q = name + struct.pack("!HH", 1, 1)
+                    def rr(code, data):
+                        return struct.pack("!HHHIH", 0xc00c, code, 1, 120, len(data)) + data
+                    answer = rr(1, b"\xc0\0\x02\x01")
+                    for code, data in records:
+                        for ns, ar in [(1, 0), (0, 1), (4, 38), (42, 1)]:
+                            opt = bytes.fromhex("0000290200000000000000") if ar else b""
+                            client.sendto(struct.pack("!6H", 23, 256, 1, 0, 0, bool(opt)) + q + opt, addr)
+                            req, peer = up.recvfrom(4096)
+                            self.assertEqual(req[12:12+len(q)], q)
+                            wire = req[:2] + struct.pack("!5H", 0x8180, 1, 1, ns, ar) + q
+                            up.sendto(wire + answer + rr(code, data)*(ns+ar), peer)
+                            r = client.recv(4096)
+                            self.assertLessEqual(len(r), 512)
+                            self.assertEqual(r[12:12+len(q)], q)
+                            id_, flags, qd, an, n, a = struct.unpack_from("!6H", r)
+                            a -= bool(opt)
+                            self.assertEqual((id_, qd, an), (23, 1, 1), (binary, code, ns, ar, r))
+                            self.assertTrue(0 <= n <= ns and 0 <= a <= ar and (n == ns or a == 0))
+                            self.assertEqual(flags, 0x8180 if (n, a) == (ns, ar) else 0x8380)
+                            pos = 12 + len(q)
+                            values = []
+                            for i in range(1+n+a):
+                                labels, pos = self.read_wire_name(r, pos)
+                                self.assertEqual(labels, [b"test"])
+                                typ, cls, ttl, size = struct.unpack_from("!HHIH", r, pos)
+                                self.assertEqual((typ, cls, ttl), (code if i else 1, 1, 120))
+                                pos += 10
+                                value = r[pos:pos+size]
+                                self.assertEqual(len(value), size)
+                                self.assertEqual(value, data.ljust(size, b"\0") if i else answer[12:])
+                                values.append(value)
+                                pos += size
+                            self.assertEqual(r[pos:], bytes.fromhex("00002904b0000000000000") if opt else b"")
+                            rows.append((code, ns, ar, n, a, values))
+                resolve(binary, plugins, [], exchange=check)
+            return rows
+        for go, rust in zip(run(GO), run(RUST), strict=True):
+            with self.subTest(code=go[0], ns=go[1], ar=go[2]):
+                self.assertEqual(go, rust)
 
     def test_short_answer_chains(self):
         samples = json.loads((Path(__file__).parent / "testdata" / "zone.json").read_text())

@@ -96,7 +96,10 @@ impl Query<'_> {
     ) -> Option<Vec<u8>> {
         let kind = self.qtype();
         super::extra::empty_len(kind)?;
-        let count = usize::from(word(data, 6));
+        let answers = usize::from(word(data, 6));
+        let authority = usize::from(word(data, 8));
+        let additional = usize::from(word(data, 10)).checked_sub(usize::from(self.edns))?;
+        let count = answers + authority + additional;
         if kind == 46
             || count == 0
             || self.dnssec
@@ -104,8 +107,6 @@ impl Query<'_> {
             || self.raw[2] & 0x78 != 0
             || word(data, 2) & 0xfa6f != 0x8000
             || word(data, 4) != 1
-            || word(data, 8) != 0
-            || word(data, 10) != u16::from(self.edns)
             || !data
                 .get(12..self.end)?
                 .eq_ignore_ascii_case(&self.raw[12..self.end])
@@ -138,16 +139,18 @@ impl Query<'_> {
             let offset = fields + 10;
             pos = offset + usize::from(word(head, 8));
             let body = data.get(offset..pos)?;
-            if code == 5 && !body.is_empty() && !terminal {
-                // A redirect can prepend one or more aliases.
-                if crate::records::after_name(data, offset)? != pos {
-                    return None;
+            if i < answers {
+                if code == 5 && !body.is_empty() && !terminal {
+                    // A redirect can prepend one or more aliases.
+                    if crate::records::after_name(data, offset)? != pos {
+                        return None;
+                    }
+                } else {
+                    if kind != 255 && code != kind {
+                        return None;
+                    }
+                    terminal = true;
                 }
-            } else {
-                if kind != 255 && code != kind {
-                    return None;
-                }
-                terminal = true;
             }
             let missing = super::extra::missing_fields(code, body);
             let mut padding = missing.unwrap_or(0);
@@ -191,16 +194,38 @@ impl Query<'_> {
         // all names if an earlier RDATA grows: pointers in later owners and
         // in complete RRs (e.g. MX exchanges) may need new offsets.
         use hickory_proto::rr::{RData, rdata::NULL};
-        let mut message = super::decode_message(data).ok()?;
-        if !message.signature().is_empty() || message.answers().len() != count {
+        let mut parts = super::decode_message(data).ok()?.into_parts();
+        if !parts.sig0.is_empty()
+            || parts.answers.len() != answers
+            || parts.name_servers.len() != authority
+            || parts.additionals.len() != additional
+        {
             return None;
         }
+        // Go consumes a single prefix across Answer, Authority and
+        // Additional, reserving the final OPT separately.
+        let mut kept = keep;
+        let mut sections = [
+            &mut parts.answers,
+            &mut parts.name_servers,
+            &mut parts.additionals,
+        ];
+        let lengths = sections.each_mut().map(|section| {
+            section.truncate(kept);
+            kept -= section.len();
+            section.len()
+        });
         if keep < count {
-            message.answers_mut().truncate(keep);
-            message.set_truncated(true);
+            parts.header.set_truncated(true);
         }
         for (i, body, padding) in edits {
-            let rr = message.answers_mut().get_mut(i)?;
+            let rr = if i < answers {
+                sections[0].get_mut(i)?
+            } else if i < answers + authority {
+                sections[1].get_mut(i - answers)?
+            } else {
+                sections[2].get_mut(i - answers - authority)?
+            };
             let mut bytes = body.to_vec();
             bytes.resize(body.len() + padding, 0);
             rr.set_data(RData::Unknown {
@@ -208,10 +233,11 @@ impl Query<'_> {
                 rdata: NULL::with(bytes),
             });
         }
-        let packed = super::encode_reply(&mut message).ok()?;
+        let packed = super::encode_reply(&mut parts.into()).ok()?;
         (packed.len() <= limit
-            && usize::from(word(&packed, 6)) == keep
-            && packed[8..12] == data[8..12]
+            && usize::from(word(&packed, 6)) == lengths[0]
+            && usize::from(word(&packed, 8)) == lengths[1]
+            && usize::from(word(&packed, 10)) == lengths[2] + usize::from(self.edns)
             && packed.ends_with(tail))
         .then_some(packed)
     }
@@ -326,6 +352,34 @@ mod tests {
             plain.finish(plain.records(1, rr)).len(),
             raw.len() + 32 + 11
         );
+    }
+
+    #[test]
+    fn check_later_sections_before_padding_or_truncating() {
+        let raw = b"\0\x01\x01\0\0\x01\0\0\0\0\0\0\x04test\0\0\x01\0\x01";
+        let query = Query::parse(raw).unwrap();
+        let rr = b"\xc0\x0c\0\x06\0\x01\0\0\0\x3c\0\0";
+        let mut reply = query.records(0, &rr.repeat(16));
+        reply[9] = 15;
+        reply[11] = 1;
+        let packed = query.finish(reply.clone());
+        assert_eq!(packed[6..12], [0, 0, 0, 14, 0, 0]);
+        assert_eq!(packed[2] & 2, 2);
+        assert_eq!(packed.len(), query.end + 14 * 32);
+        for (kind, class) in [
+            (24u16, 1u16),
+            (46, 1),
+            (249, 1),
+            (250, 1),
+            (65001, 1),
+            (6, 3),
+        ] {
+            let mut mixed = reply.clone();
+            let n = mixed.len();
+            mixed[n - 10..n - 8].copy_from_slice(&kind.to_be_bytes());
+            mixed[n - 8..n - 6].copy_from_slice(&class.to_be_bytes());
+            assert_eq!(query.finish(mixed.clone()), mixed);
+        }
     }
 
     #[test]

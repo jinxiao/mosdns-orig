@@ -869,6 +869,8 @@ impl<'a> Query<'a> {
         out[3] |= 128;
         if out.len() >= self.end + 11
             && (self.end == 17
+                || word(&out, 8) != 0
+                || word(&out, 10) > u16::from(self.edns)
                 || matches!(self.qtype(), 13 | 20 | 27 | 33 | 35)
                 || (word(&out, 6) > 1 && !matches!(self.qtype(), 1 | 16 | 28))
                 || (out.len() >= self.end + 12 && word(&out, self.end + 10) <= 2))
