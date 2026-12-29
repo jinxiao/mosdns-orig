@@ -25,7 +25,7 @@ CAA 值默认按收到的字节返回。需要复现 Go 对含反斜线的值再
 | 顶层 | `include`、`plugins`、`log` 与管理 API。 |
 | log | 支持 level、file、format（pretty、console 或 json）、production、rotation、buffer、sampling。文件权限、备份保留、异步写入和告警采样参数见[日志配置](../docs/logging.md)。启动就绪提示另写标准错误。 |
 | udp_server | 多监听器，entry 引用已定义的可执行插件，listen 支持 IP 和端口、`:端口` 双栈以及默认 127.0.0.1:53。 |
-| http_server | 支持 GET 和 POST，entries 中的 path 与 exec 绑定，默认 HTTP/1.1，配置 cert、key 时支持 HTTPS 和 HTTP/2。支持 src_ip_header。idle_timeout 省略或为零时采用 1 秒读取超时，负值关闭空闲连接超时。HTTP/1.1 首个请求和后续已开始的请求仍有 1 秒读取期限。 |
+| http_server | 支持 GET 和 POST，entries 中的 path 与 exec 绑定，默认 HTTP/1.1，配置 cert、key 时支持 HTTPS 和 HTTP/2。支持 src_ip_header。idle_timeout 省略或为零时采用 1 秒读取超时，负值关闭空闲连接超时。HTTP/1.1 首个请求仍有 1 秒读取期限。复用连接时，收到下一请求的前 4 个字节后开始计算新的 1 秒读取期限。 |
 | quic_server | DoQ 使用 TLS 1.3 和 doq ALPN，配置 entry、listen、cert、key 和 idle_timeout（默认 30 秒）。 |
 | tcp_server | 与 UDP 共用规则和缓存，可用同一端口。支持 idle_timeout（秒，默认 10）和 cert、key（PEM，须同时指定，启用 DoT）。每个监听器最多 4096 条连接，每条连接最多 32 个并行转发。 |
 | sequence | 按顺序执行，支持引用此前定义的 `$tag`、内联 cache、forward、black_hole、reject（0–4095）、accept、return、jump、goto、mark、drop_resp、ttl、sleep。matches 可用字符串或列表，支持 !、_true、_false、has_resp、has_wanted_ans、env、random、mark、数字 qtype、qclass、rcode 以及 qname、cname、client_ip、resp_ip、ptr_ip、string_exp。 |
