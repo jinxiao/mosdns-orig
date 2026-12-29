@@ -538,7 +538,13 @@ pub(super) fn encode(value: &Value, json: bool) -> Result<Vec<u8>> {
                 .context("dotenv keys too large")?;
             let key = format!("{prefix}{key}");
             if let Some(child) = value.as_mapping() {
-                flatten(dest, &format!("{key}_"), child, depth + 1, budget)?;
+                // Viper inserts a separator only after a nonempty prefix.
+                let next = if key.is_empty() {
+                    key
+                } else {
+                    format!("{key}_")
+                };
+                flatten(dest, &next, child, depth + 1, budget)?;
             } else if !value.is_null() {
                 ensure!(
                     dest.insert(key, value).is_none(),

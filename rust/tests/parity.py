@@ -4328,6 +4328,108 @@ class Parity(unittest.TestCase):
                     self.assertIn(b"dotenv", proc.stderr)
                     self.assertNotIn(sentinel.encode(), proc.stdout + proc.stderr)
 
+    def test_empty_dotted_components(self):
+        import tomllib
+        cases = [
+            ("a..b: 1", {"a": {"": {"b": 1}}}, b"A__B=1\n"),
+            (".a: b", {"": {"a": "b"}}, b"A=b\n"),
+            ("a.: b", {"a": {"": "b"}}, b"A_=b\n"),
+            (".: value", {"": {"": "value"}}, b"=value\n"),
+            ("..: value", {"": {"": {"": "value"}}}, b"=value\n"),
+            ("log..level: warn", {"log": {"": {"level": "warn"}}}, b"LOG__LEVEL=warn\n"),
+            ("a: {'.b': 2}", {"a": {"": {"b": 2}}}, b"A__B=2\n"),
+            ("a: {'': 2}", {"a": {"": 2}}, b"A_=2\n"),
+            ("'': {x: y}", {}, b""),
+            ("'': {'': {x: y}}", {}, b""),
+            ("'': {'': 'v'}", {"": {"": "v"}}, b"=v\n"),
+            ("'': x", {"": "x"}, b"=x\n"),
+            ("'.inf': 3", {"": {"inf": 3}}, b"INF=3\n"),
+            (".inf: 1", {"": {"inf": 1}}, b"INF=1\n"),
+            ("!!float '.inf': x", {"": {"inf": "x"}}, b"INF=x\n"),
+            ("-.Inf: x", {"-": {"inf": "x"}}, b"-_INF=x\n"),
+            ("+.INF: x", {"+": {"inf": "x"}}, b"+_INF=x\n"),
+            (".NaN: x", {"": {"nan": "x"}}, b"NAN=x\n"),
+            ("a: {<<: {.inf: a}}", {"a": {"": {"inf": "a"}}}, b"A__INF=a\n"),
+        ]
+        for raw, expected, env in cases:
+            for binary in (GO, RUST):
+                with self.subTest(binary=binary, raw=raw), tempfile.TemporaryDirectory() as folder:
+                    src = Path(folder) / "source.yaml"
+                    src.write_text(raw + "\n")
+                    for suffix in ("json", "toml", "env", "yaml"):
+                        dest = Path(folder) / ("out." + suffix)
+                        p = subprocess.run([binary, "config", "conv", "-i", src, "-o", dest],
+                                           capture_output=True, env=ENV, timeout=4)
+                        self.assertEqual(p.returncode, 0, (suffix, p.stderr))
+                        if suffix == "env":
+                            self.assertEqual(dest.read_bytes(), env)
+                        elif suffix == "toml":
+                            self.assertEqual(tomllib.loads(dest.read_text()), expected)
+                        elif suffix == "json":
+                            self.assertEqual(json.loads(dest.read_bytes()), expected)
+                        else:
+                            # A second Viper read drops an empty root prefix
+                            # unless an all-empty path reaches a leaf.
+                            reread = Path(folder) / "reparsed.json"
+                            p = subprocess.run([GO, "config", "conv", "-i", dest, "-o", reread],
+                                               capture_output=True, env=ENV, timeout=4)
+                            self.assertEqual(p.returncode, 0, p.stderr)
+                            value = {} if raw in (".a: b", "'.inf': 3", ".inf: 1", "!!float '.inf': x", ".NaN: x") else expected
+                            self.assertEqual(json.loads(reread.read_bytes()), value)
+        for raw, ok in [("log..level: warn", False), (".a: b", False), ("a.: b", False),
+                        ("'': {'x.y': null, x: {y: 1}, '.x.y': 2}", False),
+                        ("'': {x: [1], '.x.-0': 2}", False),
+                        ("'': {plugins: [{type: bogus}]}", True), ("'': x", False)]:
+            for binary in (GO, RUST):
+                with self.subTest(binary=binary, raw=raw), tempfile.TemporaryDirectory() as folder:
+                    src = Path(folder) / "source.yaml"
+                    src.write_text(raw + "\n")
+                    p = subprocess.run([binary, "config", "check", "-c", src],
+                                       capture_output=True, env=ENV, timeout=4)
+                    self.assertEqual(p.returncode == 0, ok, p.stderr)
+
+    def test_empty_root_selection(self):
+        cases = [
+            ("'': {'x.y': null, x: {y: 1}, '.x.y': 2}", {"": {"x": {"y": 1}}}),
+            ("'': {'x.y': null, x: {y: false}, '.x.y': 2}", {"": {"x": {"y": False}}}),
+            ("'': {x: [1], '.x.-0': 2}", {"": {"x": {"-0": 1}}}),
+            ("'': {x: [1], '.x.-00': 2, '.x.+0': 3}", {"": {"x": {"-00": 1, "+0": 1}}}),
+            ("'': {x: [1, 2], '.x.0': 5, '.x.00': 7}", {"": {"x": {"0": 1, "00": 1}}}),
+            ("'': {x: 1, '.x': 2}\n.x: null", {"": {"x": 1}}),
+            ("'': {x: {y: 1}, '.x.y': 2}\n.x: {y: 3}", {"": {"x": {"y": 3}}}),
+            ("'': {x: 1, '.x': 2}", {"": {"x": 1}}),
+            ("'': {x: 1, '.x': 2, y: 3}", {"": {"x": 1}}),
+            ("'': {x: 1, '.x': 2}\n.x: 4", {"": {"x": 4}}),
+            ("'': {'x.y': 1, '.x.y': 2}", {"": {"x": {"y": 1}}}),
+            ("'': {x: {y: 1}, '.x.y': 2}", {"": {"x": {"y": 1}}}),
+            ("'': {x: {y: 1}, '.x': 2}", {"": {"x": {"y": 1}}}),
+            ("'': {'': {x: 1}, '..x': 2}", {"": {"": {"x": 1}}}),
+            ("'': {x: [1, 2], '.x.1': 5}", {"": {"x": {"1": 2}}}),
+            ("'': {'.x': 1, x: 2, '': v}", {"": {".x": 1, "x": 2, "": "v"}}),
+            ("'': {null: a, x: 1}", {"": {"": "a", "x": 1}}),
+            ("'': {'': {~: x}}", {"": {"": {"": "x"}}}),
+            ("'': {a: .inf}\nx: 1", {"x": 1}),
+            ("'': {a: .nan}", {}),
+            ("'': {a: .nan}\ny: .inf", None),
+            ("'': {'': 1, a: .inf}", None),
+        ]
+        for raw, expected in cases:
+            for binary in (GO, RUST):
+                with self.subTest(binary=binary, raw=raw), tempfile.TemporaryDirectory() as folder:
+                    src, dest = Path(folder) / "in.yaml", Path(folder) / "out.json"
+                    src.write_text(raw + "\n")
+                    p = subprocess.run([binary, "config", "conv", "-i", src, "-o", dest],
+                                       capture_output=True, env=ENV, timeout=4)
+                    if expected is None:
+                        self.assertNotEqual(p.returncode, 0)
+                        if binary == RUST:
+                            self.assertFalse(dest.exists())
+                        else:
+                            self.assertEqual(dest.read_bytes(), b"")
+                    else:
+                        self.assertEqual(p.returncode, 0, p.stderr)
+                        self.assertEqual(json.loads(dest.read_bytes()), expected)
+
     def test_dotted_configuration(self):
         for enabled in (True, False):
             def check(port):

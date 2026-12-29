@@ -85,17 +85,17 @@ fn literal(raw: &str, int: bool, float: bool) -> Result<Option<String>> {
         Some(Number::Integer(n)) => Some(n.to_string()),
         Some(Number::Float(n)) => Some(ryu::Buffer::new().format_finite(n).to_owned()),
         Some(Number::Text) if !float => Some(serde_json::to_string(raw)?),
-        _ if float => {
-            ensure!(
-                matches!(raw, ".nan" | ".NaN" | ".NAN")
-                    || matches!(
-                        raw.strip_prefix(['+', '-']).unwrap_or(raw),
-                        ".inf" | ".Inf" | ".INF"
-                    ),
-                "invalid YAML float"
-            );
-            None
+        // A non-finite root key keeps its spelling in map[string]any.
+        // As a value or a nested key it still resolves as a float.
+        _ if matches!(raw, ".nan" | ".NaN" | ".NAN")
+            || matches!(
+                raw.strip_prefix(['+', '-']).unwrap_or(raw),
+                ".inf" | ".Inf" | ".INF"
+            ) =>
+        {
+            Some(raw.to_owned())
         }
+        _ if float => anyhow::bail!("invalid YAML float"),
         _ => None,
     })
 }

@@ -61,6 +61,132 @@ pub(crate) fn lowercase(map: &mut Mapping) -> Result<()> {
     Ok(())
 }
 
+// Viper flattens a map under "" without adding a separator. An ordinary
+// leaf x then looks up the root's x, which is handled by the normal pass.
+// A leaf named .x looks up x under the empty root. An entirely empty path
+// selects the whole map. Do this before the regular dotted-path expansion.
+fn select_empty_root(
+    root: &mut Mapping,
+    target: Target,
+    remaining: &mut usize,
+    mut budget: usize,
+) -> Result<std::collections::BTreeSet<String>> {
+    use std::collections::BTreeSet;
+    let mut paths = BTreeSet::new();
+    if !root.get("").is_some_and(Value::is_mapping) {
+        return Ok(paths);
+    }
+    let mut source = root.remove("").context("missing empty root")?;
+    // Normalize key types and check depth even for discarded branches.
+    let check = if target == Target::Load {
+        target
+    } else {
+        Target::Other
+    };
+    visit(&mut source, check, false, false, 1, remaining)?;
+
+    fn charge(budget: &mut usize, len: usize) -> Result<()> {
+        *budget = budget
+            .checked_sub(len + 1)
+            .context("empty root path budget exceeded")?;
+        Ok(())
+    }
+    fn collect(
+        value: &Value,
+        prefix: &str,
+        paths: &mut BTreeSet<String>,
+        budget: &mut usize,
+    ) -> Result<()> {
+        if let Some(map) = value.as_mapping() {
+            for (k, child) in map {
+                let name = k.as_str().context("expected a configuration key")?;
+                if prefix.is_empty() && !name.is_empty() && !name.starts_with('.') {
+                    continue;
+                }
+                charge(budget, prefix.len() + name.len())?;
+                let path = if prefix.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{prefix}.{name}")
+                };
+                collect(child, &path, paths, budget)?;
+            }
+        } else {
+            paths.insert(prefix.to_owned());
+        }
+        Ok(())
+    }
+    // Try the longest literal key first, then progressively shorter
+    // prefixes. Distinct path spellings can index the same list item.
+    fn lookup<'a>(value: &'a Value, path: &str, budget: &mut usize) -> Result<Option<&'a Value>> {
+        for end in std::iter::once(path.len()).chain(path.rmatch_indices('.').map(|(i, _)| i)) {
+            let prefix = &path[..end];
+            charge(budget, prefix.len())?;
+            let child = match value {
+                Value::Mapping(m) => m.get(prefix),
+                Value::Sequence(seq) => prefix
+                    .parse::<isize>()
+                    .ok()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .and_then(|n| seq.get(n)),
+                _ => return Ok(None),
+            };
+            if let Some(child) = child.filter(|v| !v.is_null()) {
+                if end == path.len() {
+                    return Ok(Some(child));
+                }
+                if let Some(item) = lookup(child, &path[end + 1..], budget)? {
+                    return Ok(Some(item));
+                }
+            }
+        }
+        Ok(None)
+    }
+    // Bound amplification before copying an indexed value, including
+    // child maps and lists with short or empty scalar payloads.
+    fn account(value: &Value, budget: &mut usize) -> Result<()> {
+        charge(budget, std::mem::size_of::<Value>())?;
+        match value {
+            Value::String(s) => charge(budget, s.len())?,
+            Value::Mapping(m) => {
+                for (k, v) in m {
+                    account(k, budget)?;
+                    account(v, budget)?;
+                }
+            }
+            Value::Sequence(seq) => {
+                for v in seq {
+                    account(v, budget)?;
+                }
+            }
+            Value::Tagged(t) => account(&t.value, budget)?,
+            _ => (),
+        }
+        Ok(())
+    }
+    collect(&source, "", &mut paths, &mut budget)?;
+    if paths.contains("") {
+        root.insert("".into(), source);
+        return Ok(BTreeSet::from([String::new()]));
+    }
+    let mut selected = BTreeSet::new();
+    let mut visible = Value::Mapping(std::mem::take(root));
+    for name in paths {
+        if let Some(path) = name.strip_prefix('.')
+            && lookup(&visible, &name, &mut budget)?.is_none()
+            && let Some(item) = lookup(&source, path, &mut budget)?
+        {
+            account(item, &mut budget)?;
+            visible[&name] = item.clone();
+            selected.insert(name);
+        }
+    }
+    if let Value::Mapping(m) = visible {
+        *root = m;
+    }
+    Ok(selected)
+}
+
 fn visit(
     value: &mut Value,
     target: Target,
@@ -79,6 +205,16 @@ fn visit(
         Value::Mapping(map) => {
             lowercase(map)?;
             let mut dotted = false;
+            let selected = if depth == 0 {
+                select_empty_root(
+                    map,
+                    target,
+                    remaining,
+                    serde_saphyr::Budget::default().max_total_scalar_bytes,
+                )?
+            } else {
+                Default::default()
+            };
             for (key, child) in map.iter_mut() {
                 let mut levels = 1;
                 if settings {
@@ -86,7 +222,8 @@ fn visit(
                     levels = key.split('.').count();
                     dotted |= levels > 1;
                 }
-                visit(child, target, json, settings, depth + levels, remaining)?;
+                let expand = settings && !selected.contains(key.as_str().unwrap_or_default());
+                visit(child, target, json, expand, depth + levels, remaining)?;
             }
             // Leave validation of unknown fields and null defaults to
             // the configuration decoder when starting a server.
@@ -103,7 +240,9 @@ fn visit(
                     let mut dst = &mut *map;
                     let mut path = name.split('.').peekable();
                     while let Some(part) = path.next() {
-                        ensure!(!part.is_empty(), "empty configuration path component");
+                        if target == Target::Load {
+                            ensure!(!part.is_empty(), "empty configuration path component");
+                        }
                         if path.peek().is_none() {
                             merge(dst, part.into(), item)?;
                             break;
@@ -192,12 +331,43 @@ mod tests {
             "log: true\nlog.level: info",
             "log.level: info\nlog: true",
             "log: {level: warn, LEVEL: info}",
-            "log..level: info",
         ] {
             for mode in [Target::Load, Target::Other] {
                 assert!(prepare(&mut yaml(raw), mode, false).is_err(), "{raw}");
             }
         }
+    }
+
+    #[test]
+    fn empty_segments_respect_loading_and_budget_limits() {
+        let mut value = yaml("log..level: info");
+        assert!(prepare(&mut value, Target::Load, false).is_err());
+        for target in [Target::Other, Target::Json, Target::Yaml, Target::Toml] {
+            let mut v = yaml("a..b: x");
+            assert!(visit(&mut v, target, false, true, 0, &mut 1).is_err());
+            let mut v = yaml("a..b: x");
+            visit(&mut v, target, false, true, 0, &mut 2).unwrap();
+            assert_eq!(v, yaml("a: {'': {b: x}}"));
+        }
+    }
+
+    #[test]
+    fn repeated_empty_root_paths_have_a_byte_limit() {
+        let mut source = Mapping::new();
+        source.insert(
+            "x".into(),
+            Value::Sequence(vec![Value::String("x".repeat(1024))]),
+        );
+        // All spellings select index zero. Reject before blindly cloning
+        // a large scalar for every name.
+        for n in 1..=8 {
+            source.insert(format!(".x.{}", "0".repeat(n)).into(), 1.into());
+        }
+        let mut root = Mapping::new();
+        root.insert("".into(), Value::Mapping(source));
+        let mut remaining = MAX_PARENTS;
+        let err = select_empty_root(&mut root, Target::Json, &mut remaining, 4096).unwrap_err();
+        assert!(err.to_string().contains("empty root path budget"));
     }
 
     #[test]
