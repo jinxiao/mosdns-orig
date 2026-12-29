@@ -7689,6 +7689,8 @@ $GENERATE 1-2 new$ A (
 
     def test_doh_upstream_paths(self):
         paths = [
+            ("/?dns=old value&x=ok", "/?x=ok&"), ("/?x=a%20b", "/?x=a%20b&"),
+            ("/?x=a b", "/?x=a b&"),
             ("", "/"), ("/dns-query", "/dns-query"), ("/a%2Fb%3Fc", "/a%2Fb%3Fc"),
             ("/d q", "/d%20q"), ("/服务", "/%E6%9C%8D%E5%8A%A1"), ("/x<y>", "/x%3Cy%3E"),
             ("/a%2f:b>", "/a/:b%3E"), ("/a!*$'()[]", "/a!*$'()[]"),
@@ -7702,7 +7704,9 @@ $GENERATE 1-2 new$ A (
             with listener.accept()[0] as raw:
                 raw.settimeout(2)
                 with ctx.wrap_socket(raw, server_side=True) as server, server.makefile("rb") as reader:
-                    method, target, version = reader.readline().rstrip().split(b" ")
+                    line = reader.readline().rstrip()
+                    method, target, version = line[:3], line[4:-9], line[-8:]
+                    self.assertEqual(line, b"GET " + target + b" HTTP/1.1")
                     self.assertEqual((method, version), (b"GET", b"HTTP/1.1"))
                     for header in reader:
                         if header == b"\r\n":
@@ -7711,7 +7715,10 @@ $GENERATE 1-2 new$ A (
                         self.assertFalse(header.lower().startswith(b"authorization:"))
                     self.assertNotIn(b"private", target)
                     prefix, encoded = target.split(b"dns=")
-                    self.assertEqual(prefix, (expected if "?" in expected else expected + "?").encode())
+                    # Go can write a literal space into a request target.
+                    # Rust preserves its value with a valid HTTP escape.
+                    want = expected if "?" in expected else expected + "?"
+                    self.assertEqual(prefix, (want if binary == GO else want.replace(" ", "%20")).encode())
                     packet = base64.urlsafe_b64decode(encoded + b"==")
                     self.assertEqual(packet[:2], b"\0\0")
                     self.assertEqual(packet[12:-11], q[12:])
@@ -7853,6 +7860,59 @@ $GENERATE 1-2 new$ A (
             self.assertEqual(len(warnings), 1)
             self.assertEqual(warnings[0]["level"], "warn")
             self.assertNotIn("private-", log.read_text())
+
+    def test_upstream_url_ipv6(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "config.json"
+            for scheme, h3 in [("udp", False), ("tcp", False), ("tls", False), ("doq", False),
+                               ("h3", False), ("https", True), ("https", False)]:
+                for host in ["::", "::1", "::01", "::a", "2001:db8::", "2001:db8::a",
+                             "::ffff:192.0.2.1", "[::1]", "[::a]", "[::a]:443", "[::1]:",
+                             "[::1]:443/d?x=a b", "[::1]?%64ns=old value&x=1"]:
+                    addr = scheme + "://" + host
+                    up = dict(addr=addr, enable_http3=h3)
+                    path.write_text(json.dumps(dict(plugins=[dict(type="forward", tag="up",
+                                                                  args=dict(upstreams=[up]))])))
+                    with self.subTest(addr=addr, h3=h3):
+                        results = [subprocess.run([binary, "config", "check", "-c", path], env=ENV,
+                                                  timeout=4, capture_output=True).returncode
+                                   for binary in (GO, RUST)]
+                        self.assertIn(results[0], (0, 1))
+                        self.assertEqual(*results)
+
+    def test_upstream_ipv6_start(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "config.json"
+            for addr, valid, starts in [("h3://::1", True, False), ("h3://[::1]", True, True),
+                                        ("https://::1", False, False), ("udp://::a", False, False)]:
+                for plugin in [sequence("main", "forward " + addr),
+                               dict(type="forward", tag="up", args=dict(upstreams=[dict(addr=addr)]))]:
+                    path.write_text(json.dumps(dict(plugins=[plugin])))
+                    for binary in (GO, RUST):
+                        with self.subTest(addr=addr, plugin=plugin["type"], binary=binary):
+                            result = subprocess.run([binary, "config", "check", "-c", path],
+                                                    capture_output=True, env=ENV, timeout=4)
+                            self.assertEqual(result.returncode == 0, valid, result.stderr)
+                            with tempfile.TemporaryFile() as output, subprocess.Popen(
+                                    [binary, "start", "-c", path], env=ENV,
+                                    stdout=output, stderr=subprocess.STDOUT) as proc:
+                                try:
+                                    if not starts:
+                                        self.assertEqual(proc.wait(timeout=4), 1)
+                                        continue
+                                    until = time.monotonic() + 5
+                                    while b"all plugins are loaded" not in os.pread(output.fileno(), 65536, 0):
+                                        self.assertIsNone(proc.poll(), os.pread(output.fileno(), 65536, 0))
+                                        self.assertLess(time.monotonic(), until)
+                                        time.sleep(.01)
+                                finally:
+                                    if proc.poll() is None:
+                                        proc.terminate()
+                                        try:
+                                            proc.wait(timeout=3)
+                                        except subprocess.TimeoutExpired:
+                                            proc.kill()
+                                            proc.wait(timeout=3)
 
     def test_upstream_userinfo(self):
         # URL userinfo is never an authentication setting for forward.

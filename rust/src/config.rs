@@ -419,6 +419,7 @@ fn step(
     plugins: &HashMap<String, Action>,
     sets: &Sets,
     registry: &mut crate::reload::Registry,
+    check: bool,
 ) -> Result<Rule> {
     let terms = match s.matches {
         None => vec![],
@@ -517,7 +518,7 @@ fn step(
                 .unwrap_or(0) as i64;
             Action::Cache(Arc::new(Cache::new(cache::Options::with_size(size))?))
         }
-        ["forward", ups @ ..] => Action::Forward(Arc::new(Forward::inline(ups)?)),
+        ["forward", ups @ ..] => Action::Forward(Arc::new(Forward::inline(ups, check)?)),
         _ => bail!("unsupported sequence action"),
     };
     if let Some(status) = &mut registry.status {
@@ -738,6 +739,7 @@ fn build(mut cfg: Config, sensitive: &mut bool, check: bool) -> Result<Plan> {
                     tag.as_str(),
                     registry.status.is_some(),
                 )),
+                check,
             )?)),
             "ecs_handler" => Action::Edns(Arc::new(crate::edns::Rule::Subnet(
                 crate::edns::Handler::new(from_value(args)?)?,
@@ -761,7 +763,7 @@ fn build(mut cfg: Config, sensitive: &mut bool, check: bool) -> Result<Plan> {
                 let mut rules = steps
                     .into_iter()
                     .enumerate()
-                    .map(|(i, s)| step(s, &sequence, i, &plugins, &sets, &mut registry))
+                    .map(|(i, s)| step(s, &sequence, i, &plugins, &sets, &mut registry, check))
                     .collect::<Result<Vec<_>>>()?;
                 let chain_logs = rules.iter().any(|rule| rule.action.logs_queries());
                 for rule in &mut rules {

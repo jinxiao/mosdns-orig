@@ -264,6 +264,7 @@ impl Target {
         up: Upstream,
         monitor: Option<Arc<health::Monitor>>,
         stats: Option<metrics::Upstream>,
+        check: bool,
     ) -> Result<Self> {
         let connections = stats
             .as_ref()
@@ -287,6 +288,7 @@ impl Target {
         let (scheme, rest) = addr.split_once("://").unwrap_or(("udp", &addr));
         let scheme = scheme.to_ascii_lowercase();
         let scheme = scheme.as_str();
+        let h3_url = scheme == "h3";
         let pipeline = enable_pipeline || scheme.ends_with("+pipeline");
         let scheme = match scheme {
             "tcp+pipeline" => "tcp",
@@ -320,6 +322,21 @@ impl Target {
         );
         let authority = host_authority(authority)?;
         let authority = ascii_authority(&authority)?;
+        // net/url checks the final unbracketed colon as a port delimiter
+        // even when the dialer can parse the whole host as an IPv6 literal.
+        // This URL check does not apply to a separate bare dial_addr.
+        let bare_v6 = !authority.starts_with('[') && authority.matches(':').count() > 1;
+        if bare_v6 {
+            ensure!(
+                authority
+                    .rsplit(':')
+                    .next()
+                    .unwrap()
+                    .bytes()
+                    .all(|b| b.is_ascii_digit()),
+                "invalid unbracketed IPv6 URL"
+            );
+        }
         let values = match addresses {
             Some(Addresses::Many(v)) => v,
             Some(Addresses::One(v)) => vec![v],
@@ -340,8 +357,18 @@ impl Target {
         // certificate names or the HTTP Host header.
         let identity = host.split('%').next().unwrap();
         let url = if matches!(scheme, "https" | "h3") {
-            let path = http_path(path);
-            if identity != host {
+            let mut path = http_path(path);
+            // A literal space cannot appear in an HTTP request target.
+            // The path is already escaped, so this only affects the query.
+            if path.contains(' ') {
+                path = path.replace(' ', "%20").into();
+            }
+            // Go only re-parses an h3:// URL as strict HTTPS when
+            // starting the transport. Offline checks use the original
+            // scheme, where a bare IPv6 literal can pass validation.
+            if bare_v6 && h3_url && check {
+                format!("https://[{identity}]{path}")
+            } else if identity != host {
                 format!("https://[{identity}]:{port}{path}")
             } else {
                 format!("https://{authority}{path}")
@@ -618,7 +645,7 @@ impl Forward {
         row
     }
 
-    pub fn inline(args: &[&str]) -> Result<Self> {
+    pub fn inline(args: &[&str], check: bool) -> Result<Self> {
         let mut options = Options {
             concurrent: 3,
             ..Default::default()
@@ -638,12 +665,13 @@ impl Forward {
                 });
             }
         }
-        Self::new(options, None, None)
+        Self::new(options, None, None, check)
     }
     pub fn new(
         o: Options,
         logger: Option<&Arc<crate::logging::Logger>>,
         export: Option<(&prometheus::Registry, &str, bool)>,
+        check: bool,
     ) -> Result<Self> {
         ensure!(
             !o.upstreams.is_empty() && o.timeout_ms <= 60000 && o.retries <= 3,
@@ -685,6 +713,7 @@ impl Forward {
                 up,
                 monitor.clone(),
                 stats,
+                check,
             )?));
         }
         let width = (o.concurrent.clamp(1, 3) as usize).min(targets.len());
@@ -1012,7 +1041,7 @@ mod tests {
             ))
             .unwrap();
             assert_eq!(
-                Forward::new(options, None, None).is_ok(),
+                Forward::new(options, None, None, false).is_ok(),
                 accepted,
                 "{name} {dial}"
             );
@@ -1023,7 +1052,7 @@ mod tests {
     async fn dispatch_cancellation_and_local_deadline_do_not_eject() {
         let opts=serde_yaml_ng::from_str("upstreams: [{tag: test, addr: '127.0.0.1:1'}]\nhealth_check: {enabled: true, failure_threshold: 1}").unwrap();
         let metrics = prometheus::Registry::new();
-        let f = Forward::new(opts, None, Some((&metrics, "up", false))).unwrap();
+        let f = Forward::new(opts, None, Some((&metrics, "up", false)), false).unwrap();
         let target = &f.targets[0];
         let q = Query::probe(&[0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1]).unwrap();
         drop(target.ask(&q, Instant::now(), target.begin()));
