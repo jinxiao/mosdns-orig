@@ -303,6 +303,78 @@ pub(super) fn escape_breaks(input: &str) -> String {
     out
 }
 
+// The scanner accepts an empty label as the root even in the middle
+// of a name. Go only accepts the root by itself or after a real label.
+fn check_labels(owner: &str) -> Result<()> {
+    if owner == "." || !owner.starts_with('.') && !owner.contains("..") {
+        return Ok(());
+    }
+    let mut bytes = owner.bytes();
+    let mut empty = true;
+    while let Some(c) = bytes.next() {
+        if c == b'\\' {
+            bytes.next();
+        }
+        ensure!(c != b'.' || !empty, "empty owner label");
+        empty = c == b'.';
+    }
+    Ok(())
+}
+
+fn is_class(field: &str) -> bool {
+    ["IN", "CH", "HS", "CS", "NONE", "ANY"]
+        .iter()
+        .any(|name| field.eq_ignore_ascii_case(name))
+        || field
+            .get(..5)
+            .is_some_and(|p| p.eq_ignore_ascii_case("CLASS"))
+            && field[5..].bytes().all(|c| c.is_ascii_digit())
+            && field[5..].parse::<u16>().is_ok()
+}
+
+// At EOF Go can finish between header fields, before any record type.
+// A token followed by whitespace is classified by the lexer. The last
+// token without a separator is always text, so it can only be a TTL.
+fn incomplete_header(line: &str, parser: &Zonefile) -> Result<bool> {
+    if line.starts_with('$') || line.contains(['\x0b', '\x0c']) {
+        return Ok(false);
+    }
+    let mut input = line;
+    let mut owner = None;
+    if !line.starts_with([' ', '\t']) {
+        owner = next_field(&mut input);
+        if input.is_empty() {
+            return Ok(!line.is_empty() && ttl(line).is_ok());
+        }
+    }
+    let (mut saw_ttl, mut saw_class) = (false, false);
+    // ANY also sets the Go lexer's type flag. Subsequent tokens are text.
+    let mut after_any = false;
+    while let Some(field) = next_field(&mut input) {
+        let classify = !input.is_empty() && !after_any;
+        if classify && is_class(field) {
+            if saw_class {
+                return Ok(false);
+            }
+            saw_class = true;
+            after_any = field.eq_ignore_ascii_case("ANY");
+        } else if !saw_ttl && ttl(field).is_ok() {
+            // MD and DS also happen to consist entirely of TTL units.
+            if classify && (field.eq_ignore_ascii_case("MD") || field.eq_ignore_ascii_case("DS")) {
+                return Ok(false);
+            }
+            saw_ttl = true;
+        } else {
+            return Ok(false);
+        }
+    }
+    if let Some(owner) = owner {
+        check_labels(owner)?;
+        super::extra::validate_owner(parser, owner)?;
+    }
+    Ok(true)
+}
+
 fn header(line: &str, parser: &mut Zonefile) -> Result<(usize, Option<super::Spelling>)> {
     let original = line.len() + 1;
     let expanded = expand_origin(line, parser)?;
@@ -324,8 +396,11 @@ fn header(line: &str, parser: &mut Zonefile) -> Result<(usize, Option<super::Spe
     };
     let mut soa = false;
     let mut extra = None;
-    if !line.starts_with(char::is_whitespace) {
-        next_field(&mut input);
+    if !line.starts_with(char::is_whitespace)
+        && let Some(owner) = next_field(&mut input)
+        && !line.starts_with('$')
+    {
+        check_labels(owner)?;
     }
     if line.starts_with('$') {
         if line
@@ -472,19 +547,8 @@ pub(super) fn parse(
             continue;
         }
         let line = &record.data;
-        if !terminated && !record.commented {
-            // Go emits a final token as text at EOF, but identifies an
-            // unindented token followed by a space as an owner. A lone
-            // TTL is accepted without creating a record.
-            let token = if line.starts_with([' ', '\t']) {
-                line.trim_matches([' ', '\t'])
-            } else {
-                line
-            };
-            if !token.is_empty() && ttl(token).is_ok() {
-                record.data.clear();
-                break;
-            }
+        if !terminated && !record.commented && incomplete_header(line, &parser)? {
+            break;
         }
         if line
             .split_ascii_whitespace()

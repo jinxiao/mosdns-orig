@@ -7709,6 +7709,41 @@ date: 2026-12-01
                 with self.subTest(binary=binary, token=token):
                     resolve(binary, plugins, [], exchange=exchange)
 
+    def test_arbitrary_owner_labels(self):
+        cases = []
+        for owner, ok in ((".", True), ("..", False), (".test.", False), ("a..test.", False),
+                          ("test..", False), (r"a\..test.", True), (r"a\\..test.", False),
+                          (r"a\046.test.", True), (r"\..", True), ("a" * 64 + ".", False),
+                          ("@", False), ("relative", False), ("$ORIGIN test.\n@", True),
+                          ("$ORIGIN test.\nrelative", True), ("$ORIGIN test.\na..test", False)):
+            cases.extend((owner + rest, ok) for rest in (" A 192.0.2.1", " 1h IN ", " IN 30"))
+        for tail, ok in (("", False), (" ", True), ("\t", True), ("\n", False),
+                         (" IN", False), (" IN ", True), (" 30m ", True), (" 30m\n", False),
+                         (" 60 in", False), (" in 3", True), (" 3 IN ", True), (" 0 1 ", False),
+                         (" IN IN ", False), (" 60 in A", False), (" 3 ;note", False),
+                         (" IN HS ", False), (" IN HS", True), (" HS HS ", False),
+                         (" ch hs ", False), (" ANY HS ", True), (" ANY DS ", True),
+                         (" class3 ", True), (" CLASS65536 ", False), (" 1bad ", False)):
+            cases.append(("x." + tail, ok))
+        cases.extend([("$GENERATE 1-2 a$..test. IN A 192.0.2.$", False),
+                      (" IN 5", True), (" 5 HS ", True), (" 5 HS", False)])
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "cfg.json"
+            for rule, ok in cases:
+                plugin = dict(type="arbitrary", args=dict(rules=[rule]))
+                src.write_text(json.dumps(dict(plugins=[plugin])))
+                for binary in (GO, RUST):
+                    with self.subTest(binary=binary, rule=rule):
+                        p = subprocess.run([binary, "config", "check", "-c", src], cwd=folder,
+                                           capture_output=True, env=ENV, timeout=5)
+                        self.assertEqual(p.returncode == 0, ok, p.stderr)
+        plugins = [dict(type="arbitrary", tag="zone", args=dict(
+            rules=["keep. 30 IN A 192.0.2.2\nskip. IN 5"])),
+            sequence("main", "$zone", dict(matches="!has_resp", exec="reject 3"))]
+        keep, skip = self.compare(plugins, [("keep", 1), ("skip", 1)])
+        self.assertEqual(keep[-1][1], socket.inet_aton("192.0.2.2"))
+        self.assertEqual(skip[0] & 15, 3)
+
     def test_arbitrary_zone(self):
         with tempfile.TemporaryDirectory() as folder:
             zone = Path(folder) / "data.zone"

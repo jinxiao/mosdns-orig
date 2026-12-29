@@ -13,6 +13,11 @@ use domain::{
 };
 use std::{fmt::Write, net::Ipv4Addr};
 
+// Check a final owner without adding a placeholder record to the zone.
+pub(super) fn validate_owner(parser: &Zonefile, owner: &str) -> Result<()> {
+    legacy::name(parser, owner, &mut Vec::new())
+}
+
 fn field<'a>(input: &mut &'a str) -> Result<&'a str> {
     next_field(input).context("missing DNS field")
 }
