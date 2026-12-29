@@ -5014,6 +5014,28 @@ merged: {<<: *base, text: '2026-12-1'}
                                            capture_output=True, env=ENV, timeout=4)
                         self.assertEqual(p.returncode == 0, ok, p.stderr)
 
+    def test_yaml_large_text_runtime(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "hosts.yml"
+            base = ("plugins:\n  - type: hosts\n    tag: local\n    args:\n      entries:\n"
+                    + "".join(f"        - a{i}.test 192.0.2.1\n" for i in range(4096))
+                    + "        - 'quoted.test 192.0.2.2'\n"
+                    + '        - "escaped.test 192.0.2.\\u0033"\n')
+            for tail, ok in [("", True), ("log: {level: info, production: false}\n", True),
+                             ("log: {level: info, level: warn}\n", False)]:
+                src.write_text(base + tail)
+                for binary in (GO, RUST):
+                    with self.subTest(binary=binary, tail=tail):
+                        p = subprocess.run([binary, "config", "check", "-c", src],
+                                           capture_output=True, env=ENV, timeout=5)
+                        self.assertEqual(p.returncode == 0, ok, p.stderr)
+                        if ok:
+                            queries = [(name + ".test", 1) for name in ("a0", "a4095", "quoted", "escaped")]
+                            results = resolve(binary, [sequence("main", "$local")], queries,
+                                              settings=dict(include=[str(src)]))
+                            self.assertEqual([r[-1][-1] for r in results],
+                                             [socket.inet_aton(f"192.0.2.{i}") for i in (1, 1, 2, 3)])
+
     def test_yaml_document_runtime(self):
         with tempfile.TemporaryDirectory() as folder:
             src = Path(folder) / "test.yaml"

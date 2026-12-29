@@ -2,6 +2,7 @@
 //! Use the same parser as serde-saphyr to locate complete plain or explicitly
 //! tagged scalars. Only generate numeric literals and escaped strings.
 use anyhow::{Context, Result, ensure};
+mod text;
 mod time;
 mod value;
 use serde_saphyr::granit_parser::{Event, Parser, ScalarStyle, Span};
@@ -301,9 +302,34 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
     let mut anchors: HashMap<usize, (bool, String, String)> = HashMap::new();
     let mut stack: Vec<Option<Keys<'_>>> = Vec::new();
     let mut date_anchors: HashMap<usize, (Role, String, String)> = HashMap::new();
+    // Bound the entire source by the scalar budget. The
+    // event index also bounds nodes for documents without aliases.
+    let mut text = (target.is_empty()
+        && data.len() >= 16 * 1024
+        && data.len() <= budget.max_total_scalar_bytes
+        && budget
+            .max_reader_input_bytes
+            .is_none_or(|n| data.len() <= n))
+    .then(text::Text::default);
     for (idx, item) in Parser::new_from_str(data).enumerate() {
         ensure!(idx < budget.max_events, "too many YAML events");
         let (event, span) = item.map_err(|_| anyhow::anyhow!("invalid YAML"))?;
+        // Apply the same collection limit before recursive deserialization.
+        // A deep flow-style document can otherwise exhaust a small stack
+        // before serde-saphyr has seen the offending event.
+        if matches!(
+            event,
+            Event::MappingStart { .. } | Event::SequenceStart { .. }
+        ) {
+            ensure!(stack.len() < budget.max_depth, "YAML nesting too deep");
+        }
+        if let Some(tree) = &mut text
+            && (idx >= budget.max_nodes
+                || stack.len() + 1 >= budget.max_depth
+                || !tree.push(&event))
+        {
+            text = None;
+        }
         if let Some(pos) = merge_key.take()
             && matches!(event, Event::Alias { .. })
         {
@@ -626,6 +652,12 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
     );
     let data = &data[..end];
     ensure!(edits.last <= end, "YAML token exceeds document boundary");
+    if edits.last == 0
+        && keys.duplicates.is_empty()
+        && let Some(root) = text.and_then(text::Text::finish)
+    {
+        return Ok(root);
+    }
     let input = if edits.last == 0 {
         data
     } else {
