@@ -123,7 +123,7 @@ fn negotiate(accept: &str) -> (Format, &str) {
             format: fmt.map(|f| (f, escaping)),
         });
     }
-    order::order(&mut choices);
+    crate::go_sort::order(&mut choices);
     choices
         .into_iter()
         .find_map(|choice| choice.format)

@@ -5148,6 +5148,33 @@ Time = 2026-01-01T01:02:03-00:00
                         self.assertEqual(reference["when"], "2024-02-29T01:02:03.04+05:30")
                         self.assertEqual(reference["mixed"]["$__toml_private_datetime"], "not a date")
 
+    def test_yaml_key_order(self):
+        # Compare pairs separately. With wrapping arithmetic there need
+        # not be a unique order for a group of three or more keys.
+        from itertools import combinations
+        endings = ["", "0", "00", "1", "02", "0001", "10", "100", "a", "_", "_b", "9", "99",
+                   "9223372036854775807", "9223372036854775808", "18446744073709551616",
+                   "010000000000000000000", "0" * 32 + "1", "9" * 40, "1" * 35,
+                   "٠", "２", "३", "5٢", "010", "0b", "ñ", "\u088f", "\U00011de0",
+                   "\U00010940", "\U00011de9", "\U00016ebb"]
+        pairs = [{prefix + a: "left", prefix + b: "right"}
+                 for prefix in ("x", "x0", "x00", "x1", "x10", "x8", "x٠", "x٣٣", "x01",
+                                "x111111111111111111", "x1844674407370955161", "x\U00011de0")
+                 for a, b in combinations(endings, 2)]
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "input.json"
+            src.write_text(json.dumps({"pairs": pairs}, ensure_ascii=False))
+            outputs = []
+            for idx, binary in enumerate((GO, RUST)):
+                dest = Path(folder) / f"out{idx}.yaml"
+                subprocess.run([binary, "config", "conv", "-i", src, "-o", dest],
+                               check=True, env=ENV, timeout=15, capture_output=True)
+                rows = dest.read_bytes().split(b"\n    - ")[1:]
+                self.assertEqual(len(rows), len(pairs))
+                outputs.append(rows)
+            for pair, left, right in zip(pairs, *outputs):
+                self.assertEqual(left, right, pair)
+
     def test_yaml_output_bytes(self):
         samples = [
             ("json", json.dumps({"z": 0, "X2": "yes", "x10": "Yes", "x01": "NO", "X1": "off",

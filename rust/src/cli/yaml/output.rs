@@ -5,14 +5,16 @@ use super::{Number, number, time};
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde_yaml_ng::Value;
-use std::{cmp::Ordering, fmt::Write, sync::LazyLock};
+use std::{fmt::Write, sync::LazyLock};
 
-fn category(c: char, re: &LazyLock<Regex>) -> bool {
+// The Go reference uses newer Unicode digit and letter tables than regex.
+fn category(c: char, re: &LazyLock<crate::regexp::Patterns>) -> bool {
     re.is_match(c.encode_utf8(&mut [0; 4]))
 }
 
 fn digit(c: char) -> bool {
-    static DECIMAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\p{Nd}").unwrap());
+    static DECIMAL: LazyLock<crate::regexp::Patterns> =
+        LazyLock::new(|| crate::regexp::compile([r"\p{Nd}"]).unwrap());
     if c.is_ascii() {
         c.is_ascii_digit()
     } else {
@@ -21,7 +23,8 @@ fn digit(c: char) -> bool {
 }
 
 fn letter(c: char) -> bool {
-    static LETTER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\pL").unwrap());
+    static LETTER: LazyLock<crate::regexp::Patterns> =
+        LazyLock::new(|| crate::regexp::compile([r"\pL"]).unwrap());
     if c.is_ascii() {
         c.is_ascii_alphabetic()
     } else {
@@ -29,49 +32,45 @@ fn letter(c: char) -> bool {
     }
 }
 
-// go-yaml treats Unicode decimal digits as offsets from ASCII '0'
-// in a signed 64-bit accumulator. Compare complete runs so that even
-// overflow and equal numeric ranks have a deterministic tie-breaker.
-fn digits(s: &str) -> ((i64, usize, &str), &str) {
-    let mut end = 0;
-    let mut count = 0;
-    let mut rank = 0i64;
+// go-yaml ranks the remaining digits from the first differing rune.
+// Each decimal digit contributes its distance from ASCII '0', including
+// non-ASCII digits. Go's signed 64-bit arithmetic wraps on overflow.
+fn rank(s: &str, seed: i64) -> (i64, usize) {
+    let mut value = seed;
+    let mut len = 0;
     for c in s.chars().take_while(|&c| digit(c)) {
-        rank = rank.wrapping_mul(10).wrapping_add(c as i64 - '0' as i64);
-        end += c.len_utf8();
-        count += 1;
+        value = value.wrapping_mul(10).wrapping_add(c as i64 - '0' as i64);
+        len += 1;
     }
-    ((rank, count, &s[..end]), &s[end..])
+    (value, len)
 }
 
-fn compare(mut a: &str, mut b: &str) -> Ordering {
-    let mut after_digits = false;
-    while let (Some(x), Some(y)) = (a.chars().next(), b.chars().next()) {
-        if digit(x) && digit(y) {
-            let (nx, tail_x) = digits(a);
-            let (ny, tail_y) = digits(b);
-            let order = nx.cmp(&ny);
-            if order != Ordering::Equal {
-                return order;
+#[derive(Clone, Copy)]
+struct Entry<'a>(&'a str, &'a Value);
+
+impl crate::go_sort::Before for Entry<'_> {
+    fn before(self, other: Self) -> bool {
+        let (a, b) = (self.0, other.0);
+        let (mut after_digit, mut nonzero) = (false, false);
+        for ((i, x), y) in a.char_indices().zip(b.chars()) {
+            if x == y {
+                after_digit = digit(x);
+                nonzero = after_digit && (nonzero || x != '0');
+                continue;
             }
-            a = tail_x;
-            b = tail_y;
-            after_digits = true;
-        } else {
-            if x != y {
-                // Letters normally follow punctuation, except after a
-                // shared run of digits (e.g. x1a precedes x1_).
-                return (letter(x) ^ after_digits)
-                    .cmp(&(letter(y) ^ after_digits))
-                    .then_with(|| digit(x).cmp(&digit(y)))
-                    .then_with(|| x.cmp(&y));
+            // A letter follows punctuation except after shared digits.
+            let (lx, ly) = (letter(x), letter(y));
+            if lx || ly {
+                return if lx == ly { x < y } else { lx == after_digit };
             }
-            a = &a[x.len_utf8()..];
-            b = &b[y.len_utf8()..];
-            after_digits = false;
+            // A mismatching zero counts as a significant place only
+            // after a non-zero digit in this same run. Shared characters
+            // occupy the same number of UTF-8 bytes in both strings.
+            let seed = i64::from(nonzero && (x == '0' || y == '0'));
+            return (rank(&a[i..], seed), x) < (rank(&b[i..], seed), y);
         }
+        a.len() < b.len()
     }
-    a.len().cmp(&b.len())
 }
 
 fn ambiguous(s: &str) -> bool {
@@ -259,13 +258,13 @@ fn node(out: &mut String, v: &Value, depth: usize, step: usize) -> Result<()> {
         Value::Mapping(m) => {
             let mut entries: Vec<_> = m
                 .iter()
-                .map(|(k, v)| Ok((k.as_str().context("invalid YAML key")?, v)))
+                .map(|(k, v)| Ok(Entry(k.as_str().context("invalid YAML key")?, v)))
                 .collect::<Result<_>>()?;
-            entries.sort_unstable_by(|a, b| compare(a.0, b.0));
+            crate::go_sort::order(&mut entries);
             // A mapping starting after "- " aligns its children to the
             // next four-column boundary, even inside nested sequences.
             let next = depth + 4 - depth % 4;
-            for (i, (k, child)) in entries.into_iter().enumerate() {
+            for (i, Entry(k, child)) in entries.into_iter().enumerate() {
                 if i != 0 {
                     indent(out, depth);
                 }

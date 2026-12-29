@@ -42,6 +42,7 @@ mod edns;
 mod engine;
 mod forward;
 mod geo;
+mod go_sort;
 mod hosts;
 mod http;
 mod limiter;
