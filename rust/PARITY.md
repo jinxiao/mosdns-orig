@@ -201,6 +201,8 @@ X25 文本地址使用单个未加引号的字段。未转义的双引号和额�
 
 ## 配置文件格式
 
+`test_config_filename_reading` 对照 23 组输入文件名和内容，含隐藏文件、点号目录、大小写和不支持的后缀。`test_config_filename_writing` 对照 12 种文件名下的模板生成、YAML 与 dotenv 转换。`test_config_discovery_order` 检查 8 个候选名称与 config.yaml、config.env 共存时的优先级及显式 include。模板生成允许无扩展名，检查和启动时需要支持的扩展名。Go 写未注册编码器的格式时可能留下空文件，Rust 在打开文件前拒绝。
+
 JSON、YAML 和 TOML 的配置键转为小写，列表以外的点分路径可以和嵌套映射合并。用混合大小写的 log 和 api 键实际启动两个服务，验证 DNS 应答和状态页开关。关闭状态页时，回环地址上的七个 GET 路径和 POST /status/trace 都与 Go 对照 HTTP 200 和纯文本接口目录，忽略按构建选项变化的 pprof 条目。另在 Rust 检查查询参数不回显、请求正文不进入追踪和非回环目录路由的 404。插件路径与错误方法另见[插件管理接口](#插件管理接口)。
 
 `test_yaml_document_boundary` 比较多个文档、空文档、文档结束标记、不完整的后续文档、CRLF 和标量内的分隔符。首个文档出错时仍拒绝。`test_yaml_document_controls` 检查后续原文中禁用的控制字符，与合法转义区分。另用 `test_yaml_document_runtime` 通过 include 加载含两条不同地址的两个文档，核对只返回第一个文档指定的地址。

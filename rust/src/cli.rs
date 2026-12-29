@@ -10,19 +10,22 @@ mod toml_time;
 mod yaml;
 use clap::{Arg, ArgMatches, Command, ValueHint};
 
-fn format(path: &str) -> String {
-    let path = Path::new(path);
-    if let Some(name @ (".env" | ".dotenv")) = path.file_name().and_then(|v| v.to_str()) {
-        return name[1..].to_string();
-    }
-    path.extension()
-        .and_then(|v| v.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase()
+// Viper checks input suffixes case-sensitively, including a leading
+// dot in a filename such as .toml. For writes it treats a single
+// leading dot as part of the filename and requires a separate suffix.
+fn input_format(path: &str) -> &str {
+    path.rsplit('/')
+        .next()
+        .and_then(|name| name.rsplit_once('.'))
+        .map_or("", |(_, ext)| ext)
+}
+
+fn output_format(path: &str) -> Option<&str> {
+    Path::new(path).extension()?.to_str()
 }
 
 pub fn is_dotenv(path: &str) -> bool {
-    matches!(format(path).as_str(), "env" | "dotenv")
+    matches!(input_format(path), "env" | "dotenv")
 }
 
 pub fn read(path: &str) -> Result<Value> {
@@ -30,15 +33,18 @@ pub fn read(path: &str) -> Result<Value> {
 }
 
 fn read_for(path: &str, target: &str) -> Result<Value> {
-    let ext = format(path);
-    if matches!(ext.as_str(), "env" | "dotenv") {
+    let ext = input_format(path);
+    if matches!(ext, "env" | "dotenv") {
         return dotenv::read(path, target).with_context(|| format!("read dotenv {path}"));
     }
+    ensure!(
+        matches!(ext, "toml" | "json" | "yaml" | "yml"),
+        "unsupported configuration file extension"
+    );
     let data = fs::read_to_string(path).with_context(|| format!("read {path}"))?;
-    match ext.as_str() {
+    match ext {
         "toml" => toml_time::read(&data, target).with_context(|| format!("parse TOML {path}")),
         "json" => serde_json::from_str(&data).with_context(|| format!("parse JSON {path}")),
-        // Preserve support for explicit YAML configuration paths without an extension.
         _ => yaml::parse(&data, target).with_context(|| format!("parse YAML {path}")),
     }
 }
@@ -50,10 +56,10 @@ pub(crate) fn yaml(data: &str) -> Result<Value> {
 
 fn write(path: &str, mut value: Value, source: Option<&str>) -> Result<()> {
     let replace = source.is_none();
-    let ext = format(path);
-    let json = source.is_some_and(|path| format(path) == "json");
+    let ext = output_format(path).unwrap_or(if replace { "yaml" } else { "" });
+    let json = source.is_some_and(|path| input_format(path) == "json");
     if !replace {
-        let target = match ext.as_str() {
+        let target = match ext {
             "yaml" | "yml" => settings::Target::Yaml,
             "toml" => settings::Target::Toml,
             "json" => settings::Target::Json,
@@ -62,8 +68,7 @@ fn write(path: &str, mut value: Value, source: Option<&str>) -> Result<()> {
         settings::prepare(&mut value, target, json)?;
     }
     ensure!(value.is_mapping(), "expected a configuration map");
-    let data = match ext.as_str() {
-        "" if replace => serde_yaml_ng::to_string(&value)?,
+    let data = match ext {
         "yaml" | "yml" if source.is_some_and(is_dotenv) => dotenv::yaml(&value)?,
         // Literal << keys must stay quoted when the output is read back.
         "yaml" | "yml" if !replace => serde_saphyr::to_string(&yaml::Output::<false>(&value))?,
@@ -112,8 +117,17 @@ impl Options {
                 "config.toml",
                 "config.yaml",
                 "config.yml",
+                // Keep the original lookup order even for extensions
+                // listed by Viper without a decoder. A matching file
+                // must report an error rather than select a later file.
+                "config.properties",
+                "config.props",
+                "config.prop",
+                "config.hcl",
+                "config.tfvars",
                 "config.dotenv",
                 "config.env",
+                "config.ini",
             ] {
                 if Path::new(path).is_file() {
                     return path;
@@ -300,10 +314,11 @@ pub fn parse(args: &[String]) -> Result<Option<Options>> {
                     "conv" => {
                         let source = value(opts, "in");
                         let target = value(opts, "out");
-                        if is_dotenv(source) && is_dotenv(target) {
+                        let ext = output_format(target).context("missing output file extension")?;
+                        if is_dotenv(source) && matches!(ext, "env" | "dotenv") {
                             save(target, &dotenv::transcode(source)?, Some(source))?;
                         } else {
-                            write(target, read_for(source, &format(target))?, Some(source))?;
+                            write(target, read_for(source, ext)?, Some(source))?;
                         }
                     }
                     _ => bail!("unknown config command"),

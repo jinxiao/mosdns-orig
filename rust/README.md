@@ -25,7 +25,7 @@ CAA 值默认按收到的字节返回。需要复现 Go 对含反斜线的值再
 
 | 配置 | 支持范围 |
 |---|---|
-| CLI | `start`、`config check` 支持 `-c` 和 `--config`，自动查找 config.json、config.toml、config.yaml、config.yml、config.dotenv、config.env。支持 `version`、`config gen`、`config conv`。 |
+| CLI | `start`、`config check` 支持 `-c` 和 `--config`，按 Go 的文件名顺序查找配置，支持 JSON、TOML、YAML 和 dotenv。支持 `version`、`config gen`、`config conv`。 |
 | 顶层 | `include`、`plugins`、`log` 与管理 API。 |
 | log | 支持 level、file、format（pretty、console 或 json）、production、rotation、buffer、sampling。文件权限、备份保留、异步写入和告警采样参数见[日志配置](../docs/logging.md)。启动就绪提示另写标准错误。 |
 | udp_server | 多监听器，entry 引用已定义的可执行插件，listen 支持 IP 和端口、`:端口` 双栈以及默认 127.0.0.1:53。 |
@@ -83,6 +83,10 @@ Linux 集合写入直接使用 netfilter netlink，无需调用外部命令。�
 ### 配置文件和工作目录
 
 `mosdns-rust config gen config.yaml` 写入与 Go 相同的模板，会覆盖目标文件。`mosdns-rust config conv -i config.yaml -o config.toml` 可在 YAML、JSON 和 TOML 之间转换，目标文件须不存在。转换不展开 include，不保留注释。离线 config check 和 Go 一样校验日志和插件，不启动监听器。api.http 地址格式有误时，Rust 会在标准错误输出警告，退出码仍由配置解码、日志和插件检查决定。start 会在绑定端口前拒绝该地址。启动时支持只启用管理 API。如果没有配置 DNS 和管理端口，start 仍会用一个工作线程运行后台任务，直到收到停止信号。只想检查配置时请用 config check。
+
+配置文件扩展名区分大小写，读取时支持 `.json`、`.toml`、`.yaml`、`.yml`、`.dotenv`、`.env`。仅由点号和格式名组成的文件也可读取。生成模板时，无扩展名或名为 `.env` 等只有一个前导点的目标按 YAML 写入。格式转换要求独立的目标扩展名，例如 `local.env`。旧版 Rust 接受的无扩展名 YAML 配置需要改名为 `config.yaml` 或其他带 YAML 扩展名的文件。
+
+自动发现按以下顺序检查 `config` 文件的扩展名，找到首个文件后停止。顺序为 json、toml、yaml、yml、properties、props、prop、hcl、tfvars、dotenv、env、ini。Go 的 Viper 列出但没有解码器的 properties、props、prop、hcl、tfvars 和 ini 会导致加载失败。配置检查、启动和 include 使用相同的输入文件名规则。
 
 配置键忽略大小写。列表以外可混用点分路径和嵌套映射。例如 YAML 的 `log.level: info` 与 `log: {level: info}` 等效。插件列表内的键按字段名处理，不能把 args 和 size 合写为 args.size。避免在同一配置中重复指定相同路径。JSON 转 TOML 时数字按双精度浮点数处理，需要精确保留的长编号请使用字符串。
 

@@ -5179,6 +5179,89 @@ date: 2026-12-01
                     self.assertEqual(result[0][-1][-1], socket.inet_aton("192.0.2.2"))
                     self.assertEqual(result[1][-1][-1], socket.inet_aton("192.0.2.3"))
 
+    def test_config_filename_reading(self):
+        cases = [
+            (".toml", 'log = {level = "info"}', True),
+            (".json", '{"log":{"level":"info"}}', True),
+            (".json", 'log: {level: info}', False),
+            (".env", "log.level=info", True),
+            (".dotenv", "log.level=info", True),
+            (".yaml", "log: {level: info}", True),
+            (".yml", "log: {level: info}", True),
+            (".config.toml", 'log = {level = "info"}', True),
+            ("multi.name.json", '{"log":{"level":"info"}}', True),
+            ("source.JSON", '{"log":{"level":"info"}}', False),
+            ("source.TOML", 'log = {level = "info"}', False),
+            ("source.Env", "log.level=info", False),
+        ]
+        for name in ("template", "test.", "test.conf", "test.ini", "test.props", "test.properties",
+                     "test.prop", "test.hcl", "test.tfvars", "test.YAML", "test.YmL"):
+            cases.append((name, "log: {level: info}", False))
+        for name, raw, ok in cases:
+            for binary in (GO, RUST):
+                with self.subTest(name=name, binary=binary, raw=raw), tempfile.TemporaryDirectory() as folder:
+                    root = Path(folder) / "dir.with.dots"
+                    root.mkdir()
+                    src = root / name
+                    src.write_text(raw + "\n")
+                    out = root / "converted.json"
+                    for cmd in (["check", "-c", src], ["conv", "-i", src, "-o", out]):
+                        p = subprocess.run([binary, "config", *cmd], env=ENV, timeout=5, capture_output=True)
+                        self.assertEqual(p.returncode == 0, ok, (cmd, p.stderr))
+                    if ok:
+                        self.assertEqual(json.loads(out.read_bytes()), {"log": {"level": "info"}})
+                        if binary == RUST and name in (".env", ".dotenv"):
+                            self.assertFalse(out.stat().st_mode & 0o077)
+                    else:
+                        self.assertFalse(out.exists())
+
+    def test_config_filename_writing(self):
+        for name, gen, conv in [
+            ("template", True, False), (".env", True, False), (".dotenv", True, False),
+            (".json", True, False), (".toml", True, False), (".foo.yaml", True, True),
+            ("template.", False, False), ("test.ENV", False, False),
+            ("test.Yaml", False, False), ("test.JSON", False, False),
+            ("test.conf", False, False), ("test.hcl", False, False),
+        ]:
+            for binary in (GO, RUST):
+                with self.subTest(binary=binary, name=name), tempfile.TemporaryDirectory() as folder:
+                    root = Path(folder)
+                    out = root / name
+                    p = subprocess.run([binary, "config", "gen", out], env=ENV, capture_output=True, timeout=5)
+                    self.assertEqual(p.returncode == 0, gen, p.stderr)
+                    if gen:
+                        self.assertTrue(out.read_bytes().startswith(b"log:\n"))
+                    elif binary == RUST:
+                        self.assertFalse(out.exists())
+                    for src in ("input.yaml", "input.env"):
+                        dest = root / src
+                        dest.mkdir()
+                        source = dest / src
+                        source.write_text("log.level=info\n" if src.endswith(".env") else "log: {level: info}\n")
+                        p = subprocess.run([binary, "config", "conv", "-i", source, "-o", dest / name],
+                                           env=ENV, capture_output=True, timeout=5)
+                        self.assertEqual(p.returncode == 0, conv, p.stderr)
+                        if not conv and binary == RUST:
+                            self.assertFalse((dest / name).exists())
+
+    def test_config_discovery_order(self):
+        for ext in ("properties", "props", "prop", "hcl", "tfvars", "ini", "conf", "YAML"):
+            for binary in (GO, RUST):
+                with self.subTest(binary=binary, ext=ext), tempfile.TemporaryDirectory() as folder:
+                    root = Path(folder)
+                    (root / ("config." + ext)).write_text("log: {level: warn}\n")
+                    (root / "config.env").write_text("log.level=info\n")
+                    for valid in (False, True):
+                        if valid:
+                            (root / "config.yaml").write_text("log: {level: debug}\n")
+                        p = subprocess.run([binary, "config", "check"], cwd=root, env=ENV, timeout=5,
+                                           capture_output=True)
+                        self.assertEqual(p.returncode == 0, valid or ext in ("ini", "conf", "YAML"), p.stderr)
+                    (root / "config.yaml").write_text("include: [config." + ext + "]\n")
+                    p = subprocess.run([binary, "config", "check"], cwd=root, env=ENV, timeout=5,
+                                       capture_output=True)
+                    self.assertNotEqual(p.returncode, 0)
+
     def test_config_formats_and_includes(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -5186,8 +5269,11 @@ date: 2026-12-01
                 p = subprocess.run([binary, "config", *args], env=ENV, cwd=root,
                                    capture_output=True, timeout=5)
                 self.assertEqual(p.returncode == 0, ok, (args, p.stdout, p.stderr))
-            run(RUST, "gen", "template")
-            run(RUST, "check", "-c", "template")
+            for binary in (GO, RUST):
+                run(binary, "gen", "template")
+                run(binary, "check", "-c", "template", ok=False)
+                (root / "template").replace(root / "template.yaml")
+                run(binary, "check", "-c", "template.yaml")
             for ext in ("yaml", "toml", "json", "yml"):
                 for i, binary in enumerate((GO, RUST)):
                     path = f"template{i}.{ext}"
