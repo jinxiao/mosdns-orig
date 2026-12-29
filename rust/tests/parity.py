@@ -3166,7 +3166,7 @@ class Parity(unittest.TestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             secret = "fixture-sensitive-" + root.name
-            env = dict(ENV, MOSDNS_DOT_SECRET=secret)
+            env = dict(ENV, MOSDNS_DOT_SECRET=secret, MOSDNS_DOT_LISTEN="LOCALHOST:0")
             (root / "rules.yaml").write_text(json.dumps(dict(plugins=[sequence("main", "reject 3")])))
             addresses = ["127.0.0.1:0"]
             if sys.platform == "linux":
@@ -3174,20 +3174,25 @@ class Parity(unittest.TestCase):
             for listen in addresses:
                 with self.subTest(listen=listen):
                     (root / "server.env").write_text(
-                        "include=rules.yaml\nplugins.type=tcp_server\nplugins.tag=$MOSDNS_DOT_SECRET\n"
+                        "include=rules.yaml\napi.http=$MOSDNS_DOT_LISTEN\n"
+                        "plugins.type=tcp_server\nplugins.tag=$MOSDNS_DOT_SECRET\n"
                         f"plugins.args.entry=main\nplugins.args.listen={listen}\nlog.format=json\n")
                     with subprocess.Popen([RUST, "start", "-c", "server.env"], cwd=root, env=env,
                                           bufsize=0, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
                         try:
                             self.assertTrue(select.select([proc.stdout], [], [], 5)[0])
-                            self.assertIn(b"native TCP", proc.stdout.readline())
+                            ready = proc.stdout.readline()
+                            self.assertIn(b"native TCP", ready)
                             proc.terminate()
                             output, _ = proc.communicate(timeout=5)
                             self.assertEqual(proc.returncode, 0, output)
                         finally:
                             if proc.poll() is None:
                                 proc.kill()
+                    output = ready + output
                     self.assertNotIn(secret.encode(), output)
+                    self.assertNotIn(b"LOCALHOST", output)
+                    self.assertIn(b"starting api http server", output)
                     self.assertIn(b"tcp server started", output)
                     self.assertIn(b"all plugins were closed", output)
 
@@ -6516,40 +6521,51 @@ $GENERATE 1-2 new$ A (
                 for binary in (GO, RUST):
                     subprocess.run([binary, "config", "check", "-c", config],
                                    env=ENV, capture_output=True, timeout=5, check=True)
-            # Only the Rust startup event includes the OS-assigned port.
-            for index, (address, status) in enumerate([
-                ("[127.0.0.1]:0", True), ("localhost:", True), ("LOCALHOST:0", False)
-            ]):
-                log = Path(folder) / f"{index}.log"
-                config.write_text(json.dumps(dict(api=dict(http=address),
-                    log=dict(format="json", file=str(log)))))
-                proc = subprocess.Popen([RUST, "start", "-c", config], env=ENV,
-                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-                try:
-                    end = time.monotonic()+5
-                    while not log.exists() or b"starting api http server" not in log.read_bytes():
-                        self.assertIsNone(proc.poll())
-                        self.assertLess(time.monotonic(), end)
-                        time.sleep(.01)
-                    row = next(json.loads(line) for line in log.read_text().splitlines()
-                               if "starting api http server" in line)
-                    host, port = row["addr"].rsplit(":", 1)
-                    self.assertTrue(ipaddress.ip_address(host.strip("[]")).is_loopback)
-                    self.assertNotEqual(port, "0")
-                    conn = HTTPConnection(host.strip("[]"), int(port), timeout=2)
-                    try:
-                        conn.request("GET", "/status/graph")
-                        response = conn.getresponse()
-                        self.assertEqual(response.status, 200)
-                        body = response.read()
-                        self.assertEqual(b'"plugins"' in body, status)
-                        self.assertEqual(body.startswith(b"Invalid request GET /status/graph"), not status)
-                    finally:
-                        conn.close()
-                finally:
-                    proc.terminate()
-                    proc.wait(timeout=3)
-                    proc.stdout.close()
+            # The event preserves the original spelling, including port
+            # zero. Rust also reports the bound endpoint on stderr.
+            cases = [("127.0.0.1:0", True), ("[127.0.0.1]:0", True),
+                     ("localhost:", True), ("LOCALHOST:0", False)]
+            if socket.has_ipv6:
+                cases.append(("[::1]:0", True))
+            for index, (address, status) in enumerate(cases):
+                for binary in (GO, RUST):
+                    with self.subTest(address=address, binary=binary), tempfile.TemporaryFile() as output:
+                        log = Path(folder) / f"{index}-{binary == RUST}.log"
+                        config.write_text(json.dumps(dict(api=dict(http=address),
+                            log=dict(format="json", file=str(log)))))
+                        proc = subprocess.Popen([binary, "start", "-c", config], env=ENV,
+                                                stdout=output, stderr=subprocess.STDOUT)
+                        try:
+                            end = time.monotonic()+5
+                            while not log.exists() or b"starting api http server" not in log.read_bytes():
+                                self.assertIsNone(proc.poll())
+                                self.assertLess(time.monotonic(), end)
+                                time.sleep(.01)
+                            row = next(json.loads(line) for line in log.read_text().splitlines()
+                                       if "starting api http server" in line)
+                            del row["ts"]
+                            self.assertEqual(row, dict(msg="starting api http server", level="info", addr=address))
+                            if binary == GO:
+                                continue
+                            ready = os.pread(output.fileno(), 4096, 0).splitlines()[0].decode()
+                            self.assertIn("native API, 1 workers, api bound ", ready)
+                            host, port = ready.split("api bound ")[1].rsplit(":", 1)
+                            self.assertTrue(ipaddress.ip_address(host.strip("[]")).is_loopback)
+                            self.assertNotEqual(port, "0")
+                            conn = HTTPConnection(host.strip("[]"), int(port), timeout=2)
+                            try:
+                                conn.request("GET", "/status/graph")
+                                response = conn.getresponse()
+                                self.assertEqual(response.status, 200)
+                                body = response.read()
+                                self.assertEqual(b'"plugins"' in body, status)
+                                self.assertEqual(body.startswith(b"Invalid request GET /status/graph"), not status)
+                            finally:
+                                conn.close()
+                        finally:
+                            if proc.poll() is None:
+                                proc.terminate()
+                            proc.wait(timeout=3)
 
     def test_dynamic_listeners(self):
         def check(_, __):

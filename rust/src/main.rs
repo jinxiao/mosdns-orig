@@ -278,14 +278,22 @@ fn run(plan: config::Plan, workers: usize, options: &cli::Options, file: &str) -
             return rx.recv()?;
         }
     }
-    diagnostic!("mosdns-rust native {protocol}, {workers} workers");
+    let api_bound = api_addr.map(|addr| addr.to_string());
+    if let (Some(bound), Some(configured)) = (&api_bound, &plan.api_log_addr)
+        && bound != configured
+        && logger.enabled(Level::Info)
+    {
+        diagnostic!("mosdns-rust native {protocol}, {workers} workers, api bound {bound}");
+    } else {
+        diagnostic!("mosdns-rust native {protocol}, {workers} workers");
+    }
     let closing = logger.startup(&options.dir, file, plan.startup, &servers, actual);
-    if let Some(addr) = api_addr {
+    if let Some(bound) = api_bound {
         logger.event(
             Level::Info,
             "",
             "starting api http server",
-            || serde_json::json!({"addr":addr.to_string()}),
+            || serde_json::json!({"addr":plan.api_log_addr.unwrap_or(bound)}),
         );
     }
     // Wait for all workers and in-progress periodic writes before saving.

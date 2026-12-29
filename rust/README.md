@@ -161,7 +161,9 @@ TCP 和 DoT 配置 enable_pipeline 为 true，或使用 tcp+pipeline:// 和 tls+
 
 命名集合支持 [auto_reload、manual_reload 和 reload_interval](../docs/rule-reload.md)。定时检查默认每 60 秒执行一次。更新时会在后台构建整个集合，解析失败或文件在加载期间变化时保留原有规则。嵌套的集合引用会自动看到更新。直接写在匹配器里的 &文件名只在启动时读取。
 
-使用手动重载时，请设置顶层 `api: {http: "127.0.0.1:9091", status: false}`。启用 manual_reload 后，`POST /plugins/集合标签/reload` 成功返回 204，失败返回 500。该接口没有身份验证，建议仅监听回环地址。双栈系统上的通配地址（包括 `0.0.0.0`）会同时向 IPv4 和 IPv6 开放未鉴权的管理接口。端口设为 0 时，可从启动日志的 `starting api http server` 事件查看实际端口。当前原生 API 提供重载、反向查询、缓存管理、Prometheus 指标和状态页。
+使用手动重载时，请设置顶层 `api: {http: "127.0.0.1:9091", status: false}`。启用 manual_reload 后，`POST /plugins/集合标签/reload` 成功返回 204，失败返回 500。该接口没有身份验证，建议仅监听回环地址。双栈系统上的通配地址（包括 `0.0.0.0`）会同时向 IPv4 和 IPv6 开放未鉴权的管理接口。当前原生 API 提供重载、反向查询、缓存管理、Prometheus 指标和状态页。
+
+启用 info 日志时，`starting api http server` 事件的 `addr` 字段与 Go 一样保留配置原文。如果配置地址与实际绑定地址不同，可在标准错误的 `mosdns-rust native` 就绪提示中查看 `api bound` 后面的实际地址。例如，配置 `127.0.0.1:0` 时，从该提示读取系统分配的端口。配置或任一包含文件使用 dotenv 时，事件仍只显示已绑定的数值地址，不输出配置原文。
 
 关闭状态页时，回环 API 对状态页的七个 GET 路径和 POST /status/trace 返回 HTTP 200 及纯文本接口目录，省略查询参数。此时不执行追踪，不提供流程图、脚本或样式。非回环监听器关闭状态页时，这些路径仍返回 404。
 

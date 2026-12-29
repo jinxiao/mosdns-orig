@@ -106,7 +106,7 @@ pub(crate) type Job = Arc<Mutex<Box<dyn FnMut(bool) -> Result<()> + Send>>>;
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Api {
-    http: String,
+    pub(super) http: String,
     status: Option<bool>,
     status_details: bool,
 }

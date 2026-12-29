@@ -547,6 +547,7 @@ pub struct Plan {
     pub servers: Vec<Arc<Listener>>,
     pub registry: crate::reload::Registry,
     pub api: crate::reload::Api,
+    pub api_log_addr: Option<String>,
 }
 
 fn includes<'de, D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Vec<String>, D::Error> {
@@ -893,6 +894,9 @@ fn build(mut cfg: Config, sensitive: &mut bool, check: bool) -> Result<Plan> {
         snapshots,
         servers,
         registry,
+        // Keep the configured spelling for the lifecycle log. If any
+        // dotenv source was expanded, report only the bound endpoint.
+        api_log_addr: (!*sensitive && cfg.api.enabled()).then(|| cfg.api.http.clone()),
         api: cfg.api,
     })
 }
