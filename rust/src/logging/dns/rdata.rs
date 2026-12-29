@@ -252,6 +252,19 @@ pub(super) fn special(
     data: &[u8],
     spelling: Option<&Spelling>,
 ) -> Option<bool> {
+    if let (13 | 20, Some(Spelling::OversizedPair { second, .. })) = (kind, spelling) {
+        let (&len, fields) = data.split_first()?;
+        let (first, tail) = fields.split_at_checked(usize::from(len))?;
+        if tail != [0] {
+            return None;
+        }
+        out.push('"');
+        escaped(out, first, Quoting::Text);
+        out.push_str("\" \"");
+        escaped(out, second, Quoting::Text);
+        out.push('"');
+        return Some(true);
+    }
     match kind {
         10 => printable(out, data),
         18 | 21 | 26 | 36 | 58 | 107 => names(out, kind, data)?,

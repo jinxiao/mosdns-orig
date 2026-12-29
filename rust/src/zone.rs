@@ -38,6 +38,13 @@ pub enum Spelling {
     // One bit per hex or base32 digit. Always render the value from the wire.
     CaseMask(Box<[u8]>),
     Uri(Box<str>),
+    // HINFO and ISDN join all chunks after the first with spaces.
+    // A joined value can exceed 255 bytes even if every chunk fits.
+    OversizedPair {
+        second: Box<[u8]>,
+        first_extra: usize,
+        second_extra: usize,
+    },
     // A local X25 field can exceed the one-octet wire length. Keep the
     // text for logging and UDP budgeting, even if it cannot be packed.
     X25 {

@@ -90,27 +90,33 @@ pub(crate) fn string_overhead(kind: u16, data: &[u8]) -> usize {
 
 // Each arbitrary RRset has one type. The only records added ahead
 // of it are aliases, and truncation can only remove a suffix.
-pub(crate) fn oversized_x25(
+pub(crate) fn oversized_string(
     spellings: Option<&crate::zone::Spellings>,
 ) -> Option<(u16, &'static str)> {
-    spellings?.iter().find_map(|(i, spelling)| match spelling {
-        crate::zone::Spelling::X25 {
-            address,
-            oversized: true,
-        } => {
-            // miekg/dns checks its source buffer before the decoded length.
-            let reason = if address.len() > 1025 {
-                "dns: buffer size too small"
-            } else {
-                "dns: string exceeded 255 bytes in txt"
-            };
-            Some((*i, reason))
-        }
-        _ => None,
+    spellings?.iter().find_map(|(i, spelling)| {
+        let len = match spelling {
+            crate::zone::Spelling::X25 {
+                address,
+                oversized: true,
+            } => address.len(),
+            crate::zone::Spelling::OversizedPair {
+                second,
+                second_extra,
+                ..
+            } => second.len() + second_extra,
+            _ => return None,
+        };
+        // miekg/dns checks its source buffer before the decoded length.
+        let reason = if len > 1025 {
+            "dns: buffer size too small"
+        } else {
+            "dns: string exceeded 255 bytes in txt"
+        };
+        Some((*i, reason))
     })
 }
 
-pub(crate) fn retained_x25(data: &[u8], mut ordinal: u16) -> bool {
+pub(crate) fn retained_string(data: &[u8], mut ordinal: u16) -> bool {
     let Some(mut cursor) = Cursor::new(data, true) else {
         return true;
     };
@@ -118,7 +124,7 @@ pub(crate) fn retained_x25(data: &[u8], mut ordinal: u16) -> bool {
         let Some(rr) = cursor.next(data) else {
             return true;
         };
-        if rr.kind == 19 {
+        if matches!(rr.kind, 13 | 19 | 20) {
             if ordinal == 0 {
                 return true;
             }
@@ -166,6 +172,14 @@ pub fn truncate(
                 Some((_, crate::zone::Spelling::LocalCaa { tag, value })) if rr.kind == 257 => {
                     (2 + tag.len() + value.len()).saturating_sub(cursor.pos - (rr.ttl + 6))
                 }
+                Some((
+                    _,
+                    crate::zone::Spelling::OversizedPair {
+                        second,
+                        first_extra,
+                        second_extra,
+                    },
+                )) if matches!(rr.kind, 13 | 20) => first_extra + second.len() + second_extra,
                 Some((_, crate::zone::Spelling::X25 { address, .. })) if rr.kind == 19 => {
                     (1 + address.len()).saturating_sub(cursor.pos - (rr.ttl + 6))
                 }

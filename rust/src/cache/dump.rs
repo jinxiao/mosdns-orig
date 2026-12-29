@@ -379,7 +379,7 @@ impl Cache {
                 if age >= retain {
                     continue;
                 }
-                if let Some((_, reason)) = crate::records::oversized_x25(spellings.as_deref()) {
+                if let Some((_, reason)) = crate::records::oversized_string(spellings.as_deref()) {
                     return Err(InvalidDump(format!("failed to pack msg, {reason}")).into());
                 }
                 let stored = wall.saturating_sub(age);

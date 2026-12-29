@@ -892,10 +892,10 @@ impl<'a> Query<'a> {
         {
             out = packed;
         }
-        // Oversized local X25 values are kept outside the wire buffer.
+        // Oversized local strings are kept outside the wire buffer.
         // Charge their source length even for a tiny UDP packet. Stream
         // transports pack every answer and never truncate to a UDP budget.
-        let oversized = crate::records::oversized_x25(spellings);
+        let oversized = crate::records::oversized_string(spellings);
         if (self.needs_budget(out.len(), limit)
             || (oversized.is_some() && self.limit != usize::from(u16::MAX)))
             && crate::records::truncate(&mut out, limit, self.edns, spellings).is_none()
@@ -910,7 +910,7 @@ impl<'a> Query<'a> {
             return Ok(short);
         }
         if let Some((i, reason)) = oversized
-            && crate::records::retained_x25(&out, i)
+            && crate::records::retained_string(&out, i)
         {
             return Err(PackError {
                 rcode: crate::records::rcode(&out),

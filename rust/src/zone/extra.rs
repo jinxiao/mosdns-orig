@@ -79,6 +79,13 @@ fn prefix(value: &str, out: &mut Vec<u8>) -> Result<()> {
 // Go splits a long segment after decoding escapes. Do not split a \DDD
 // sequence at the 255-octet boundary or lose explicitly empty strings.
 fn character_strings(input: &str) -> Result<Vec<u8>> {
+    Ok(string_chunks(input)?.0)
+}
+
+// Track escape costs separately for the first chunk and all later
+// chunks. HINFO and ISDN apply the packer's source limit per field.
+fn string_chunks(input: &str) -> Result<(Vec<u8>, [usize; 2])> {
+    let mut extra = [0; 2];
     let mut out = Vec::new();
     let mut tail = input.as_bytes();
     while !tail.is_empty() {
@@ -105,7 +112,9 @@ fn character_strings(input: &str) -> Result<Vec<u8>> {
         ensure!(out.len() < usize::from(u16::MAX), "record data too long");
         let mut start = out.len();
         out.push(0);
-        for (byte, _) in crate::wire::escaped_octets(&tail[..end]) {
+        let mut raw = &tail[..end];
+        let mut before = raw.len();
+        while let Some((byte, _)) = crate::wire::next_octet(&mut raw) {
             let bytes = if out[start] == 255 { 2 } else { 1 };
             ensure!(
                 out.len() + bytes <= usize::from(u16::MAX),
@@ -115,6 +124,8 @@ fn character_strings(input: &str) -> Result<Vec<u8>> {
                 start = out.len();
                 out.push(0);
             }
+            extra[usize::from(start != 0)] += before - raw.len() - 1;
+            before = raw.len();
             out[start] += 1;
             out.push(byte);
         }
@@ -126,12 +137,13 @@ fn character_strings(input: &str) -> Result<Vec<u8>> {
         }
     }
     ensure!(!out.is_empty(), "missing string");
-    Ok(out)
+    Ok((out, extra))
 }
 
-fn hinfo_or_isdn(input: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+fn hinfo_or_isdn(input: &str) -> Result<(Vec<u8>, Option<super::Spelling>)> {
+    let (bytes, [first_extra, second_extra]) = string_chunks(input)?;
     let mut fields = Vec::new();
-    let mut remaining = bytes;
+    let mut remaining = bytes.as_slice();
     while let Some((&n, rest)) = remaining.split_first() {
         let (text, tail) = rest
             .split_at_checked(usize::from(n))
@@ -165,11 +177,24 @@ fn hinfo_or_isdn(input: &str, bytes: &[u8]) -> Result<Vec<u8>> {
         .split_first()
         .context("missing HINFO or ISDN field")?;
     let sub = rest.join(&b' ');
-    for text in [*address, sub.as_slice()] {
-        out.push(u8::try_from(text.len()).context("HINFO or ISDN field too long")?);
-        out.extend_from_slice(text);
+    out.push(u8::try_from(address.len())?);
+    out.extend_from_slice(address);
+    if let Ok(n) = u8::try_from(sub.len()) {
+        out.push(n);
+        out.extend_from_slice(&sub);
+        return Ok((out, None));
     }
-    Ok(out)
+    // Preserve a complete in-memory RR. Never send the placeholder
+    // or write it to a snapshot if this record survives truncation.
+    out.push(0);
+    Ok((
+        out,
+        Some(super::Spelling::OversizedPair {
+            second: sub.into_boxed_slice(),
+            first_extra,
+            second_extra,
+        }),
+    ))
 }
 
 pub(super) struct Encoded {
@@ -301,7 +326,7 @@ pub(super) fn encode(parser: &Zonefile, kind: &str, mut input: &str) -> Result<O
             let bitmap = equivalent(parser, "NSEC", &format!(". {input}"))?;
             data.extend_from_slice(&bitmap[1..]);
         }
-        13 | 20 => data = hinfo_or_isdn(input, &character_strings(input)?)?,
+        13 | 20 => (data, spelling) = hinfo_or_isdn(input)?,
         18 | 21 | 26 | 36 | 58 | 107 => {
             if code != 58 {
                 data.extend(number(field(&mut input)?)?.to_be_bytes());

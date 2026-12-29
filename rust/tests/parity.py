@@ -963,6 +963,76 @@ class Parity(unittest.TestCase):
                     self.assertEqual((e["level"], e["rcode"], e["error"]),
                                      ("error", 0, "dns: string exceeded 255 bytes in txt"))
 
+    def test_joined_string_limits(self):
+        # The source spelling of the first field costs four bytes. Go
+        # inserts a space after every 255 decoded octets in a long token.
+        for label, kind in [("HINFO", 13), ("ISDN", 20)]:
+            cases = {
+                "good": ("x"*255, "x"*255),
+                "edge": ("x"*471, "x"*255 + " " + "x"*216),
+                "over": ("x"*472, "x"*255 + " " + "x"*217),
+                "wide": (r"\097"*256, "a"*255 + " a"),
+                "huge": (r"\097"*257, "a"*255 + " aa"),
+                "join": ('x'*128 + '" "' + 'y'*127, "x"*128 + " " + "y"*127),
+                "tail": ('x'*255 + r'" "\034\128', "x"*255 + r' \"\128'),
+            }
+            rules = [f'{name}. 120 IN {label} "\\097" "{text}"' for name, (text, _) in cases.items()]
+            cases["pair"] = cases["over"]
+            cases["orig"] = cases["join"]
+            rules.extend([f'pair. 120 IN {label} "q" "r"',
+                          f'pair. 120 IN {label} "\\097" "' + "x"*472 + '"'])
+            opt = bytes.fromhex("00002904b0000000000000")
+            plugins = [dict(tag="zone", type="arbitrary", args=dict(rules=rules)),
+                       dict(tag="alias", type="redirect", args=dict(rules=["orig join"])),
+                       sequence("child", "$alias", "$zone"),
+                       sequence("main", "cache 1024", dict(matches="has_resp", exec="debug_print hit"),
+                                dict(matches="!has_resp", exec="$child"), "debug_print packet")]
+            for binary in (GO, RUST):
+                with self.subTest(binary=binary, label=label), tempfile.TemporaryDirectory() as folder:
+                    log = Path(folder) / "pairs.log"
+                    seen, failed = [], []
+                    def exchange(client, addr):
+                        for name in cases:
+                            for extra in (b"", opt):
+                                seen.append(name)
+                                q = b"\x04" + name.encode() + b"\0" + struct.pack("!HH", kind, 1)
+                                client.sendto(struct.pack("!6H", len(seen), 256, 1, 0, 0, bool(extra)) + q + extra, addr)
+                                if name != "good" and (extra or name in ("edge", "join", "tail", "orig")):
+                                    failed.append(len(seen)-1)
+                                    self.assertFalse(select.select([client], [], [], .15)[0], name)
+                                    continue
+                                r = client.recv(4096)
+                                keep = name in ("good", "pair")
+                                flags = 0x8180 if name == "good" else 0x8380
+                                self.assertEqual(r[:22], struct.pack("!6H", len(seen), flags, 1, keep, 0, bool(extra)) + q)
+                                pos = 22
+                                if keep:
+                                    owner, pos = self.read_wire_name(r, pos)
+                                    self.assertEqual(owner, [name.encode()])
+                                    body = b"\x01q\x01r" if name == "pair" else b"\x01a\xff" + b"x"*255
+                                    rrtype, cls, ttl, length = struct.unpack_from("!HHIH", r, pos)
+                                    self.assertEqual((rrtype, cls, length), (kind, 1, len(body)))
+                                    self.assertTrue(0 < ttl <= 120)
+                                    self.assertEqual(r[pos+10:pos+10+length], body)
+                                    pos += 10 + length
+                                self.assertEqual(r[pos:], extra)
+                    resolve(binary, plugins, [], log=log, exchange=exchange)
+                    events = [json.loads(line) for line in log.read_text().splitlines()]
+                    for msg, queries in [("packet", seen), ("hit", list(cases))]:
+                        logged = [e for e in events if e["msg"] == msg and "response" in e]
+                        for event, name in zip(logged, queries, strict=True):
+                            self.assertEqual(event["qname"], name+".")
+                            if name == "orig":
+                                self.assertIn("\tCNAME\tjoin.", event["response"])
+                            fields = [s.split("\t")[-1] for s in event["response"].splitlines() if f"\t{label}\t" in s]
+                            expected = ['"q" "r"'] if name == "pair" else []
+                            self.assertEqual(fields, expected + ['"a" "' + cases[name][1] + '"'])
+                    errors = [e for e in events if e["msg"] == "internal err: failed to pack resp msg"]
+                    self.assertEqual([e["qname"] for e in errors], [seen[i]+"." for i in failed])
+                    for e in errors:
+                        reason = "buffer size too small" if e["qname"] == "huge." else "string exceeded 255 bytes in txt"
+                        self.assertEqual(e["error"], "dns: " + reason)
+
     def test_x25_cache_export(self):
         for n in (255, 256, 478, 1025, 1026):
             plugins = [dict(type="arbitrary", tag="zone", args=dict(rules=["test. 120 IN X25 " + "x"*n])),
