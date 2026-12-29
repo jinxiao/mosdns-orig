@@ -253,8 +253,24 @@ fn name_error(msg: &[u8], mut pos: usize) -> &'static str {
 // Only static labels and reasons are exposed over HTTP. Use the same
 // field checks as the upstream decoder, even for expired dump entries.
 #[cold]
-fn field_error(kind: u16, body: &[u8]) -> Option<String> {
+fn field_error(kind: u16, msg: &[u8], start: usize) -> Option<String> {
     use crate::wire::extra;
+    use hickory_proto::{
+        rr::Name,
+        serialize::binary::{BinDecodable, BinDecoder},
+    };
+    let body = msg.get(start..)?;
+    if matches!(kind, 30 | 47) && !body.is_empty() {
+        let record = if kind == 30 { "NXT" } else { "NSEC" };
+        // Keep the original pointer base, but never read past this RR.
+        let mut input = BinDecoder::new(msg).clone(u16::try_from(start).ok()?);
+        if Name::read(&mut input).is_err() {
+            let detail = name_error(msg, start);
+            return Some(format!("{record}.NextDomain: dns: {detail}"));
+        }
+        let err = extra::bitmap_windows(msg.get(input.index()..)?, |_, _| {}).err()?;
+        return Some(format!("{record}.TypeBitMap: dns: {err}"));
+    }
     if extra::valid_fields(kind, body) {
         return None;
     }
@@ -291,6 +307,10 @@ fn field_error(kind: u16, body: &[u8]) -> Option<String> {
         (60, 1) => ("CDNSKEY.Flags", "uint16"),
         (62, 1..=3) => ("CSYNC.Serial", "uint32"),
         (62, 5) => ("CSYNC.Flags", "uint16"),
+        (62, 7..) => {
+            let err = extra::bitmap_windows(&body[6..], |_, _| {}).err()?;
+            return Some(format!("CSYNC.TypeBitMap: dns: {err}"));
+        }
         (63, 1..=3) => ("ZONEMD.Serial", "uint32"),
         (101, 1..=3) => ("UID.Uid", "uint32"),
         (102, 1..=3) => ("GID.Gid", "uint32"),
@@ -318,7 +338,7 @@ fn first_field_error(msg: &[u8], mut pos: usize) -> Option<String> {
         let start = crate::records::after_name(msg, pos)?;
         let head = msg.get(start..start + 10)?;
         pos = start + 10 + usize::from(word(head, 8));
-        if let Some(detail) = field_error(word(head, 0), msg.get(start + 10..pos)?) {
+        if let Some(detail) = field_error(word(head, 0), msg.get(..pos)?, start + 10) {
             return Some(detail);
         }
     }
