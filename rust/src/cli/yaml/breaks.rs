@@ -251,7 +251,11 @@ pub(super) fn layout<'a>(data: &'a str, budget: &serde_saphyr::Budget) -> Result
             }
             _ => {
                 // Leave the following key and its indentation on a new line.
-                let body = block_value(&raw, span.indent.unwrap_or(span.start.col()))?;
+                // For explicit mapping keys Granit replaces span.indent
+                // with the column of '?'. The start marker still points
+                // just past the block indentation, before any extra spaces
+                // that belong to a scalar with an explicit indent digit.
+                let body = block_value(&raw, span.start.col())?;
                 if let Some(i) = input[range.clone()].rfind(['\r', '\n']) {
                     let end = range.start + i;
                     if input[end..range.end].trim().is_empty() {

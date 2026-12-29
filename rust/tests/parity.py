@@ -5493,6 +5493,36 @@ Time = 2026-01-01T01:02:03-00:00
                                 "name": "hello", "hello": "world", "v": "ab", "other": "*k: text",
                             })
 
+    def test_yaml_unicode_block_keys(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "in.yaml"
+            for sep in ("\x85", "\u2028", "\u2029"):
+                for style in ("|", ">-", "|2-", ">+2"):
+                    for prefix, indent in (("", ""), ("data:\n  ", "  "), ("data:\n  - ", "    ")):
+                        first = "    a" if "2" in style else "  a"
+                        src.write_text(f"{prefix}? {style}\n{indent}{first}{sep}{indent}  b\n{indent}: 1\n")
+                        with self.subTest(sep=sep, style=style, prefix=prefix):
+                            results = []
+                            for binary in (GO, RUST):
+                                dest = src.with_suffix(".json")
+                                subprocess.run([binary, "config", "conv", "-i", src, "-o", dest],
+                                               env=ENV, capture_output=True, timeout=5, check=True)
+                                results.append(json.loads(dest.read_bytes()))
+                                dest.unlink()
+                            self.assertEqual(*results)
+            # A literal block key written by Go after a sequence dash.
+            data = {"rows": [{"x\u2028\n": 1}, {"x\u2029\n": 2}]}
+            source = src.with_suffix(".json")
+            source.write_text(json.dumps(data))
+            src.unlink()
+            subprocess.run([GO, "config", "conv", "-i", source, "-o", src],
+                           env=ENV, capture_output=True, timeout=5, check=True)
+            for i, binary in enumerate((GO, RUST)):
+                dest = src.with_name(f"back{i}.json")
+                subprocess.run([binary, "config", "conv", "-i", src, "-o", dest],
+                               env=ENV, capture_output=True, timeout=5, check=True)
+                self.assertEqual(json.loads(dest.read_bytes()), data)
+
     def test_yaml_unicode_separator_layout(self):
         values = [" x\u2028", " x\u2029", "x\u2028y", "x\u2029y", "\u2028", "\u2029",
                   "x\u2028\u2029y", "it's\u2028here", "a \u2029b", "a\u2028 b"]

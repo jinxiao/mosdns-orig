@@ -241,6 +241,8 @@ X25 文本地址使用单个未加引号的字段。未转义的双引号和额�
 
 `test_yaml_output_bytes` 将 14 组 JSON、YAML、TOML、ENV、DOTENV 分别转换为 YAML 和 YML，逐字节核对键的数字排序、嵌套缩进、引号、转义、日期、长键、二进制和浮点数。`test_yaml_output_string_roundtrip` 另将多行值交给两个程序读回。Go 的四列缩进提示在部分序列内可能导致内容截断或读取失败。Rust 在这些位置、特殊换行符以及逐行缩进会使文本过度膨胀时改用转义字符串。`test_yaml_key_order` 逐字节对照 5,952 对键，含相同数字前缀、前导零、非 ASCII 数字、字母和标点。字符分类使用与 Go 一致的 Unicode 表，覆盖 U+088F 和 U+11DE0 等新增字符。与 Go 一样，从首个不同字符开始按有符号 64 位整数计算剩余数字，溢出时回绕。某些三键及以上的组合不存在唯一顺序，结果可能取决于映射遍历次序。
 
+`test_yaml_unicode_block_keys` 对照 36 种含 NEL、行分隔符或段落分隔符的多行键。覆盖根映射、嵌套映射、列表中的映射、折叠与字面块，以及用数字指定缩进时保留的额外空格。另将 Go 写出的列表键交给两端读回。
+
 `test_yaml_quoted_line_breaks` 对照引号内原始 NEL、行分隔符和段落分隔符，覆盖缩进、显式转义、连续换行、锚点和别名。`test_yaml_separator_alias_keys` 对照续行前后的别名键和带引号的同形文本。`test_yaml_unicode_separator_layout` 将含分隔符的字符串和键转换为 YAML，逐字节比较并让两端分别回读。分隔符相邻的空格属于原值时使用转义。`test_yaml_unicode_layout` 以三种 Unicode 换行对照 22 组文档，含字段、注释、别名、连续回车与换行、折行时间戳、普通文本和块文本。`test_yaml_unicode_layout_runtime` 检查三个配置文件，分别经 include 加载和回环查询验证本地应答。混合换行与特殊缩进的组合仍需更多验证。
 
 `test_config_template_bytes` 在已存在的文件上生成模板，逐字节对照六种扩展名、无后缀文件和两个隐藏文件。两端再把生成的 YAML、YML、TOML、JSON 转成 JSON，确认插件及字段取值一致。YAML、TOML 模板保存在 examples 目录。
