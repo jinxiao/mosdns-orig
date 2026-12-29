@@ -305,8 +305,8 @@ fn visit(
                 let level = normalize(&key, &mut child)?;
                 check_duplicate(map, &key, &mut child, level)?;
             }
-            // Leave validation of unknown fields and null defaults to
-            // the configuration decoder when starting a server.
+            // On load, preserve empty fields through path expansion so
+            // config decoding can distinguish IsSet from a missing key.
             if target != Target::Load {
                 map.retain(|_, child| {
                     !((settings || target == Target::Toml) && child.is_null()
@@ -314,7 +314,15 @@ fn visit(
                 });
             }
             if dotted {
-                let old = std::mem::take(map);
+                let mut old: Vec<_> = std::mem::take(map).into_iter().collect();
+                if target == Target::Load {
+                    // Viper looks up the longest literal prefix first. Merge
+                    // shorter spellings first so an explicit dotted leaf can
+                    // replace a nested map that has no settings of its own.
+                    old.sort_by_cached_key(|(k, _)| {
+                        k.as_str().unwrap_or_default().matches('.').count()
+                    });
+                }
                 for (key, item) in old {
                     let name = key.as_str().context("expected a configuration key")?;
                     let mut dst = &mut *map;
@@ -324,7 +332,7 @@ fn visit(
                             ensure!(!part.is_empty(), "empty configuration path component");
                         }
                         if path.peek().is_none() {
-                            merge(dst, part.into(), item)?;
+                            merge(dst, part.into(), item, target)?;
                             break;
                         }
                         let parent = match dst.entry(part.into()) {
@@ -336,6 +344,9 @@ fn visit(
                                 e.insert(Value::Mapping(Mapping::new()))
                             }
                         };
+                        if target == Target::Load && parent.is_null() {
+                            *parent = Value::Mapping(Mapping::new());
+                        }
                         dst = parent
                             .as_mapping_mut()
                             .context("conflicting configuration paths")?;
@@ -361,16 +372,34 @@ fn visit(
     Ok(())
 }
 
+// Lists, including empty lists, are leaves. Do not visit their elements.
+fn has_leaf(value: &Value) -> bool {
+    match value {
+        Value::Mapping(map) => map.values().any(has_leaf),
+        Value::Null => false,
+        _ => true,
+    }
+}
+
 // Disjoint or equivalent leaves may share a parent. Do not silently overwrite a
 // setting based on the iteration order of a source mapping.
-fn merge(dst: &mut Mapping, key: Value, item: Value) -> Result<()> {
+fn merge(dst: &mut Mapping, key: Value, item: Value, target: Target) -> Result<()> {
     if let Some(existing) = dst.get_mut(&key) {
         match (existing, item) {
             (Value::Mapping(parent), Value::Mapping(children)) => {
                 for (k, v) in children {
-                    merge(parent, k, v)?;
+                    merge(parent, k, v, target)?;
                 }
             }
+            (left, right)
+                if target == Target::Load
+                    && !right.is_mapping()
+                    && !right.is_null()
+                    && !has_leaf(left) =>
+            {
+                *left = right;
+            }
+            (left, Value::Null) if target == Target::Load && !left.is_mapping() => {}
             (left, mut right) => {
                 ensure!(
                     equivalent(left, &mut right, 0)?,

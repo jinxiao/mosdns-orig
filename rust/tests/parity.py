@@ -6641,6 +6641,69 @@ date: 2026-12-01
                         if not conv and binary == RUST:
                             self.assertFalse((dest / name).exists())
 
+    def test_config_empty_settings(self):
+        # Viper builds settings from non-null leaves. Lists are leaves,
+        # so mapstructure still sees every field inside a plugin list.
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "entry.yaml"
+            cases = [
+                ({"log.level": {}, "log": {"level": "warn"}}, False),
+                ({"log": {"level": "warn"}, "log.level": {"x": None}}, False),
+                ({"log.level": "warn", "log": {"level": {}}}, True),
+                ({"log": {"level": {"x": None}}, "log.level": "warn"}, True),
+                ({"log": None, "log.level": "warn"}, True),
+                ({"log.level": None, "log": {"level": "invalid"}}, False),
+                ({"log": {"level": None}, "log.level": {}}, False),
+                ({"include": {"x": {}}}, True),
+                ({"include": {"x": None}}, True),
+                ({"include": {"x": "child.yaml"}}, False),
+                ({"plugins": ""}, True),
+                ({"plugins": " "}, False),
+                ({"plugins": [{"type": "hosts", "unused": None}]}, False),
+                ({"plugins": [{"type": "hosts", "args": {"unused": {}}}]}, False),
+                ({"plugins": {"type": "hosts", "unused": None}}, True),
+                ({"api.status": {}, "log.sampling.enabled": {}}, True),
+                ({"log": {"level": {"x": None}, "sampling": {"unused": {}}}}, True),
+                ({"log": {"level": "invalid", "unused": {}}}, False),
+            ]
+            for key in ("unused", "api.unused", "log.sampling.unused"):
+                for value in (None, {}, {"x": None, "y": {"z": {}}}, [], [None], "", 0, False):
+                    cases.append(({key: value}, value is None or isinstance(value, dict)))
+            for config, ok in cases:
+                path.write_text(json.dumps(config))
+                for binary in (GO, RUST):
+                    with self.subTest(binary=binary, config=config):
+                        p = subprocess.run([binary, "config", "check", "-c", path],
+                                           cwd=folder, capture_output=True, env=ENV, timeout=4)
+                        self.assertEqual(p.returncode == 0, ok, p.stderr)
+        for binary in (GO, RUST):
+            result = resolve(binary, [sequence("main", "black_hole 192.0.2.9")], [("a.test", 1)],
+                             settings={"unused": {"a": None, "b": {}}, "log.level": {}})
+            self.assertEqual(result[0][-1][-1], socket.inet_aton("192.0.2.9"))
+
+    def test_config_empty_log_defaults(self):
+        with tempfile.TemporaryDirectory() as folder, socket.socket(type=socket.SOCK_DGRAM) as up:
+            up.bind(("127.0.0.1", 0))
+            plugins = [
+                dict(type="forward", tag="resolver", args=dict(timeout_ms=25, upstreams=[
+                    dict(addr="127.0.0.1:%d" % up.getsockname()[1], tag="primary")])),
+                sequence("main", "$resolver"),
+            ]
+            for i, options in enumerate([
+                {"production": {}}, {"production": None}, {"production": {"x": None}},
+                {"sampling": {"initial": 1, "enabled": {}}},
+                {"sampling": {"initial": 1, "enabled": None}},
+                {"sampling": {"initial": 1}}, {"sampling": {"enabled": {}}},
+                {"sampling.enabled": {}, "sampling.initial": 1},
+            ]):
+                def run(binary):
+                    log = Path(folder) / f"{i}-{binary == RUST}.log"
+                    resolve(binary, plugins, [("timeout.test", 1)] * 3, log=log, log_options=options)
+                    lines = log.read_text().splitlines()
+                    return "\t" in lines[0], sum("uqid" in line for line in lines)
+                with self.subTest(options=options):
+                    self.assertEqual(run(GO), run(RUST))
+
     def test_config_default_include(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

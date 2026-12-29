@@ -245,6 +245,8 @@ X25 文本地址使用单个未加引号的字段。未转义的双引号和额�
 
 `test_config_template_bytes` 在已存在的文件上生成模板，逐字节对照六种扩展名、无后缀文件和两个隐藏文件。两端再把生成的 YAML、YML、TOML、JSON 转成 JSON，确认插件及字段取值一致。YAML、TOML 模板保存在 examples 目录。
 
+`test_config_empty_settings` 对照加载时省略列表外的 null 和不含有效字段的空映射。空列表、布尔值、数值和普通字符串仍参与字段检查。插件列表内的未知字段即使值为 null 也会报错。顶层 plugins 为空字符串时按空列表处理。另用 `test_config_empty_log_defaults` 实际启动并对照日志格式和重复警告采样，区分显式空映射、null 和未填写的字段。
+
 `test_config_default_include` 对照空列表项、空映射、逗号分隔的空路径、默认文件优先级、重复标签与循环引用。另验证自动发现 dotenv 后错误信息仍隐藏展开值。`test_lifecycle_log` 对照嵌套空路径的实际启动和日志中的绝对路径。
 
 `test_config_filename_reading` 对照 23 组输入文件名和内容，含隐藏文件、点号目录、大小写和不支持的后缀。`test_config_filename_writing` 对照 12 种文件名下的模板生成、YAML 与 dotenv 转换。`test_config_discovery_order` 检查 8 个候选名称与 config.yaml、config.env 共存时的优先级及显式 include。模板生成允许无扩展名，检查和启动时需要支持的扩展名。Go 写未注册编码器的格式时可能留下空文件，Rust 在打开文件前拒绝。

@@ -6,8 +6,33 @@ use anyhow::{Context, Result, ensure};
 
 pub(super) fn decode(mut raw: Value) -> Result<Config> {
     crate::cli::settings::prepare(&mut raw, crate::cli::settings::Target::Load)?;
+    // Viper's IsSet sees a map even when none of its leaves survive
+    // Unmarshal. coremain uses these two presence checks for log defaults.
+    let production = raw["log"]["production"].is_mapping();
+    let enabled = raw["log"]["sampling"]["enabled"].is_mapping();
+    retain_settings(&mut raw);
+    if production && raw["log"]["production"].is_null() {
+        raw["log"]["production"] = false.into();
+    }
+    if enabled && raw["log"]["sampling"].is_mapping() && raw["log"]["sampling"]["enabled"].is_null()
+    {
+        raw["log"]["sampling"]["enabled"] = false.into();
+    }
     normalize("", &mut raw, 0, false)?;
     Ok(from_value(raw)?)
+}
+
+// Rebuild the settings tree from non-null leaves. A plugin list is a
+// leaf, so unknown fields inside its records still reach the decoder.
+fn retain_settings(value: &mut Value) -> bool {
+    match value {
+        Value::Mapping(map) => {
+            map.retain(|_, child| retain_settings(child));
+            !map.is_empty()
+        }
+        Value::Null => false,
+        _ => true,
+    }
 }
 
 fn singleton(value: &mut Value) {
@@ -153,12 +178,10 @@ fn normalize(field: &str, value: &mut Value, depth: usize, in_list: bool) -> Res
             if in_list {
                 crate::cli::settings::lowercase(fields)?;
             }
-            if depth == 0
-                && fields
-                    .get("include")
-                    .is_some_and(|v| v.is_null() || v.as_mapping().is_some_and(|m| m.is_empty()))
-            {
-                fields.remove("include");
+            // Viper's string-to-slice hook turns an empty scalar into
+            // an empty list for the top-level plugins field.
+            if depth == 0 && fields.get("plugins").and_then(Value::as_str) == Some("") {
+                fields.remove("plugins");
             }
             // Let serde supply struct-specific defaults for null. In
             // particular, sampling defaults to enabled, health checks do not.
