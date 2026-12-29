@@ -13,6 +13,15 @@ use tokio::{
     time::{Instant, timeout},
 };
 
+// Match the Go CLI's local timestamp, level and diagnostic stream.
+macro_rules! info {
+    ($($arg:tt)*) => {
+        diagnostic!("{} [INFO] {}",
+            jiff::tz::TimeZone::system().to_datetime(jiff::Timestamp::now()).strftime("%Y-%m-%d %H:%M:%S%.3f"),
+            format_args!($($arg)*))
+    };
+}
+
 pub fn run(mode: &str, addr: &str) -> Result<()> {
     ensure!(
         matches!(mode, "idle-timeout" | "pipeline" | "conn-reuse"),
@@ -71,10 +80,14 @@ async fn send(
     Ok(())
 }
 
-async fn receive(stream: &mut (impl AsyncRead + Unpin)) -> Result<u16> {
+async fn read_message(stream: &mut (impl AsyncRead + Unpin)) -> Result<Message> {
     let mut data = vec![0; stream.read_u16().await? as usize];
     stream.read_exact(&mut data).await?;
-    let message = crate::wire::decode_message(&data)?;
+    Ok(crate::wire::decode_message(&data)?)
+}
+
+async fn receive(stream: &mut (impl AsyncRead + Unpin)) -> Result<u16> {
+    let message = read_message(stream).await?;
     ensure!(
         message.message_type() == MessageType::Response,
         "expected DNS response"
@@ -92,7 +105,7 @@ async fn probe(
     match mode {
         "conn-reuse" => {
             for id in 0..3 {
-                println!("sending msg #{id}");
+                info!("sending msg #{id}");
                 let reply = timeout(short, async {
                     send(&mut stream, id, NAME, RecordType::A).await?;
                     receive(&mut stream).await
@@ -100,9 +113,10 @@ async fn probe(
                 .await
                 .context("connection reuse timeout")??;
                 ensure!(reply == id, "unexpected response ID");
-                println!("received response #{reply}");
+                // Preserve the spelling emitted by the original command.
+                info!("recevied response #{reply}");
             }
-            println!("server {addr} supports RFC 1035 connection reuse");
+            info!("server {addr} supports RFC 1035 connection reuse");
         }
         "pipeline" => {
             let domain = format!("{:032x}.com.", rand::random::<u128>());
@@ -121,15 +135,15 @@ async fn probe(
                 ensure!(id < 2 && !seen[id as usize], "unexpected response ID");
                 seen[id as usize] = true;
                 out_of_order |= id != i;
-                println!(
+                info!(
                     "#{id} response received, latency: {} ms",
                     start.elapsed().as_millis()
                 );
             }
             if out_of_order {
-                println!("server supports RFC7766 query pipelining");
+                info!("server supports RFC7766 query pipelining");
             } else {
-                println!(
+                info!(
                     "no out-of-order response received in this test, server MAY NOT support RFC7766 query pipelining"
                 );
             }
@@ -137,29 +151,17 @@ async fn probe(
         "idle-timeout" => {
             let id = rand::random();
             send(&mut stream, id, NAME, RecordType::A).await?;
-            println!(
+            info!(
                 "testing server idle timeout, awaiting server closing the connection, this may take a while"
             );
             let start = Instant::now();
             ensure!(receive(&mut stream).await? == id, "unexpected response ID");
-            let mut buf = [0; 1024];
-            loop {
-                match stream.read(&mut buf).await {
-                    Ok(0) => break,
-                    Ok(_) => (),
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::UnexpectedEof
-                        ) =>
-                    {
-                        break;
-                    }
-                    Err(e) => return Err(e.into()),
-                }
-            }
-            println!(
-                "connection closed by peer, idle timeout is {:.2} sec",
+            // After the first response Go continues reading length-prefixed
+            // DNS messages. Any later read or decoding failure ends the
+            // measurement, even when the peer keeps the socket open.
+            while read_message(&mut stream).await.is_ok() {}
+            info!(
+                "connection closed by peer, it's idle timeout is {:.2} sec",
                 start.elapsed().as_secs_f64()
             );
         }

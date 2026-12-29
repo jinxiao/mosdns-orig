@@ -6975,7 +6975,20 @@ $GENERATE 1-2 new$ A (
                     for i in ([None] if mode == "idle-timeout" else range(3)):
                         data = read(i)
                         self.assertEqual(data[12:], b"\3www\x0acloudflare\3com\0\0\1\0\1")
+                        if mode == "idle-timeout" and order == "bad-first":
+                            stream.sendall(b"\0\1?")
+                            return
                         reply(data)
+                        if mode == "idle-timeout" and order in ("bad-next", "multiple"):
+                            # Another complete message must not end the probe.
+                            # Keep the connection open after the malformed frame.
+                            if order == "multiple":
+                                reply(data)
+                                stream.sendall(struct.pack("!H", len(data)) + data)
+                                with self.assertRaises(subprocess.TimeoutExpired):
+                                    proc.wait(timeout=.15)
+                            stream.sendall(b"\0\1?")
+                            proc.wait(timeout=2)
 
         with tempfile.TemporaryDirectory() as folder:
             cert, key = Path(folder) / "cert.pem", Path(folder) / "key.pem"
@@ -6988,6 +7001,9 @@ $GENERATE 1-2 new$ A (
             ctx.load_cert_chain(cert, key)
             for mode, order, expected in [("conn-reuse", "", b"supports RFC 1035"),
                                           ("idle-timeout", "", b"closed by peer"),
+                                          ("idle-timeout", "bad-first", b""),
+                                          ("idle-timeout", "bad-next", b"closed by peer"),
+                                          ("idle-timeout", "multiple", b"closed by peer"),
                                           ("pipeline", "reversed", b"supports RFC7766"),
                                           ("pipeline", "ordered", b"no out-of-order"),
                                           ("pipeline", "duplicate", b"unexpected response ID")]:
@@ -6999,7 +7015,7 @@ $GENERATE 1-2 new$ A (
                             listener.settimeout(3)
                             peer = f"{scheme}://127.0.0.1:{listener.getsockname()[1]}"
                             proc = subprocess.Popen([binary, "probe", mode, peer], stdout=subprocess.PIPE,
-                                                    stderr=subprocess.STDOUT, env=dict(ENV, SSL_CERT_FILE=str(cert)))
+                                                    stderr=subprocess.PIPE, env=dict(ENV, SSL_CERT_FILE=str(cert)))
                             try:
                                 with listener.accept()[0] as stream:
                                     stream.settimeout(2)
@@ -7008,9 +7024,32 @@ $GENERATE 1-2 new$ A (
                                             exchange(tls)
                                     else:
                                         exchange(stream)
-                                output = proc.communicate(timeout=3)[0]
-                                self.assertEqual(proc.returncode != 0, order == "duplicate", output)
+                                stdout, output = proc.communicate(timeout=3)
+                                self.assertEqual(stdout, b"")
+                                self.assertEqual(proc.returncode != 0, order in ("duplicate", "bad-first"), output)
+                                if order == "bad-first":
+                                    self.assertNotIn(b"closed by peer", output)
+                                    continue
                                 self.assertIn(expected, output)
+                                if order == "duplicate":
+                                    continue
+                                lines = output.splitlines()
+                                prefix = rb"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3} \[INFO\] "
+                                for line in lines:
+                                    self.assertRegex(line, prefix)
+                                text = [re.sub(prefix, b"", line) for line in lines]
+                                if mode == "conn-reuse":
+                                    self.assertEqual(text, [msg for n in range(3) for msg in (
+                                        f"sending msg #{n}".encode(), f"recevied response #{n}".encode()
+                                    )] + [f"server {peer} supports RFC 1035 connection reuse".encode()])
+                                elif mode == "idle-timeout":
+                                    self.assertEqual(len(text), 2)
+                                    self.assertEqual(text[0], b"testing server idle timeout, awaiting server closing the connection, this may take a while")
+                                    self.assertRegex(text[1], rb"^connection closed by peer, it's idle timeout is \d+\.\d{2} sec$")
+                                else:
+                                    self.assertEqual(len(text), 3)
+                                    for n, msg in zip((1, 0) if order == "reversed" else (0, 1), text):
+                                        self.assertRegex(msg, f"^#{n} response received, latency: [0-9]+ ms$".encode())
                             finally:
                                 if proc.poll() is None:
                                     proc.kill()
