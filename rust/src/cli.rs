@@ -368,7 +368,18 @@ pub fn parse(args: &[String]) -> Result<Option<Options>> {
             let shell = sub
                 .parse::<clap_complete::Shell>()
                 .map_err(|_| anyhow::anyhow!("unsupported shell"))?;
-            let mut spec = commands(!opts.get_flag("no-descriptions"));
+            let descriptions = !opts.get_flag("no-descriptions");
+            if shell == clap_complete::Shell::Bash {
+                let request = if descriptions {
+                    "__complete"
+                } else {
+                    "__completeNoDesc"
+                };
+                let script = include_str!("cli/complete.bash").replace("@REQUEST@", request);
+                std::io::stdout().write_all(script.as_bytes())?;
+                return Ok(None);
+            }
+            let mut spec = commands(descriptions);
             let mut output = Vec::new();
             clap_complete::generate(shell, &mut spec, "mosdns-rust", &mut output);
             std::io::stdout().write_all(&output)?;

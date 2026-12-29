@@ -3925,7 +3925,7 @@ class Parity(unittest.TestCase):
             for shell in ("bash","zsh","fish","powershell"):
                 for args in [(), ("--no-descriptions",)]:
                     script = run("completion", shell, *args)
-                    if binary == RUST:
+                    if binary == RUST and shell != "bash":
                         self.assertIn("probe", script)
                         self.assertIn("service", script)
                     else:
@@ -4085,6 +4085,61 @@ class Parity(unittest.TestCase):
                 run("start", "--cpu", text, "--help")
             for text in ("", "08", "1__0", "0x", "-+1", "0b-1", str(sys.maxsize + 1)):
                 run("start", "--cpu=" + text, "--help", ok=False)
+
+    @unittest.skipUnless(shutil.which("bash"), "requires bash")
+    def test_bash_completions(self):
+        # Exercise Bash's registered function directly. No user profiles or
+        # system-wide bash-completion package are needed for these words.
+        command = r"""
+            source ./completion.bash || exit 1
+            spec=$(complete -p mosdns-rust) || exit 2
+            fn=${spec#* -F }
+            fn=${fn%% *}
+            declare -F "$fn" >/dev/null || exit 3
+            COLUMNS=180
+            COMP_CWORD=$1 COMP_TYPE=$2
+            local_prefix=$3
+            shift 3
+            COMP_WORDS=(mosdns-rust "$@")
+            "$fn" mosdns-rust "$local_prefix" "${COMP_WORDS[COMP_CWORD-1]}"
+            printf '%s\n' "${COMPREPLY[@]}"
+        """
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "mosdns-rust").symlink_to(RUST)
+            env = dict(ENV, PATH=folder + os.pathsep + ENV["PATH"],
+                       MOSDNS_COMPLETION_DESCRIPTIONS="", COBRA_COMPLETION_DESCRIPTIONS="")
+            env.pop("BASH_ENV", None)
+            for flags in [[], ["--no-descriptions"]]:
+                script = subprocess.check_output([RUST, "completion", "bash", *flags], env=env, timeout=5)
+                (root / "completion.bash").write_bytes(script)
+                for words in [("",), ("s",), ("config", "ch"), ("service", "install", "-c", "a b", "-"),
+                              ("config", "conv", ""), ("config", "conv", "-i", "one", "-"),
+                              ("start", "--cpu=2", "--"), ("help", "config", ""),
+                              ("start", "--help", "-"), ("completion", "bash", "--"),
+                              ("config", "gen", "unused.yaml", "")]:
+                    with self.subTest(words=words, flags=flags):
+                        mode = "__completeNoDesc" if flags else "__complete"
+                        entries = subprocess.check_output([GO, mode, *words], env=env, cwd=folder,
+                                                          text=True, stderr=subprocess.PIPE, timeout=5).splitlines()[:-1]
+                        expected = [(e.partition("\t")[0], len(entries) > 1 and "\t" in e) for e in entries]
+                        # Include text both within and after the word at the cursor.
+                        prefix = words[-1]
+                        actual = list(words)
+                        if prefix:
+                            actual[-1] += "ignored"
+                        if words[:2] == ("start", "--cpu=2"):
+                            actual[1:2] = ["--cpu", "=", "2"]
+                        line = "mosdns-rust " + " ".join(words)
+                        for kind in ([9, 37, 42] if words == ("s",) else [9]):
+                            out = subprocess.check_output(
+                                ["bash", "--noprofile", "--norc", "-c", command, "test",
+                                 str(len(actual)), str(kind), prefix, *actual, "ignored"],
+                                env=dict(env, COMP_LINE=line + "ignored ignored"),
+                                text=True, cwd=folder, timeout=5)
+                            got = [(e.partition(" ")[0], "  (" in e) for e in out.splitlines() if e]
+                            self.assertEqual(got, [(name, desc and kind == 9) for name, desc in expected])
+            self.assertFalse((root / "unused.yaml").exists())
 
     def test_fish_and_powershell_completions(self):
         fish, pwsh = shutil.which("fish"), shutil.which("pwsh")
