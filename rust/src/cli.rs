@@ -4,6 +4,7 @@ use serde_yaml_ng::Value;
 use std::{fs, io::Write, path::Path};
 
 mod arguments;
+pub(crate) use arguments::config_diagnostic;
 mod complete;
 mod dotenv;
 mod help;

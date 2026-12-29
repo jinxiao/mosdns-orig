@@ -74,7 +74,11 @@ pub(super) fn write(mut out: impl Write, path: &[&str], cmd: &Command) -> io::Re
     if !intro.is_empty() {
         writeln!(out, "{intro}\n")?;
     }
-    let full = std::iter::once(bin)
+    write_usage(out, path, cmd)
+}
+
+pub(super) fn write_usage(mut out: impl Write, path: &[&str], cmd: &Command) -> io::Result<()> {
+    let full = std::iter::once(program())
         .chain(path.iter().copied())
         .collect::<Vec<_>>()
         .join(" ");

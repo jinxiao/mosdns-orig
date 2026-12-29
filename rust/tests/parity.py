@@ -4105,6 +4105,52 @@ class Parity(unittest.TestCase):
                 query(RUST, mode, ["config", "gen", output, ""])
                 self.assertFalse(output.exists())
 
+    def test_cli_check_output(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "config.yaml"
+            path.write_text("plugins: []")
+            for workers in ("1", "0", "300", "invalid"):
+                for binary in (GO, RUST):
+                    with self.subTest(workers=workers, binary=binary):
+                        proc = subprocess.run([binary, "config", "check", "-c", path],
+                                              env=dict(ENV, MOSDNS_WORKERS=workers), cwd=folder,
+                                              capture_output=True, timeout=4)
+                        self.assertEqual((proc.returncode, proc.stdout, proc.stderr),
+                                         (0, b"configuration OK\n", b""))
+            # Worker limits still apply when actually starting the runtime.
+            for workers in ("0", "300", "invalid"):
+                proc = subprocess.run([RUST, "start", "-c", path], env=dict(ENV, MOSDNS_WORKERS=workers),
+                                      cwd=folder, capture_output=True, timeout=4)
+                self.assertNotEqual(proc.returncode, 0)
+
+    def test_cli_config_diagnostics(self):
+        with tempfile.TemporaryDirectory() as folder:
+            rust = Path(folder) / "mosdns"
+            rust.symlink_to(RUST)
+            def run(binary, words):
+                proc = subprocess.run([binary, *words.split()], cwd=folder, env=ENV,
+                                      capture_output=True, timeout=4)
+                self.assertEqual(proc.returncode, 1)
+                self.assertEqual(proc.stdout, b"")
+                text, count = re.subn(rb"(?m)^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} \[FATAL\] ",
+                                      b"[FATAL] ", proc.stderr)
+                self.assertEqual(count, 1, proc.stderr)
+                return text
+
+            for words in [
+                "config gen", "config gen one two", "config gen -- one two", "config gen -h=false",
+                "config gen --help=0 a b c", "config conv", "config conv -i a", "config conv -o b",
+                "config conv --in=a", "config conv --out=b", "config conv -o b -o c", "config conv -i a -i b",
+                "config conv -h=0 -i --help", "config conv --in --", "-i a config conv", "--out=b config conv",
+                "config conv -i=", "config conv --in=", "config conv --in", "config conv --out",
+                "config conv -i", "config conv -o", "config conv -hi", "config conv --help -i",
+                "config conv -i a -o", "config conv --out=b --in", "config check -c",
+                "config check --config", "config check --help -c", "config check -hhc",
+            ]:
+                with self.subTest(words=words):
+                    self.assertEqual(run(GO, words), run(rust, words))
+            self.assertEqual(list(Path(folder).iterdir()), [rust])
+
     def test_cli_go_option_order_and_help(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
@@ -4214,7 +4260,10 @@ class Parity(unittest.TestCase):
                     result = subprocess.run([exe, *args], cwd=root, capture_output=True,
                                             timeout=5, text=True, env=ENV)
                     self.assertNotEqual(result.returncode, 0)
-                    self.assertIn(f"Usage: {name} ", result.stderr)
+                    if args == ("config", "conv"):
+                        self.assertIn(f"Usage:\n  {name} config conv -i input_cfg -o output_cfg\n", result.stderr)
+                    else:
+                        self.assertIn(f"Usage: {name} ", result.stderr)
             # Load both Bash completions together, just as in a shared profile.
             env = dict(ENV, PATH=folder + os.pathsep + ENV["PATH"])
             env.pop("BASH_ENV", None)
@@ -8361,8 +8410,7 @@ $GENERATE 1-2 new$ A (
             for binary in (GO, RUST):
                 proc = subprocess.run([binary,"config","check","-c",path],capture_output=True,env=ENV,timeout=5)
                 self.assertEqual(proc.returncode, 0, (binary, proc.stdout[-500:], proc.stderr[-500:]))
-                if binary == RUST:
-                    self.assertIn(b"native Rust",proc.stdout)
+                self.assertEqual(proc.stdout, b"configuration OK\n")
 
             if os.getenv("MOSDNS_TEST_SCALARS") == "1":
                 self.compare_scalar_options(path, config, named)

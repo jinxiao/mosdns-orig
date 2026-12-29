@@ -339,10 +339,19 @@ fn run(plan: config::Plan, workers: usize, options: &cli::Options, file: &str) -
     Ok(())
 }
 
-fn main() -> Result<()> {
+fn main() -> Result<std::process::ExitCode> {
+    use std::process::ExitCode;
     let args: Vec<_> = env::args().skip(1).collect();
-    let Some(options) = cli::parse(&args)? else {
-        return Ok(());
+    let options = match cli::parse(&args) {
+        Ok(Some(options)) => options,
+        Ok(None) => return Ok(ExitCode::SUCCESS),
+        Err(err) => {
+            let Some(message) = cli::config_diagnostic(&args, &err) else {
+                return Err(err);
+            };
+            diagnostic!("{message}");
+            return Ok(ExitCode::FAILURE);
+        }
     };
     let original = env::current_dir()?;
     if !options.dir.is_empty() {
@@ -371,6 +380,10 @@ fn main() -> Result<()> {
                 .into());
         }
     };
+    if options.check {
+        println!("configuration OK");
+        return Ok(ExitCode::SUCCESS);
+    }
     let workers = if options.workers != 0 {
         options.workers
     } else {
@@ -383,10 +396,6 @@ fn main() -> Result<()> {
         (1..=256).contains(&workers),
         "MOSDNS_WORKERS must be in 1..256"
     );
-    if options.check {
-        println!("configuration OK (native Rust)");
-        return Ok(());
-    }
     let logger = servers.logger.clone();
     let file = if options.file.is_empty() {
         env::current_dir()?
@@ -407,7 +416,8 @@ fn main() -> Result<()> {
     }
     let closed = logger.close();
     result?;
-    Ok(closed?)
+    closed?;
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]

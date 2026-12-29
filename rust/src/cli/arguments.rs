@@ -183,3 +183,68 @@ pub(super) fn parse<'a>(
     }
     Ok(Some((path, parser.try_get_matches_from(words)?)))
 }
+
+// Only classify failures from the strict parser. Never include filenames,
+// option values or other arbitrary user input in these diagnostics.
+pub(crate) fn config_diagnostic(args: &[String], err: &anyhow::Error) -> Option<String> {
+    if !err.is::<clap::Error>() {
+        return None;
+    }
+    let mut root = super::commands();
+    root.build();
+    let mut words = args.iter().map(String::as_str).collect();
+    let (path, command) = select(&root, &mut words)?;
+    let ["config", operation] = path.as_slice() else {
+        return None;
+    };
+    let flags = flags(command);
+    let words = short_values(words, &flags);
+    let message = match partial(&flags).try_get_matches_from(&words) {
+        Ok(parsed) => {
+            let count = parsed
+                .get_many::<String>("args")
+                .map_or(0, |args| args.len());
+            match *operation {
+                "gen" if count != 1 => format!("accepts 1 arg(s), received {count}"),
+                "conv" if count == 0 => {
+                    let missing: Vec<_> = ["in", "out"]
+                        .into_iter()
+                        .filter(|name| !parsed.contains_id(name))
+                        .collect();
+                    if missing.is_empty() {
+                        return None;
+                    }
+                    format!("required flag(s) \"{}\" not set", missing.join("\", \""))
+                }
+                _ => return None,
+            }
+        }
+        Err(_) => {
+            let (last, previous) = words.split_last()?;
+            if value_tail(last, &flags) != Some("") {
+                return None;
+            }
+            partial(&flags).try_get_matches_from(previous).ok()?;
+            if last.starts_with("--") {
+                format!("flag needs an argument: {last}")
+            } else {
+                let short = last.chars().last()?;
+                format!("flag needs an argument: '{short}' in -{short}")
+            }
+        }
+    };
+    let mut out = Vec::new();
+    // The check command silences Cobra's own error and usage output.
+    if *operation != "check" {
+        use std::io::Write;
+        writeln!(out, "Error: {message}").ok()?;
+        super::help::write_usage(&mut out, &path, command).ok()?;
+        writeln!(out).ok()?;
+    }
+    let now = crate::local_time::zone().to_datetime(jiff::Timestamp::now());
+    Some(format!(
+        "{}{} [FATAL] {message}",
+        String::from_utf8(out).ok()?,
+        now.strftime("%Y-%m-%d %H:%M:%S%.3f")
+    ))
+}
