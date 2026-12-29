@@ -1813,6 +1813,11 @@ class Parity(unittest.TestCase):
                     resolve(binary, plugins, [], exchange=check)
 
     def test_short_record_sections(self):
+        for rcode in (0, 3):
+            with self.subTest(rcode=rcode):
+                self.check_short_record_sections(rcode)
+
+    def check_short_record_sections(self, rcode):
         samples = json.loads((Path(__file__).parent / "testdata" / "zone.json").read_text())
         records = [(int(k), b"") for k in samples if k not in ("24", "46")]
         records += [(13, b"\x01x"), (20, b"\x01a"), (27, b"\x01x"), (33, b"\0\x01"),
@@ -1828,34 +1833,34 @@ class Parity(unittest.TestCase):
                     q = name + struct.pack("!HH", 1, 1)
                     def rr(code, data):
                         return struct.pack("!HHHIH", 0xc00c, code, 1, 120, len(data)) + data
-                    answer = rr(1, b"\xc0\0\x02\x01")
+                    answer = b"" if rcode else rr(1, b"\xc0\0\x02\x01")
                     for code, data in records:
                         for ns, ar in [(1, 0), (0, 1), (4, 38), (42, 1)]:
                             opt = bytes.fromhex("0000290200000000000000") if ar else b""
                             client.sendto(struct.pack("!6H", 23, 256, 1, 0, 0, bool(opt)) + q + opt, addr)
                             req, peer = up.recvfrom(4096)
                             self.assertEqual(req[12:12+len(q)], q)
-                            wire = req[:2] + struct.pack("!5H", 0x8180, 1, 1, ns, ar) + q
+                            wire = req[:2] + struct.pack("!5H", 0x8180 | rcode, 1, bool(answer), ns, ar) + q
                             up.sendto(wire + answer + rr(code, data)*(ns+ar), peer)
                             r = client.recv(4096)
                             self.assertLessEqual(len(r), 512)
                             self.assertEqual(r[12:12+len(q)], q)
                             id_, flags, qd, an, n, a = struct.unpack_from("!6H", r)
                             a -= bool(opt)
-                            self.assertEqual((id_, qd, an), (23, 1, 1), (binary, code, ns, ar, r))
+                            self.assertEqual((id_, qd, an), (23, 1, bool(answer)), (binary, code, ns, ar, r))
                             self.assertTrue(0 <= n <= ns and 0 <= a <= ar and (n == ns or a == 0))
-                            self.assertEqual(flags, 0x8180 if (n, a) == (ns, ar) else 0x8380)
+                            self.assertEqual(flags, rcode | (0x8180 if (n, a) == (ns, ar) else 0x8380))
                             pos = 12 + len(q)
                             values = []
-                            for i in range(1+n+a):
+                            for i in range(an+n+a):
                                 labels, pos = self.read_wire_name(r, pos)
                                 self.assertEqual(labels, [b"test"])
                                 typ, cls, ttl, size = struct.unpack_from("!HHIH", r, pos)
-                                self.assertEqual((typ, cls, ttl), (code if i else 1, 1, 120))
+                                self.assertEqual((typ, cls, ttl), (code if i >= an else 1, 1, 120))
                                 pos += 10
                                 value = r[pos:pos+size]
                                 self.assertEqual(len(value), size)
-                                self.assertEqual(value, data.ljust(size, b"\0") if i else answer[12:])
+                                self.assertEqual(value, data.ljust(size, b"\0") if i >= an else answer[12:])
                                 values.append(value)
                                 pos += size
                             self.assertEqual(r[pos:], bytes.fromhex("00002904b0000000000000") if opt else b"")

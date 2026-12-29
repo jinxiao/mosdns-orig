@@ -105,7 +105,9 @@ impl Query<'_> {
             || self.dnssec
             || self.qclass() != 1
             || self.raw[2] & 0x78 != 0
-            || word(data, 2) & 0xfa6f != 0x8000
+            // NOERROR and NXDOMAIN responses may both carry a negative
+            // answer with an SOA in the authority section.
+            || !matches!(word(data, 2) & 0xfa6f, 0x8000 | 0x8003)
             || word(data, 4) != 1
             || !data
                 .get(12..self.end)?
