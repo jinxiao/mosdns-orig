@@ -1,13 +1,14 @@
 //! Viper dotenv configuration files. Never evaluate shell commands or
 //! install the parsed variables into the process environment.
+use super::settings::MAX_DEPTH;
 use anyhow::{Context, Result, ensure};
 use regex::bytes::Regex;
 use serde_yaml_ng::{Mapping, Value};
+use std::collections::btree_map::Entry;
 use std::io::Write as _;
 use std::{borrow::Cow, collections::BTreeMap, fmt::Write, sync::LazyLock};
 
 const MAX_BYTES: usize = 16 << 20;
-const MAX_DEPTH: usize = 64;
 // Go's scanner limits each decoded physical line, before trimming.
 const MAX_LINE: usize = 65535;
 // gotenv accepts embedded quotes up to the last closing delimiter that
@@ -244,33 +245,34 @@ fn parse(bytes: &[u8]) -> Result<Fields> {
     Ok(env)
 }
 
-fn settings(env: Fields, mut leaf: impl FnMut(&str, Vec<u8>) -> Result<Value>) -> Result<Value> {
-    let mut root = Mapping::new();
-    for (key, val) in env {
-        let mut node = &mut root;
-        let lower = key.to_ascii_lowercase();
-        let mut path = lower.split('.').peekable();
-        let mut depth = 0;
-        while let Some(field) = path.next() {
-            depth += 1;
-            ensure!(
-                depth <= MAX_DEPTH && !field.is_empty(),
-                "invalid dotenv key path"
-            );
-            if path.peek().is_none() {
-                ensure!(
-                    node.insert(Value::String(field.into()), leaf(&lower, val)?)
-                        .is_none(),
-                    "conflicting dotenv paths"
-                );
-                break;
+// Keep names case-sensitive while expanding variables, then compare the
+// resulting bytes before lossy output encodings can hide a conflict.
+fn normalized(env: Fields) -> Result<Fields> {
+    let mut fields = Fields::new();
+    for (mut key, value) in env {
+        key.make_ascii_lowercase();
+        ensure!(
+            key.split('.').count() <= MAX_DEPTH,
+            "invalid dotenv key path"
+        );
+        match fields.entry(key) {
+            Entry::Vacant(e) => {
+                e.insert(value);
             }
-            node = node
-                .entry(Value::String(field.into()))
-                .or_insert_with(|| Value::Mapping(Mapping::new()))
-                .as_mapping_mut()
-                .context("conflicting dotenv paths")?;
+            Entry::Occupied(e) => {
+                ensure!(e.get() == &value, "conflicting dotenv paths");
+            }
         }
+    }
+    Ok(fields)
+}
+
+fn settings(env: Fields, target: &str) -> Result<Value> {
+    // Leave dotted names intact for the shared settings pass. In particular
+    // a leading dot must be expanded after empty root selection.
+    let mut root = Mapping::new();
+    for (key, value) in normalized(env)? {
+        root.insert(key.into(), scalar(value, target)?);
     }
     Ok(Value::Mapping(root))
 }
@@ -310,7 +312,7 @@ pub(super) fn scalar(raw: Vec<u8>, target: &str) -> Result<Value> {
 }
 
 pub(super) fn read(path: &str, target: &str) -> Result<Value> {
-    settings(read_fields(path)?, |_, bytes| scalar(bytes, target))
+    settings(read_fields(path)?, target)
 }
 
 // serde_yaml_ng only emits local tags (!binary). Write the standard
@@ -380,14 +382,25 @@ pub(super) fn yaml(value: &Value) -> Result<String> {
 // Rewriting a dotenv file keeps the expanded bytes. Validate the same
 // path hierarchy and flattened key collisions as for text-only inputs.
 pub(super) fn transcode(path: &str) -> Result<Vec<u8>> {
+    let fields = normalized(read_fields(path)?)?;
+    // This byte-preserving path skips settings::prepare. Check that no
+    // scalar would also have to be a parent before flattening its name.
+    for key in fields.keys() {
+        for (dot, _) in key.match_indices('.') {
+            ensure!(
+                !fields.contains_key(&key[..dot]),
+                "conflicting dotenv paths"
+            );
+        }
+    }
     let mut flattened = BTreeMap::new();
-    settings(read_fields(path)?, |key, bytes| {
+    for (key, bytes) in fields {
+        let name = key.trim_start_matches('.').replace('.', "_");
         ensure!(
-            flattened.insert(key.replace('.', "_"), bytes).is_none(),
+            flattened.insert(name, bytes).is_none(),
             "duplicate flattened dotenv key"
         );
-        Ok(Value::Null)
-    })?;
+    }
     let mut result = Vec::new();
     for (name, bytes) in flattened {
         result.extend_from_slice(name.to_ascii_uppercase().as_bytes());
@@ -583,6 +596,7 @@ pub(super) fn encode(value: &Value, json: bool) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::settings::{Target, prepare};
     #[test]
     fn go_float_exponents_and_rounding() {
         let mut text = String::new();
@@ -616,7 +630,8 @@ mod tests {
         raw.extend_from_slice(b"m=\"");
         raw.extend_from_slice("\\n".repeat(16_384).as_bytes());
         raw.push(b'"');
-        let value = settings(parse(&raw).unwrap(), |_, bytes| scalar(bytes, "yaml")).unwrap();
+        let mut value = settings(parse(&raw).unwrap(), "yaml").unwrap();
+        prepare(&mut value, Target::Yaml, false).unwrap();
         let output = yaml(&value).unwrap();
         assert!(output.contains("b: !!binary /w=="));
         assert!(output.len() < 50_000);
@@ -625,7 +640,11 @@ mod tests {
 
     #[test]
     fn bound_expansion_and_keys() {
-        let decode = |bytes: &[u8]| settings(parse(bytes)?, |_, bytes| scalar(bytes, ""));
+        let decode = |bytes: &[u8]| -> Result<Value> {
+            let mut value = settings(parse(bytes)?, "")?;
+            prepare(&mut value, Target::Load, false)?;
+            Ok(value)
+        };
         let mut budget = 2;
         assert!(append(&mut Vec::new(), b"abc", &mut budget).is_err());
         assert!(decode(format!("{}b=value", "a.".repeat(MAX_DEPTH)).as_bytes()).is_err());

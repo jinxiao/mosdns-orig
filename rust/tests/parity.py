@@ -4207,6 +4207,60 @@ class Parity(unittest.TestCase):
                     config(binary, "conv", "-i", dotted, "-o", "bad.json", ok=False)
                     self.assertFalse((root / "bad.json").exists())
 
+    def test_dotenv_key_paths(self):
+        import tomllib
+        for raw, tree, flat in [
+            (b"LOG.level=info\nlog.LEVEL=info", {"log": {"level": "info"}}, b"LOG_LEVEL=info\n"),
+            (b"A..b=one\na..B=one", {"a": {"": {"b": "one"}}}, b"A__B=one\n"),
+            (b"a.=two", {"a": {"": "two"}}, b"A_=two\n"),
+            (b".a=three", {"": {"a": "three"}}, b"A=three\n"),
+            (b"..a.b=four", {"": {"": {"a": {"b": "four"}}}}, b"A_B=four\n"),
+            (b"..=five", {"": {"": {"": "five"}}}, b"=five\n"),
+            (b"V=old\nv=new\ncopy=$V\nV=new", {"v": "new", "copy": "old"}, b"COPY=old\nV=new\n"),
+        ]:
+            with self.subTest(raw=raw), tempfile.TemporaryDirectory() as folder:
+                env = ENV.copy()
+                env.pop("V", None)
+                root = Path(folder)
+                src = root / "in.env"
+                src.write_bytes(raw)
+                for binary in (GO, RUST):
+                    for ext in ("json", "toml", "yaml", "env", "dotenv"):
+                        out = root / ("out." + ext)
+                        proc = subprocess.run([binary, "config", "conv", "-i", src, "-o", out],
+                                              env=env, capture_output=True, timeout=5)
+                        self.assertEqual(proc.returncode, 0, (binary, ext, proc.stderr))
+                        if ext == "json":
+                            self.assertEqual(json.loads(out.read_bytes()), tree)
+                        elif ext == "toml":
+                            self.assertEqual(tomllib.loads(out.read_text()), tree)
+                        elif ext == "yaml":
+                            # Viper drops an empty root on reread unless every segment is empty.
+                            restored = root / "restored.json"
+                            subprocess.run([GO, "config", "conv", "-i", out, "-o", restored],
+                                           env=env, capture_output=True, timeout=5, check=True)
+                            expected = {} if raw.startswith((b".a=", b"..a.")) else tree
+                            self.assertEqual(json.loads(restored.read_bytes()), expected)
+                            restored.unlink()
+                        else:
+                            self.assertEqual(out.read_bytes(), flat)
+                        out.unlink()
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "in.dotenv"
+            for raw in (b"A=\xff\na=\xfe", b"a.b=value\nA=other", b"a..b=one\na.=two"):
+                src.write_bytes(raw)
+                for ext in ("env", "json", "toml", "yaml"):
+                    out = src.with_suffix("." + ext)
+                    proc = subprocess.run([RUST, "config", "conv", "-i", src, "-o", out],
+                                          env=ENV, capture_output=True, timeout=5)
+                    self.assertNotEqual(proc.returncode, 0)
+                    self.assertFalse(out.exists())
+            src.write_bytes(b"log..level=info")
+            for binary in (GO, RUST):
+                proc = subprocess.run([binary, "config", "check", "-c", src],
+                                      env=ENV, capture_output=True, timeout=5)
+                self.assertNotEqual(proc.returncode, 0)
+
     def test_dotenv_numbers(self):
         with tempfile.TemporaryDirectory() as folder:
             def convert(raw, ext, dest):
@@ -4397,7 +4451,7 @@ class Parity(unittest.TestCase):
             compare(b"K=" + b"\xff"*65534, "json", False)
             compare(b"\xff=private-data", "dotenv", False)
             src = root / "input.env"
-            for raw in (b"a.b=\xff\na_b=value", b"a.b=value\nA=\xff", b"a..b=private-data"):
+            for raw in (b"a.b=\xff\na_b=value", b"a.b=value\nA=\xff", b".a=one\na=private-data"):
                 src.write_bytes(raw)
                 convert(RUST, src, root / "bad.env", False)
             src.write_bytes(b"log.file=private-data\xff")
@@ -4612,6 +4666,7 @@ class Parity(unittest.TestCase):
     def test_equivalent_configuration_keys(self):
         for ext, raw in [
             ("json", '{"log":{"level":"info","Level":"info","LEVEL":"info"}}'),
+            ("dotenv", "LOG.Level=info\nlog.level=info"),
             ("toml", '[log]\nLeVeL="info"\nLEVEL="info"'),
             ("yaml", "LOG: {Level: info, production: true}\nlog: {PRODUCTION: true, level: info}"),
             ("yaml", "LOG: {file: test.log, buffer.enabled: true}\n"
