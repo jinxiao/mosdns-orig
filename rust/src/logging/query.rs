@@ -141,6 +141,9 @@ impl Context {
         reply: Option<&[u8]>,
         spellings: Option<&crate::zone::Spellings>,
     ) {
+        if !self.logger.enabled(Level::Info) {
+            return;
+        }
         for (key, wire, spellings) in [
             ("query", Some(request), None),
             ("response", reply, spellings),
@@ -148,10 +151,21 @@ impl Context {
             let Some(wire) = wire else { continue };
             let mut fields = self.summary(q, reply, None);
             let id = q.id();
-            fields[key] = Value::String(
-                super::dns::message(wire, id, spellings)
-                    .unwrap_or_else(|| "invalid DNS message".into()),
-            );
+            let bytes = super::dns::message(wire, id, spellings)
+                .unwrap_or_else(|| b"invalid DNS message".to_vec());
+            let text = match String::from_utf8(bytes) {
+                Ok(s) if !s.contains(['\x08', '\x0c']) => s,
+                result => {
+                    let raw = match &result {
+                        Ok(s) => s.as_bytes(),
+                        Err(err) => err.as_bytes(),
+                    };
+                    self.logger
+                        .emit_binary_packet(&label.logger, msg, &fields, key, raw);
+                    continue;
+                }
+            };
+            fields[key] = Value::String(text);
             self.logger.emit(Level::Info, &label.logger, msg, fields);
         }
     }

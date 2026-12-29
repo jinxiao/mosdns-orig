@@ -13,7 +13,7 @@ pub(super) fn message(
     wire: &[u8],
     id: u16,
     spellings: Option<&crate::zone::Spellings>,
-) -> Option<String> {
+) -> Option<Vec<u8>> {
     if wire.len() < 12 || word(wire, 4) != 1 {
         return None;
     }
@@ -90,6 +90,7 @@ pub(super) fn message(
         type_name(question_rr.qtype().to_int())
     )
     .ok()?;
+    let mut raw = Vec::new();
     let mut saved = spellings.into_iter().flatten().peekable();
     let mut ordinal = 0;
     for (count, label) in [(an, answer), (ns, n), (records_ar, "ADDITIONAL")] {
@@ -109,6 +110,16 @@ pub(super) fn message(
                 out.push(';');
             }
             write!(out, "{}\t{}\t", absolute(&rr.owner()), rr.ttl().as_secs()).ok()?;
+            if kind == 10 {
+                // NULL has no presentation encoding. Keep the octets until
+                // the logger quotes the entire field for its output format.
+                write!(out, "{}\tNULL\t", class_name(rr.class().to_int())).ok()?;
+                raw.extend_from_slice(out.as_bytes());
+                out.clear();
+                raw.extend_from_slice(data);
+                raw.push(b'\n');
+                continue;
+            }
             // A redirect may prepend CNAMEs and drop records
             // from the tail. Count only the original RRset.
             let spelling = if label == answer
@@ -340,7 +351,11 @@ pub(super) fn message(
             out.push('\n');
         }
     }
-    Some(out)
+    if raw.is_empty() {
+        return Some(out.into_bytes());
+    }
+    raw.extend_from_slice(out.as_bytes());
+    Some(raw)
 }
 
 // Go avoids ambiguous mnemonics such as ANY, which is also a type.
@@ -553,6 +568,17 @@ const EXTENDED_ERRORS: [&str; 31] = [
 ];
 
 #[test]
+fn null_octets_end_at_rdlength() {
+    let mut wire = b"\0\x01\x81\x80\0\x01\0\x02\0\0\0\0\x04test\0\0\x0a\0\x01".to_vec();
+    wire.extend_from_slice(b"\xc0\x0c\0\x0a\0\x01\0\0\0\x0c\0\x03a\n\xff");
+    wire.extend_from_slice(b"\xc0\x0c\0\x01\0\x01\0\0\0\x0c\0\x04\xc0\0\x02\x01");
+    let dump = message(&wire, 1, None).unwrap();
+    assert!(dump.ends_with(b";test.\t12\tIN\tNULL\ta\n\xff\ntest.\t12\tIN\tA\t192.0.2.1\n"));
+    wire.pop();
+    assert!(message(&wire, 1, None).is_none());
+}
+
+#[test]
 fn truncated_redirect_keeps_original_rrset_indices() {
     use crate::{redirect, wire::Query};
     let raw = b"\0\x01\x01\0\0\x01\0\0\0\0\0\x01\x04from\x04test\0\0\x35\0\x01\0\0\x29\x04\xd0\0\0\0\0\0\0";
@@ -570,7 +596,7 @@ fn truncated_redirect_keeps_original_rrset_indices() {
         (1, Spelling::CaseMask(Box::new([2]))),
         (4092, Spelling::CaseMask(Box::new([1]))),
     ];
-    let text = message(&restored, 1, Some(&spellings)).unwrap();
+    let text = String::from_utf8(message(&restored, 1, Some(&spellings)).unwrap()).unwrap();
     let mut certs = text
         .lines()
         .filter_map(|l| l.split_once("\tSMIMEA\t").map(|(_, v)| v));

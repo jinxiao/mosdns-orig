@@ -344,9 +344,6 @@ impl Logger {
         if !self.enabled(level) {
             return;
         }
-        let Some(output) = self.output.get() else {
-            return;
-        };
         let level = match level {
             Level::Debug => "debug",
             Level::Info => "info",
@@ -354,7 +351,13 @@ impl Logger {
             Level::Error => "error",
             Level::Off => return,
         };
-        let mut line = self.render(level, tag, msg, &fields);
+        self.write_line(self.render(level, tag, msg, &fields));
+    }
+
+    fn write_line(&self, mut line: String) {
+        let Some(output) = self.output.get() else {
+            return;
+        };
         line.push('\n');
         let mut out = output.lock().unwrap();
         match &mut *out {

@@ -800,6 +800,51 @@ class Parity(unittest.TestCase):
         }
         self.compare_debug_print_records(list(cases.items()))
 
+    def test_debug_print_null_bytes(self):
+        # A NULL record contains raw octets. An invalid sequence must not
+        # swallow a following record, or inject another line in the log.
+        values = [bytes(range(i, i+32)) for i in range(0, 256, 32)]
+        values += [b'abc"\\\r\n\0', "é汉�\u2028\u2029\u0085".encode(),
+                   b"\xc0\x80\xf0\x9f", b"\xe4\xb8\x80\xff\xfe", b""]
+        with tempfile.TemporaryDirectory() as folder, socket.socket(type=socket.SOCK_DGRAM) as up:
+            up.bind(("127.0.0.1", 0))
+            up.settimeout(2)
+            plugins = [sequence("main", f"forward 127.0.0.1:{up.getsockname()[1]}", "debug_print packet")]
+            def exchange(client, addr):
+                question = b"\x04test\0\0\x0a\0\x01"
+                for i, data in enumerate(values):
+                    client.sendto(struct.pack("!6H", i, 256, 1, 0, 0, 0)+question, addr)
+                    req, peer = up.recvfrom(4096)
+                    def rr(body):
+                        return struct.pack("!HHHIH", 0xc00c, 10, 1, 12, len(body))+body
+                    records = rr(data)+rr(b"tail")
+                    up.sendto(req[:2]+struct.pack("!5H", 0x8180, 1, 2, 0, 0)+question+records, peer)
+                    packet = client.recv(4096)
+                    header = struct.pack("!6H", i, 0x8180, 1, 2, 0, 0)+question
+                    self.assertEqual(packet[:len(header)], header)
+                    pos = len(header)
+                    for body in [data, b"tail"]:
+                        labels, pos = self.read_wire_name(packet, pos)
+                        self.assertEqual(labels, [b"test"])
+                        expected = struct.pack("!HHIH", 10, 1, 12, len(body))+body
+                        self.assertEqual(packet[pos:pos+len(expected)], expected)
+                        pos += len(expected)
+                    self.assertEqual(pos, len(packet))
+            def run(binary, fmt):
+                log = Path(folder) / f"{fmt}-{'go' if binary == GO else 'rust'}.log"
+                resolve(binary, plugins, [], log=log, exchange=exchange, log_options=dict(format=fmt))
+                marker = {"pretty": " response=", "console": '"response": ', "json": '"response":'}[fmt]
+                lines = [line for line in log.read_bytes().decode().split("\n") if marker in line]
+                self.assertEqual(len(lines), len(values))
+                for line in lines:
+                    self.assertIn("tail", line)
+                    if fmt != "pretty":
+                        json.loads(line[line.index("{"):])
+                return [line.split(marker, 1)[1] for line in lines]
+            for fmt in ["json", "console", "pretty"]:
+                with self.subTest(fmt=fmt):
+                    self.assertEqual(run(GO, fmt), run(RUST, fmt))
+
     def test_debug_print_octets(self):
         # Include every octet in a DNS label and in character strings.
         values = [b"plain", b'a.b"c,d\\e( )@;$', b'\0\x01\r\n\x1f\x7f\x80\xff',

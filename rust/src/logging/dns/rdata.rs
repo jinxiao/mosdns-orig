@@ -266,7 +266,6 @@ pub(super) fn special(
         return Some(true);
     }
     match kind {
-        10 => printable(out, data),
         18 | 21 | 26 | 36 | 58 | 107 => names(out, kind, data)?,
         19 | 27 => {
             let mut src = Parser::from_ref(data);
@@ -489,17 +488,6 @@ pub(super) fn bitmap(out: &mut String, data: &[u8]) -> Option<()> {
     })
 }
 
-// Preserve printable bytes without allowing binary RDATA to insert log lines.
-fn printable(out: &mut String, bytes: &[u8]) {
-    for &byte in bytes {
-        if (32..=126).contains(&byte) {
-            out.push(char::from(byte));
-        } else {
-            write!(out, "\\{byte:03}").unwrap();
-        }
-    }
-}
-
 fn name(out: &mut String, src: &mut Parser<'_, [u8]>) -> Option<()> {
     let value = domain::base::Name::parse(src).ok()?;
     write!(out, "{}", super::absolute(&value)).ok()?;
@@ -697,10 +685,10 @@ mod tests {
         ] {
             assert_eq!(special(&mut String::new(), kind, raw, None), None, "{kind}");
         }
-        for (kind, raw) in [(10, &b"a\n\xff"[..]), (19, b"\x03a\n\xff")] {
-            let mut value = String::new();
-            assert_eq!(special(&mut value, kind, raw, None), Some(true));
-            assert_eq!(value, r"a\010\255");
-        }
+        // X25 still uses DNS decimal escapes. NULL is now quoted by
+        // the log encoder after assembling the entire message.
+        let mut value = String::new();
+        assert_eq!(special(&mut value, 19, b"\x03a\n\xff", None), Some(true));
+        assert_eq!(value, r"a\010\255");
     }
 }

@@ -61,6 +61,65 @@ struct Entry<'a> {
 }
 
 impl Logger {
+    // NULL RDATA can place control codes or invalid UTF-8 in a DNS dump. Keep
+    // these bytes separate from Value::String until the final encoding.
+    pub(super) fn emit_binary_packet(
+        &self,
+        tag: &str,
+        msg: &str,
+        fields: &Value,
+        key: &str,
+        bytes: &[u8],
+    ) {
+        let mut line = self.render("info", tag, msg, fields);
+        match self.format {
+            Format::Pretty => {
+                write!(line, " {}=", text(key, false)).unwrap();
+                quote(&mut line, bytes);
+            }
+            Format::Console | Format::Json => {
+                // The query summary is nonempty, with the packet last.
+                // Use the standard JSON encoder on each valid run. Go
+                // emits one escape per invalid byte, even when a partial
+                // multibyte character extends to the end of the record.
+                let space = if matches!(self.format, Format::Console) {
+                    " "
+                } else {
+                    ""
+                };
+                if !line.ends_with('}') {
+                    return;
+                }
+                line.pop();
+                write!(
+                    line,
+                    ",{space}{}:{space}\"",
+                    serde_json::to_string(key).unwrap()
+                )
+                .unwrap();
+                for chunk in bytes.utf8_chunks() {
+                    // Zap uses a numeric escape for backspace and form
+                    // feed, even though JSON also permits \b and \f.
+                    for part in chunk.valid().split_inclusive(['\x08', '\x0c']) {
+                        let text = part.trim_end_matches(['\x08', '\x0c']);
+                        if !text.is_empty() {
+                            let quoted = serde_json::to_string(text).unwrap();
+                            line.push_str(&quoted[1..quoted.len() - 1]);
+                        }
+                        if let Some(b) = part.as_bytes().get(text.len()) {
+                            write!(line, "\\u{b:04x}").unwrap();
+                        }
+                    }
+                    for _ in chunk.invalid() {
+                        line.push_str(r"\ufffd");
+                    }
+                }
+                line.push_str("\"}");
+            }
+        }
+        self.write_line(line);
+    }
+
     pub(super) fn render(&self, level: &str, tag: &str, msg: &str, fields: &Value) -> String {
         let now = Timestamp::now();
         let fields = Fields::new(fields);
@@ -153,28 +212,37 @@ fn text(value: &str, message: bool) -> Cow<'_, str> {
         return Cow::Borrowed(value);
     }
     let mut escaped = String::with_capacity(value.len() + 2);
+    quote(&mut escaped, value.as_bytes());
+    Cow::Owned(escaped)
+}
+
+fn quote(escaped: &mut String, value: &[u8]) {
     escaped.push('"');
-    for c in value.chars() {
-        match c {
-            '"' | '\\' => {
-                escaped.push('\\');
-                escaped.push(c);
+    for chunk in value.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            match c {
+                '"' | '\\' => {
+                    escaped.push('\\');
+                    escaped.push(c);
+                }
+                '\x07' => escaped.push_str(r"\a"),
+                '\x08' => escaped.push_str(r"\b"),
+                '\t' => escaped.push_str(r"\t"),
+                '\n' => escaped.push_str(r"\n"),
+                '\x0b' => escaped.push_str(r"\v"),
+                '\x0c' => escaped.push_str(r"\f"),
+                '\r' => escaped.push_str(r"\r"),
+                _ if printable(c) => escaped.push(c),
+                _ if c.is_ascii() => write!(escaped, "\\x{:02x}", c as u32).unwrap(),
+                _ if c as u32 <= 0xffff => write!(escaped, "\\u{:04x}", c as u32).unwrap(),
+                _ => write!(escaped, "\\U{:08x}", c as u32).unwrap(),
             }
-            '\x07' => escaped.push_str(r"\a"),
-            '\x08' => escaped.push_str(r"\b"),
-            '\t' => escaped.push_str(r"\t"),
-            '\n' => escaped.push_str(r"\n"),
-            '\x0b' => escaped.push_str(r"\v"),
-            '\x0c' => escaped.push_str(r"\f"),
-            '\r' => escaped.push_str(r"\r"),
-            _ if printable(c) => escaped.push(c),
-            _ if c.is_ascii() => write!(escaped, "\\x{:02x}", c as u32).unwrap(),
-            _ if c as u32 <= 0xffff => write!(escaped, "\\u{:04x}", c as u32).unwrap(),
-            _ => write!(escaped, "\\U{:08x}", c as u32).unwrap(),
+        }
+        for b in chunk.invalid() {
+            write!(escaped, "\\x{b:02x}").unwrap();
         }
     }
     escaped.push('"');
-    Cow::Owned(escaped)
 }
 
 pub(super) fn pretty<'a>(key: &str, value: &'a Value) -> Cow<'a, str> {
@@ -203,6 +271,9 @@ mod tests {
 
     #[test]
     fn go_quoting_keeps_records_on_one_line() {
+        let mut packet = String::new();
+        quote(&mut packet, b"a\n\xff\r\xf0\x9f");
+        assert_eq!(packet, r#""a\n\xff\r\xf0\x9f""#);
         assert_eq!(pretty("rcode", &json!(16)), "BADSIG");
         assert_eq!(pretty("rcode", &json!(4094)), "4094");
         assert_eq!(text("测试 🐈", true), "测试 🐈");
