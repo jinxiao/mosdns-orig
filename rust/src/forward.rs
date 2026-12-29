@@ -139,18 +139,68 @@ fn valid_escapes(text: &str) -> bool {
 // net/url separates userinfo at the final @. Forward uses the host and
 // does not authenticate HTTP requests from URL userinfo. Never retain
 // the prefix in a dial address, identity, status endpoint or request.
-pub(crate) fn host_authority(authority: &str) -> Result<&str> {
-    let Some((info, host)) = authority.rsplit_once('@') else {
-        return Ok(authority);
+pub(crate) fn host_authority(authority: &str) -> Result<std::borrow::Cow<'_, str>> {
+    let host = if let Some((info, host)) = authority.rsplit_once('@') {
+        ensure!(
+            valid_escapes(info)
+                && info
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._:~!$&'()*+,;=%@".contains(&b)),
+            "invalid upstream userinfo"
+        );
+        host
+    } else {
+        authority
     };
+    if !host.contains('%') || host.starts_with('[') {
+        return Ok(host.into());
+    }
+    // URL host escapes may encode UTF-8 octets, never ASCII delimiters.
+    // Bracketed IPv6 zones follow their own %25 rules in decode_authority.
     ensure!(
-        valid_escapes(info)
-            && info
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-._:~!$&'()*+,;=%@".contains(&b)),
-        "invalid upstream userinfo"
+        host.split('%').skip(1).all(|part| part
+            .get(..2)
+            .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+            .is_some_and(|octet| !octet.is_ascii())),
+        "invalid host escape"
     );
-    Ok(host)
+    Ok(percent_encoding::percent_decode_str(host).decode_utf8()?)
+}
+
+// Normalize the hostname alone. Never let Unicode normalization turn a
+// domain into a numeric destination or change the port, path or userinfo.
+fn ascii_authority(authority: &str) -> Result<std::borrow::Cow<'_, str>> {
+    use idna::uts46::{AsciiDenyList, DnsLength, Hyphens, Uts46};
+    if authority.is_ascii() {
+        return decode_authority(authority);
+    }
+    let (name, suffix) = authority.split_at(authority.find(':').unwrap_or(authority.len()));
+    ensure!(
+        (suffix.is_empty()
+            || suffix
+                .strip_prefix(':')
+                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit())))
+            && !name.chars().any(char::is_control),
+        "invalid upstream hostname"
+    );
+    let ascii = Uts46::new()
+        .to_ascii(
+            name.as_bytes(),
+            AsciiDenyList::STD3,
+            Hyphens::Check,
+            DnsLength::VerifyAllowRootDot,
+        )
+        .map_err(|_| anyhow::anyhow!("invalid internationalized hostname"))?;
+    // libc can interpret shortened, octal and hexadecimal spellings
+    // as IP literals even if std::net::IpAddr rejects them.
+    let numeric = ascii.trim_end_matches('.').split('.').all(|part| {
+        part.bytes().all(|b| b.is_ascii_digit())
+            || part.strip_prefix("0x").is_some_and(|digits| {
+                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+    });
+    ensure!(!numeric, "invalid internationalized address");
+    Ok(format!("{ascii}{suffix}").into())
 }
 
 // Match net/url.URL.EscapedPath: preserve a valid raw path (including
@@ -268,7 +318,8 @@ impl Target {
             valid_escapes(path.split('?').next().unwrap()) && valid_escapes(fragment),
             "invalid URL escape"
         );
-        let authority = decode_authority(host_authority(authority)?)?;
+        let authority = host_authority(authority)?;
+        let authority = ascii_authority(&authority)?;
         let values = match addresses {
             Some(Addresses::Many(v)) => v,
             Some(Addresses::One(v)) => vec![v],
@@ -914,6 +965,33 @@ impl Forward {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idna_only_applies_to_the_host() {
+        for raw in ["bücher.test:443", "b%C3%BCcher.test:443", "BÜCHER.TEST:443"] {
+            let host = host_authority(raw).unwrap();
+            assert_eq!(ascii_authority(&host).unwrap(), "xn--bcher-kva.test:443");
+        }
+        assert_eq!(ascii_authority("０ｘ７ｆ.test").unwrap(), "0x7f.test");
+        for bad in ["%40host", "%3a443", "%00", "%ff", "%", "%0g", "%C3%BC%41"] {
+            assert!(host_authority(bad).is_err(), "{bad}");
+        }
+        for bad in [
+            "１２７.0.0.1",
+            "１２７.0.0.1.",
+            "０ｘ７ｆ.１",
+            "０Ｘ７Ｆ０００００１",
+            "０ｘ７ｆ.0.0.1",
+            "ａ::1",
+            "x＠y",
+            "a／b",
+            "a：443",
+            "test:８０",
+            "x\u{85}y",
+        ] {
+            assert!(ascii_authority(bad).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn upstream_alias_is_not_a_dial_address() {

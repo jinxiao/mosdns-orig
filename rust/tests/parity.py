@@ -7132,10 +7132,10 @@ $GENERATE 1-2 new$ A (
             subprocess.run([RUST, "config", "check", "-c", path], check=True, env=ENV, timeout=5,
                            stdout=subprocess.DEVNULL)
 
-    def quic_certificate(self, folder):
+    def quic_certificate(self, folder, name="resolver.test"):
         cert, key = Path(folder) / "cert.pem", Path(folder) / "key.pem"
         subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
-                        "-subj", "/CN=resolver.test", "-addext", "subjectAltName=DNS:resolver.test",
+                        "-subj", f"/CN={name}", "-addext", f"subjectAltName=DNS:{name}",
                         "-addext", "basicConstraints=critical,CA:FALSE",
                         "-days", "1", "-keyout", key, "-out", cert],
                        check=True, capture_output=True)
@@ -7642,6 +7642,50 @@ $GENERATE 1-2 new$ A (
                     plugins.append(dict(type="http_server", args=args))
                 probes.close()
                 resolve(binary, plugins, [], exchange=exercise)
+
+    def test_doh_idna_authority(self):
+        name = "xn--bcher-kva.test"
+        def exercise(client, dest):
+            q = struct.pack("!6H", 31, 256, 1, 0, 0, 0) + b"\x04test\0\0\1\0\1"
+            client.sendto(q, dest)
+            with listener.accept()[0] as raw:
+                raw.settimeout(3)
+                with ctx.wrap_socket(raw, server_side=True) as server, server.makefile("rb") as reader:
+                    self.assertEqual(seen, [name])
+                    self.assertTrue(reader.readline().startswith(b"GET /dns-query?dns="))
+                    headers = []
+                    for header in reader:
+                        if header == b"\r\n":
+                            break
+                        headers.append(header.strip().lower())
+                    self.assertIn(b"host: xn--bcher-kva.test:444", headers)
+                    resp = b"\0\0\x81\x83" + q[4:]
+                    server.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/dns-message\r\n"
+                                   + b"Content-Length: %d\r\n\r\n" % len(resp) + resp)
+                    self.assertEqual(client.recv(2048), q[:2] + resp[2:])
+
+        def check(port):
+            code, _, body = self.status_request(port, "/graph")
+            self.assertEqual(code, 200)
+            self.assertIn("https://" + display + ":444", json.dumps(json.loads(body), ensure_ascii=False))
+
+        with tempfile.TemporaryDirectory() as folder:
+            cert, key = self.quic_certificate(folder, name)
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(cert, key)
+            ctx.set_servername_callback(lambda sock, sni, context: seen.append(sni))
+            for binary in (GO, RUST):
+                for raw, display in [(name, name), ("bücher.test", "bücher.test"),
+                                     ("b%C3%BCcher.test", "bücher.test")]:
+                    with self.subTest(binary=binary, raw=raw), socket.socket() as listener:
+                        seen = []
+                        listener.bind(("127.0.0.1", 0))
+                        listener.listen()
+                        listener.settimeout(3)
+                        up = dict(addr=f"https://{raw}:444/dns-query", dial_addr=f"127.0.0.1:{listener.getsockname()[1]}")
+                        plugins = [dict(type="forward", tag="up", args=dict(upstreams=[up])), sequence("main", "$up")]
+                        resolve(binary, plugins, [], env=dict(ENV, SSL_CERT_FILE=str(cert)), exchange=exercise,
+                                after=check, api_options={"status_details": True})
 
     def test_doh_upstream_paths(self):
         paths = [

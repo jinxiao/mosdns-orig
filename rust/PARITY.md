@@ -71,6 +71,10 @@
 
 Rust 在所有工作线程就绪后才报告加载事件，保留独立的标准错误就绪提示。API 启动事件在普通配置中保留地址原文，包括大小写、方括号、空端口和端口 0。对照 IPv4、主机名和可用时的 IPv6。Rust 另通过就绪提示中 `api bound` 后的数值地址发起状态页请求，检查实际端口、状态页开关与响应内容。启动失败时的日志和 dotenv 脱敏仍与 Go 有差异。另用 Rust 测试检查嵌套 dotenv 展开的子文件名、监听器标签和抽象套接字名称不会出现在成功启动的日志里。dotenv 对应的 API 事件只显示已绑定的数值地址。
 
+### 国际化域名
+
+`test_doh_idna_authority` 用同一张本地证书分别验证 Punycode、Unicode 和百分号编码的 UTF-8 域名。检查 SNI、HTTP Host、非标准端口、状态页和 DNS 应答。另用单测拒绝被映射为纯数字地址、含分隔符或非 ASCII 端口的输入。Go 对大写非 ASCII 域名可能使用与 SNI 不同的 Host 拼写，Rust 统一使用 IDNA 结果。
+
 ### 上游地址中的用户信息
 
 `test_upstream_userinfo` 对照 28 个上游地址，覆盖协议别名、多个 `@`、转义、非法字符、缺失主机及端口越界。`test_doh_upstream_paths` 通过本地 TLS 服务验证路径、请求头和应答，确认客户端不发送 URL 中的用户信息或 Authorization 头。`test_status_graph_and_trace` 验证启用详情时仅展示协议与主机地址。
