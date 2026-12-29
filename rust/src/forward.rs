@@ -56,7 +56,7 @@ pub struct Upstream {
 pub struct Options {
     upstreams: Vec<Upstream>,
     strategy: String,
-    concurrent: i32,
+    concurrent: isize,
     timeout_ms: u64,
     retries: u32,
     health_check: health::Options,

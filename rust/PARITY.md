@@ -269,6 +269,12 @@ X25 文本地址使用单个未加引号的字段。未转义的双引号和额�
 
 `test_equivalent_configuration_keys` 对照九组 JSON、TOML、YAML 和 dotenv 的直接检查、include 加载和转换结果。实际启动含等值重复字段的 sequence 插件并验证 UDP 应答。大小写折叠后同名的映射忽略键顺序，列表保留元素顺序。若值冲突，Rust 仍然拒绝，避免依赖 Go 映射的遍历顺序。
 
+`test_yaml_unsigned_integer_fields` 在 64 位平台核对 YAML 无符号整数传给有符号字段时的回绕，以及等值字符串的范围检查。数值 18446744073709551615 传入缓存的 dump_interval 时按 −1 处理，带引号的同值输入越界。sleep.duration 为无符号字段。config conv 输出保留原始数值或字符串类型。
+
+`test_forward_concurrent_width` 对照 64 位平台上 YAML 和 TOML 的 forward.concurrent。读取宽度与 Go 的 int 一致。race 仍把并发数限制在 1 到 3 之间并受可用上游数量限制。round_robin 仍拒绝大于 1 的值。
+
+`test_nonfinite_integer_options` 对照 x86-64 的 YAML、TOML 数字输入。Go 对整数参数转换 NaN 和正负无穷大时，得到有符号最小值或无符号的 2 的 63 次方，随后仍执行字段范围校验。检查缓存、反查、sleep、速率限制和 ECS 的接收或拒绝结果，另用本地应答确认 sleep 的毫秒数转为纳秒后为零。带引号的同名字符串不会按非有限数转换为整数。其他架构仍拒绝非有限数作为整数输入。
+
 `test_json_equivalent_numbers` 对照六组 JSON 数值。与 Go 相同，整数、小数和指数形式均按双精度数值比较，负零保留符号。另验证不同值、相反符号的零以及 YAML 和 TOML 的不同数值类型仍会被判为冲突。`test_float_plugin_tags` 用 21 组 JSON、YAML 和 TOML 配置引用数值标签，覆盖最短十进制表示的舍入临界点、大小指数、负零、无穷大和 NaN。
 
 JSON、YAML 和 TOML 的配置键转为小写，列表以外的点分路径可以和嵌套映射合并。用混合大小写的 log 和 api 键实际启动两个服务，验证 DNS 应答和状态页开关。关闭状态页时，回环地址上的七个 GET 路径和 POST /status/trace 都与 Go 对照 HTTP 200 和纯文本接口目录，忽略按构建选项变化的 pprof 条目。另在 Rust 检查查询参数不回显、请求正文不进入追踪和非回环目录路由的 404。插件路径与错误方法另见[插件管理接口](#插件管理接口)。

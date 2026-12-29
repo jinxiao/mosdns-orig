@@ -66,8 +66,17 @@ fn singleton(value: &mut Value) {
 // minimum on overflow. For uint64 it subtracts 2^63 and sets the high
 // bit in the upper half of the range. Arm64 uses saturating conversions.
 fn float_integer(field: &str, f: f64) -> Result<Value> {
-    ensure!(f.is_finite(), "invalid integer for {field}");
     let unsigned = field == "duration";
+    if !f.is_finite() {
+        // Both amd64 conversion paths yield the same bits for NaN and
+        // either infinity. Keep integer strings on the strict parser.
+        ensure!(cfg!(target_arch = "x86_64"), "invalid integer for {field}");
+        return Ok(if unsigned {
+            (1_u64 << 63).into()
+        } else {
+            i64::MIN.into()
+        });
+    }
     let upper = -(i64::MIN as f64);
     if unsigned && (f >= upper || cfg!(target_arch = "aarch64")) {
         let n = if cfg!(target_arch = "x86_64") && f >= u64::MAX as f64 {
@@ -152,6 +161,14 @@ fn coerce(field: &str, value: &mut Value) -> Result<()> {
             Value::Bool(b) => *value = Value::from(u8::from(*b)),
             Value::Number(n) if field != "qps" && n.is_f64() => {
                 *value = float_integer(field, n.as_f64().unwrap())?;
+            }
+            // YAML can supply the upper half of uint64 as a number. Go
+            // converts it directly to int64, unlike a quoted decimal
+            // which must pass ParseInt. Keep sleep's uint and QPS intact.
+            Value::Number(n) if !matches!(field, "duration" | "qps") => {
+                if let Some(bits) = n.as_u64().filter(|&v| v > i64::MAX as u64) {
+                    *value = Value::from(bits as i64);
+                }
             }
             _ => {}
         },
@@ -337,7 +354,16 @@ mod tests {
             );
         }
         for f in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            assert!(super::float_integer("duration", f).is_err());
+            let duration = super::float_integer("duration", f);
+            let signed = super::float_integer("ttl", f);
+            if cfg!(target_arch = "x86_64") {
+                assert_eq!(duration.unwrap().as_u64(), Some(high));
+                assert_eq!(signed.unwrap().as_i64(), Some(i64::MIN));
+            } else {
+                assert!(duration.is_err() && signed.is_err());
+            }
+            let mut quoted = Value::String(f.to_string());
+            assert!(super::coerce("duration", &mut quoted).is_err());
         }
     }
 

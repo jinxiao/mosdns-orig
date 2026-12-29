@@ -6178,6 +6178,89 @@ merged: {<<: *base, text: '2026-12-1'}
                                                capture_output=True, env=ENV, timeout=5)
                             self.assertEqual(p.returncode, 0, p.stderr)
 
+    @unittest.skipUnless(sys.maxsize > 2**32, "Go int width")
+    def test_yaml_unsigned_integer_fields(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "wide.yaml"
+            for n in ("9223372036854775808", "0xffffffffffffffff"):
+                for kind, key, signed in [("cache", "dump_interval", True), ("cache", "lazy_cache_ttl", True),
+                                          ("reverse_lookup", "ttl", True), ("sleep", "duration", False)]:
+                    for quoted in (False, True):
+                        raw = f'"{n}"' if quoted else n
+                        src.write_text(f"plugins: [{{type: {kind}, args: {{{key}: {raw}}}}}]\n")
+                        for binary in (GO, RUST):
+                            with self.subTest(binary=binary, kind=kind, key=key, raw=raw):
+                                p = subprocess.run([binary, "config", "check", "-c", src], env=ENV,
+                                                   capture_output=True, timeout=5)
+                                self.assertEqual(p.returncode, int(quoted and signed), p.stderr)
+                                out = src.with_suffix(".json")
+                                subprocess.run([binary, "config", "conv", "-i", src, "-o", out], env=ENV,
+                                               capture_output=True, timeout=5, check=True)
+                                self.assertEqual(json.loads(out.read_bytes())["plugins"][0]["args"][key],
+                                                 n if quoted else int(n, 0))
+                                out.unlink()
+
+    @unittest.skipUnless(sys.maxsize > 2**32, "Go int width")
+    def test_forward_concurrent_width(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for ext in ("yaml", "toml"):
+                src = Path(folder) / ("wide." + ext)
+                for strategy in ("race", "round_robin"):
+                    cases = [("2147483648", strategy == "race"), ("-2147483649", True),
+                             (str(2**63 - 1), strategy == "race"), (str(-2**63), True),
+                             ('"9223372036854775808"', False)]
+                    if ext == "yaml":
+                        cases += [("9223372036854775808", True), ("18446744073709551615", True),
+                                  ("0xffffffffffffffff", True), ('"0xffffffffffffffff"', False)]
+                    if platform.machine() in ("amd64", "x86_64"):
+                        prefix = "." if ext == "yaml" else ""
+                        cases += [(n, True) for n in (prefix + "inf", "-" + prefix + "inf", prefix + "nan")]
+                    for raw, ok in cases:
+                        if ext == "yaml":
+                            src.write_text("plugins:\n  - type: forward\n    args:\n"
+                                           "      upstreams: [{addr: '127.0.0.1:53'}]\n"
+                                           f"      strategy: {strategy}\n      concurrent: {raw}\n")
+                        else:
+                            src.write_text("[[plugins]]\ntype = 'forward'\n[plugins.args]\n"
+                                           "upstreams = [{addr = '127.0.0.1:53'}]\n"
+                                           f"strategy = '{strategy}'\nconcurrent = {raw}\n")
+                        for binary in (GO, RUST):
+                            with self.subTest(ext=ext, strategy=strategy, raw=raw, binary=binary):
+                                p = subprocess.run([binary, "config", "check", "-c", src], env=ENV,
+                                                   capture_output=True, timeout=5)
+                                self.assertEqual(p.returncode, 0 if ok else 1, p.stderr)
+
+    @unittest.skipUnless(platform.machine() in ("amd64", "x86_64"), "Go amd64 float conversion")
+    def test_nonfinite_integer_options(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for ext, numbers in (("yaml", [".inf", "-.Inf", ".nan"]), ("toml", ["inf", "-inf", "nan"])):
+                src = Path(folder) / ("limits." + ext)
+                for number in numbers:
+                    for kind, key, ok in (("sleep", "duration", True), ("cache", "dump_interval", True),
+                                          ("cache", "lazy_cache_ttl", True), ("reverse_lookup", "ttl", True),
+                                          ("rate_limiter", "burst", True), ("rate_limiter", "mask4", True),
+                                          ("rate_limiter", "mask6", True), ("ecs_handler", "mask4", False),
+                                          ("cache", "nxdomain_ttl", False), ("sleep", "duration", False)):
+                        raw = f'"{number}"' if kind == "sleep" and not ok else number
+                        if ext == "yaml":
+                            src.write_text(f"plugins:\n  - type: {kind}\n    args: {{{key}: {raw}}}\n")
+                        else:
+                            src.write_text(f'[[plugins]]\ntype = "{kind}"\nargs.{key} = {raw}\n')
+                        for binary in (GO, RUST):
+                            with self.subTest(ext=ext, plugin=kind, field=key, raw=raw, binary=binary):
+                                p = subprocess.run([binary, "config", "check", "-c", src], env=ENV,
+                                                   capture_output=True, timeout=5)
+                                self.assertEqual(p.returncode, 0 if ok else 1, p.stderr)
+                    if ext == "yaml":
+                        src.write_text(f"plugins: [{{type: sleep, tag: delay, args: {{duration: {number}}}}}]\n")
+                    else:
+                        src.write_text(f'[[plugins]]\ntype = "sleep"\ntag = "delay"\nargs.duration = {number}\n')
+                    for binary in (GO, RUST):
+                        with self.subTest(ext=ext, number=number, binary=binary):
+                            result = resolve(binary, [sequence("main", "$delay", "reject 3")],
+                                             [("timing.test", 1)], settings={"include": [str(src)]})
+                            self.assertEqual(result[0][0] & 15, 3)
+
     @unittest.skipUnless(platform.machine() in ("amd64", "x86_64"), "Go amd64 float conversion")
     def test_json_duration_runtime(self):
         with tempfile.TemporaryDirectory() as folder:
