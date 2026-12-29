@@ -52,7 +52,7 @@ pub(crate) fn empty_len(kind: u16) -> Option<usize> {
 // through an integer, character string or domain. Return the number of
 // zero octets emitted for absent fields. An absent name emits no bytes.
 // None means that the complete type-specific decoder must handle it.
-pub(super) fn missing_fields(kind: u16, body: &[u8]) -> Option<usize> {
+pub(crate) fn missing_fields(kind: u16, body: &[u8]) -> Option<usize> {
     if body.is_empty() {
         return empty_len(kind);
     }

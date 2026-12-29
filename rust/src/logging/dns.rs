@@ -109,19 +109,6 @@ pub(super) fn message(
                 out.push(';');
             }
             write!(out, "{}\t{}\t", absolute(&rr.owner()), rr.ttl().as_secs()).ok()?;
-            if !response
-                && label == "ADDITIONAL"
-                && let Some(text) = rdata::empty_extra(kind, data)
-            {
-                writeln!(
-                    out,
-                    "{}\t{}\t{text}",
-                    class_name(rr.class().to_int()),
-                    type_name(kind)
-                )
-                .ok()?;
-                continue;
-            }
             // A redirect may prepend CNAMEs and drop records
             // from the tail. Count only the original RRset.
             let spelling = if label == answer
@@ -133,13 +120,59 @@ pub(super) fn message(
             } else {
                 None
             };
+            // debug_print runs before client packing. Materialize missing
+            // fixed fields in local storage only; cached bytes and original
+            // compression offsets must remain unchanged.
+            let missing = response
+                .then(|| crate::wire::extra::missing_fields(kind, data))
+                .flatten();
+            let mut padded = Vec::new();
+            let data = if let Some(n @ 1..) = missing {
+                padded.extend_from_slice(data);
+                padded.resize(data.len() + n, 0);
+                padded.as_slice()
+            } else {
+                data
+            };
+            if (missing.is_some() || (!response && label == "ADDITIONAL"))
+                && let Some(text) = rdata::empty_extra(kind, data)
+            {
+                writeln!(
+                    out,
+                    "{}\t{}\t{text}",
+                    class_name(rr.class().to_int()),
+                    type_name(kind)
+                )
+                .ok()?;
+                continue;
+            }
+            if missing.is_some() && matches!(kind, 15 | 18 | 21 | 26 | 33 | 35 | 36 | 64 | 65 | 107)
+            {
+                write!(
+                    out,
+                    "{}\t{}\t",
+                    class_name(rr.class().to_int()),
+                    type_name(kind)
+                )
+                .ok()?;
+                rdata::missing_name(&mut out, kind, data)?;
+                out.push('\n');
+                continue;
+            }
             if kind == 257 {
                 write!(out, "{}\tCAA\t", class_name(rr.class().to_int())).ok()?;
                 rdata::caa(&mut out, data, spelling)?;
                 out.push('\n');
                 continue;
             }
-            let record = rr.to_record::<ZoneRecordData<_, _>>().ok()??;
+            let record = if padded.is_empty() {
+                rr.to_record::<ZoneRecordData<_, _>>().ok()??
+            } else {
+                use domain::base::{Record, rdata::ParseRecordData};
+                let mut input = Parser::from_ref(data);
+                let value = ZoneRecordData::parse_rdata(rr.rtype(), &mut input).ok()??;
+                Record::new(rr.owner(), rr.class(), rr.ttl(), value)
+            };
             if crate::wire::opaque_type(kind) && matches!(record.data(), ZoneRecordData::Unknown(_))
             {
                 write!(

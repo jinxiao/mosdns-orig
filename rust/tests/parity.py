@@ -848,6 +848,16 @@ class Parity(unittest.TestCase):
                     self.assertIn(";; ANSWER SECTION:", expected[i*2+1])
                     self.assertEqual(actual[i*2:i*2+2], expected[i*2:i*2+2])
 
+    def test_short_answer_debug_print(self):
+        samples = json.loads((Path(__file__).parent / "testdata" / "zone.json").read_text())
+        cases = [(int(k), b"") for k in samples if k not in ("24", "46")]
+        cases += [(k, b"\0\x05") for k in (15, 18, 21, 26, 36, 64, 65, 107)]
+        cases += [(k, b"\x01X") for k in (13, 20, 27)]
+        cases += [(27, b"\x01x\x01y"), (256, b"\0\1"), (257, b"\x80")]
+        cases += [(33, b"\0\1\0\2\0\3"[:n]) for n in (2, 4, 6)]
+        cases += [(35, b"\0\1\0\2\x01x\x02yz\0"[:n]) for n in (2, 4, 6, 9, 10)]
+        self.compare_debug_print_records(cases)
+
     def test_uri_mixed_sources(self):
         rules = [r'dst.test. 60 IN URI 1 2 "a\\b"',
                  r'dst.test. 60 IN TYPE256 \# 8 000100025c303937']

@@ -200,7 +200,7 @@ pub(super) fn binding(
     Some(())
 }
 
-// An empty additional can lack names or addresses even after packing.
+// An empty RR can lack names or addresses even after packing.
 // Use Go's presentation of the default fields only for those exact
 // layouts. Other records still go through the normal typed decoders.
 pub(super) fn empty_extra(kind: u16, data: &[u8]) -> Option<&'static str> {
@@ -219,6 +219,30 @@ pub(super) fn empty_extra(kind: u16, data: &[u8]) -> Option<&'static str> {
         105 => "0",
         _ => return None,
     })
+}
+
+// The fixed fields were padded for display, but the absent final
+// name is the empty string, distinct from the DNS root.
+pub(super) fn missing_name(out: &mut String, kind: u16, data: &[u8]) -> Option<()> {
+    match kind {
+        15 | 18 | 21 | 36 | 64 | 65 | 107 => write!(out, "{} ", word(data, 0)).ok()?,
+        26 => write!(out, "{}  ", word(data, 0)).ok()?,
+        33 => write!(
+            out,
+            "{} {} {} ",
+            word(data, 0),
+            word(data, 2),
+            word(data, 4)
+        )
+        .ok()?,
+        35 => {
+            write!(out, "{} {} ", word(data, 0), word(data, 2)).ok()?;
+            strings(out, &data[4..], false)?;
+            out.push(' ');
+        }
+        _ => return None,
+    }
+    Some(())
 }
 
 // Return false for records where zone presentation already matches.
