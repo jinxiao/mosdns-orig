@@ -4809,6 +4809,26 @@ $GENERATE 1-2 new$ A (
         cases.append((r"^\x{d800}"+r"\pL"*210+"$", "�"+"a"*210))
         self.compare_surrogate_cases(cases)
 
+    def test_surrogate_group_repeats(self):
+        # Both the decision to enter a group and any trailing optional
+        # decisions in its body have to agree with the next character.
+        cases = [(r"^\x{d800}(?:"+body+")"+count+tail+"$", "�"+unit*n+suffix)
+                 for body, unit in [("(a)", "a"), ("ab", "ab"), ("a(?i:b)", "aB"),
+                                    ("a?b", "b"), ("a(b)?", "a"), ("(?:ab|c)", "c"),
+                                    ("(?:a|ab)", "a"), ("(a+)", "aa"), ("(a?)", "a")]
+                 for count, n in [("?", 0), ("+", 1), ("*", 2), ("{2}", 2),
+                                  ("{1,2}", 2), ("{2,}", 3)]
+                 for tail, suffix in [("a", "a"), ("b?", "b"), ("z", "z"), ("", "")]]
+        cases += [
+            (r"^\x{d800}(ab)+", "�ab"),
+            (r"^\x{d800}(ab){2}", "�abab"),
+            (r"^(ab){2}\x{d800}$", "abab�"),
+            (r"^\x{d800}(a?b?){2}$", "�ab"),
+            (r"^\x{d800}(ab){248,249}$", "�"+"ab"*248),
+            (r"^\x{d800}(ab){247,248}$", "�"+"ab"*247),
+        ]
+        self.compare_surrogate_cases(cases)
+
     def test_surrogate_class_duplicates(self):
         high, low = r"\x{d800}", r"\x{dc00}"
         members = [high, high*2, high+"-"+high+high, high*2+"-"+high, high*4,

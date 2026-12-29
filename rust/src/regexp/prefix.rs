@@ -41,8 +41,16 @@ enum Step {
     Capture,
     Assertion,
     Char(Rune, Span<usize>, usize),
-    // One optional path, or several disjoint nonempty alternatives.
-    Choice(Vec<Rune>, bool),
+    Choice(Branches),
+}
+
+// A choice may also end in an optional suffix. For (ab?)?c the next
+// character must be distinct from both a (enter the group) and b (take
+// the suffix), though only a can start the group.
+struct Branches {
+    first: Vec<Rune>,
+    nullable: bool,
+    tail: Vec<Rune>,
 }
 
 struct Set {
@@ -224,7 +232,11 @@ impl Program<'_> {
         // N arms use N-1 alternation instructions, including the one
         // emitted below. An empty suffix also needs its own instruction.
         self.size += first.len() + 2 * usize::from(optional) - 2;
-        self.emit(Step::Choice(first, optional))
+        self.emit(Step::Choice(Branches {
+            first,
+            nullable: optional,
+            tail: vec![],
+        }))
     }
 
     fn repeat(&mut self, expr: &Ast, r: &ast::Repetition, flags: &mut Flags) -> Option<()> {
@@ -246,40 +258,47 @@ impl Program<'_> {
         if self.size >= 1000 {
             return None;
         }
-        if max == Some(min) {
-            // A fixed literal run has just one source occurrence.
-            if min > 1 {
-                let block = &self.steps[at..];
-                // One source edit affects every copy. All copies
-                // must lie inside the same literal prefix.
-                if block.iter().any(|s| !matches!(s, Step::Char(..)))
-                    || (block
-                        .iter()
-                        .any(|s| matches!(s, Step::Char(Rune::Surrogate(_), ..)))
-                        && block.iter().any(|s| {
-                            !matches!(s, Step::Char(Rune::Literal(c), ..) if *c != '�')
-                                && !matches!(s, Step::Char(Rune::Surrogate(_), ..))
-                        }))
-                {
-                    return None;
-                }
-            }
+        if max == Some(1) && min == 1 {
             return Some(());
         }
-        let [Step::Char(first, pos, copies)] = &mut self.steps[at..] else {
+        let block = &self.steps[at..];
+        let has_marker = block
+            .iter()
+            .any(|s| matches!(s, Step::Char(Rune::Surrogate(_), ..)));
+        // Editing a source position edits every copy. A fixed repeat
+        // containing a marker must fit entirely inside the literal prefix.
+        if has_marker
+            && min > 0
+            && block.len() > 1
+            && (max != Some(min)
+                || block.iter().any(|s| {
+                    !matches!(s, Step::Char(Rune::Literal(c), ..) if *c != '�')
+                        && !matches!(s, Step::Char(Rune::Surrogate(_), ..))
+                }))
+        {
             return None;
-        };
-        let first = *first;
+        }
+        let mut paths = self.paths(block)?;
+        if max != Some(1) && self.conflict(&paths.tail, &paths.first) {
+            return None;
+        }
+        if max == Some(min) {
+            return Some(());
+        }
+        if paths.nullable {
+            return None;
+        }
         if min == 0 {
             self.steps.truncate(at);
-        } else if matches!(first, Rune::Surrogate(_)) {
+        } else if let [Step::Char(Rune::Surrogate(_), pos, copies)] = &mut self.steps[at..] {
             // Only the mandatory prefix of + is encoded as UTF-8.
             // Further copies remain unreachable on scalar input.
             *copies = cost * min as usize;
             *pos = span(expr);
         }
         self.size += max.map_or(0, |n| n - min - 1) as usize;
-        self.emit(Step::Choice(vec![first], true))
+        paths.nullable = true;
+        self.emit(Step::Choice(paths))
     }
 
     fn rune(&mut self, expr: &Ast, flags: Flags) -> Option<()> {
@@ -380,36 +399,60 @@ impl Program<'_> {
         }
     }
 
-    fn one_pass(&self) -> bool {
-        let end = matches!(self.steps.last(), Some(Step::End));
-        if !matches!(self.steps.first(), Some(Step::Start))
-            || matches!(self.steps.last(), Some(Step::Assertion | Step::Start))
-        {
-            return false;
-        }
-        let mut next = Vec::new();
-        for s in self.steps.iter().rev() {
-            match s {
+    fn conflict(&self, left: &[Rune], right: &[Rune]) -> bool {
+        left.iter()
+            .any(|&a| right.iter().any(|&b| self.overlap(a, b)))
+    }
+
+    // Walk a concatenation backwards. At each choice the first rune must
+    // select a unique arm. Keep constraints on the unknown continuation
+    // until the enclosing repetition or concatenation provides it.
+    fn paths(&self, steps: &[Step]) -> Option<Branches> {
+        let mut next = Branches {
+            first: vec![],
+            nullable: true,
+            tail: vec![],
+        };
+        for step in steps.iter().rev() {
+            match step {
                 Step::Char(c, ..) => {
-                    next.clear();
-                    next.push(*c);
+                    next.first.clear();
+                    next.first.push(*c);
+                    next.nullable = false;
                 }
-                Step::Choice(first, optional) if end => {
-                    if !optional {
-                        next.clear();
+                Step::Choice(arms) => {
+                    if self.conflict(&arms.tail, &next.first) {
+                        return None;
                     }
-                    for c in first {
-                        if next.iter().any(|&other| self.overlap(other, *c)) {
-                            return false;
+                    if next.nullable {
+                        next.tail.extend_from_slice(&arms.tail);
+                        if arms.nullable {
+                            next.tail.extend_from_slice(&arms.first);
                         }
-                        next.push(*c);
+                    }
+                    if !arms.nullable {
+                        next.first.clear();
+                        next.nullable = false;
+                    }
+                    for &c in &arms.first {
+                        if next.first.iter().any(|&other| self.overlap(other, c)) {
+                            return None;
+                        }
+                        next.first.push(c);
                     }
                 }
-                Step::Choice(..) => return false,
                 _ => {}
             }
         }
-        true
+        Some(next)
+    }
+
+    fn one_pass(&self) -> bool {
+        matches!(self.steps.first(), Some(Step::Start))
+            && !matches!(self.steps.last(), Some(Step::Assertion | Step::Start))
+            && (matches!(self.steps.last(), Some(Step::End))
+                || !self.steps.iter().any(|s| matches!(s, Step::Choice(_))))
+            && self.paths(&self.steps).is_some()
     }
 }
 
