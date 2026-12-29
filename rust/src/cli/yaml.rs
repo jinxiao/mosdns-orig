@@ -3,9 +3,13 @@
 //! tagged scalars. Only generate numeric literals and escaped strings.
 use anyhow::{Context, Result, ensure};
 mod time;
+mod value;
 use serde_saphyr::granit_parser::{Event, Parser, ScalarStyle, Span};
 use serde_yaml_ng::Value;
-use std::{borrow::Cow, collections::HashMap};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 pub(super) use time::{Output, display};
 
 enum Number {
@@ -218,20 +222,15 @@ fn read_yaml(data: &str) -> Result<Value> {
         // Long sequences can legitimately reuse the same scalar hundreds
         // of times. Keep the absolute alias, replay, byte and depth limits.
         budget: serde_saphyr::budget! { enforce_alias_anchor_ratio: false },
+        // Key spelling was already checked on the original events. Go
+        // assigns later entries when distinct spellings resolve identically.
+        duplicate_keys: serde_saphyr::DuplicateKeyPolicy::PassThrough,
         strict_booleans: true,
         legacy_octal_numbers: true,
         with_snippet: false,
         non_finite_float_policy: serde_saphyr::NonFiniteFloatPolicy::PassThrough,
     };
-    // Go checks duplicate keys before expanding merges, including quoted
-    // or escaped spellings of the same key. Expansion consumes the << key.
-    // An explicit !!merge tag can also mark an escaped quoted scalar.
-    if data.contains("<<") || (data.contains('!') && data.contains('\\')) {
-        let mut literal = options.clone();
-        literal.merge_keys = serde_saphyr::MergeKeyPolicy::AsOrdinary;
-        serde_saphyr::from_str_with_options::<Value>(data, literal)?;
-    }
-    Ok(serde_saphyr::from_str_with_options(data, options)?)
+    Ok(serde_saphyr::from_str_with_options::<value::Resolved>(data, options)?.0)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -239,6 +238,19 @@ enum Role {
     RootKey,
     Key,
     Value,
+}
+
+// Go checks node kind and decoded key text before resolving types and
+// expanding merges. For example 08 and '08' conflict, but 01 and 1 do not.
+#[derive(Hash, PartialEq, Eq)]
+enum Key<'a> {
+    Scalar(Cow<'a, str>),
+    Alias(&'a str),
+}
+#[derive(Default)]
+struct Keys<'a> {
+    key: bool,
+    seen: HashSet<Key<'a>>,
 }
 
 pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
@@ -253,7 +265,7 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
     let mut end = data.len();
     let mut aliases = 0;
     let mut anchors: HashMap<usize, (bool, String)> = HashMap::new();
-    let mut stack: Vec<Option<bool>> = Vec::new();
+    let mut stack: Vec<Option<Keys<'_>>> = Vec::new();
     let mut date_anchors: HashMap<usize, (Role, String, String)> = HashMap::new();
     for (idx, item) in Parser::new_from_str(data).enumerate() {
         ensure!(idx < budget.max_events, "too many YAML events");
@@ -261,8 +273,18 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
         let key = if let Some(Some(current)) = stack.last_mut()
             && event.is_node()
         {
-            *current = !*current;
-            *current
+            current.key = !current.key;
+            if current.key {
+                let name = match &event {
+                    Event::Scalar { value, .. } => Key::Scalar(value.clone()),
+                    Event::Alias { .. } => {
+                        Key::Alias(span.slice(data).context("invalid YAML key alias")?)
+                    }
+                    _ => anyhow::bail!("expected a scalar YAML key"),
+                };
+                ensure!(current.seen.insert(name), "duplicate YAML key");
+            }
+            current.key
         } else {
             false
         };
@@ -285,7 +307,7 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
                     .context("missing YAML document boundary")?;
                 break;
             }
-            Event::MappingStart { .. } => stack.push(Some(false)),
+            Event::MappingStart { .. } => stack.push(Some(Keys::default())),
             Event::SequenceStart { .. } => stack.push(None),
             Event::MappingEnd { .. } | Event::SequenceEnd { .. } => {
                 stack.pop();

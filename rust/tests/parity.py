@@ -4850,6 +4850,41 @@ date: 2026-12-01
                                        capture_output=True, env=ENV, timeout=4)
                     self.assertEqual(p.returncode == 0, ok, p.stderr)
 
+    def test_yaml_duplicate_scalar_keys(self):
+        cases = [
+            ("m: {08: first, '08': last}", None),
+            ('m: {01: first, "\\x30\\x31": last}', None),
+            ("m: {!!str 01: first, 01: last}", None),
+            ("m: {True: first, 'True': last}", None),
+            ("m: {null: first, 'null': last}", None),
+            ("m: {012: 1, 10: 2, name: foo, name: bar}", None),
+            ("m: {0x10: a, 16: b}\napi: {http: a, http: b}", None),
+            ("k: &key name\nm: {*key : a, *key : b}", None),
+            ("m: {0.0: first, -0.0: last}", {"m": {"-0": "last"}}),
+            ("m: {-0.0: first, 0.0: last}", {"m": {"0": "last"}}),
+            ("m: {01: first, 1: last}", {"m": {"1": "last"}}),
+            ("m: {1: first, 01: last}", {"m": {"1": "last"}}),
+            ("m: {08: first, 8.0: last}", {"m": {"8": "last"}}),
+            ("m: {0x10: first, 16: last}", {"m": {"16": "last"}}),
+            ("m: {false: first, False: last}", {"m": {"false": "last"}}),
+            ("m: [{01: 1, 1: 2}, {01: 3, 1: 4}]", {"m": [{"1": 2}, {"1": 4}]}),
+            ("01: first\n1: last", {"01": "first", "1": "last"}),
+            ("m: {<<: {01: a}, 1: b}", {"m": {"1": "b"}}),
+            ("m: {01: a, 1: b, x: {a: 1}, y: {a: 2}}", {"m": {"1": "b", "x": {"a": 1}, "y": {"a": 2}}}),
+        ]
+        for raw, expected in cases:
+            for binary in (GO, RUST):
+                with self.subTest(binary=binary, raw=raw), tempfile.TemporaryDirectory() as folder:
+                    src, dest = Path(folder) / "in.yaml", Path(folder) / "out.json"
+                    src.write_text(raw + "\n")
+                    p = subprocess.run([binary, "config", "conv", "-i", src, "-o", dest],
+                                       capture_output=True, env=ENV, timeout=4)
+                    if expected is None:
+                        self.assertNotEqual(p.returncode, 0)
+                    else:
+                        self.assertEqual(p.returncode, 0, p.stderr)
+                        self.assertEqual(json.loads(dest.read_bytes()), expected)
+
     def test_yaml_merge_conversion(self):
         samples = [
             ("base: &b {tag: base, type: hosts}\nmerged: {<<: *b, tag: actual}",
