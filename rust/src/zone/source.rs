@@ -109,12 +109,55 @@ pub(super) fn next_field<'a>(input: &mut &'a str) -> Option<&'a str> {
     Some(token)
 }
 
+// Go accepts raw UTF-8 bytes in names. The zone scanner requires
+// decimal escapes for non-ASCII octets and accepts some invalid names.
+pub(super) fn scanner_name(name: &str) -> Result<std::borrow::Cow<'_, str>> {
+    use std::{borrow::Cow, fmt::Write};
+    check_labels(name)?;
+    if name.is_ascii() && !name.contains('"') {
+        return Ok(Cow::Borrowed(name));
+    }
+    let mut out = String::with_capacity(name.len());
+    let mut escaped = false;
+    for byte in name.bytes() {
+        if byte.is_ascii() {
+            ensure!(byte != b'"' || escaped, "quoted domain name");
+            out.push(char::from(byte));
+            escaped = byte == b'\\' && !escaped;
+        } else {
+            if !escaped {
+                out.push('\\');
+            }
+            write!(out, "{byte:03}")?;
+            escaped = false;
+        }
+    }
+    Ok(Cow::Owned(out))
+}
+
+// Use the same presentation scanner for known numeric types. Keep the
+// original token for offsets and for explicit RFC 3597 data.
+fn presentation_kind(field: &str) -> &str {
+    if field
+        .get(..4)
+        .is_some_and(|s| s.eq_ignore_ascii_case("TYPE"))
+        && field[4..].bytes().all(|b| b.is_ascii_digit())
+        && let Ok(code) = field[4..].parse::<u16>()
+        && let Some(name) = crate::wire::type_mnemonic(code)
+    {
+        return name;
+    }
+    field
+}
+
 // The zone scanner expands @ in owner names, but not in RDATA. Replace
 // only complete, unescaped name fields. Leave quoted text and raw data alone.
 fn expand_origin<'a>(line: &'a str, parser: &Zonefile) -> Result<std::borrow::Cow<'a, str>> {
     use std::{borrow::Cow, fmt::Write};
     let mut rest = line;
-    if !line.contains('@') || line.starts_with('$') {
+    if line.starts_with('$')
+        || line.is_ascii() && !line.contains(['@', '"']) && !line.contains("..")
+    {
         return Ok(Cow::Borrowed(line));
     }
     if !line.starts_with(char::is_whitespace) {
@@ -127,7 +170,7 @@ fn expand_origin<'a>(line: &'a str, parser: &Zonefile) -> Result<std::borrow::Co
         if is_ttl(field) || is_class(field) {
             continue;
         }
-        break match field.to_ascii_uppercase().as_str() {
+        break match presentation_kind(field).to_ascii_uppercase().as_str() {
             "NS" | "MD" | "MF" | "CNAME" | "MB" | "MG" | "MR" | "PTR" | "DNAME" | "NSEC" => (0, 0),
             "MINFO" | "RP" | "SOA" => (0, 1),
             "MX" | "SVCB" | "HTTPS" => (1, 1),
@@ -156,11 +199,19 @@ fn expand_origin<'a>(line: &'a str, parser: &Zonefile) -> Result<std::borrow::Co
         if i == 0 && value == r"\#" {
             break;
         }
-        if i < first || value != "@" {
+        if i < first {
+            continue;
+        }
+        let end = line.len() - rest.len();
+        if value != "@" {
+            if let Cow::Owned(name) = scanner_name(value)? {
+                out.push_str(&line[start..end - value.len()]);
+                out.push_str(&name);
+                start = end;
+            }
             continue;
         }
         let origin = parser.origin().context("missing DNS origin")?;
-        let end = line.len() - rest.len();
         out.push_str(&line[start..end - 1]);
         // Reinsert as a literal absolute name. Numeric escapes keep dots,
         // semicolons and other zone syntax inside their original labels.
@@ -434,7 +485,7 @@ fn header(line: &str, parser: &mut Zonefile) -> Result<(usize, Option<super::Spe
             } else if is_ttl(field) {
                 normalize(field, input.len(), false)?;
             } else if !is_class(field) {
-                if field.eq_ignore_ascii_case("SOA") {
+                if presentation_kind(field).eq_ignore_ascii_case("SOA") {
                     soa = true;
                 } else {
                     extra = Some((field, input));
@@ -456,12 +507,13 @@ fn header(line: &str, parser: &mut Zonefile) -> Result<(usize, Option<super::Spe
             }
         }
     }
-    let mut spelling = extra.and_then(|(kind, fields)| string_spelling(kind, fields));
+    let mut spelling =
+        extra.and_then(|(kind, fields)| string_spelling(presentation_kind(kind), fields));
     if let Some((kind, fields)) = extra
         && let Some(super::extra::Encoded {
             text,
             spelling: saved,
-        }) = super::extra::encode(parser, kind, fields)?
+        }) = super::extra::encode(parser, presentation_kind(kind), fields)?
     {
         spelling = saved.or(spelling);
         let pos = line.len() - fields.len() - kind.len();

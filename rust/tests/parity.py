@@ -7877,6 +7877,31 @@ date: 2026-12-01
             with self.subTest(binary=binary):
                 resolve(binary, plugins, [], exchange=exchange)
 
+    def test_arbitrary_target_names(self):
+        self.compare_zone_samples({
+            2: "NS 東京.", 5: "CNAME café.", 15: "MX 10 邮件.", 23: "NSAP-PTR 名.",
+            33: "SRV 1 2 3 目标.", 39: "DNAME 转发", 58: "TALINK 首. 尾.", 65: "HTTPS 0 站点.",
+        })
+        self.compare_zone_samples({
+            5: "TYPE5 café.", 15: "type15 10 邮件.", 23: "TYPE23 名.", 33: "TYPE33 1 2 3 目标.",
+            58: "TYPE58 首. 尾.", 65: "TYPE65 0 站点.", 16: 'TYPE16 "text..@..test"',
+        })
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "cfg.json"
+            for template in ("CNAME {}", "MX 5 {}", "SOA primary. {} 1 2 3 4 5",
+                             "SRV 1 2 3 {}", "SVCB 1 {}", "NSAP-PTR {}", "PX 1 {} next.",
+                             "TYPE5 {}", "TYPE15 10 {}", "TYPE6 {} person. 1 2 3 4 5"):
+                for value, ok in (("bad..name.", False), ("tail..", False), (r"a\\..test.", False),
+                                  ('"host."', False), (r"escaped\..test.", True), ("é.", True)):
+                    rule = "test. IN " + template.format(value)
+                    plugin = dict(type="arbitrary", args=dict(rules=[rule]))
+                    src.write_text(json.dumps(dict(plugins=[plugin])))
+                    for binary in (GO, RUST):
+                        with self.subTest(binary=binary, rule=rule):
+                            p = subprocess.run([binary, "config", "check", "-c", src], cwd=folder,
+                                               capture_output=True, env=ENV, timeout=5)
+                            self.assertEqual(p.returncode == 0, ok, p.stderr)
+
     def test_arbitrary_zone(self):
         with tempfile.TemporaryDirectory() as folder:
             zone = Path(folder) / "data.zone"

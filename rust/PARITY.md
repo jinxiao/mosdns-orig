@@ -378,6 +378,8 @@ Rust 的 `pretty` 用 Go 正则字符表判断文本是否需要转义，`consol
 
 `test_arbitrary_header_units_and_classes` 核对 TTL 中省略数值的时间单位、末尾分隔符对 DS、MD、HS 和 ANY 的影响，以及 CS 类别的实际应答。
 
+`test_arbitrary_target_names` 对照类型名和数字类型写法下本地记录数据中的域名。检查空标签、引号与转义点，按 UTF-8 原始字节比较含非 ASCII 字符的目标域名及调试日志。
+
 ## 本地记录的十六进制与 Base32 日志
 
 在 arbitrary 的 TLSA、SMIMEA 和 ZONEMD 记录及 HIP 的主机标识中，debug_print 按原始文本显示十六进制字母的大小写。NSEC3 的下一所有者哈希也保留 Base32hex 大小写，盐值按大写显示。仅在大小写与默认显示不同时保留位图，每个字符占一位，值从应答报文读取。对照多行记录、同一记录集的不同拼写、重定向和内存缓存命中。RFC 3597 格式的证书、摘要和 HIP 主机标识按报文字节输出小写十六进制，NSEC3 的下一所有者哈希输出大写 Base32hex。另用单测检查 SMIMEA 每 512 字节分段和恰好整段时的尾随空格。

@@ -9,7 +9,8 @@ pub(super) fn name(parser: &Zonefile, value: &str, out: &mut Vec<u8>) -> Result<
     if value == "@" {
         out.extend_from_slice(parser.origin().context("missing DNS origin")?.as_slice());
     } else {
-        out.extend(equivalent(parser, "NS", value)?);
+        let name = super::super::source::scanner_name(value)?;
+        out.extend(equivalent(parser, "NS", &name)?);
     }
     Ok(())
 }
