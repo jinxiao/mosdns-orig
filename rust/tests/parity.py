@@ -726,6 +726,63 @@ class Parity(unittest.TestCase):
                 with self.subTest(sig=sig):
                     self.assertEqual(run(GO, sig, explicit), run(RUST, sig, explicit))
 
+    def test_log_paths(self):
+        paths = [
+            "", "stdout", "%73tderr", "file:", "file:relative", "FiLE:/example", "file://localhost",
+            "file:///tmp/example", "FILE://localhost/example", "file://remote/example",
+            "file://localhost:80/name", "file://LOCALHOST/name", "file://user@localhost/name",
+            "file:////tmp/test", "relative name", "relative?", "relative#", "relative?#",
+            "file:/name?", "file:/name#", "file:/name?#", "file:///name?query",
+            "file:/name#fragment", "name??", "name##", "name#?", "name?x", "name#x",
+            "name%20with%20spaces", "non-utf8%ff", "local%00", "bad%", "bad%g1", "a%2fb",
+            "test\tname", "test\nname", "test\x7fname", "test%09name", "/tmp/a?#",
+            "./a:b", "123:log", ":log", "custom:out", "custom+test:events", "custom://example/log",
+            "custom://example:bad/log", "custom://[::1]/log", "custom://bad host/log",
+            "other://example%20/log", "other://example%41/log", "other://example%25/log",
+            "other://[::1%25]/log", "other://[::1%25zone]/log", "other://[::1%25z%00]/log",
+            "other://[::1%25z%ff]/log", "other://[::1%25z[]/log",
+            "other://[::1%25中文]/log", "other://[::1%25z%5B]/log",
+            "other://bad]/log", "other://abc</log", 'other://a"b/log',
+            "http://localhost:10:10/log", "http://foo:1,bar:2/log", "other://foo:1,bar:2/log",
+            "other:/bad%", "other:opaque%", "custom://host/log?x=1", "custom:log#fragment",
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "config.json"
+            for opts in ({}, {"rotation": {"enabled": True}}, {"buffer": {"enabled": True}}):
+                for name in paths:
+                    with self.subTest(name=name, options=opts):
+                        path.write_text(json.dumps({"log": dict(file=name, **opts)}))
+                        results = [subprocess.run([exe, "config", "check", "-c", path], cwd=folder,
+                                   env=ENV, capture_output=True, timeout=5).returncode for exe in (GO, RUST)]
+                        self.assertIn(results[0], (0, 1))
+                        self.assertEqual(*results)
+            # No unregistered sink or NUL filename may be silently opened.
+            for name in ("custom:events", "custom://example/log", "local%00"):
+                path.write_text(json.dumps({"log": {"file": name}}))
+                for exe in (GO, RUST):
+                    with self.subTest(name=name, exe=exe):
+                        result = subprocess.run([exe, "start", "-c", path], cwd=folder, env=ENV,
+                                                capture_output=True, timeout=5)
+                        self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(list(Path(folder).iterdir()), [path])
+
+    def test_log_local_url_output(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for i, exe in enumerate((GO, RUST)):
+                for rotate in (False, True):
+                    for name, raw in [("space%20name", b"space name"), ("literal%23%3f", b"literal#?"),
+                                      ("name%ff", b"name\xff")]:
+                        with self.subTest(exe=exe, rotation=rotate, name=name):
+                            prefix = f"test-{i}-{rotate}-"
+                            path = root / (prefix + os.fsdecode(raw))
+                            url = f"FiLe://localhost{root}/{prefix}{name}?#"
+                            result = resolve(exe, [sequence("main", "query_summary ok", "black_hole 192.0.2.42")],
+                                             [("local.test", 1)], log=path, settings={"log": {
+                                                 "format": "json", "file": url, "rotation": {"enabled": rotate}}})
+                            self.assertEqual(result[0][-1][-1], socket.inet_aton("192.0.2.42"))
+                            self.assertTrue(any(json.loads(row)["msg"] == "ok" for row in path.read_bytes().splitlines()))
+
     def test_log_encodings(self):
         with tempfile.TemporaryDirectory() as folder, socket.socket(type=socket.SOCK_DGRAM) as up:
             up.bind(("127.0.0.1", 0))

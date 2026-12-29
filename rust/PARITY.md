@@ -312,6 +312,10 @@ Go 的帮助还列出 properties、props、prop、hcl、tfvars 和 ini。在本�
 - Bash 和 Zsh 脚本已做语法检查。在 Fish 4.0.2 和 PowerShell 7.7.1 中实际加载了两端生成的脚本，带说明和无说明两种模式均验证了 service、config check 及 start 参数的补全。
 - 本机内核拒绝为 Unix 套接字设置 SO_REUSEPORT。抽象套接字的配置检查覆盖两端，TLS 和 HTTP 实际收发只验证了 Rust。
 
+## 日志文件路径
+
+`test_log_paths` 对照普通、缓冲和轮转三种配置的路径检查。绝对文件路径保持字面值，其他路径按 URL 处理。file 方案忽略大小写，主机只接受空值或 localhost。空查询或空片段不写入文件名。未注册的输出方案在检查阶段只做语法检查，启用轮转或缓冲时拒绝，启动时不会连接或创建同名文件。`test_log_local_url_output` 实测空格、标点和非 UTF-8 文件名的写入。另用单测确认轮转时按原始文件名字节保留最近一次压缩备份，保留仅有一个字节不同的其他文件。
+
 ## 日志耗时和控制字符
 
 `log_fields_against_go` 直接调用仓库的 Go 日志实现，按 pretty、console、JSON 三种格式各对照 797 行，去掉动态时间戳，保留耗时原文。覆盖 785 个固定耗时、8 个类别和 4 个控制字符或 Unicode 样例。长耗时按小时和分钟拆分。JSON 秒数使用定点小数，退格和换页在 JSON 以及 console 的字段中用数字转义。pretty 摘要的类别 2 和 255 分别为 CS 和 ANY，调试报文的类别表示保持不变。

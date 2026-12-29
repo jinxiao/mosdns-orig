@@ -8,7 +8,10 @@ use serde::Deserialize;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Write},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, OpenOptionsExt},
+    },
     path::{Path, PathBuf},
 };
 
@@ -144,14 +147,18 @@ impl Output {
         let base = self
             .path
             .file_name()
-            .and_then(|s| s.to_str())
             .ok_or_else(|| io::Error::other("invalid log filename"))?;
-        let prefix = format!("{base}.mosdns-");
+        let mut prefix = base.to_owned();
+        prefix.push(".mosdns-");
         let mut backups = Vec::new();
         for item in fs::read_dir(dir)? {
             let entry = item?;
             let name = entry.file_name();
-            let Some(suffix) = name.to_str().and_then(|n| n.strip_prefix(&prefix)) else {
+            let Some(suffix) = name
+                .as_bytes()
+                .strip_prefix(prefix.as_bytes())
+                .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            else {
                 continue;
             };
             if !entry.file_type()?.is_file() {
@@ -167,7 +174,9 @@ impl Output {
             if date.strftime(FORMAT).to_string() != stamp {
                 continue;
             }
-            let original = dir.join(format!("{prefix}{stamp}"));
+            let mut original = prefix.clone();
+            original.push(stamp);
+            let original = dir.join(original);
             if suffix.ends_with(".tmp")
                 || (suffix.ends_with(".gz")
                     && original.symlink_metadata().is_ok_and(|m| m.is_file()))

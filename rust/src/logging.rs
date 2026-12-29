@@ -1,5 +1,7 @@
 //! Shared log sink. Configuration checking never opens an output file.
 mod buffer;
+mod destination;
+use destination::Destination;
 mod dns;
 mod format;
 mod lifecycle;
@@ -139,8 +141,8 @@ impl Config {
             interval >= Duration::from_millis(1) && interval.as_nanos() <= i64::MAX as u128,
             "invalid log flush interval"
         );
-        let path = local_path(&self.file)?;
-        let file = !matches!(path.as_str(), "" | "stderr" | "stdout");
+        let path = Destination::parse(&self.file)?;
+        let file = matches!(path, Destination::File(_));
         ensure!(
             file || (!b.enabled && !r.enabled),
             "rotation and buffering require a local file"
@@ -202,34 +204,6 @@ fn duration(text: &str) -> Result<Duration> {
     Ok(Duration::from_nanos(nanos as u64))
 }
 
-fn local_path(path: &str) -> Result<String> {
-    if path.starts_with('/') || path.is_empty() {
-        return Ok(path.into());
-    }
-    let path = if let Some(rest) = path.strip_prefix("file:") {
-        let path = rest
-            .strip_prefix("//localhost/")
-            .map(|_| &rest[11..])
-            .or_else(|| rest.strip_prefix("//"))
-            .unwrap_or(rest);
-        ensure!(path.starts_with('/'), "invalid local log.file URL");
-        path
-    } else {
-        ensure!(
-            !path.split('/').next().unwrap().contains(':'),
-            "unknown log.file scheme"
-        );
-        path
-    };
-    ensure!(
-        !path.contains(['?', '#']) && crate::http::valid_encoding(path),
-        "invalid log.file URL"
-    );
-    let decoded = percent_encoding::percent_decode_str(path).decode_utf8()?;
-    ensure!(!decoded.contains('\0'), "invalid log.file");
-    Ok(decoded.into_owned())
-}
-
 enum Format {
     Pretty,
     Console,
@@ -251,7 +225,7 @@ enum Output {
     Closed,
 }
 
-type Settings = (String, rotation::Config, Buffer, Duration);
+type Settings = (Destination, rotation::Config, Buffer, Duration);
 type Counters = HashMap<(Level, &'static str), (Instant, usize)>;
 
 pub struct Logger {
@@ -267,11 +241,14 @@ pub struct Logger {
 impl Logger {
     pub fn start(&self) -> Result<()> {
         let (path, rotation, buffer, interval) = self.pending.lock().unwrap().take().unwrap();
-        let sink: Sink = match path.as_str() {
-            "" | "stderr" => Box::new(io::stderr()),
-            "stdout" => Box::new(io::stdout()),
-            _ if rotation.enabled => Box::new(rotation::Output::new(path.into(), rotation)?),
-            _ => Box::new(LocalFile(
+        let sink: Sink = match path {
+            Destination::Stderr => Box::new(io::stderr()),
+            Destination::Stdout => Box::new(io::stdout()),
+            Destination::Unregistered => anyhow::bail!("unregistered log.file scheme"),
+            Destination::File(path) if rotation.enabled => {
+                Box::new(rotation::Output::new(path, rotation)?)
+            }
+            Destination::File(path) => Box::new(LocalFile(
                 OpenOptions::new()
                     .append(true)
                     .create(true)
@@ -458,6 +435,51 @@ mod tests {
                 .collect::<Vec<_>>(),
             [1, 2, 5, 8]
         );
+    }
+
+    #[test]
+    fn rotation_preserves_filename_bytes() {
+        use std::{ffi::OsStr, io::Read, os::unix::ffi::OsStrExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(OsStr::from_bytes(b"log\xff"));
+        let unrelated = dir.path().join(OsStr::from_bytes(
+            b"log\xfe.mosdns-20000101T000000.000000000Z",
+        ));
+        fs::write(&unrelated, b"unrelated").unwrap();
+        let mut sink = rotation::Output::new(
+            path.clone(),
+            rotation::Config {
+                enabled: true,
+                max_size: 1,
+                max_backups: 1,
+                compress: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        for b in [1, 2, 3] {
+            sink.write_all(&vec![b; 600_000]).unwrap();
+        }
+        sink.flush().unwrap();
+        let backup = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .as_bytes()
+                    .starts_with(b"log\xff.mosdns-")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(backup.len(), 1);
+        assert_eq!(backup[0].extension().unwrap(), "gz");
+        let mut data = Vec::new();
+        flate2::read::GzDecoder::new(fs::File::open(&backup[0]).unwrap())
+            .read_to_end(&mut data)
+            .unwrap();
+        assert_eq!(data, vec![2; 600_000]);
+        assert_eq!(fs::read(path).unwrap(), vec![3; 600_000]);
+        assert_eq!(fs::read(unrelated).unwrap(), b"unrelated");
     }
 
     #[test]
