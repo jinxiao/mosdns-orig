@@ -88,6 +88,8 @@ Linux 集合写入直接使用 netfilter netlink，无需调用外部命令。�
 
 自动发现按以下顺序检查 `config` 文件的扩展名，找到首个文件后停止。顺序为 json、toml、yaml、yml、properties、props、prop、hcl、tfvars、dotenv、env、ini。Go 的 Viper 列出但没有解码器的 properties、props、prop、hcl、tfvars 和 ini 会导致加载失败。配置检查、启动和 include 使用相同的输入文件名规则。
 
+`include` 为一个空字符串时不加载其他文件。列表中的空字符串和 `null` 则会在进程工作目录自动查找默认配置。逗号分隔的字符串中，空分段也会触发查找。例如 `include: 'rules.yaml,'` 先加载 rules.yaml，再加载默认配置。若默认配置因此循环引用自身，加载会在超过八层时失败。
+
 YAML 支持 UTF-8 和带字节序标记（BOM）的 UTF-16 LE、UTF-16 BE。UTF-16 文件须包含完整的编码单元和代理对。请勿重复写入 BOM，Go 在这种情况下可能丢失后续键名的首字符，Rust 保留键名。JSON 和 TOML 文件请使用不带 BOM 的 UTF-8。
 
 `config conv -i config.yaml -o config.toml` 按键名排序，同一层的普通键写在子表之前。插件列表写成表数组，混合列表内的映射写成内联表。字符串优先用单引号，包含单引号或控制字符时改用双引号并转义。日期时间与同内容的字符串区分输出。TOML 不支持列表中的 null 或超出有符号 64 位范围的整数。

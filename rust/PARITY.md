@@ -245,6 +245,8 @@ X25 文本地址使用单个未加引号的字段。未转义的双引号和额�
 
 `test_config_template_bytes` 在已存在的文件上生成模板，逐字节对照六种扩展名、无后缀文件和两个隐藏文件。两端再把生成的 YAML、YML、TOML、JSON 转成 JSON，确认插件及字段取值一致。YAML、TOML 模板保存在 examples 目录。
 
+`test_config_default_include` 对照空列表项、空映射、逗号分隔的空路径、默认文件优先级、重复标签与循环引用。另验证自动发现 dotenv 后错误信息仍隐藏展开值。`test_lifecycle_log` 对照嵌套空路径的实际启动和日志中的绝对路径。
+
 `test_config_filename_reading` 对照 23 组输入文件名和内容，含隐藏文件、点号目录、大小写和不支持的后缀。`test_config_filename_writing` 对照 12 种文件名下的模板生成、YAML 与 dotenv 转换。`test_config_discovery_order` 检查 8 个候选名称与 config.yaml、config.env 共存时的优先级及显式 include。模板生成允许无扩展名，检查和启动时需要支持的扩展名。Go 写未注册编码器的格式时可能留下空文件，Rust 在打开文件前拒绝。
 
 `test_equivalent_configuration_keys` 对照九组 JSON、TOML、YAML 和 dotenv 的直接检查、include 加载和转换结果。实际启动含等值重复字段的 sequence 插件并验证 UDP 应答。大小写折叠后同名的映射忽略键顺序，列表保留元素顺序。若值冲突，Rust 仍然拒绝，避免依赖 Go 映射的遍历顺序。

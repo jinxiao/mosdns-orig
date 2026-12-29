@@ -797,7 +797,12 @@ class Parity(unittest.TestCase):
                 self.assertEqual(events[-1]["msg"], "all plugins were closed")
                 self.assertEqual(len(closing), 5)
                 return ordered, sorted(closing, key=lambda e: e["tag"])
-            for sig, explicit in ((signal.SIGTERM, True), (signal.SIGINT, False)):
+            for sig, explicit in ((signal.SIGINT, False), (signal.SIGTERM, True)):
+                if explicit:
+                    # Load config.yaml by name, then discover config.json
+                    # from a nested empty include. Compare resolved log paths.
+                    (root / "child.yaml").rename(root / "config.json")
+                    (root / "include.yaml").write_text("include: [null]\n")
                 with self.subTest(sig=sig):
                     self.assertEqual(run(GO, sig, explicit), run(RUST, sig, explicit))
 
@@ -6635,6 +6640,49 @@ date: 2026-12-01
                         self.assertEqual(p.returncode == 0, conv, p.stderr)
                         if not conv and binary == RUST:
                             self.assertFalse((dest / name).exists())
+
+    def test_config_default_include(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "sub").mkdir()
+            entry = root / "sub" / "entry.yml"
+            (root / "empty.yml").write_text("plugins: []")
+            def check(value, ok):
+                entry.write_text(json.dumps({"include": value}))
+                for binary in (GO, RUST):
+                    with self.subTest(value=value, binary=binary, expected=ok):
+                        result = subprocess.run([binary, "config", "check", "-c", entry],
+                                                cwd=root, env=ENV, timeout=4, capture_output=True)
+                        self.assertEqual(result.returncode == 0, ok, result.stderr)
+
+            for value in ("", [], {}, None):
+                check(value, True)
+            for value in ([""], [None], ",empty.yml"):
+                check(value, False)
+            # Default discovery uses the working directory, including from
+            # nested files. Require the selected file to provide a plugin.
+            (root / "config.yaml").write_text("plugins: [{tag: item, type: hosts}]")
+            (root / "sub" / "config.yaml").write_text("plugins: [")
+            (root / "use.yml").write_text("plugins: [{type: sequence, args: [{exec: '$item'}]}]")
+            for value in (["", "use.yml"], [None, "use.yml"], ",use.yml", "empty.yml,,use.yml",
+                          "empty.yml,", ["empty.yml", None]):
+                check(value, True)
+            for value in (["", ""], "empty.yml,,", [" "], [[""]], [{}], ["empty.yml,use.yml"]):
+                check(value, False)
+            (root / "config.json").write_text("{")
+            check([""], False)
+            (root / "config.json").write_text('{"include":[""]}')
+            check([None], False)
+            (root / "config.json").unlink()
+            (root / "config.yaml").unlink()
+            (root / "config.env").write_text("include=$MOSDNS_TEST_INCLUDE\n")
+            entry.write_text("include: ['']")
+            sentinel = "test-only-missing-file.yaml"
+            result = subprocess.run([RUST, "config", "check", "-c", entry], cwd=root,
+                                    env=dict(ENV, MOSDNS_TEST_INCLUDE=sentinel), timeout=4, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(b"dotenv", result.stderr)
+            self.assertNotIn(sentinel.encode(), result.stdout + result.stderr)
 
     def test_config_discovery_order(self):
         for ext in ("properties", "props", "prop", "hcl", "tfvars", "ini", "conf", "YAML"):

@@ -153,7 +153,11 @@ fn normalize(field: &str, value: &mut Value, depth: usize, in_list: bool) -> Res
             if in_list {
                 crate::cli::settings::lowercase(fields)?;
             }
-            if depth == 0 && fields.get("include").is_some_and(Value::is_null) {
+            if depth == 0
+                && fields
+                    .get("include")
+                    .is_some_and(|v| v.is_null() || v.as_mapping().is_some_and(|m| m.is_empty()))
+            {
                 fields.remove("include");
             }
             // Let serde supply struct-specific defaults for null. In

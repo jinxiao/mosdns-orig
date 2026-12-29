@@ -127,34 +127,32 @@ pub struct Options {
     pub workers: usize,
 }
 
-impl Options {
-    pub fn config(&self) -> &str {
-        if self.file.is_empty() {
-            for path in [
-                "config.json",
-                "config.toml",
-                "config.yaml",
-                "config.yml",
-                // Keep the original lookup order even for extensions
-                // listed by Viper without a decoder. A matching file
-                // must report an error rather than select a later file.
-                "config.properties",
-                "config.props",
-                "config.prop",
-                "config.hcl",
-                "config.tfvars",
-                "config.dotenv",
-                "config.env",
-                "config.ini",
-            ] {
-                if Path::new(path).is_file() {
-                    return path;
-                }
+pub fn config_path(file: &str) -> &str {
+    if file.is_empty() {
+        for path in [
+            "config.json",
+            "config.toml",
+            "config.yaml",
+            "config.yml",
+            // Keep the original lookup order even for extensions
+            // listed by Viper without a decoder. A matching file
+            // must report an error rather than select a later file.
+            "config.properties",
+            "config.props",
+            "config.prop",
+            "config.hcl",
+            "config.tfvars",
+            "config.dotenv",
+            "config.env",
+            "config.ini",
+        ] {
+            if Path::new(path).is_file() {
+                return path;
             }
-            "config.yaml"
-        } else {
-            &self.file
         }
+        "config.yaml"
+    } else {
+        file
     }
 }
 

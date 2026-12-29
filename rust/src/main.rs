@@ -357,7 +357,7 @@ fn main() -> Result<std::process::ExitCode> {
     if !options.dir.is_empty() {
         env::set_current_dir(&options.dir).context("change working directory")?;
     }
-    let config = options.config();
+    let config = cli::config_path(&options.file);
     let servers = match config::load(config, options.check) {
         Ok(v) => v,
         Err(e) => {

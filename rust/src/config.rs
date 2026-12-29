@@ -555,11 +555,13 @@ fn includes<'de, D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Vec<
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Paths {
-        List(Vec<String>),
+        List(Vec<Option<String>>),
         Text(String),
     }
     Ok(match Paths::deserialize(de)? {
-        Paths::List(v) => v,
+        // A null element becomes the zero value of a Go string. Unlike
+        // an empty scalar, an empty element requests default discovery.
+        Paths::List(v) => v.into_iter().map(Option::unwrap_or_default).collect(),
         Paths::Text(s) if s.is_empty() => vec![],
         Paths::Text(s) => s.split(',').map(str::to_owned).collect(),
     })
@@ -595,10 +597,19 @@ fn expand(
     sensitive: &mut bool,
 ) -> Result<()> {
     ensure!(depth <= 8, "maximum include depth reached");
-    for path in &cfg.include {
+    for requested in &cfg.include {
+        let path = crate::cli::config_path(requested);
         *sensitive |= crate::cli::is_dotenv(path);
         let mut child = decode::decode(crate::cli::read(path)?)?;
-        startup.push(crate::logging::Startup::Include(path.clone()));
+        let file = if requested.is_empty() {
+            std::env::current_dir()?
+                .join(path)
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            requested.clone()
+        };
+        startup.push(crate::logging::Startup::Include(file));
         expand(&mut child, depth + 1, plugins, startup, tags, sensitive)
             .with_context(|| format!("include {path}"))?;
     }
