@@ -36,7 +36,7 @@ CAA 值默认按收到的字节返回。需要复现 Go 对含反斜线的值再
 | prefer_ipv4、prefer_ipv6 | 在 sequence 中内联使用。另一地址族的查询会同时检查首选类型，发现首选记录则返回带 SOA 的空应答。原查询完成后最多再等 500 毫秒。每条规则独立缓存命中的域名 1 小时，最多 65536 条，与 fallback 共用分支数量和超时限制。 |
 | fallback | primary 和 secondary 引用此前定义的可执行插件。主分支无应答、执行失败或超过 threshold（毫秒，默认 500）时可使用备用结果。always_standby 为 true 时立即启动备用分支，仍优先等待主分支。每个查询最多启动 256 个分支，进程最多同时运行 4096 个分支，均受原查询的 5 秒期限限制。 |
 | redirect | rules 与 files 使用和 hosts 相同的匹配语法，例如 `args: {rules: ["domain:old.test new.test"]}`。后续规则使用新域名，返回时还原原问题并在答案开头插入 TTL 为 1 秒的 CNAME。嵌套改名最多 32 层，保留的每份原始查询按 8 KiB 向上取整，总计最多 256 KiB。包含反斜杠转义的目标名在规则匹配中保留原文本，跳过这些改名结果的缓存写入。 |
-| reverse_lookup | 在解析动作前调用，最多保存 size 条地址到域名的映射（默认 65536）。ttl 默认 7200 秒，也限制返回的 A 和 AAAA 记录的最大 TTL。启用 handle_ptr 时可用已保存的域名回答 PTR，TTL 为 5 秒。管理接口为 `GET /plugins/标签/?ip=192.0.2.1`。 |
+| reverse_lookup | 在解析动作前调用，最多保存 size 条地址到域名的映射（默认 65536）。ttl 默认 7200 秒，也限制返回的 A 和 AAAA 记录的最大 TTL。启用 handle_ptr 时可用已保存的域名回答 PTR，TTL 为 5 秒。管理接口为 `GET /plugins/标签/?ip=192.0.2.1`。找到映射时返回域名，未找到时返回 HTTP 200 和空正文。参数缺失或地址无效时返回 400 和纯文本诊断。 |
 | rate_limiter | 命名匹配器，默认每个客户端网段 qps 为 20，burst 为 40，mask4 为 32，mask6 为 48。可用 `matches: "!$limit"` 匹配超额查询，配合 `exec: reject 5` 拒绝。不同协议和工作线程共享同一插件的限额。 |
 | arbitrary | 从 rules 和 files 加载 DNS 区域记录，按完整域名、类型和类别查找。支持 $ORIGIN、$TTL、$GENERATE 和多行记录。每个输入的 $GENERATE 展开上限为 64 MiB，逐行按原始展开文本和转换后文本中的较大值计费。默认 TTL 为 3600，不加载 $INCLUDE。可直接使用 SPF、URI、EUI48、APL 等[记录文本](PARITY.md#arbitrary-区域记录)。示例为 `args: {rules: ["local.test. 60 IN A 192.0.2.1"]}`。 |
 | hosts | entries 和 files，默认完整匹配，可用 full:、domain:、regexp: 和 keyword:。地址记录 TTL 为 10 秒。已配置的主机缺少请求的地址族时，返回带 SOA 的空应答。 |
@@ -163,7 +163,9 @@ TCP 和 DoT 配置 enable_pipeline 为 true，或使用 tcp+pipeline:// 和 tls+
 
 关闭状态页时，回环 API 对状态页的七个 GET 路径和 POST /status/trace 返回 HTTP 200 及纯文本接口目录，省略查询参数。此时不执行追踪，不提供流程图、脚本或样式。非回环监听器关闭状态页时，这些路径仍返回 404。
 
-回环地址上，`/`、`/metrics` 和上述状态页路径使用不支持的请求方法时也返回接口目录。`HEAD` 只返回目录的响应头。目录不回显查询参数或请求正文。这项处理不覆盖插件管理和性能分析接口。
+回环地址上，`/`、`/metrics`、状态页和插件管理路径使用不支持的请求方法时也返回 HTTP 200 和接口目录，普通未知路径同样处理。`HEAD` 只返回目录的响应头，不会触发清空缓存。目录不回显查询参数或请求正文。`/debug/` 下的分析路径另行处理。非回环监听器对未找到的插件路径和不支持的方法仍返回 404 或 405。
+
+插件标签可以分层。例如标签 `team/set` 和 `team/set/` 都对应 `POST /plugins/team/set/reload`，两者不能同时挂载。反查插件标签自带尾斜杠时，请保留请求路径的尾斜杠。子插件的精确挂载优先于父级操作，例如标签 `team/flush` 会遮挡缓存 `team` 的清空接口。重载、清空和导入请求请使用目录列出的路径，勿将层级分隔符写成 `%2F`。
 
 状态页的 HTML、JavaScript 和 CSS 支持 `Range` 单段与多段字节请求。超过 200 段或各段长度之和超过文件大小时返回完整文件。嵌入的文件没有实体标签和修改时间。服务器先检查 `If-Match`，再检查 `If-None-Match`。例如前者不匹配会返回 412，前者通过后遇到 `If-None-Match: *` 会返回 304。只有这些条件允许发送内容时，带非空 `If-Range` 的范围请求才会返回完整文件。
 
@@ -272,7 +274,7 @@ MOSDNS_PPROF=1 _RJEM_MALLOC_CONF=prof:true,prof_active:true,lg_prof_sample:19 \
 
 支持与 Go 互读 ECS 分区和对应的上游作用域。跳过超过 16 KiB 的记录、问题与键不匹配或子网不一致的记录。恢复时会遵守新配置中更短的负缓存期限。切换版本前建议保留原文件备份。
 
-启用上面的 api 配置后，命名缓存可通过 `GET /plugins/标签/dump` 导出、`POST /plugins/标签/load_dump` 导入二进制快照，或用 `GET /plugins/标签/flush` 清空。导入会合并记录，解析失败时不修改缓存。请仅向受信任的客户端开放接口，任何能访问的人都能查看、注入或清空缓存。传输使用系统临时目录，每次最多同时处理两个缓存管理请求。上传和下载传输各限 120 秒，快照限制为压缩后 512 MiB、解压后 4 GiB。管理接口也支持多段标签，例如 `/plugins/team/store/dump`。
+启用上面的 api 配置后，命名缓存可通过 `GET /plugins/标签/dump` 导出、`POST /plugins/标签/load_dump` 导入二进制快照，或用 `GET /plugins/标签/flush` 清空。导入会合并记录，解析失败时返回 400 和纯文本诊断，不修改缓存。每个 gzip 数据流的文件名和注释各限 511 字节，首个数据流的文件名须为 `mosdns_cache_v3`。请仅向受信任的客户端开放接口，任何能访问的人都能查看、注入或清空缓存。传输使用系统临时目录，每次最多同时处理两个缓存管理请求。上传和下载传输各限 120 秒，快照限制为压缩后 512 MiB、解压后 4 GiB。管理接口也支持多段标签，例如 `/plugins/team/store/dump`。
 
 ### 现有完整配置
 
