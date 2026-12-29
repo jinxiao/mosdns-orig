@@ -3878,6 +3878,19 @@ class Parity(unittest.TestCase):
                                             cwd=folder, env=ENV, capture_output=True, timeout=5)
                     self.assertEqual(result.returncode == 0, valid, (binary, rule, result.stderr))
 
+    def test_cli_version(self):
+        # Build both programs with the same version, or neither with a stamp.
+        reference = subprocess.check_output([GO, "version"], env=ENV, timeout=5)
+        self.assertTrue(reference.endswith(b"\n"))
+        for binary in (GO, RUST):
+            for args in [(), ("extra",), ("--help=false",), ("--", "-h")]:
+                with self.subTest(binary=binary, args=args):
+                    proc = subprocess.run([binary, "version", *args], timeout=5, capture_output=True,
+                                          env=dict(ENV, MOSDNS_BUILD_VERSION="runtime override"))
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    self.assertEqual(proc.stdout, reference)
+                    self.assertEqual(proc.stderr, b"")
+
     def test_cli_inventory(self):
         # Check every public command path, synopsis and option spelling.
         def inventory(binary, synopses):

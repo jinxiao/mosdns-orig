@@ -348,7 +348,12 @@ pub fn parse(args: &[String]) -> Result<Option<Options>> {
                 .max(0) as usize;
             return Ok(Some(options));
         }
-        ["version"] => println!("mosdns-rust {}", env!("CARGO_PKG_VERSION")),
+        // Like Go's -X main.version, this identifies the build, not the
+        // Cargo package. Runtime environment variables must not change it.
+        ["version"] => println!(
+            "{}",
+            option_env!("MOSDNS_BUILD_VERSION").unwrap_or("dev/unknown")
+        ),
         ["config", "check"] => {
             options.check = true;
             options.file = value(opts, "config").into();
