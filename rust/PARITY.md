@@ -348,6 +348,12 @@ Go 在拼接字面量、合并相邻字符和提取公共前缀之后限制表�
 
 深层路径的原始语法树嵌套限制为 16,384 层，传给自动机编译器的中间表示树高度上限为 1,024。含代理码位时，前缀分析还单独限制语法嵌套为 1,024 层。每个深层表达式对部分字符串、分支与字符范围操作累计计费，上限为 64 MiB，另检查字面量码位的累计计数。这些限制不代表进程内存上限。极端嵌套、复杂的分支化简和编译资源限制仍可能与 Go 有差异。
 
+## Unicode 键名
+
+Go 1.27.5 的字符表为 Unicode 17。Rust 1.101 的标准库为 Unicode 18，正则库使用另一套字符表。配置键、域名规则和地理数据选择器使用逐字符小写，dotenv 导出使用逐字符大写，均保留 Go 字符表中没有大小写映射的字符。遍历 1,112,064 个 Unicode 标量，将 Rust 的大写和小写结果与 Go 的 unicode.ToUpper 和 unicode.ToLower 逐个比较，2,989 个至少有一项发生变化，两侧结果相同。升级工具链后可运行 `cargo test --locked simple_case_against_go -- --ignored` 复测。
+
+`test_simple_case_conversion` 对照 JSON 和 YAML 转为 JSON 和 dotenv 的结果，覆盖德语字母、连字、希腊语带下标的元音、大小写新增映射、嵌套路径和列表。实际导出时仍拒绝多个键变成同一个输出名。
+
 ## Unicode 正则对照
 
 Go 1.27.5 使用 Unicode 17.0，Rust regex-syntax 0.8.12 使用 Unicode 16.0。独立的[生成工具](examples/go_unicode.rs)比较两套字符范围，仅在表中保存名称与补充规则。运行时无需 Go。按 Go 的脚本全名、通用类别和别名解析正则，支持 Beria Erfe、Sidetic、Tai Yo 和 Tolong Siki。一个正则集合在转换时最多额外生成 4 MiB 语法文本。

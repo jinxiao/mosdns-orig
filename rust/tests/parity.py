@@ -4261,6 +4261,29 @@ class Parity(unittest.TestCase):
                                       env=ENV, capture_output=True, timeout=5)
                 self.assertNotEqual(proc.returncode, 0)
 
+    def test_simple_case_conversion(self):
+        groups = [
+            {"ss": "one", "ß": "two", "ﬀ": "three", "ff": "four", "ΟΣ": "five"},
+            {"ᾀ": 1, "ᾐ": 2, "ᾠ": 3, "ᾳ": 4, "ῃ": 5, "ῳ": 6, "ᾷ": 7},
+            {"\ua7dd": 1, "\u0277": 2, "\U0001df40": 3, "\U0001df41": 4},
+            {"part": {"İ": "i", "ß": "x"}, "entries": [{"ΟΣ": 1, "İ": 2}]},
+        ]
+        for data in groups:
+            for ext in ("json", "yaml"):
+                with self.subTest(group=data, ext=ext), tempfile.TemporaryDirectory() as folder:
+                    root = Path(folder)
+                    src = root / ("in." + ext)
+                    src.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                    for target in ("json", "env"):
+                        results = []
+                        for binary in (GO, RUST):
+                            out = root / (str(len(results)) + "." + target)
+                            proc = subprocess.run([binary, "config", "conv", "-i", src, "-o", out],
+                                                  env=ENV, capture_output=True, timeout=5)
+                            self.assertEqual(proc.returncode, 0, (binary, target, proc.stderr))
+                            results.append(json.loads(out.read_bytes()) if target == "json" else out.read_bytes())
+                        self.assertEqual(*results)
+
     def test_dotenv_numbers(self):
         with tempfile.TemporaryDirectory() as folder:
             def convert(raw, ext, dest):
@@ -4541,7 +4564,7 @@ class Parity(unittest.TestCase):
     def test_dotenv_sensitive_errors(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            for source in ("ss: x\nß: y", "A: x\na: y", "a: {b: x}\na_b: y"):
+            for source in ("i: x\nı: y", "A: x\na: y", "a: {b: x}\na_b: y"):
                 (root / "keys.yaml").write_text(source, encoding="utf-8")
                 proc = subprocess.run([RUST, "config", "conv", "-i", "keys.yaml", "-o", "keys.env"],
                                       env=ENV, cwd=root, capture_output=True, timeout=5)

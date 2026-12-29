@@ -414,10 +414,8 @@ pub(super) fn transcode(path: &str) -> Result<Vec<u8>> {
 fn sorted(map: &Mapping) -> Result<BTreeMap<String, &Value>> {
     let mut result = BTreeMap::new();
     for (key, value) in map {
-        let name = key
-            .as_str()
-            .context("expected a string key")?
-            .to_lowercase();
+        let key = key.as_str().context("expected a string key")?;
+        let name = crate::case::lower(key).into_owned();
         ensure!(
             result.insert(name, value).is_none(),
             "conflicting dotenv keys"
@@ -577,11 +575,11 @@ pub(super) fn encode(value: &Value, json: bool) -> Result<Vec<u8>> {
         &mut budget,
     )?;
     let mut out = Vec::new();
-    // Unicode uppercasing can merge distinct lowercase keys, e.g. ß and ss.
+    // Simple uppercasing can merge distinct keys, e.g. i and dotless ı.
     let mut emitted = std::collections::HashSet::with_capacity(fields.len());
     let mut scratch = String::new();
     for (name, val) in fields {
-        let uppercase = name.to_uppercase();
+        let uppercase = crate::case::upper(&name);
         write!(out, "{uppercase}=")?;
         ensure!(
             emitted.insert(uppercase),
@@ -654,7 +652,7 @@ mod tests {
         assert!(decode(b"api.status=true\nAPI.STATUS=false").is_err());
         let collision: Value = serde_yaml_ng::from_str("A: x\na: y").unwrap();
         assert!(encode(&collision, false).is_err());
-        let collision: Value = serde_yaml_ng::from_str("ss: x\nß: y").unwrap();
+        let collision: Value = serde_yaml_ng::from_str("i: x\nı: y").unwrap();
         assert!(encode(&collision, false).is_err());
         assert_eq!(decode(b"A=one\nA=two").unwrap()["a"], "two");
         assert!(decode(&[0xfe, 0xff, 0x41]).is_err());

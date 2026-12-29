@@ -1,6 +1,6 @@
 //! Load selected V2Ray/Xray GeoSiteList and GeoIPList groups. Decode the
 //! country code first so unselected groups never allocate rule collections.
-use crate::sets::lower;
+use crate::case::lower;
 use anyhow::{Context, Result, bail, ensure};
 use ipnet::IpNet;
 use prost::encoding::{DecodeContext, WireType, decode_key, skip_field};

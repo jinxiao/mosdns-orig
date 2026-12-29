@@ -1,5 +1,6 @@
 //! Compile domain and address lists once. Resolve nested set references at
 //! construction time, sharing each distinct index across all consumers.
+use crate::case::lower;
 use crate::regexp::Patterns;
 use crate::{
     geo::Source,
@@ -13,7 +14,6 @@ use hickory_proto::rr::RData;
 use ipnet::IpNet;
 use serde::Deserialize;
 use std::{
-    borrow::Cow,
     collections::{HashMap, HashSet},
     fs,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -64,23 +64,6 @@ struct Builder {
     domains: HashSet<String>,
     keywords: Vec<String>,
     regex: Vec<String>,
-}
-
-// Go lowercases each rune independently. The first scalar of Rust's
-// mapping also handles U+0130, whose full lowercase adds a combining dot.
-pub(crate) fn lower(value: &str) -> Cow<'_, str> {
-    if value
-        .bytes()
-        .all(|c| c.is_ascii() && !c.is_ascii_uppercase())
-    {
-        return Cow::Borrowed(value);
-    }
-    Cow::Owned(
-        value
-            .chars()
-            .map(|c| c.to_lowercase().next().unwrap())
-            .collect(),
-    )
 }
 
 pub fn normalized(raw: &str) -> String {

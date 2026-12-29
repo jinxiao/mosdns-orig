@@ -79,7 +79,7 @@ fn fold_keys(map: &mut Mapping) -> Result<Vec<(String, Value)>> {
         if key.is_ascii() {
             key.make_ascii_lowercase();
         } else {
-            key = crate::sets::lower(&key).into_owned();
+            key = crate::case::lower(&key).into_owned();
         }
         match normalized.entry(Value::String(key)) {
             Entry::Vacant(entry) => {

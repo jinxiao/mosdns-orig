@@ -18,6 +18,7 @@ macro_rules! diagnostic {
 }
 
 mod cache;
+mod case;
 mod cli;
 mod config;
 #[cfg(all(
