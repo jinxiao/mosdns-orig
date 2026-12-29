@@ -1963,7 +1963,45 @@ class Parity(unittest.TestCase):
         samples = json.loads((Path(__file__).parent / "testdata" / "zone.json").read_text())
         cases = [(int(k), b"") for k in samples if k not in ("24", "46")]
         cases.extend([(256, b"\x80\x03"), (257, b"\x80")])
-        self.compare_forwarded_fields(cases)
+        for qclass in (0, 1, 2, 3, 4, 254, 255, 32769, 65001, 65535):
+            with self.subTest(qclass=qclass):
+                self.compare_forwarded_fields(cases, qclass=qclass)
+
+    def test_short_record_class_cache(self):
+        # All entries have the same name and type. A collision can
+        # suppress an upstream request or return a sibling's TTL.
+        classes = (0, 1, 2, 3, 4, 65, 97, 254, 255, 32769, 65001, 65535)
+        with socket.socket(type=socket.SOCK_DGRAM) as up:
+            up.bind(("127.0.0.1", 0))
+            up.settimeout(2)
+            plugins = [sequence("main", "cache 1024", dict(matches="has_resp", exec="accept"),
+                                f"forward 127.0.0.1:{up.getsockname()[1]}")]
+            def check(client, addr):
+                for hit in (False, True):
+                    for i in (reversed(range(len(classes))) if hit else range(len(classes))):
+                        cls = classes[i]
+                        q = b"\x04test\0" + struct.pack("!HH", 6, cls)
+                        ttl = 120 + 60*i
+                        client.sendto(struct.pack("!6H", i, 256, 1, 0, 0, 0) + q, addr)
+                        if not hit:
+                            self.assertEqual(select.select([client, up], [], [], 2)[0], [up])
+                            req, peer = up.recvfrom(4096)
+                            self.assertEqual(req[12:12+len(q)], q)
+                            rr = struct.pack("!HHHIH", 0xc00c, 6, cls, ttl, 0)
+                            up.sendto(req[:2] + struct.pack("!5H", 0x8180, 1, 1, 0, 0) + q + rr, peer)
+                        self.assertEqual(select.select([client, up], [], [], 2)[0], [client])
+                        r = client.recv(4096)
+                        header = struct.pack("!6H", i, 0x8180, 1, 1, 0, 0) + q
+                        self.assertTrue(r.startswith(header))
+                        labels, pos = self.read_wire_name(r, len(header))
+                        self.assertEqual(labels, [b"test"])
+                        kind, actual, remaining, size = struct.unpack_from("!HHIH", r, pos)
+                        self.assertEqual((kind, actual, size), (6, cls, 20))
+                        self.assertTrue(ttl - 30 < remaining <= ttl)
+                        self.assertEqual(r[pos+10:], bytes(20))
+            for binary in (GO, RUST):
+                with self.subTest(binary=binary):
+                    resolve(binary, plugins, [], exchange=check)
 
     def test_partial_forwarded_records(self):
         # Each set gives the valid field boundaries, including the
@@ -1982,7 +2020,7 @@ class Parity(unittest.TestCase):
                 cases.append((kind, data[:size]))
         self.compare_forwarded_fields(cases, invalid)
 
-    def compare_forwarded_fields(self, cases, invalid=()):
+    def compare_forwarded_fields(self, cases, invalid=(), qclass=1):
         with socket.socket(type=socket.SOCK_DGRAM) as up:
             up.bind(("127.0.0.1", 0))
             up.settimeout(1)
@@ -1995,8 +2033,8 @@ class Parity(unittest.TestCase):
             def check(client, addr):
                 for i, (kind, body) in enumerate(cases):
                     name = b"\x04" + f"{i:04}".encode() + b"\x04test\0"
-                    q = name + struct.pack("!HH", kind, 1)
-                    rr = struct.pack("!HHHIH", 0xc00c, kind, 1, 120, len(body)) + body
+                    q = name + struct.pack("!HH", kind, qclass)
+                    rr = struct.pack("!HHHIH", 0xc00c, kind, qclass, 120, len(body)) + body
                     for hit in (0, 1):
                         client.sendto(struct.pack("!6H", i*2+hit, 256, 1, 0, 0, 0) + q, addr)
                         if not hit or i in invalid:
@@ -2015,7 +2053,7 @@ class Parity(unittest.TestCase):
                         self.assertEqual(r[pos:pos+len(owner)], owner)
                         pos += len(owner)
                         code, cls, ttl, n = struct.unpack_from("!HHIH", r, pos)
-                        self.assertEqual((code, cls, n), (kind, 1, len(r)-pos-10))
+                        self.assertEqual((code, cls, n), (kind, qclass, len(r)-pos-10))
                         self.assertTrue(0 < ttl <= 120)
                         data = r[pos+10:]
                         self.assertEqual(data, body.ljust(n, b"\0"))

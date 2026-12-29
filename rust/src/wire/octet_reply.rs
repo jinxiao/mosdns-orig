@@ -103,15 +103,11 @@ impl Query<'_> {
         if kind == 46
             || count == 0
             || self.dnssec
-            || self.qclass() != 1
             || self.raw[2] & 0x78 != 0
             // NOERROR and NXDOMAIN responses may both carry a negative
             // answer with an SOA in the authority section.
             || !matches!(word(data, 2) & 0xfa6f, 0x8000 | 0x8003)
-            || word(data, 4) != 1
-            || !data
-                .get(12..self.end)?
-                .eq_ignore_ascii_case(&self.raw[12..self.end])
+            || !self.matches_question(data)
         {
             return None;
         }
@@ -135,7 +131,7 @@ impl Query<'_> {
             // The allowlist excludes SIG, TSIG, TKEY and opaque private
             // types. Never trim a signed suffix before checking it.
             super::extra::empty_len(code)?;
-            if code == 46 || word(head, 2) != 1 {
+            if code == 46 || word(head, 2) != self.qclass() {
                 return None;
             }
             let offset = fields + 10;
@@ -354,6 +350,21 @@ mod tests {
             plain.finish(plain.records(1, rr)).len(),
             raw.len() + 32 + 11
         );
+    }
+
+    #[test]
+    fn only_fold_case_in_the_question_name() {
+        let raw = b"\0\x01\x01\0\0\x01\0\0\0\0\0\0\x04test\0\0\x41\0\x41";
+        let query = Query::parse(raw).unwrap();
+        let rr = b"\xc0\x0c\0\x41\0\x41\0\0\0\x3c\0\0";
+        let mut reply = query.records(1, rr);
+        reply[13] = b'T';
+        assert_eq!(query.finish(reply.clone()).len(), reply.len() + 2);
+        for offset in [query.end - 3, query.end - 1] {
+            let mut other = reply.clone();
+            other[offset] = 0x61;
+            assert!(query.pack_defaults(&other, 512, true).is_none());
+        }
     }
 
     #[test]
