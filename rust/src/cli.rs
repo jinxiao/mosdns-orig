@@ -64,6 +64,11 @@ pub(crate) fn yaml(data: &str) -> Result<Value> {
     yaml::parse(data, "")
 }
 
+// Preserve the reference generator's indentation, ordering and quoting.
+// Conversions always serialize the supplied settings.
+const DEFAULT_YAML: &str = include_str!("../examples/default.yaml");
+const DEFAULT_TOML: &str = include_str!("../examples/default.toml");
+
 fn write(path: &str, mut value: Value, source: Option<&str>) -> Result<()> {
     let replace = source.is_none();
     let ext = output_format(path).unwrap_or(if replace { "yaml" } else { "" });
@@ -79,10 +84,11 @@ fn write(path: &str, mut value: Value, source: Option<&str>) -> Result<()> {
     }
     ensure!(value.is_mapping(), "expected a configuration map");
     let data = match ext {
+        "yaml" | "yml" if replace => return save(path, DEFAULT_YAML.as_bytes(), None),
+        "toml" if replace => return save(path, DEFAULT_TOML.as_bytes(), None),
         "yaml" | "yml" if source.is_some_and(is_dotenv) => dotenv::yaml(&value)?,
         // Literal << keys must stay quoted when the output is read back.
-        "yaml" | "yml" if !replace => serde_saphyr::to_string(&yaml::Output::<false>(&value))?,
-        "yaml" | "yml" => serde_yaml_ng::to_string(&value)?,
+        "yaml" | "yml" => serde_saphyr::to_string(&yaml::Output::<false>(&value))?,
         "toml" => toml_time::write(&mut value)?,
         "json" => json::write(&value)?,
         "env" | "dotenv" => return save(path, &dotenv::encode(&value, json)?, source),
@@ -318,7 +324,7 @@ pub fn parse(args: &[String]) -> Result<Option<Options>> {
                     }
                     "gen" => write(
                         value(opts, "file"),
-                        serde_yaml_ng::from_str(include_str!("../examples/default.yaml"))?,
+                        serde_yaml_ng::from_str(DEFAULT_YAML)?,
                         None,
                     )?,
                     "conv" => {

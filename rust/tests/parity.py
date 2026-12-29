@@ -5483,6 +5483,29 @@ date: 2026-12-01
                     else:
                         self.assertFalse(out.exists())
 
+    def test_config_template_bytes(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            reference = None
+            for name in ("default.yaml", "default.yml", "default.toml", "default.json",
+                         "default.env", "default.dotenv", "template", ".toml", ".env"):
+                with self.subTest(name=name):
+                    templates = []
+                    for i, binary in enumerate((GO, RUST)):
+                        src = root / name
+                        src.write_bytes(b"previous template\n" * 100)
+                        subprocess.run([binary, "config", "gen", src], env=ENV,
+                                       check=True, capture_output=True, timeout=5)
+                        templates.append(src.read_bytes())
+                        if src.suffix in (".yaml", ".yml", ".toml", ".json"):
+                            out = root / f"output-{name}-{i}.json"
+                            subprocess.run([binary, "config", "conv", "-i", src, "-o", out],
+                                           env=ENV, check=True, capture_output=True, timeout=5)
+                            if reference is None:
+                                reference = json.loads(out.read_bytes())
+                            self.assertEqual(json.loads(out.read_bytes()), reference)
+                    self.assertEqual(*templates)
+
     def test_config_filename_writing(self):
         for name, gen, conv in [
             ("template", True, False), (".env", True, False), (".dotenv", True, False),
