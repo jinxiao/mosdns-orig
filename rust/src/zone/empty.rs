@@ -5,7 +5,7 @@ use anyhow::{Result, ensure};
 use domain::base::iana::Rtype;
 use std::io::BufRead;
 
-fn type_code(field: &str) -> Option<u16> {
+pub(super) fn type_code(field: &str) -> Option<u16> {
     if field.eq_ignore_ascii_case("NSAP-PTR") {
         return Some(23);
     }

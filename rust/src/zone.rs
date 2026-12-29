@@ -104,7 +104,7 @@ impl Zone {
     }
 
     fn load(zone: &mut Builders, parser: &mut Zonefile, spelling: Option<Spelling>) -> Result<()> {
-        Self::load_records(zone, parser, spelling, None)
+        Self::load_records(zone, parser, spelling, None, None)
     }
 
     fn load_records(
@@ -112,6 +112,7 @@ impl Zone {
         parser: &mut Zonefile,
         spelling: Option<Spelling>,
         mut empty_type: Option<u16>,
+        lookup: Option<&domain::base::Name<Vec<u8>>>,
     ) -> Result<()> {
         let mut wire = Vec::new();
         while let Some(entry) = parser.next_entry()? {
@@ -120,7 +121,12 @@ impl Zone {
             };
             let question = Question::new(record.owner(), record.rtype(), record.class());
             wire.clear();
-            question.compose(&mut wire)?;
+            let folded = lookup.map(|name| Question::new(name, record.rtype(), record.class()));
+            if let Some(key) = &folded {
+                key.compose(&mut wire)?;
+            } else {
+                question.compose(&mut wire)?;
+            }
             let n = wire.len() - 4;
             ensure!(
                 !matches!(word(&wire, n), 41 | 250),
@@ -163,7 +169,11 @@ impl Zone {
                 std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
                 std::collections::hash_map::Entry::Vacant(v) => {
                     let mut builder = StaticCompressor::new(vec![0; 12]);
-                    question.compose(&mut builder)?;
+                    if let Some(key) = &folded {
+                        key.compose(&mut builder)?;
+                    } else {
+                        question.compose(&mut builder)?;
+                    }
                     v.insert(Builder {
                         wire: builder,
                         count: 0,

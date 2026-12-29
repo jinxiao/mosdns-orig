@@ -7902,6 +7902,73 @@ date: 2026-12-01
                                                capture_output=True, env=ENV, timeout=5)
                             self.assertEqual(p.returncode == 0, ok, p.stderr)
 
+    def test_arbitrary_owner_spelling(self):
+        for text, label, matches in (("A", b"a", True), (r"\097", b"a", False),
+                                     (r"\A", b"a", False), (r"a\ b", b"a b", True),
+                                     (r"a\032b", b"a b", False), (r"ab\.", b"ab.", True),
+                                     (r"ab\046", b"ab.", False), ("é", "é".encode(), False),
+                                     (r"\195\169", "é".encode(), True),
+                                     (r"a\@b", b"a@b", True), ("a@b", b"a@b", False)):
+            records = (f"{text}. 10 IN A 192.0.2.1\n IN AAAA 2001:db8::1\n"
+                       f"$ORIGIN {text}.\nchild IN A 192.0.2.2\n"
+                       "$GENERATE 1-1 node$ IN A 192.0.2.$\nkeep. IN A 192.0.2.3")
+            plugins = [dict(type="arbitrary", tag="zone", args=dict(rules=[records])),
+                       sequence("main", "$zone", dict(matches="!has_resp", exec="reject 3"))]
+
+            def exchange(client, addr):
+                for prefix, code in ((b"", 1), (b"", 28), (b"\x05child", 1), (b"\x05node1", 1)):
+                    q = prefix + bytes([len(label)]) + label + b"\0" + struct.pack("!HH", code, 1)
+                    client.sendto(struct.pack("!6H", 1, 256, 1, 0, 0, 0) + q, addr)
+                    h = struct.unpack_from("!6H", client.recv(2048))
+                    self.assertEqual((h[1] & 15, h[3]), (0, 1) if matches else (3, 0), (prefix, code))
+
+            for binary in (GO, RUST):
+                with self.subTest(text=text, binary=binary):
+                    keep, = resolve(binary, plugins, [("keep", 1)], exchange=exchange)
+                    self.assertEqual(keep[-1], ((1, 1, 10, 4), socket.inet_aton("192.0.2.3")))
+
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "cfg.json"
+            for value, ok in (("typezone. ", False), ("CLASSroom.\t", False),
+                              ("typezone.", True), ("CLASSroom.;note", True), ("@", False)):
+                rule = "$ORIGIN " + value + "\n@ IN A 192.0.2.1"
+                src.write_text(json.dumps(dict(plugins=[dict(type="arbitrary", args=dict(rules=[rule]))])))
+                for binary in (GO, RUST):
+                    with self.subTest(binary=binary, rule=rule):
+                        p = subprocess.run([binary, "config", "check", "-c", src], cwd=folder,
+                                           capture_output=True, env=ENV, timeout=5)
+                        self.assertEqual(p.returncode == 0, ok, p.stderr)
+            for name in ("bad..test.", '"quoted."', r"escaped\\..name."):
+                for rule in (f"{name} A 192.0.2.1", f"$ORIGIN {name}\n@ A 192.0.2.1"):
+                    src.write_text(json.dumps(dict(plugins=[dict(type="arbitrary", args=dict(rules=[rule]))])))
+                    for binary in (GO, RUST):
+                        with self.subTest(binary=binary, rule=rule):
+                            p = subprocess.run([binary, "config", "check", "-c", src], cwd=folder,
+                                               capture_output=True, env=ENV, timeout=5)
+                            self.assertNotEqual(p.returncode, 0)
+
+    def test_arbitrary_lowercase_owner(self):
+        for text, lower in (("K", "k"), ("İ", "i"), ("AKz", "akz")):
+            records = (f"{text}. 40 IN A 192.0.2.3\n$ORIGIN {text}.\n$ORIGIN @\n"
+                       "child IN A 192.0.2.4\n IN AAAA 2001:db8::4")
+            plugins = [dict(type="arbitrary", tag="zone", args=dict(rules=[records])),
+                       sequence("main", "$zone", dict(matches="!has_resp", exec="reject 3"))]
+
+            def exchange(client, addr):
+                for prefix, kind in ((b"", 1), (b"\x05child", 1), (b"\x05child", 28)):
+                    name = prefix + bytes([len(lower)]) + lower.encode() + b"\0"
+                    q = name + struct.pack("!HH", kind, 1)
+                    client.sendto(struct.pack("!6H", 1, 256, 1, 0, 0, 0) + q, addr)
+                    reply = client.recv(2048)
+                    self.assertEqual(struct.unpack_from("!H", reply, 6), (1,))
+                    owner, pos = self.read_wire_name(reply, 12+len(q))
+                    self.assertEqual(owner, ([b"child"] if prefix else []) + [text.encode()])
+                    self.assertEqual(struct.unpack_from("!HHI", reply, pos), (kind, 1, 40))
+
+            for binary in (GO, RUST):
+                with self.subTest(binary=binary, text=text):
+                    resolve(binary, plugins, [], exchange=exchange)
+
     def test_arbitrary_zone(self):
         with tempfile.TemporaryDirectory() as folder:
             zone = Path(folder) / "data.zone"

@@ -1,5 +1,6 @@
 //! Normalize Go zone syntax before handing complete records to the parser.
 //! Normalize TTL fields and records missing a native text scanner.
+mod names;
 use super::{Builders, Zone};
 use anyhow::{Context, Result, bail, ensure};
 use domain::zonefile::inplace::Zonefile;
@@ -602,7 +603,7 @@ pub(super) fn parse(mut input: impl BufRead, zone: &mut Builders) -> Result<()> 
     let mut parser = zonefile();
     let mut record = LogicalLine::default();
     let mut generated = 0usize;
-    let mut has_owner = false;
+    let mut names = names::Names::new();
     let mut raw = String::new();
     loop {
         raw.clear();
@@ -636,6 +637,32 @@ pub(super) fn parse(mut input: impl BufRead, zone: &mut Builders) -> Result<()> 
                 }
             }
         }
+        if line.starts_with('$') {
+            let mut fields = line.as_str();
+            if next_field(&mut fields).is_some_and(|key| key.eq_ignore_ascii_case("$ORIGIN"))
+                && let Some(field) = next_field(&mut fields)
+            {
+                let blank = !fields.is_empty();
+                let lf = terminated && !record.trailing_comment;
+                let numeric = field
+                    .get(..4)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("TYPE"));
+                // At a blank the lexer also tries to parse every
+                // TYPE/CLASS prefix as a number, including invalid ones.
+                let class_prefix = field
+                    .get(..5)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("CLASS"));
+                let reserved = if blank {
+                    numeric
+                        || class_prefix
+                        || is_class(field)
+                        || super::empty::type_code(field).is_some()
+                } else {
+                    lf && !numeric && super::empty::type_code(field).is_some()
+                };
+                ensure!(!reserved, "expected origin name");
+            }
+        }
         if !terminated && !record.commented && incomplete_header(line, &parser)? {
             break;
         }
@@ -649,6 +676,7 @@ pub(super) fn parse(mut input: impl BufRead, zone: &mut Builders) -> Result<()> 
             // own default TTL and does not change the parent's last owner.
             Zone::load(zone, &mut parser, None)?;
             let mut child = zonefile();
+            let mut child_names = names.child();
             if let Ok(origin) = parser.origin() {
                 child.set_origin(origin);
             }
@@ -663,34 +691,42 @@ pub(super) fn parse(mut input: impl BufRead, zone: &mut Builders) -> Result<()> 
                 .context("missing template")?;
             for n in range(spec)? {
                 let rr = expand(template.trim_start(), n)?;
+                let (rr, keep) = child_names.prepare(&rr)?;
+                if !keep || child_names.lookup.is_some() {
+                    Zone::load(zone, &mut child, None)?;
+                }
                 // Charge the larger representation. In particular sparse
                 // CSYNC bitmaps can be much larger than the input tokens.
                 let (size, spelling) = header(&rr, &mut child)?;
                 generated = generated.saturating_add(size);
                 ensure!(generated <= 64 << 20, "$GENERATE exceeds 64 MiB");
-                if spelling.is_some() {
-                    Zone::load(zone, &mut child, spelling)?;
+                if !keep {
+                    Zone::load(&mut Builders::new(), &mut child, spelling)?;
+                } else if spelling.is_some() || child_names.lookup.is_some() {
+                    Zone::load_records(
+                        zone,
+                        &mut child,
+                        spelling,
+                        None,
+                        child_names.lookup.as_ref(),
+                    )?;
                 }
             }
             Zone::load(zone, &mut child, None)?;
         } else {
-            let unnamed = !has_owner && line.starts_with([' ', '\t']) && !line.trim().is_empty();
-            // Until the first explicit owner, Go stores indented records
-            // under the empty string. No query, even for ".", can match it.
-            // Validate through the normal loader and retain the parser's
-            // TTL state, but never insert the temporary owner in the zone.
+            let (line, keep) = names.prepare(line)?;
+            let line = line.as_ref();
+            // Validate unmatchable records and retain their TTL and
+            // owner state without inserting them under another spelling.
             let mut ignored;
-            let owned;
-            let (line, target) = if unnamed {
+            if !keep || names.lookup.is_some() {
                 Zone::load(zone, &mut parser, None)?;
-                owned = format!(".{line}");
-                ignored = Builders::new();
-                (owned.as_str(), &mut ignored)
+            }
+            let target = if keep {
+                &mut *zone
             } else {
-                if !line.is_empty() && !line.starts_with([' ', '\t', '$']) {
-                    has_owner = true;
-                }
-                (line.as_str(), &mut *zone)
+                ignored = Builders::new();
+                &mut ignored
             };
             if let Some((prefix, code)) = super::empty::record(
                 line,
@@ -705,12 +741,13 @@ pub(super) fn parse(mut input: impl BufRead, zone: &mut Builders) -> Result<()> 
                 // Isolate the generated record from any pending raw input.
                 Zone::load(target, &mut parser, None)?;
                 header(&format!(r"{prefix}TYPE{code} \# 0"), &mut parser)?;
-                Zone::load_records(target, &mut parser, None, Some(code))?;
+                Zone::load_records(target, &mut parser, None, Some(code), names.lookup.as_ref())?;
             } else {
                 let (_, spelling) = header(line, &mut parser)?;
                 // Flush on a saved spelling so it always belongs to the last
                 // record, even with directives and raw TYPE records intermixed.
-                if unnamed
+                if !keep
+                    || names.lookup.is_some()
                     || spelling.is_some()
                     || line
                         .split_ascii_whitespace()
@@ -718,7 +755,7 @@ pub(super) fn parse(mut input: impl BufRead, zone: &mut Builders) -> Result<()> 
                         .is_some_and(|s| s.eq_ignore_ascii_case("$ORIGIN"))
                 {
                     // Resolve relative names for extra record scanners as well.
-                    Zone::load(target, &mut parser, spelling)?;
+                    Zone::load_records(target, &mut parser, spelling, None, names.lookup.as_ref())?;
                 }
             }
         }
