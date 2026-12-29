@@ -3650,6 +3650,58 @@ class Parity(unittest.TestCase):
             for n in (32766, 32767):
                 compare(("K=" + "é"*n).encode("utf-16"), ok=(n == 32766))
 
+    def test_dotenv_bom_decoding(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            def compare(raw, expected):
+                src = root / "input.dotenv"
+                src.write_bytes(raw)
+                for binary in (GO, RUST):
+                    out = root / "converted.json"
+                    result = subprocess.run([binary, "config", "conv", "-i", src, "-o", out],
+                                            capture_output=True, timeout=5, env=ENV)
+                    self.assertEqual(result.returncode == 0, expected is not None,
+                                     (binary, len(raw), raw[:10]))
+                    self.assertEqual(out.exists(), expected is not None)
+                    if expected is not None:
+                        self.assertEqual(json.loads(out.read_bytes()), {"k": expected})
+                        if binary == RUST:
+                            self.assertFalse(out.stat().st_mode & 0o077)
+                        out.unlink()
+
+            # A BOM selects a Unicode decoder before scanning lines.
+            for data, value in [(b"\xff", "�"), (b"\xf0\x90", "�"), (b"\xe1\x80a", "�a"),
+                                (b"\xed\xa0\x80", "���"), (b"\xc0\xaf", "��"),
+                                (b"\xf0\x9f\x98\x80", "😀"), (b"\xf4\x90\x80\x80", "����")]:
+                compare(b"\xef\xbb\xbfK=" + data, value)
+            for prefix, order in [(b"\xff\xfe", "little"), (b"\xfe\xff", "big")]:
+                def units(*values):
+                    return b"".join(n.to_bytes(2, order) for n in values)
+                start = prefix + units(75, 61)
+                for values, expected in [
+                    ([0xd83d, 0xde00], "😀"), ([0xd800], "�"), ([0xdc00], "�"),
+                    ([0xdc00, 0xdc00], "�"), ([0xdc00, 0xdc00, 0xdc00], "��"),
+                    ([0xd800, 0xd83d, 0xde00], "�😀"), ([0xdc00, 0xd83d, 0xde00], "�😀"),
+                    ([0xd800, 65], "�A"), ([65, 0xdd00, 66], "A�B"),
+                ]:
+                    compare(start + units(*values), expected)
+                compare(start + b"x", "�")
+                compare(start + units(0xd800) + b"x", "��")
+                compare(start + units(0xd800, 13, 10, 35, 0xdc00), "�")
+                compare(start + units(65)*65530 + units(0xd800), "A"*65530 + "�")
+                compare(start + units(65)*65531 + units(0xd800), "A"*65531 + "�")
+                compare(start + units(65)*65532 + units(0xd800), None)
+                compare(start + units(65)*65531 + units(0xfffd), None)
+                compare(start + units(65)*65531 + units(0xdc00, 0xdc00), None)
+                compare(start + units(65)*65531 + b"x", "A"*65531 + "�")
+                compare(start + units(65)*65531 + units(0xd800, 10), None)
+            compare(b"\xef\xbb\xbfK=" + b"A"*65530 + b"\xe1\x80", "A"*65530 + "�")
+            compare(b"\xef\xbb\xbfK=" + b"A"*65531 + b"\xe1\x80", "A"*65531 + "�")
+            compare(b"\xef\xbb\xbfK=" + b"A"*65532 + b"\xe1\x80", None)
+            compare(b"\xef\xbb\xbfK=" + b"A"*65531 + b"\xff", None)
+            compare(b"\xef\xbb\xbfK=" + b"A"*65530 + b"\xe1Z", "A"*65530 + "�Z")
+            compare(b"\xef\xbb\xbfK=" + b"A"*65534 + b"\nK=\xe1", None)
+
     def test_dotenv_runtime(self):
         for binary in (GO, RUST):
             result = resolve(binary, [sequence("main", "black_hole 192.0.2.71")],

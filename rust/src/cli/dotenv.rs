@@ -59,22 +59,55 @@ fn expand(value: &str, previous: &BTreeMap<String, String>, budget: &mut usize) 
     Ok(result)
 }
 
-fn text(bytes: &[u8]) -> Result<Cow<'_, str>> {
+// The second result records whether the decoder has pending input at EOF.
+// transform.Reader returns those final decoded bytes and EOF together.
+fn text(bytes: &[u8]) -> Result<(Cow<'_, str>, bool)> {
     match bytes {
         [0xff, 0xfe, rest @ ..] | [0xfe, 0xff, rest @ ..] => {
             let (pairs, extra) = rest.as_chunks::<2>();
-            ensure!(extra.is_empty(), "incomplete UTF-16 data");
             let decode = if bytes[0] == 0xff {
                 u16::from_le_bytes
             } else {
                 u16::from_be_bytes
             };
-            let units: Vec<_> = pairs.iter().copied().map(decode).collect();
-            Ok(Cow::Owned(String::from_utf16(&units)?))
+            let mut units = pairs.iter().copied().map(decode).peekable();
+            let mut result = String::with_capacity(pairs.len());
+            let mut pending = !extra.is_empty();
+            while let Some(unit) = units.next() {
+                let surrogate = (0xd800..=0xdfff).contains(&unit);
+                pending |= surrogate && units.peek().is_none();
+                // x/text consumes a following low surrogate even after
+                // another low surrogate, producing one replacement in
+                // that case. An unpaired high leaves its successor intact.
+                let code = if surrogate
+                    && let Some(low) = units.next_if(|v| (0xdc00..=0xdfff).contains(v))
+                    && unit <= 0xdbff
+                {
+                    0x10000 + ((u32::from(unit) - 0xd800) << 10) + u32::from(low - 0xdc00)
+                } else {
+                    u32::from(unit)
+                };
+                result.push(char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER));
+            }
+            if !extra.is_empty() {
+                result.push(char::REPLACEMENT_CHARACTER);
+            }
+            Ok((Cow::Owned(result), pending))
         }
-        _ => Ok(Cow::Borrowed(std::str::from_utf8(
-            bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes),
-        )?)),
+        // A BOM selects the x/text decoder, which replaces each maximal
+        // invalid subsequence before gotenv measures the physical line.
+        [0xef, 0xbb, 0xbf, rest @ ..] => {
+            // x/text waits for the entire sequence before checking its
+            // continuation bytes. Even a malformed tail can be pending.
+            let pending = rest.iter().rev().take(3).enumerate().any(|(i, b)| match b {
+                0xc2..=0xdf => i == 0,
+                0xe0..=0xef => i < 2,
+                0xf0..=0xf4 => true,
+                _ => false,
+            });
+            Ok((String::from_utf8_lossy(rest), pending))
+        }
+        _ => Ok((Cow::Borrowed(std::str::from_utf8(bytes)?), false)),
     }
 }
 
@@ -105,7 +138,7 @@ fn open_quote(line: &str) -> Option<char> {
     Some(quote)
 }
 
-fn physical_lines(mut source: &str) -> impl Iterator<Item = Result<&str>> {
+fn physical_lines(mut source: &str, pending: bool) -> impl Iterator<Item = Result<&str>> {
     std::iter::from_fn(move || {
         if source.is_empty() {
             return None;
@@ -117,8 +150,11 @@ fn physical_lines(mut source: &str) -> impl Iterator<Item = Result<&str>> {
             [b'\r', b'\n', ..] => &rest[2..],
             _ => &rest[1..],
         };
+        // A full scanner buffer still yields a final unterminated
+        // token if the read that filled it also signaled EOF.
+        let limit = MAX_LINE + usize::from(rest.is_empty() && pending);
         Some(
-            (line.len() <= MAX_LINE)
+            (line.len() <= limit)
                 .then_some(line)
                 .context("dotenv line too long"),
         )
@@ -127,8 +163,8 @@ fn physical_lines(mut source: &str) -> impl Iterator<Item = Result<&str>> {
 
 fn decode(bytes: &[u8]) -> Result<Value> {
     ensure!(bytes.len() <= MAX_BYTES, "dotenv file too large");
-    let source = text(bytes)?;
-    let mut lines = physical_lines(&source).enumerate();
+    let (source, pending) = text(bytes)?;
+    let mut lines = physical_lines(&source, pending).enumerate();
     let mut env = BTreeMap::new();
     let mut budget = MAX_BYTES;
     let mut paths = 0;
