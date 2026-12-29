@@ -452,11 +452,19 @@ fn class(
         chars.next();
         out.push('^');
     }
+    // Go collapses repeated occurrences of the same code point to a
+    // singleton, including a range whose endpoints are identical.
+    let mut singleton = None;
     let mut first = true;
     loop {
         let rest = chars.as_str();
         if !first && rest.starts_with(']') {
             chars.next();
+            if let Some(value) = singleton {
+                out.truncate(start + 1);
+                markers.push((out.len(), value));
+                out.push_str(SURROGATE);
+            }
             if !fixed.is_empty() {
                 return merge_fixed(out, start, &fixed);
             }
@@ -464,6 +472,7 @@ fn class(
             return Ok(());
         }
         let single = first && out.len() == start + 1;
+        let prior = singleton.take();
         first = false;
         if *posix && let Some(group) = rest.strip_prefix("[:") {
             if let Some((name, tail)) = group.split_once(":]") {
@@ -524,12 +533,13 @@ fn class(
         let low = char::from_u32(lo).unwrap_or('\u{e000}');
         let high = char::from_u32(hi).unwrap_or('\u{d7ff}');
         if low > high {
-            out.push_str(if single && lo == hi && chars.as_str().starts_with(']') {
-                markers.push((out.len(), lo));
-                SURROGATE
-            } else {
-                r"[^\p{Any}]"
-            });
+            if lo == hi && (single || prior == Some(lo)) {
+                singleton = Some(lo);
+            }
+            // Keep the empty set if any other member follows.
+            if prior.is_none() || singleton.is_none() {
+                out.push_str(r"[^\p{Any}]");
+            }
         } else {
             if lo != low as u32 || hi != high as u32 {
                 out.push_str(r"[^\p{Any}]");

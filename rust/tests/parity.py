@@ -4809,6 +4809,18 @@ $GENERATE 1-2 new$ A (
         cases.append((r"^\x{d800}"+r"\pL"*210+"$", "�"+"a"*210))
         self.compare_surrogate_cases(cases)
 
+    def test_surrogate_class_duplicates(self):
+        high, low = r"\x{d800}", r"\x{dc00}"
+        members = [high, high*2, high+"-"+high+high, high*2+"-"+high, high*4,
+                   high+low, low+high, high+"-"+low, "^"+high*2, high+"a", "a"+high,
+                   high*2+"a", "a"+high*2, high+r"\p{Cs}"]
+        cases = [(prefix+"["+item+"]"+end, value)
+                 for item in members
+                 for prefix, value in [("^", "�"), ("(?i)^", "�"), ("^a", "a�"),
+                                       ("^(x)?", "�"), ("^"+high, "��"), ("", "�")]
+                 for end in ["$", "?$"]]
+        self.compare_surrogate_cases(cases)
+
     def test_surrogate_regexp_prefix(self):
         # Python strings here contain escaped code points in patterns
         # and actual U+FFFD characters in the values matched by the rule.
