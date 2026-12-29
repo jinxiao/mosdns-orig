@@ -567,6 +567,17 @@ fn includes<'de, D: serde::Deserializer<'de>>(de: D) -> std::result::Result<Vec<
     })
 }
 
+// Go assigns the zero value of string to a null list element. Keep
+// every element in place: list length can determine how it is validated.
+pub(crate) fn strings_with_nulls<'de, D: serde::Deserializer<'de>>(
+    de: D,
+) -> Result<Vec<String>, D::Error> {
+    Ok(Vec::<Option<String>>::deserialize(de)?
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect())
+}
+
 pub fn string_list<'de, D: serde::Deserializer<'de>>(
     de: D,
 ) -> std::result::Result<Vec<String>, D::Error> {

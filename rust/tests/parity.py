@@ -9542,6 +9542,37 @@ $GENERATE 1-2 new$ A (
                         if binary == RUST:
                             self.assertNotIn(b"private", p.stdout + p.stderr)
 
+    def test_upstream_null_dial_address(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for ext in ("yaml", "json"):
+                path = Path(folder) / ("config." + ext)
+                for value, valid in ((None, True), ([None], True), ([""], True), ([], False),
+                                     ([None, None], False), ([None, "127.0.0.1"], False),
+                                     (["127.0.0.1", None], False)):
+                    up = dict(addr="127.0.0.1:5300", dial_addr=value)
+                    path.write_text(json.dumps(dict(plugins=[dict(type="forward", args=dict(upstreams=[up]))])))
+                    for binary in (GO, RUST):
+                        with self.subTest(binary=binary, ext=ext, value=value):
+                            p = subprocess.run([binary, "config", "check", "-c", path],
+                                               capture_output=True, env=ENV, timeout=4)
+                            self.assertEqual(p.returncode == 0, valid, p.stderr)
+        with socket.socket(type=socket.SOCK_DGRAM) as upstream:
+            upstream.bind(("127.0.0.1", 0))
+            upstream.settimeout(2)
+            address = "127.0.0.1:%d" % upstream.getsockname()[1]
+            def exchange(client, dest):
+                question = b"\x04test\0\0\1\0\1"
+                client.sendto(struct.pack("!6H", 42, 256, 1, 0, 0, 0) + question, dest)
+                packet, peer = upstream.recvfrom(2048)
+                self.assertEqual(packet[12:12+len(question)], question)
+                reply = struct.pack("!5H", 0x8183, 1, 0, 0, 0) + question
+                upstream.sendto(packet[:2] + reply, peer)
+                self.assertEqual(client.recv(2048), struct.pack("!H", 42) + reply)
+            for binary in (GO, RUST):
+                opts = dict(upstreams=[dict(addr=address, dial_addr=[None])])
+                resolve(binary, [dict(type="forward", tag="up", args=opts),
+                                 sequence("main", "$up")], [], exchange=exchange)
+
     def test_upstream_address_parsing(self):
         cases = [dict(addr=v) for v in [
             "udp://[::1%25lo]:5353", "udp://[::1%lo]:5353", "[fe80::1%25lo]:53",

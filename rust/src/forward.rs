@@ -68,7 +68,7 @@ pub struct Options {
 #[serde(untagged)]
 enum Addresses {
     One(String),
-    Many(Vec<String>),
+    Many(#[serde(deserialize_with = "crate::config::strings_with_nulls")] Vec<String>),
 }
 
 enum Endpoint {
