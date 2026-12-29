@@ -363,6 +363,7 @@ impl Cache {
                     (
                         k.clone(),
                         e.wire.clone(),
+                        e.spellings.clone(),
                         e.scope.clone(),
                         e.saved,
                         Duration::from_nanos(e.retain_ns),
@@ -373,7 +374,7 @@ impl Cache {
             // seconds does not shave a second off each restore/save cycle.
             let mono = Instant::now();
             let wall = SystemTime::now().duration_since(UNIX_EPOCH)?;
-            for (key, msg, scope, saved, retain) in snapshot {
+            for (key, msg, spellings, scope, saved, retain) in snapshot {
                 let age = mono.saturating_duration_since(saved);
                 if age >= retain {
                     continue;
@@ -382,7 +383,14 @@ impl Cache {
                 let saved = stored.as_secs() as i64;
                 let key = dump_key(&key);
                 let lifetime = msg.lifetime;
-                let mut msg = msg.message().to_vec();
+                // Bit 2 records the original DO flag even though cached
+                // messages have their OPT removed. Do not rewrite such data.
+                let packed = if key[0] & 4 == 0 && word(&key, 1) == 256 {
+                    crate::wire::pack_uri(msg.message(), spellings.as_deref())
+                } else {
+                    None
+                };
+                let mut msg = packed.unwrap_or_else(|| msg.message().to_vec());
                 if let Some(scope) = scope {
                     let count = word(&msg, 10) + 1;
                     msg[10..12].copy_from_slice(&count.to_be_bytes());

@@ -848,6 +848,75 @@ class Parity(unittest.TestCase):
                     self.assertIn(";; ANSWER SECTION:", expected[i*2+1])
                     self.assertEqual(actual[i*2:i*2+2], expected[i*2:i*2+2])
 
+    def test_uri_mixed_sources(self):
+        rules = [r'dst.test. 60 IN URI 1 2 "a\\b"',
+                 r'dst.test. 60 IN TYPE256 \# 8 000100025c303937']
+        for writer, reader in [(GO, GO), (RUST, GO), (GO, RUST), (RUST, RUST)]:
+            with self.subTest(writer=writer, reader=reader), tempfile.TemporaryDirectory() as folder:
+                path = str(Path(folder) / "mixed.dump")
+                def plugins(last):
+                    return [dict(type="cache", tag="store", args=dict(dump_file=path)),
+                            dict(type="arbitrary", tag="zone", args=dict(rules=rules)),
+                            dict(type="redirect", tag="alias", args=dict(rules=["src.test dst.test"])),
+                            sequence("main", "$alias", "$store", dict(matches="has_resp", exec="accept"), last)]
+                def check(client, addr, restored):
+                    for host in (b"dst", b"src", b"dst"):
+                        question = b"\x03" + host + b"\x04test\0\x01\0\0\x01"
+                        packet = struct.pack("!6H", 9, 256, 1, 0, 0, 0) + question
+                        client.sendto(packet, addr)
+                        reply = client.recv(4096)
+                        header = struct.pack("!6H", 9, 0x8180, 1, 2 + (host == b"src"), 0, 0)
+                        self.assertTrue(reply.startswith(header + question), reply)
+                        for raw in (b"ab" if restored else br"a\b", b"a"):
+                            data = b"\0\x01\0\x02" + raw
+                            self.assertIn(struct.pack("!H", len(data)) + data, reply)
+                resolve(writer, plugins("$zone"), [], exchange=lambda c,a: check(c,a,False), dump_path=path)
+                resolve(reader, plugins("reject 5"), [], exchange=lambda c,a: check(c,a,True))
+
+    def test_uri_response_octets(self):
+        # Go stores original targets in memory but packs them on both output
+        # and dump. Restoring a dump therefore consumes one escape layer.
+        opt = bytes.fromhex("00002904b0000000000000")
+        prefix = b"\x00\x5c\x01\x02"
+        cases = [
+            (br"https://h.test/\097", b"https://h.test/a", b"https://h.test/a"),
+            (br"urn:a\\097", br"urn:a\097", b"urn:aa"),
+            (br"urn:a\000\255\z", b"urn:a\0\xffz", b"urn:a\0\xffz"),
+            (b"urn:a\\", b"urn:a", b"urn:a"), (b"urn:a", b"urn:a", b"urn:a"),
+        ]
+        for writer, reader in [(GO, GO), (RUST, GO), (GO, RUST), (RUST, RUST)]:
+            with self.subTest(writer=writer, reader=reader), tempfile.TemporaryDirectory() as folder, \
+                    socket.socket(type=socket.SOCK_DGRAM) as up:
+                up.bind(("127.0.0.1", 0))
+                up.settimeout(2)
+                path = str(Path(folder) / "uri.dump")
+                def plugins(last):
+                    return [dict(type="cache", tag="store", args=dict(dump_file=path)),
+                            dict(type="redirect", tag="alias", args=dict(rules=[f"{c}.src.test {c}.dst.test" for c in "abcde"])),
+                            sequence("main", "$alias", "$store", dict(matches="has_resp", exec="accept"), last)]
+                def check(client, addr, restored):
+                    for i, (raw, once, twice) in enumerate(cases):
+                        for seq, (host, extra) in enumerate([(b"dst", b""), (b"dst", opt), (b"src", b"")]):
+                            name = b"\x01" + bytes([97+i]) + b"\x03" + host + b"\x04test\0"
+                            question = name + struct.pack("!HH", 256, 1)
+                            packet = struct.pack("!6H", seq, 256, 1, 0, 0, bool(extra)) + question + extra
+                            client.sendto(packet, addr)
+                            if not restored and seq == 0:
+                                query, peer = up.recvfrom(4096)
+                                self.assertEqual(query[12:12+len(question)], question)
+                                answer = query[:2] + struct.pack("!5H", 0x8180, 1, 1, 0, 0) + question
+                                rr = struct.pack("!HHHIH", 0xc00c, 256, 1, 120, len(prefix+raw))
+                                up.sendto(answer + rr + prefix + raw, peer)
+                            reply = client.recv(4096)
+                            header = struct.pack("!6H", seq, 0x8180, 1, 1 + (host == b"src"), 0, bool(extra))
+                            self.assertTrue(reply.startswith(header + question), reply)
+                            body = prefix + (twice if restored else once)
+                            self.assertTrue(reply.endswith(struct.pack("!H", len(body)) + body + extra), reply)
+                    self.assertFalse(select.select([up], [], [], .02)[0])
+                forward = f"forward 127.0.0.1:{up.getsockname()[1]}"
+                resolve(writer, plugins(forward), [], exchange=lambda c,a: check(c,a,False), dump_path=path)
+                resolve(reader, plugins("reject 5"), [], exchange=lambda c,a: check(c,a,True))
+
     def test_caa_tag_octets(self):
         # The resolver relays properties without interpreting tag syntax.
         # Include tags outside the issuer parser's ASCII / 15 byte limit.

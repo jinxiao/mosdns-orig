@@ -5,6 +5,7 @@ pub(crate) mod extra;
 mod octet_reply;
 pub(crate) use decode::decode_message;
 use hickory_proto::op::{Edns, Message, MessageType, OpCode};
+pub(crate) use octet_reply::pack_uri;
 use std::{borrow::Cow, net::IpAddr};
 
 pub fn word(b: &[u8], at: usize) -> u16 {
@@ -865,6 +866,12 @@ impl<'a> Query<'a> {
             return short;
         }
         out[..2].copy_from_slice(&self.raw[..2]);
+        if self.qtype() == 256
+            && !self.dnssec
+            && let Some(packed) = pack_uri(&out, spellings)
+        {
+            return packed;
+        }
         out
     }
     pub fn validate(&self, data: &[u8], sent: &[u8]) -> Option<Reply> {

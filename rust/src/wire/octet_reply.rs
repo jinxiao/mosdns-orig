@@ -6,6 +6,70 @@ use std::sync::LazyLock;
 pub(super) static GO_CAA: LazyLock<bool> =
     LazyLock::new(|| std::env::var_os("MOSDNS_GO_CAA").is_some_and(|v| v == "1"));
 
+// Go's URI target is a raw octet string in memory. Apply its escape
+// decoding once when serializing for the client or a cache snapshot.
+// Only called for validated URI replies without a client DO flag.
+// Re-encode names so any pointers following a shorter target stay valid.
+#[cold]
+pub(crate) fn pack_uri(data: &[u8], spellings: Option<&crate::zone::Spellings>) -> Option<Vec<u8>> {
+    use hickory_proto::rr::{DNSClass, RData, rdata::NULL};
+    if !data.contains(&b'\\')
+        || word(data, 2) & 0xfa6f != 0x8000
+        || word(data, 8) != 0
+        || word(data, 10) > 1
+        || (word(data, 10) == 1 && !data.ends_with(b"\0\0\x29\x04\xb0\0\0\0\0\0\0"))
+    {
+        return None;
+    }
+    let mut msg = super::decode_message(data).ok()?;
+    if !msg.signature().is_empty() || !msg.additionals().is_empty() {
+        return None;
+    }
+    let [question] = msg.queries() else {
+        return None;
+    };
+    if u16::from(question.query_type()) != 256 || question.query_class() != DNSClass::IN {
+        return None;
+    }
+    let mut changed = false;
+    let mut saved = spellings.into_iter().flatten().peekable();
+    let mut ordinal = 0;
+    for record in msg.answers_mut() {
+        if record.dns_class() != DNSClass::IN {
+            return None;
+        }
+        match record.data_mut() {
+            RData::CNAME(_) => (),
+            RData::Unknown { code, rdata } if u16::from(*code) == 256 => {
+                // Text targets were unescaped by the zone scanner. A
+                // sibling RFC 3597 record still carries the original wire
+                // bytes. Ignore any CNAME prepended by a redirect.
+                let local = saved.next_if(|(i, _)| *i == ordinal);
+                ordinal += 1;
+                if matches!(local, Some((_, crate::zone::Spelling::Uri(_)))) {
+                    continue;
+                }
+                let (prefix, raw) = rdata.anything().split_at_checked(4)?;
+                if raw.len() > 1025 {
+                    return None;
+                }
+                if raw.contains(&b'\\') {
+                    let mut body = prefix.to_vec();
+                    body.extend(escaped_octets(raw).map(|(b, _)| b));
+                    *rdata = NULL::with(body);
+                    changed = true;
+                }
+            }
+            _ => return None,
+        }
+    }
+    if !changed {
+        return None;
+    }
+    let packed = super::encode_reply(&mut msg).ok()?;
+    (packed.len() <= data.len() && packed[4..12] == data[4..12]).then_some(packed)
+}
+
 impl Query<'_> {
     // Only rewrite complete unsigned IN RRsets with owners pointing at the
     // question. Later records cannot depend on offsets in an earlier RDATA.
@@ -83,6 +147,38 @@ impl Query<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uri_packing_is_atomic_and_skips_authenticated_data() {
+        let raw = b"\0\x01\x01\0\0\x01\0\0\0\0\0\0\x04test\0\x01\0\0\x01";
+        let q = Query::parse(raw).unwrap();
+        let rr = b"\xc0\x0c\x01\0\0\x01\0\0\0\x3c\0\x08\0\x5c\0\x01\\097";
+        let reply = q.records(1, rr);
+        assert!(
+            pack_uri(&reply, None)
+                .unwrap()
+                .ends_with(b"\0\x05\0\x5c\0\x01a")
+        );
+        let mut ad = reply.clone();
+        ad[3] |= 0x20;
+        assert!(pack_uri(&ad, None).is_none());
+        let mut client = raw.to_vec();
+        client[11] = 1;
+        client.extend_from_slice(b"\0\0\x29\x04\xb0\0\0\x80\0\0\0");
+        let dnssec = Query::parse(&client).unwrap();
+        let original = dnssec.records(1, rr);
+        assert!(
+            dnssec
+                .finish(original)
+                .ends_with(&[rr.as_slice(), &client[22..]].concat())
+        );
+        assert!(pack_uri(&dnssec.records(1, rr), None).is_none());
+        for kind in [1u16, 24, 46, 250, 257] {
+            let mut records = rr.repeat(2);
+            records[rr.len() + 2..rr.len() + 4].copy_from_slice(&kind.to_be_bytes());
+            assert!(pack_uri(&q.records(2, &records), None).is_none());
+        }
+    }
 
     #[test]
     fn octet_limits_and_malformed_isdn() {
