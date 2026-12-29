@@ -1,7 +1,7 @@
 //! Go's final packer supplies an omitted ISDN subaddress. Its legacy CAA
 //! value escaping is opt-in because it changes certificate policy text.
 use super::{Query, escaped_octets, word};
-use std::sync::LazyLock;
+use std::{borrow::Cow, sync::LazyLock};
 
 pub(super) static GO_CAA: LazyLock<bool> =
     LazyLock::new(|| std::env::var_os("MOSDNS_GO_CAA").is_some_and(|v| v == "1"));
@@ -70,6 +70,40 @@ pub(crate) fn pack_uri(data: &[u8], spellings: Option<&crate::zone::Spellings>) 
     (packed.len() <= data.len() && packed[4..12] == data[4..12]).then_some(packed)
 }
 
+// Go stores the set of types rather than each bitmap's wire width.
+// Return the bitmap after the fixed/literal prefix. Never move an
+// opaque name pointer when the surrounding packet is re-encoded.
+fn type_bitmap(kind: u16, body: &[u8]) -> Option<&[u8]> {
+    match kind {
+        30 | 47 => {
+            let mut src = octseq::parse::Parser::from_ref(body);
+            domain::base::Name::parse(&mut src).ok()?;
+            body.get(src.pos()..)
+        }
+        50 => Some(super::extra::nsec3_tail(body)?.1),
+        62 => body.get(6..),
+        _ => None,
+    }
+}
+
+// Allocate only after finding the first redundant octet. Invalid
+// windows do not produce partially rewritten record data.
+fn compact_bitmap<'a>(body: &'a [u8], bitmap: &[u8]) -> Option<Cow<'a, [u8]>> {
+    let mut start = body.len() - bitmap.len();
+    let mut out = None;
+    super::extra::windows(bitmap, |number, block| {
+        if out.is_some() || block.last() == Some(&0) {
+            let dst = out.get_or_insert_with(|| body[..start].to_vec());
+            if let Some(last) = block.iter().rposition(|&b| b != 0) {
+                dst.extend([number, (last + 1) as u8]);
+                dst.extend_from_slice(&block[..=last]);
+            }
+        }
+        start += 2 + block.len();
+    })?;
+    Some(out.map_or(Cow::Borrowed(body), Cow::Owned))
+}
+
 // miekg/dns budgets a byte per absent domain, two per empty
 // type bitmap and two more for NSEC3 salt/hash.
 fn missing_overhead(kind: u16, body: &[u8]) -> usize {
@@ -118,7 +152,7 @@ impl Query<'_> {
         if count == 1 {
             let size = usize::from(word(head, 10));
             return size <= 2
-                || matches!(kind, 13 | 20 | 27 | 33 | 35 | 45 | 50)
+                || matches!(kind, 13 | 20 | 27 | 30 | 33 | 35 | 45 | 47 | 50 | 62)
                 || super::extra::fixed_padding(kind, size).is_some();
         }
         let stride = match kind {
@@ -183,7 +217,18 @@ impl Query<'_> {
             }
             let offset = fields + 10;
             pos = offset + usize::from(word(head, 8));
-            let body = data.get(offset..pos)?;
+            let original = data.get(offset..pos)?;
+            let has_bitmap = match code {
+                30 | 47 => !original.is_empty(),
+                50 | 62 => original.len() >= 6,
+                _ => false,
+            };
+            let compact = if has_bitmap {
+                compact_bitmap(original, type_bitmap(code, original)?)?
+            } else {
+                Cow::Borrowed(original)
+            };
+            let body = compact.as_ref();
             let missing = super::extra::missing_fields(code, body);
             let mut padding = missing.unwrap_or(0);
             let isdn = code == 20 && !body.is_empty();
@@ -193,27 +238,35 @@ impl Query<'_> {
                 }
                 padding = usize::from(usize::from(body[0]) + 1 == body.len());
             }
-            let mut cost = pos - start;
+            let mut cost = offset - start + body.len();
             // string_overhead already includes an absent ISDN length.
             if !udp || !isdn {
                 cost += padding;
             }
             if udp {
                 cost += crate::records::string_overhead(code, body);
-                if missing.is_some() || code == 50 {
-                    let extra = missing_overhead(code, body);
-                    cost += extra;
-                    special |= extra != 0;
-                }
+                let extra = if missing.is_some() || code == 50 {
+                    missing_overhead(code, body)
+                } else if has_bitmap && type_bitmap(code, body)?.is_empty() {
+                    // An empty bitmap without an omitted domain.
+                    2
+                } else {
+                    0
+                };
+                cost += extra;
+                special |= extra != 0;
             }
+            let rewrite = padding != 0 || matches!(compact, Cow::Owned(_));
             if i == keep && cost <= budget {
                 budget -= cost;
                 keep += 1;
-                if padding != 0 {
-                    edits.push((i, body, padding));
+                if rewrite {
+                    let mut bytes = compact.into_owned();
+                    bytes.resize(bytes.len() + padding, 0);
+                    edits.push((i, bytes));
                 }
             }
-            special |= padding != 0;
+            special |= rewrite;
         }
         if data.get(pos..)? != tail
             || (keep < count && !udp)
@@ -250,7 +303,7 @@ impl Query<'_> {
         if keep < count {
             parts.header.set_truncated(true);
         }
-        for (i, body, padding) in edits {
+        for (i, bytes) in edits {
             let rr = if i < answers {
                 sections[0].get_mut(i)?
             } else if i < answers + authority {
@@ -258,8 +311,6 @@ impl Query<'_> {
             } else {
                 sections[2].get_mut(i - answers - authority)?
             };
-            let mut bytes = body.to_vec();
-            bytes.resize(body.len() + padding, 0);
             rr.set_data(RData::Unknown {
                 code: rr.record_type(),
                 rdata: NULL::with(bytes),
@@ -421,6 +472,23 @@ mod tests {
             mixed[n - 8..n - 6].copy_from_slice(&class.to_be_bytes());
             assert_eq!(query.finish(mixed.clone()), mixed);
         }
+    }
+
+    #[test]
+    fn do_not_compact_authenticated_or_signed_bitmap_answers() {
+        let raw = b"\0\x01\x01\0\0\x01\0\0\0\0\0\0\x04test\0\0\x32\0\x01";
+        let query = Query::parse(raw).unwrap();
+        let rr = b"\xc0\x0c\0\x32\0\x01\0\0\0\x3c\0\x0a\x01\0\0\x01\0\0\0\x02\x40\0";
+        let mut reply = query.records(1, rr);
+        assert!(query.finish(reply.clone()).ends_with(b"\0\x01\x40"));
+        reply[3] |= 0x20;
+        assert_eq!(query.finish(reply.clone()), reply);
+
+        let sig = b"\xc0\x0c\0\x2e\0\x01\0\0\0\x3c\0\0";
+        let signed = query.records(2, &[rr.as_slice(), sig].concat());
+        assert_eq!(query.finish(signed.clone()), signed);
+        let invalid = b"\0\x02\x40\0\x01\x04\x80";
+        assert!(compact_bitmap(invalid, invalid).is_none());
     }
 
     #[test]

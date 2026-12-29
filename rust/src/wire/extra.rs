@@ -92,6 +92,7 @@ pub(crate) fn valid_fields(kind: u16, body: &[u8]) -> bool {
         50 if size > 5 => {
             nsec3_tail(body).is_some_and(|(_, bitmap)| windows(bitmap, |_, _| {}).is_some())
         }
+        62 if size > 6 => windows(&body[6..], |_, _| {}).is_some(),
         51 if size > 5 => size == 5 + usize::from(body[4]),
         29 => size == 16,
         101 | 102 => size == 4,

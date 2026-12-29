@@ -1049,7 +1049,17 @@ pub(crate) fn valid_response_records(m: &Message) -> bool {
         .chain(m.name_servers())
         .chain(m.additionals())
     {
-        if let hickory_proto::rr::RData::Unknown { code, rdata } = record.data() {
+        if let hickory_proto::rr::RData::CSYNC(csync) = record.data() {
+            // Hickory retains the original windows but accepts a trailing
+            // partial window or a repeated window number.
+            use hickory_proto::serialize::binary::BinEncodable;
+            if !csync
+                .to_bytes()
+                .is_ok_and(|data| extra::valid_fields(62, &data))
+            {
+                return false;
+            }
+        } else if let hickory_proto::rr::RData::Unknown { code, rdata } = record.data() {
             let body = rdata.anything();
             let kind = u16::from(*code);
             match kind {

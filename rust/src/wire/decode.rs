@@ -128,6 +128,16 @@ fn read_octets(src: &mut BinDecoder<'_>) -> Option<Record> {
             code: kind,
             rdata: NULL::with(src.read_slice(size).ok()?.unverified().to_vec()),
         },
+        // Go also forwards reserved CSYNC flags. Check the window
+        // boundaries before retaining the original flag and bitmap bytes.
+        RecordType::CSYNC if size >= 6 => {
+            let body = src.read_slice(size).ok()?.unverified();
+            super::extra::windows(&body[6..], |_, _| {})?;
+            RData::Unknown {
+                code: kind,
+                rdata: NULL::with(body.to_vec()),
+            }
+        }
         RecordType::CAA => {
             // A forwarding resolver need not recognize an issuer property.
             // Keep flags, tag and value verbatim. These fields cannot contain

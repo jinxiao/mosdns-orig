@@ -9,7 +9,7 @@ use hickory_proto::{
 
 pub(super) fn legacy_name(record: &Record) -> bool {
     matches!(record.data(), RData::Unknown { code, .. }
-        if matches!(u16::from(*code), 3 | 4 | 7..=9 | 14 | 17 | 18 | 21 | 23 | 26 | 36 | 39 | 58 | 107))
+        if matches!(u16::from(*code), 3 | 4 | 7..=9 | 14 | 17 | 18 | 21 | 23 | 26 | 30 | 36 | 39 | 47 | 58 | 107))
 }
 
 // Hickory carries these names as opaque RDATA. Resolve them in the
@@ -65,7 +65,13 @@ pub(super) fn expand_legacy(data: &[u8], msg: Message) -> Option<Message> {
             }
             flat.extend(Name::read(&mut src).ok()?.to_bytes().ok()?);
         }
-        if !src.is_empty() {
+        if matches!(kind, 30 | 47) {
+            // The next name may point into an earlier record. Resolve
+            // it before changing the width of any bitmap in the packet.
+            let bitmap = &data[src.index()..pos];
+            super::extra::windows(bitmap, |_, _| {})?;
+            flat.extend_from_slice(bitmap);
+        } else if !src.is_empty() {
             return None;
         }
         if flat != body {

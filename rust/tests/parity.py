@@ -2225,6 +2225,11 @@ class Parity(unittest.TestCase):
         # Re-emit pointers into MX exchanges after earlier defaults grow.
         cases += [(1, mix + [(15, mx)]), (28, mix[::-1] + [(15, mx)]),
                   (16, [(16, b"\x01a"), (6, b""), (15, mx), (15, mx)]*12)]
+        compact = {code: prefix + b"\0\1\x40" for code, prefix in
+                   [(30, b"\0"), (47, b"\0"), (50, b"\1\0\0\1\0\0"), (62, bytes(6))]}
+        cases.extend((kind, [(kind, data[:-2]+b"\2\x40\0"), (15, mx), (15, mx)])
+                     for kind, data in compact.items())
+        cases.append((37, [(37, bytes(5))]))
         def run(binary):
             rows = []
             with socket.socket(type=socket.SOCK_DGRAM) as up:
@@ -2287,6 +2292,8 @@ class Parity(unittest.TestCase):
                                     self.assertEqual(labels, self.read_wire_name(original, offset)[0])
                                     self.assertEqual(body[:offset], original[:offset])
                                     body = original
+                                elif code in compact and original:
+                                    self.assertEqual(body, compact[code])
                                 else:
                                     self.assertEqual(body, original.ljust(size, b"\0"))
                                 values.append((code, body))
@@ -2464,12 +2471,73 @@ class Parity(unittest.TestCase):
                   for kind in (29, 101, 102, 104, 105, 106, 108, 109)]
         self.compare_forwarded_fields(cases, range(len(cases)))
 
+    def test_type_bitmap_windows(self):
+        # DNS type windows encode a set. A window containing only zero
+        # bits disappears, while internal zeroes before a set bit remain.
+        headers = [(30, b"\0"), (47, b"\0"), (62, bytes(6)), (62, bytes(4)+b"\xff\xff"), (50, b"\1\0\0\1\0\0"),
+                   (50, b"\1\0\0\1\1\xab\1\x17"), (50, b"\1\0\0\1\2\xca\xfe\x14"+bytes(range(20)))]
+        bitmaps = [
+            (b"\0\2\x40\0", b"\0\1\x40"), (b"\0\1\0", b""),
+            (b"\0\1\x40\1\1\0", b"\0\1\x40"), (b"\0\1\0\2\2\x40\0", b"\2\1\x40"),
+            (b"\1\x20\x01"+bytes(31), b"\1\1\x01"),
+            (b"\1\3\0\0\x01\xff\3\x01\0\0", b"\1\3\0\0\x01\xff\1\x01"),
+            (b"\0\1\x40", b"\0\1\x40"),
+        ]
+        expected = {(kind, prefix+raw): prefix+compact for kind, prefix in headers
+                    for raw, compact in bitmaps}
+        self.compare_short_budget(list(expected), (1, 16), expected)
+
+    def test_invalid_bitmap_windows(self):
+        cases = [(kind, prefix+bad)
+                 for kind, prefix in [(30, b"\0"), (47, b"\0"), (50, bytes(6)), (62, bytes(6)), (62, bytes(4)+b"\xff\xff")]
+                 for bad in (b"\0", b"\0\0", b"\0\2\x01", b"\0\x21"+bytes(33),
+                             b"\1\1\x40\1\1\x40", b"\1\1\x40\0\1\x40")]
+        self.compare_forwarded_fields(cases, range(len(cases)))
+
+    def test_type_bitmap_pointers(self):
+        # Shrinking the first record moves "real." one byte to the left.
+        # The third record references its offset in the original message.
+        with socket.socket(type=socket.SOCK_DGRAM) as up:
+            up.bind(("127.0.0.1", 0))
+            up.settimeout(2)
+            plugins = [dict(type="cache", tag="store", args=dict(size=1024)),
+                       sequence("main", "$store", dict(matches="has_resp", exec="accept"),
+                                f"forward 127.0.0.1:{up.getsockname()[1]}")]
+            def check(client, addr):
+                for kind in (30, 47):
+                    q = b"\x04test\0" + struct.pack("!HH", kind, 1)
+                    def rr(body):
+                        return struct.pack("!HHHIH", 0xc00c, kind, 1, 120, len(body)) + body
+                    answers = rr(b"\0\0\2\x40\0") + rr(b"\4real\0") + rr(b"\xc0\x33\0\2\x40\0")
+                    for i, opt in enumerate((b"", b"", bytes.fromhex("0000290200000000000000"))):
+                        client.sendto(struct.pack("!6H", i, 256, 1, 0, 0, bool(opt)) + q + opt, addr)
+                        if i == 0:
+                            req, peer = up.recvfrom(4096)
+                            self.assertEqual(req[12:12+len(q)], q)
+                            up.sendto(req[:2] + struct.pack("!5H", 0x8180, 1, 3, 0, 0) + q + answers, peer)
+                        self.assertEqual(select.select([client, up], [], [], 2)[0], [client])
+                        r = client.recv(4096)
+                        self.assertEqual(r[:22], struct.pack("!6H", i, 0x8180, 1, 3, 0, bool(opt)) + q)
+                        pos = 22
+                        for value in (b"\0\0\1\x40", b"\4real\0", b"\4real\0\0\1\x40"):
+                            owner, pos = self.read_wire_name(r, pos)
+                            self.assertEqual(owner, [b"test"])
+                            code, cls, ttl, size = struct.unpack_from("!HHIH", r, pos)
+                            self.assertEqual((code, cls), (kind, 1))
+                            self.assertTrue(0 < ttl <= 120)
+                            pos += 10
+                            self.assertEqual(r[pos:pos+size], value)
+                            pos += size
+                        self.assertEqual(r[pos:], bytes.fromhex("00002904b0000000000000") if opt else b"")
+            for binary in (GO, RUST):
+                resolve(binary, plugins, [], exchange=check)
+
     def test_empty_forwarded_budget(self):
         samples = json.loads((Path(__file__).parent / "testdata" / "zone.json").read_text())
         records = [(int(k), b"") for k in samples if k not in ("24", "46")]
         self.compare_short_budget(records, (1, 48))
 
-    def compare_short_budget(self, records, counts):
+    def compare_short_budget(self, records, counts, expected=None):
         cases = [(name, kind, data, n, opt) for kind, data in records
                  for name in (b"\0", b"\x04test\0") for n in counts
                  for opt in (b"", bytes.fromhex("0000290200000000000000"))]
@@ -2503,7 +2571,8 @@ class Parity(unittest.TestCase):
                             code, cls, ttl, size = struct.unpack_from("!HHIH", r, pos)
                             self.assertEqual((code, cls, ttl), (kind, 1, 120))
                             pos += 10
-                            self.assertEqual(r[pos:pos+size], data.ljust(size, b"\0"))
+                            value = data.ljust(size, b"\0") if expected is None else expected[kind, data]
+                            self.assertEqual(r[pos:pos+size], value)
                             sizes.add(size)
                             pos += size
                         self.assertEqual(r[pos:], bytes.fromhex("00002904b0000000000000") if opt else b"")
