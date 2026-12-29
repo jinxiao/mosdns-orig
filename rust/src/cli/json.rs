@@ -134,14 +134,15 @@ fn repair_unicode(data: &mut Vec<u8>) -> bool {
 // encoding/json uses the shortest round-tripping digits, with fixed-point
 // notation for 1e-6 <= |x| < 1e21. Ryū uses different cutoffs, so shift
 // its decimal point without rounding the significand a second time.
-fn number(value: f64) -> String {
+// TOML uses fixed-point notation at every exponent.
+pub(super) fn decimal(value: f64, fixed_only: bool) -> String {
     let mut buffer = ryu::Buffer::new();
     let text = buffer.format_finite(value);
     let Some((mantissa, exp)) = text.split_once('e') else {
         return text.strip_suffix(".0").unwrap_or(text).to_owned();
     };
     let exponent: i32 = exp.parse().expect("Ryū exponent");
-    if !(-6..21).contains(&exponent) {
+    if !fixed_only && !(-6..21).contains(&exponent) {
         return format!("{mantissa}e{exponent:+}");
     }
     let digits = mantissa.trim_start_matches('-').replace('.', "");
@@ -192,7 +193,7 @@ impl serde::Serialize for Output<'_> {
                     .filter(|v| v.is_finite())
                     .ok_or_else(|| S::Error::custom("non-finite JSON number"))?;
                 // Only pass a generated, finite number through RawValue.
-                let token = serde_json::value::RawValue::from_string(number(f))
+                let token = serde_json::value::RawValue::from_string(decimal(f, false))
                     .map_err(S::Error::custom)?;
                 token.serialize(s)
             }

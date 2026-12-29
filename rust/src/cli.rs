@@ -9,6 +9,7 @@ mod dotenv;
 mod json;
 mod service;
 pub(crate) mod settings;
+mod toml_output;
 mod toml_time;
 mod yaml;
 use clap::{Arg, ArgMatches, Command, ValueHint};
@@ -90,8 +91,8 @@ fn write(path: &str, mut value: Value, source: Option<&str>) -> Result<()> {
         "toml" if replace => return save(path, DEFAULT_TOML.as_bytes(), None),
         "yaml" | "yml" if source.is_some_and(is_dotenv) => dotenv::yaml(&value)?,
         // Literal << keys must stay quoted when the output is read back.
-        "yaml" | "yml" => serde_saphyr::to_string(&yaml::Output::<false>(&value))?,
-        "toml" => toml_time::write(&mut value)?,
+        "yaml" | "yml" => serde_saphyr::to_string(&yaml::Output(&value))?,
+        "toml" => toml_output::write(&value)?,
         "json" => json::write(&value)?,
         "env" | "dotenv" => return save(path, &dotenv::encode(&value, json)?, source),
         _ => bail!("expected a YAML, TOML, JSON or dotenv output file"),

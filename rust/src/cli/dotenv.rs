@@ -277,15 +277,29 @@ fn settings(env: Fields, target: &str) -> Result<Value> {
     Ok(Value::Mapping(root))
 }
 
+// Go's JSON encoder and Unicode key normalization replace each
+// invalid byte separately, including truncated multi-byte sequences.
+pub(super) fn replace_invalid(bytes: &[u8]) -> String {
+    let mut text = String::new();
+    for chunk in bytes.utf8_chunks() {
+        text.push_str(chunk.valid());
+        text.extend(std::iter::repeat_n(
+            char::REPLACEMENT_CHARACTER,
+            chunk.invalid().len(),
+        ));
+    }
+    text
+}
+
 // A BOM-less dotenv value is a Go byte string. Let the destination
 // format decide how to represent invalid bytes, after interpolation.
-pub(super) fn scalar(raw: Vec<u8>, target: &str) -> Result<Value> {
+fn scalar(raw: Vec<u8>, target: &str) -> Result<Value> {
     let err = match String::from_utf8(raw) {
         Ok(text) => return Ok(Value::String(text)),
         Err(err) => err,
     };
     match target {
-        "yaml" | "yml" => {
+        "yaml" | "yml" | "toml" => {
             use base64::{Engine, engine::general_purpose::STANDARD};
             use serde_yaml_ng::value::{Tag, TaggedValue};
             Ok(Value::Tagged(Box::new(TaggedValue {
@@ -293,20 +307,7 @@ pub(super) fn scalar(raw: Vec<u8>, target: &str) -> Result<Value> {
                 value: Value::String(STANDARD.encode(err.as_bytes())),
             })))
         }
-        "json" | "toml" => {
-            let mut result = String::new();
-            for chunk in err.as_bytes().utf8_chunks() {
-                result.push_str(chunk.valid());
-                for &byte in chunk.invalid() {
-                    result.push(if target == "json" {
-                        char::REPLACEMENT_CHARACTER
-                    } else {
-                        char::from(byte)
-                    });
-                }
-            }
-            Ok(Value::String(result))
-        }
+        "json" => Ok(replace_invalid(err.as_bytes()).into()),
         _ => anyhow::bail!("invalid UTF-8 in dotenv value"),
     }
 }

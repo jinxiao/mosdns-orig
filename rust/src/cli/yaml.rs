@@ -160,7 +160,7 @@ impl Edits<'_> {
         target: &str,
         key: bool,
         keys: &mut value::KeyInfo,
-    ) -> Result<()> {
+    ) -> Result<Option<Vec<u8>>> {
         use base64::{
             Engine, alphabet,
             engine::general_purpose::{GeneralPurpose, PAD, STANDARD},
@@ -172,37 +172,39 @@ impl Edits<'_> {
             PAD.with_decode_allow_trailing_bits(true),
         );
         let Ok(raw) = GO.decode(value.replace(['\r', '\n'], "")) else {
-            return self.defer_error(span, keys);
+            self.defer_error(span, keys)?;
+            return Ok(None);
         };
         if raw.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
-        let new = if std::str::from_utf8(&raw).is_ok() {
-            STANDARD.encode(raw)
-        } else if matches!(target, "json" | "toml") {
-            let decoded = super::dotenv::scalar(raw, target)?;
-            STANDARD.encode(decoded.as_str().context("invalid binary conversion")?)
+        let invalid = std::str::from_utf8(&raw).is_err();
+        let new = if !invalid {
+            STANDARD.encode(&raw)
+        } else if target == "json" || (key && !target.is_empty()) {
+            STANDARD.encode(super::dotenv::replace_invalid(&raw))
         } else {
             // A discarded default never enters a Rust setting. Keep the
             // validation attached to its definition in case an alias uses it.
-            if key || !matches!(target, "env" | "dotenv" | "yaml" | "yml") {
-                return self.defer_error(span, keys);
+            if key || !matches!(target, "env" | "dotenv" | "yaml" | "yml" | "toml") {
+                self.defer_error(span, keys)?;
+                return Ok(None);
             }
             // Keep the octets in a tagged value for byte-preserving output.
             // Only generated markers change in the comparison document.
             let tag = "!<tag:yaml.org,2002:str>";
             self.charge(tag.len() + 1)?;
             self.replace(span.tag_span().context("missing YAML binary tag")?, tag)?;
-            let marked = format!("B{}", STANDARD.encode(raw));
+            let marked = format!("B{}", STANDARD.encode(&raw));
             self.replace(span, &marked)?;
             self.markers.push(self.output.len() - marked.len());
-            return Ok(());
+            return Ok(Some(raw));
         };
         if new != value {
             self.charge(new.len().saturating_sub(value.len()))?;
             self.replace(span, &new)?;
         }
-        Ok(())
+        Ok(invalid.then_some(raw))
     }
 
     fn date(
@@ -301,8 +303,64 @@ struct Keys<'a> {
     seen: HashSet<Key<'a>>,
 }
 
+// go-yaml ends an alias at a mapping colon. Granit allows colons in
+// names, and in block mappings can fail before emitting the alias. Probe
+// a spaced copy first, keeping only insertions at actual alias tokens.
+// A quoted string, comment or block containing "*name:" stays unchanged.
+fn alias_keys<'a>(data: &'a str, budget: &serde_saphyr::Budget) -> Result<Cow<'a, str>> {
+    use regex::Regex;
+    use std::sync::LazyLock;
+    static KEY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(\*[a-zA-Z0-9_-]+):").unwrap());
+    if !data.contains('*') {
+        return Ok(data.into());
+    }
+    let Cow::Owned(probe) = KEY.replace_all(data, "$1 :") else {
+        return Ok(data.into());
+    };
+    let mut candidates = KEY.find_iter(data).enumerate().peekable();
+    let mut out = String::new();
+    let mut last = 0;
+    let mut depth = 0;
+    let mut aliases = 0;
+    for item in Parser::new_from_str(&probe).take(budget.max_events) {
+        let Ok((event, span)) = item else { break };
+        match event {
+            Event::DocumentEnd { .. } => break,
+            Event::MappingStart { .. } | Event::SequenceStart { .. } => {
+                depth += 1;
+                ensure!(depth <= budget.max_depth, "YAML nesting too deep");
+            }
+            Event::MappingEnd { .. } | Event::SequenceEnd { .. } => depth -= 1,
+            Event::Alias { .. } => {
+                aliases += 1;
+                ensure!(aliases <= budget.max_aliases, "too many YAML aliases");
+                let end = span
+                    .end
+                    .byte_offset()
+                    .context("missing YAML alias offset")?;
+                while let Some((n, m)) = candidates.next_if(|(n, m)| m.end() - 1 + n <= end) {
+                    let colon = m.end() - 1;
+                    if colon + n == end {
+                        out.push_str(&data[last..colon]);
+                        out.push(' ');
+                        last = colon;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if last == 0 {
+        return Ok(data.into());
+    }
+    out.push_str(&data[last..]);
+    Ok(out.into())
+}
+
 pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
     let budget = serde_saphyr::Budget::default();
+    let normalized = alias_keys(data, &budget)?;
+    let data = normalized.as_ref();
     let mut edits = Edits {
         data,
         output: String::new(),
@@ -317,6 +375,7 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
     let mut merge_key = None;
     let mut anchors: HashMap<usize, (bool, String, String)> = HashMap::new();
     let mut stack: Vec<Option<Keys<'_>>> = Vec::new();
+    let mut binary_anchors = HashMap::<usize, (bool, String)>::new();
     let mut date_anchors: HashMap<usize, (Role, String, String)> = HashMap::new();
     // Bound the entire source by the scalar budget. The
     // event index also bounds nodes for documents without aliases.
@@ -406,6 +465,19 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
                     edits.charge(4)?;
                     edits.replace(span, "'<<'")?;
                 }
+                if let Some((was_key, other)) = binary_anchors.get(&anchor_id)
+                    && *was_key != key
+                {
+                    edits.charge(other.len())?;
+                    if key {
+                        keys.typed.insert(edits.position(span)?);
+                    }
+                    edits.replace(span, other)?;
+                    if !key {
+                        edits.markers.push(edits.output.len() - other.len());
+                    }
+                    continue;
+                }
                 if let Some((original, raw, stamp)) = date_anchors.get(&anchor_id)
                     && *original != role
                 {
@@ -474,7 +546,29 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
                             if key || anchor_id != 0 {
                                 keys.typed.insert(edits.position(span)?);
                             }
-                            edits.binary(span, &value, target, key, &mut keys)?;
+                            if let Some(raw) = edits.binary(span, &value, target, key, &mut keys)?
+                                && anchor_id != 0
+                                && target != "json"
+                            {
+                                // Invalid bytes become replacement characters in
+                                // keys, but survive in values. Save the opposite
+                                // spelling for aliases used in the other role.
+                                use base64::{Engine, engine::general_purpose::STANDARD};
+                                ensure!(
+                                    binary_anchors.len() < budget.max_anchors,
+                                    "too many YAML anchors"
+                                );
+                                let other = if key {
+                                    format!("B{}", STANDARD.encode(raw))
+                                } else {
+                                    format!(
+                                        "!<tag:yaml.org,2002:binary> {}",
+                                        STANDARD.encode(super::dotenv::replace_invalid(&raw))
+                                    )
+                                };
+                                edits.charge(other.len())?;
+                                binary_anchors.insert(anchor_id, (key, other));
+                            }
                             continue;
                         }
                         Some("bool")

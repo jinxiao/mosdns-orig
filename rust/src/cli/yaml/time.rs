@@ -140,17 +140,15 @@ pub(super) fn resolve(value: &mut Value, mask: &Value, target: &str) -> Result<(
     Ok(())
 }
 
-// Serialize real TOML datetimes or globally tagged YAML dates, retaining
+// Serialize globally tagged YAML dates, retaining
 // the distinction from a string with exactly the same RFC3339 spelling.
-pub(in crate::cli) struct Output<'a, const TOML: bool>(pub(in crate::cli) &'a Value);
-impl<const TOML: bool> Serialize for Output<'_, TOML> {
+pub(in crate::cli) struct Output<'a>(pub(in crate::cli) &'a Value);
+impl Serialize for Output<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self.0 {
-            Value::Mapping(m) => {
-                serializer.collect_map(m.iter().map(|(k, v)| (k, Output::<TOML>(v))))
-            }
-            Value::Sequence(seq) => serializer.collect_seq(seq.iter().map(Output::<TOML>)),
-            Value::Tagged(t) if !TOML && t.tag == "binary" => {
+            Value::Mapping(m) => serializer.collect_map(m.iter().map(|(k, v)| (k, Output(v)))),
+            Value::Sequence(seq) => serializer.collect_seq(seq.iter().map(Output)),
+            Value::Tagged(t) if t.tag == "binary" => {
                 let text = t
                     .value
                     .as_str()
@@ -163,14 +161,8 @@ impl<const TOML: bool> Serialize for Output<'_, TOML> {
                     .value
                     .as_str()
                     .ok_or_else(|| S::Error::custom("invalid timestamp"))?;
-                if TOML {
-                    text.parse::<toml::value::Datetime>()
-                        .map_err(S::Error::custom)?
-                        .serialize(serializer)
-                } else {
-                    serde_saphyr::Tagged(text, Some("tag:yaml.org,2002:timestamp".into()))
-                        .serialize(serializer)
-                }
+                serde_saphyr::Tagged(text, Some("tag:yaml.org,2002:timestamp".into()))
+                    .serialize(serializer)
             }
             other => other.serialize(serializer),
         }

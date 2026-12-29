@@ -4882,6 +4882,49 @@ Time = 2026-01-01T01:02:03-00:00
                         self.assertEqual(reference["when"], "2024-02-29T01:02:03.04+05:30")
                         self.assertEqual(reference["mixed"]["$__toml_private_datetime"], "not a date")
 
+    def test_toml_output_bytes(self):
+        cases = [
+            ("json", b'{"z": [1, 1e-10, 1e20, 5e-324, -0.0], "b":true, "a": "text"}'),
+            ("yaml", b"a: [1, {c: 2, b: [1,2]}]\nb: [{}, {c: d}]\nz: [true]\nc: {a: {b: c}}"),
+            ("yaml", b"d: [2020-01-01, 2020-02-02]\nb: !!binary /w==\ns: '2020-01-01'"),
+            ("toml", b"z=1.0\n[list]\nclock=12:45:56.0100\n[[rows]]\nx=12:34\ny=1979-05-27T07:32:00Z"),
+            ("toml", b"s='literal'\nf=[1e-21, 1e-6, 1e7, 1e21, inf, -inf, nan, -0.0]"),
+            ("env", b"RAW=\xc3\xa9\xff\nQUOTED=\"a\\nb\"\nA.B='\\\\hello'"),
+            ("json", json.dumps({"a": ["a'b", 'a"b', "\\", "🤔", "\x7f", "a\nb",
+                                     "".join(map(chr, range(32)))], "ab": "x", "a b": "y",
+                                 "0": {"x'y": "\t"}, "nest": [{"a.b": [], "é": {"m n": 2}}]}).encode()),
+            ("yaml", b"a..b: one\n.a: two\nz: [[], {}, [true], [1,2], {n: null, y: [1, 2]}]"),
+            ("yaml", b"plugins:\n - type: sequence\n   args: [{exec: accept}, {exec: return}]\n"
+                     b" - tag: test\n   type: hosts\n   args: {entries: ['test 192.0.2.1']}"),
+            ("json", b'{"b": [], "a": {}, "c": null, "x": [{}, {"a":null}]}'),
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for ext, data in cases:
+                with self.subTest(ext=ext, data=data):
+                    src = root / ("in." + ext)
+                    src.write_bytes(data)
+                    outputs = []
+                    for i, binary in enumerate((GO, RUST)):
+                        dest = root / f"out{i}.toml"
+                        run = subprocess.run([binary, "config", "conv", "-i", src, "-o", dest],
+                                             env=dict(ENV, TZ="UTC"), capture_output=True, timeout=5)
+                        self.assertEqual(run.returncode, 0, run.stderr)
+                        outputs.append(dest.read_bytes())
+                        dest.unlink()
+                    self.assertEqual(*outputs)
+            for data in (b"x: [null]", b"x: 9223372036854775808"):
+                for binary in (GO, RUST):
+                    src = root / "in.yaml"
+                    src.write_bytes(data)
+                    dest = root / "invalid.toml"
+                    run = subprocess.run([binary, "config", "conv", "-i", src, "-o", dest],
+                                         env=ENV, capture_output=True, timeout=5)
+                    self.assertNotEqual(run.returncode, 0)
+                    if binary == RUST:
+                        self.assertFalse(dest.exists())
+                    dest.unlink(missing_ok=True)
+
     def test_toml_numeric_bounds(self):
         samples = ["9223372036854775807", "-9223372036854775808", "9223372036854775808",
                    "-9223372036854775809", "0x7fffffffffffffff", "0x8000000000000000"]
@@ -5537,6 +5580,32 @@ date: 2026-12-01
                         self.assertIn(b"BLOCK=\x00\xff", reference)
                         self.assertIn(b"MERGE_VALID=\xff", reference)
 
+    def test_yaml_binary_key_conversion(self):
+        for raw in ("!!binary 4oI=: !!binary /w==", "x: {!!binary /w==: sample}",
+                    "x: [{!!binary QQD/: test}]",
+                    "? &k !!binary /w==\n: label\ncopy: *k",
+                    "raw: &k !!binary /w==\nx: {*k: label}",
+                    "raw: &k !!binary 4oI=\n? *k\n: label\ncopy: *k",
+                    "map: {&k !!binary 4oI=: v}\ncopy: [*k, *k, 'B4oI=']",
+                    "raw: &k !!binary 4oI=\nbase: &b {*k: 1}\nmerged: {<<: *b, label: *k}"):
+            with tempfile.TemporaryDirectory() as folder:
+                src = Path(folder) / "in.yml"
+                src.write_text(raw + "\n")
+                for ext in ("json", "toml", "yaml", "env", "dotenv"):
+                    with self.subTest(raw=raw, ext=ext):
+                        results = []
+                        for n, binary in enumerate((GO, RUST)):
+                            dest = src.with_name(f"{n}.{ext}")
+                            subprocess.run([binary, "config", "conv", "-i", src, "-o", dest],
+                                           capture_output=True, env=ENV, timeout=5, check=True)
+                            if ext == "yaml":
+                                back = src.with_name(f"back{n}.env")
+                                subprocess.run([GO, "config", "conv", "-i", dest, "-o", back],
+                                               capture_output=True, env=ENV, timeout=5, check=True)
+                                dest = back
+                            results.append(dest.read_bytes())
+                        self.assertEqual(*results)
+
     def test_yaml_binary_base64(self):
         for raw, ok in [('YQ==', True), ('YR==', True), ('YQ', False), ('YQ===', False),
                         ('"Y Q=="', False), ('"YQ== "', False), ('"YQ==\\t"', False),
@@ -5730,6 +5799,26 @@ date: 2026-12-01
                         self.assertEqual(convert(RUST, src, saved).returncode, 0)
                         self.assertEqual(convert(GO, saved, restored).returncode, 0)
                         self.assertEqual(json.loads(restored.read_bytes())["merged"], expected)
+
+    def test_yaml_alias_keys(self):
+        samples = [
+            "name: &k Hello\n*k: world",
+            "name: &ab_c-1 08\nx: {*ab_c-1: v, other: *ab_c-1}",
+            "name: &k hello\nquoted: '*k: quoted'\nblock: |\n  *k: block\n"
+            "word: before*k:after # *k: comment\nx: {*k: '*k: kept'}",
+            "name: &k 示例\n*k: 1\nnested: {*k: 2}\n---\n*missing: no",
+        ]
+        for raw in samples:
+            with self.subTest(raw=raw), tempfile.TemporaryDirectory() as folder:
+                src = Path(folder) / "in.yml"
+                src.write_text(raw + "\n")
+                results = []
+                for i, binary in enumerate((GO, RUST)):
+                    dest = src.with_name(f"{i}.json")
+                    subprocess.run([binary, "config", "conv", "-i", src, "-o", dest],
+                                   capture_output=True, env=ENV, timeout=5, check=True)
+                    results.append(dest.read_bytes())
+                self.assertEqual(*results)
 
     def test_yaml_alias_reuse(self):
         with tempfile.TemporaryDirectory() as folder:
