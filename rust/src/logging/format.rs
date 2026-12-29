@@ -60,6 +60,71 @@ struct Entry<'a> {
     fields: Fields<'a>,
 }
 
+// Zap uses shortest fixed-point decimals for timestamps and durations.
+// Keep the ordinary compact JSON encoder for strings and containers, except
+// for two control escapes and the spaces in console context objects.
+struct Zap {
+    console: bool,
+}
+
+impl serde_json::ser::Formatter for Zap {
+    fn write_f64<W: ?Sized + std::io::Write>(
+        &mut self,
+        out: &mut W,
+        value: f64,
+    ) -> std::io::Result<()> {
+        let mut buffer = ryu::Buffer::new();
+        let s = buffer.format_finite(value);
+        if s.contains('e') {
+            return out.write_all(crate::scalar::decimal(value, true).as_bytes());
+        }
+        out.write_all(s.strip_suffix(".0").unwrap_or(s).as_bytes())
+    }
+
+    fn write_char_escape<W: ?Sized + std::io::Write>(
+        &mut self,
+        out: &mut W,
+        c: serde_json::ser::CharEscape,
+    ) -> std::io::Result<()> {
+        use serde_json::ser::{CharEscape::*, CompactFormatter};
+        CompactFormatter.write_char_escape(
+            out,
+            match c {
+                Backspace => AsciiControl(8),
+                FormFeed => AsciiControl(12),
+                other => other,
+            },
+        )
+    }
+
+    fn begin_object_key<W: ?Sized + std::io::Write>(
+        &mut self,
+        out: &mut W,
+        first: bool,
+    ) -> std::io::Result<()> {
+        if !first {
+            out.write_all(if self.console { b", " } else { b"," })?;
+        }
+        Ok(())
+    }
+
+    fn begin_object_value<W: ?Sized + std::io::Write>(
+        &mut self,
+        out: &mut W,
+    ) -> std::io::Result<()> {
+        out.write_all(if self.console { b": " } else { b":" })
+    }
+}
+
+fn encoded<T: Serialize + ?Sized>(value: &T, console: bool) -> String {
+    let mut serializer =
+        serde_json::Serializer::with_formatter(Vec::with_capacity(128), Zap { console });
+    value
+        .serialize(&mut serializer)
+        .expect("log fields are JSON values");
+    String::from_utf8(serializer.into_inner()).expect("JSON is UTF-8")
+}
+
 impl Logger {
     // NULL RDATA can place control codes or invalid UTF-8 in a DNS dump. Keep
     // these bytes separate from Value::String until the final encoding.
@@ -98,17 +163,9 @@ impl Logger {
                 )
                 .unwrap();
                 for chunk in bytes.utf8_chunks() {
-                    // Zap uses a numeric escape for backspace and form
-                    // feed, even though JSON also permits \b and \f.
-                    for part in chunk.valid().split_inclusive(['\x08', '\x0c']) {
-                        let text = part.trim_end_matches(['\x08', '\x0c']);
-                        if !text.is_empty() {
-                            let quoted = serde_json::to_string(text).unwrap();
-                            line.push_str(&quoted[1..quoted.len() - 1]);
-                        }
-                        if let Some(b) = part.as_bytes().get(text.len()) {
-                            write!(line, "\\u{b:04x}").unwrap();
-                        }
+                    if !chunk.valid().is_empty() {
+                        let quoted = encoded(chunk.valid(), false);
+                        line.push_str(&quoted[1..quoted.len() - 1]);
                     }
                     for _ in chunk.invalid() {
                         line.push_str(r"\ufffd");
@@ -124,14 +181,16 @@ impl Logger {
         let now = Timestamp::now();
         let fields = Fields::new(fields);
         match self.format {
-            Format::Json => serde_json::to_string(&Entry {
-                level,
-                ts: now.as_nanosecond() as f64 / 1e9,
-                logger: tag,
-                msg,
-                fields,
-            })
-            .expect("log fields are JSON values"),
+            Format::Json => encoded(
+                &Entry {
+                    level,
+                    ts: now.as_nanosecond() as f64 / 1e9,
+                    logger: tag,
+                    msg,
+                    fields,
+                },
+                false,
+            ),
             Format::Console => {
                 let mut line = now
                     .to_zoned_datetime(self.zone.clone())
@@ -148,14 +207,8 @@ impl Logger {
                     }
                 }
                 if !fields.0.is_empty() {
-                    line.push_str("\t{");
-                    for (i, (key, value)) in fields.0.into_iter().enumerate() {
-                        if i != 0 {
-                            line.push_str(", ");
-                        }
-                        write!(line, "{}: {value}", serde_json::to_string(key).unwrap()).unwrap();
-                    }
-                    line.push('}');
+                    line.push('\t');
+                    line.push_str(&encoded(&fields, true));
                 }
                 line
             }
@@ -252,6 +305,8 @@ pub(super) fn pretty<'a>(key: &str, value: &'a Value) -> Cow<'a, str> {
     if let Some(n) = value.as_u64().and_then(|v| u16::try_from(v).ok()) {
         let mnemonic = match key {
             "qtype" => crate::wire::type_mnemonic(n),
+            "qclass" if n == 2 => Some("CS"),
+            "qclass" if n == 255 => Some("ANY"),
             "qclass" => domain::base::iana::Class::from_int(n).to_mnemonic_str(),
             "rcode" => return crate::records::rcode_text(n),
             _ => None,
@@ -300,5 +355,113 @@ mod tests {
         assert!(line.ends_with("\tWARN\tno fields"));
         let line = logger.render("warn", "tag\t2", "error", &json!({"error":"failed\n"}));
         assert!(line.ends_with("\tWARN\t\"tag\\t2\"\terror\t{\"error\": \"failed\\n\"}"));
+    }
+    #[test]
+    fn compact_seconds_and_control_escapes() {
+        use std::time::Duration;
+        let logger = Config::default().prepare().unwrap();
+        assert_eq!(logger.elapsed(Duration::from_millis(60_005)), "1m0.005s");
+        assert_eq!(logger.elapsed(Duration::from_secs(3600)), "1h0m0s");
+        assert_eq!(pretty("qclass", &json!(2)), "CS");
+        assert_eq!(pretty("qclass", &json!(255)), "ANY");
+        let logger = Config {
+            format: "json".into(),
+            ..Default::default()
+        }
+        .prepare()
+        .unwrap();
+        let fields =
+            json!({"elapsed":logger.elapsed(Duration::from_nanos(123)), "error":"\x08\x0c\\b\\f"});
+        let line = logger.render("info", "test", "summary", &fields);
+        assert!(line.ends_with(r#""elapsed":0.000000123,"error":"\u0008\u000c\\b\\f"}"#));
+    }
+
+    #[test]
+    #[ignore = "requires the stable Go toolchain"]
+    fn log_fields_against_go() {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        use std::time::Duration;
+
+        let mut ns = vec![
+            0,
+            1,
+            999,
+            1000,
+            1001,
+            999_999,
+            1_000_000,
+            1_001_000,
+            999_999_999,
+            1_000_000_000,
+            1_000_000_001,
+            59_999_999_999,
+            60_000_000_000,
+            61_000_000_000,
+            3_600_000_000_000,
+            3_661_010_020_030,
+            i64::MAX as u64,
+        ];
+        ns.extend((1..=256).flat_map(|n| [n * 123, n * 1_234_567_891, n * 10_000_000_000_003]));
+        let mut cmd = Command::new("go")
+            .args(["run", "-mod=readonly", "./tests/testdata/logformat"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        cmd.stdin
+            .take()
+            .unwrap()
+            .write_all(&serde_json::to_vec(&ns).unwrap())
+            .unwrap();
+        let go = cmd.wait_with_output().unwrap();
+        assert!(
+            go.status.success(),
+            "{}",
+            String::from_utf8_lossy(&go.stderr)
+        );
+        let mut lines = std::str::from_utf8(&go.stdout).unwrap().lines();
+        let mut failures = 0;
+        for format in ["pretty", "console", "json"] {
+            let logger = Config {
+                format: format.into(),
+                ..Default::default()
+            }
+            .prepare()
+            .unwrap();
+            let mut compare = |v: Value| {
+                let rendered = logger.render("info", "example", "summary", &v);
+                let expected = lines.next().unwrap();
+                let sep = match format {
+                    "pretty" => " [INFO] ",
+                    "console" => "\tINFO\t",
+                    _ => ",\"logger\":",
+                };
+                let ours = rendered.split_once(sep).unwrap().1;
+                let theirs = expected.split_once(sep).unwrap().1;
+                if ours != theirs {
+                    if failures < 12 {
+                        eprintln!("{format} expected {theirs:?}, got {ours:?}");
+                    }
+                    failures += 1;
+                }
+            };
+            for &n in &ns {
+                compare(json!({"elapsed": logger.elapsed(Duration::from_nanos(n))}));
+            }
+            for c in [0, 1, 2, 3, 4, 254, 255, 65001] {
+                compare(json!({"qclass":c}));
+            }
+            for text in ["\x08\x0c", "\0\t\n\r\x1f\"\\", "\\b\\f", "中文😀"] {
+                compare(json!({"error":text}));
+            }
+            eprintln!(
+                "{format}: {} records, {failures} cumulative mismatches",
+                ns.len() + 12
+            );
+        }
+        assert!(lines.next().is_none());
+        assert_eq!(failures, 0);
     }
 }

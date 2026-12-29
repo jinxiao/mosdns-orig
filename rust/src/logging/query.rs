@@ -154,12 +154,9 @@ impl Context {
             let bytes = super::dns::message(wire, id, spellings)
                 .unwrap_or_else(|| b"invalid DNS message".to_vec());
             let text = match String::from_utf8(bytes) {
-                Ok(s) if !s.contains(['\x08', '\x0c']) => s,
-                result => {
-                    let raw = match &result {
-                        Ok(s) => s.as_bytes(),
-                        Err(err) => err.as_bytes(),
-                    };
+                Ok(s) => s,
+                Err(e) => {
+                    let raw = e.as_bytes();
                     self.logger
                         .emit_binary_packet(&label.logger, msg, &fields, key, raw);
                     continue;
