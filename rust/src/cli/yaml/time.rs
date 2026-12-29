@@ -54,27 +54,49 @@ pub(super) fn canonical(raw: &str) -> Option<String> {
         if hours > 24 || minutes > 60 {
             return None;
         }
-        if hours + minutes != 0 {
+        if hours + minutes == 0 {
+            // Preserve the numeric zone until display. Only a literal Z
+            // is always UTC when Go looks up the local abbreviation.
+            out.push_str("+00:00");
+        } else {
             out.push_str(&format!(
                 "{}{:02}:{:02}",
                 &z[..1],
                 hours + minutes / 60,
                 minutes % 60
             ));
-            return Some(out);
         }
+        return Some(out);
     }
     out.push('Z');
     Some(out)
 }
 
-pub(in crate::cli) fn display(text: &str) -> String {
+// time.Parse uses the local zone only if the numeric offset matches
+// at this particular instant. Compute the instant from the supplied
+// offset first so that both occurrences of a repeated hour are distinct.
+fn local_name(text: &str) -> Option<String> {
+    let parts = jiff::fmt::temporal::Pieces::parse(text).ok()?;
+    let offset = parts.to_numeric_offset()?;
+    let stamp = offset
+        .to_timestamp(parts.date().to_datetime(parts.time()?))
+        .ok()?;
+    let zone = crate::local_time::zone();
+    let info = zone.to_offset_info(stamp);
+    (info.offset() == offset && !info.abbreviation().is_empty())
+        .then(|| info.abbreviation().to_owned())
+}
+
+pub(in crate::cli) fn display(text: &str, match_local: bool) -> String {
     let local = text.replacen('T', " ", 1);
     if let Some(t) = local.strip_suffix('Z') {
         return format!("{t} +0000 UTC");
     }
     let (time, zone) = local.split_at(local.len() - 6);
     let offset = zone.replace(':', "");
+    if match_local && let Some(name) = local_name(text) {
+        return format!("{time} {offset} {name}");
+    }
     format!("{time} {offset} {offset}")
 }
 
@@ -121,17 +143,24 @@ pub(super) fn resolve(value: &mut Value, mask: &Value, target: &str) -> Result<(
             );
             match target {
                 "" => anyhow::bail!("expected a configuration field, got a YAML timestamp"),
+                "env" | "dotenv" => {
+                    *item = display(text, true).into();
+                    return Ok(());
+                }
                 "json" => ensure!(
                     text.ends_with('Z') || &text[text.len() - 5..text.len() - 3] < "24",
                     "timestamp timezone out of range"
                 ),
-                "env" | "dotenv" => *item = display(text).into(),
-                _ => {
-                    *item = Value::Tagged(Box::new(TaggedValue {
-                        tag: Tag::new("timestamp"),
-                        value: std::mem::take(item),
-                    }))
-                }
+                _ => {}
+            }
+            if let Some(utc) = text.strip_suffix("+00:00") {
+                *item = format!("{utc}Z").into();
+            }
+            if target != "json" {
+                *item = Value::Tagged(Box::new(TaggedValue {
+                    tag: Tag::new("timestamp"),
+                    value: std::mem::take(item),
+                }));
             }
         }
         _ => {}

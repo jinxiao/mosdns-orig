@@ -17,7 +17,7 @@ use tokio::{
 macro_rules! info {
     ($($arg:tt)*) => {
         diagnostic!("{} [INFO] {}",
-            jiff::tz::TimeZone::system().to_datetime(jiff::Timestamp::now()).strftime("%Y-%m-%d %H:%M:%S%.3f"),
+            crate::local_time::zone().to_datetime(jiff::Timestamp::now()).strftime("%Y-%m-%d %H:%M:%S%.3f"),
             format_args!($($arg)*))
     };
 }

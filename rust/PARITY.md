@@ -261,6 +261,8 @@ JSON、YAML 和 TOML 的配置键转为小写，列表以外的点分路径可�
 
 `test_yaml_numeric_scalars` 对照普通值和相同内容的引号字符串，覆盖传统八进制、含 8 或 9 的前导零数字、下划线、指数、超出整数范围的数、显式标签和块文本。核对 JSON 和由 Go 读回的 YAML。`test_yaml_numeric_keys` 还检查根键保留拼写、嵌套键按值转为字符串、浮点舍入临界点和别名作为键及值。`test_yaml_numeric_tags` 核对显式整数和浮点标签的范围限制。`test_yaml_numeric_blocks` 对照 LF 和 CRLF 下块文本后接同级字段和下一列表项。按 YAML 解析器给出的字节区间处理完整的普通标量和显式数字。标量别名跨根键和值复用时分别保留拼写和数值，并计入别名和字节限制。DNS 请求路径不参与。`test_nonfinite_config_json` 对照 YAML 和 TOML 输入，转换 JSON 时拒绝无穷大和 NaN。
 
+`test_yaml_local_time_text` 用 UTC、上海、纽约、伦敦、加尔各答及旧名称、带冒号和未登记的名称共 11 种 TZ 设置，将 YAML 和 TOML 各转换为 JSON、TOML、YAML、ENV、DOTENV。对照 18 个时间值、别名和嵌套日期键，覆盖冬季、夏季和纽约夏令时结束时重复的一小时。YAML 日期的数值偏移与该时刻的本地偏移相同，转为文本时会使用本地时区缩写。TOML 按固定偏移处理。控制台日志另核对 Asia/Calcutta 别名和无法查到的 ABC-5:30。
+
 `test_yaml_timestamp_load`、`test_yaml_timestamp_conversion` 和 `test_yaml_timestamp_zones` 对照 YAML 日期、日期时间与显式时间标签。覆盖短日期、闰年、区域偏移、小数秒、块文本、带引号原文、别名、合并及用作键的日期。转换时对照 JSON、dotenv、TOML 和由 Go 读回的 YAML。遇到时间值时额外解析一次，只在生成的时间值处改一位字符，按两棵配置树的差异识别继承的时间和同名字符串。普通配置不做该步。时区名称按测试环境 UTC 处理。
 
 `test_toml_datetime_conversion` 对照 TOML 输入的日期、本地时间、本地日期时间和带时区的时间，含表数组、内联表、同名普通字符串和小数末尾的零。比较 JSON、dotenv、Go 回读的 YAML 和 TOML。TOML 转 TOML 在读取时根据原始字段保留本地时间的小数精度，输出时校验时间类型，保留最多九位小数。`test_toml_datetime_load` 核对字符串字段拒绝日期类型，`test_toml_numeric_bounds` 分别在纯数字、含地址和含时间的配置中对照有符号 64 位整数边界。

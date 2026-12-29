@@ -26,7 +26,9 @@ fn format_date(mut dt: Datetime, raw: &str, target: &str) -> Result<Value> {
     let mut text = dt.to_string();
     if dt.offset.is_some() {
         if matches!(target, "env" | "dotenv") {
-            return Ok(yaml::display(&text).into());
+            // The TOML decoder uses fixed offsets even when the
+            // machine's local offset happens to match.
+            return Ok(yaml::display(&text, false).into());
         }
     } else if let Some((_, fraction)) = raw.split_once('.') {
         text.truncate(text.find('.').unwrap_or(text.len()));

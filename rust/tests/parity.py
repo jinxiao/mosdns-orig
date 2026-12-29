@@ -754,7 +754,9 @@ class Parity(unittest.TestCase):
                     else:
                         if "\t" in line:
                             timestamp, tail = line.split("\t", 1)
-                            self.assertTrue(timestamp.endswith("Z" if zone == "UTC" else "+0800"))
+                            suffix = {"UTC": "Z", "Asia/Shanghai": "+0800", "ABC-5:30": "Z",
+                                      "Asia/Calcutta": "+0530"}[zone]
+                            self.assertTrue(timestamp.endswith(suffix), timestamp)
                         else:
                             tail = line.split(" ", 2)[2]
                         lines.append(re.sub(r'(elapsed(?:=|": "))\d+(?:\.\d+)?(?:ns|µs|ms|s)',
@@ -762,7 +764,8 @@ class Parity(unittest.TestCase):
                 self.assertGreaterEqual(len(lines), 9)
                 return lines
             cases = [({}, "UTC"), (dict(format="pretty"), "UTC"), (dict(production=False), "UTC"),
-                     (dict(format="console"), "Asia/Shanghai"), (dict(production=True), "UTC")]
+                     (dict(format="console"), "Asia/Shanghai"), (dict(production=True), "UTC"),
+                     (dict(format="console"), "ABC-5:30"), (dict(format="console"), "Asia/Calcutta")]
             for case, (opts, zone) in enumerate(cases):
                 with self.subTest(opts=opts, zone=zone):
                     self.assertEqual(run(GO, opts, zone), run(RUST, opts, zone))
@@ -5140,6 +5143,35 @@ merged: {<<: *base, text: '2026-12-1'}
                         self.assertEqual(reference["date"], "2026-12-01T00:00:00Z")
                         self.assertEqual(reference["list"][2], "2026-01-02T03:04:05.01+05:30")
                         self.assertEqual(reference["list"][-1], "2026-12-1")
+
+    def test_yaml_local_time_text(self):
+        stamps = ["2026-01-03T01:02:03.456" + s for s in ("Z", "+00:00", "-00:00", "+08:00",
+                  "-04:00", "-05:00", "+05:30", "+01:00")]
+        stamps += [s.replace("-01-03", "-07-03") for s in stamps]
+        # These two local times are equal but fall on opposite sides of the DST change.
+        stamps += ["2026-11-01T01:30:00-04:00", "2026-11-01T01:30:00-05:00"]
+        values = "[" + ", ".join(stamps) + "]"
+        samples = [
+            ("yaml", "items: " + values + "\nlocal: &t 2026-01-03T01:02:03+08:00\n"
+                     "copy: *t\nref: [{*t: x}]\nquoted: '2026-01-03T01:02:03+08:00'\n"),
+            ("toml", "items = " + values + "\n"),
+        ]
+        for zone in ("UTC", "Asia/Shanghai", "America/New_York", "Europe/London", "Asia/Kolkata",
+                     "ABC-5:30", "CST-8", "EST5EDT", "US/Eastern", ":Asia/Shanghai", "Asia/Calcutta"):
+            for fmt, text in samples:
+                with tempfile.TemporaryDirectory() as folder:
+                    src = Path(folder) / ("in." + fmt)
+                    src.write_text(text)
+                    for target in ("json", "toml", "yaml", "env", "dotenv"):
+                        with self.subTest(zone=zone, fmt=fmt, target=target):
+                            results = []
+                            for i, binary in enumerate((GO, RUST)):
+                                dest = src.with_name(f"out{i}.{target}")
+                                subprocess.run([binary, "config", "conv", "-i", src, "-o", dest],
+                                               capture_output=True, env=dict(ENV, TZ=zone),
+                                               timeout=5, check=True)
+                                results.append(dest.read_bytes())
+                            self.assertEqual(*results)
 
     def test_yaml_timestamp_zones(self):
         for zone, normalized in [("+24:00", "+2400"), ("-23:60", "-2400"), ("+24:60", "+2500")]:

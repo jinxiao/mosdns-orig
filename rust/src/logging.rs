@@ -147,7 +147,7 @@ impl Config {
         );
         Ok(Logger {
             minimum,
-            zone: jiff::tz::TimeZone::system(),
+            zone: crate::local_time::zone().clone(),
             format,
             sampling: self.sampling,
             pending: Mutex::new(Some((path, self.rotation, self.buffer, interval))),

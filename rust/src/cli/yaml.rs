@@ -219,7 +219,7 @@ impl Edits<'_> {
     ) -> Result<()> {
         let text = match role {
             Role::RootKey => raw.to_owned(),
-            Role::Key => time::display(canonical),
+            Role::Key => time::display(canonical, true),
             Role::Value => canonical.to_owned(),
         };
         let new = if block {
