@@ -20,11 +20,23 @@ use std::{
     sync::Arc,
 };
 
+// Go decodes a null element of []string as the empty string.
+// An empty file path is skipped, but an empty expression matches all
+// domains. Keep the distinction between a null element and a null list.
+fn set_strings<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<String>, D::Error> {
+    Ok(Vec::<Option<String>>::deserialize(de)?
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect())
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DomainOptions {
+    #[serde(deserialize_with = "set_strings")]
     pub(crate) exps: Vec<String>,
     sets: Vec<String>,
+    #[serde(deserialize_with = "set_strings")]
     files: Vec<String>,
     auto_reload: bool,
     manual_reload: bool,
@@ -37,6 +49,7 @@ pub struct DomainOptions {
 pub struct IpOptions {
     ips: Vec<String>,
     sets: Vec<String>,
+    #[serde(deserialize_with = "set_strings")]
     files: Vec<String>,
     auto_reload: bool,
     manual_reload: bool,

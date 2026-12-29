@@ -7548,7 +7548,7 @@ $GENERATE 1-2 new$ A (
         # A leading colon selects each plugin's default matcher. An
         # explicit empty full match is specific to the DNS root.
         domains = [b"\0", b"\x05local\x04test\0", b"\x01a\x05local\x04test\0", b"\x05other\0"]
-        for expr in ["full:", "domain:", "keyword:", "regexp:", ":", ":local.test", ""]:
+        for expr in ["full:", "domain:", "keyword:", "regexp:", ":", ":local.test", "", None]:
             for mode in ["set", "inline", "hosts", "redirect"]:
                 if not expr and mode != "set":
                     continue
@@ -7602,6 +7602,31 @@ $GENERATE 1-2 new$ A (
                     ], [("one.test", 1), ("a.one.test", 1), ("other", 1)])
                     expected = [1, 2, 3] if not start else [start + 1] * 3
                     self.assertEqual([row[-1][1][-1] for row in result], expected)
+
+    def test_set_null_items(self):
+        with tempfile.TemporaryDirectory() as folder:
+            names = Path(folder) / "domains"
+            addresses = Path(folder) / "addresses"
+            names.write_text("full:local.test\n")
+            addresses.write_text("127.0.0.0/8\n")
+            for exps, expected in ((None, [3, 5]), ([], [3, 5]), ([None], [3, 3])):
+                plugins = [
+                    dict(type="domain_set", tag="names", args=dict(
+                        exps=exps, files=[None, str(names), None])),
+                    dict(type="ip_set", tag="clients", args=dict(files=[None, str(addresses), None])),
+                    sequence("main", dict(matches=["client_ip $clients", "qname $names"],
+                                          exec="reject 3"), "reject 5"),
+                ]
+                replies = self.compare(plugins, [("local.test", 1), ("unrelated.test", 1)])
+                self.assertEqual([reply[0] & 15 for reply in replies], expected)
+            path = Path(folder) / "test.yaml"
+            for kind, args in (("ip_set", {"ips": [None]}), ("domain_set", {"sets": [None]}),
+                               ("domain_set", {"exps": [{}]}), ("ip_set", {"files": [[]]})):
+                path.write_text(json.dumps(dict(plugins=[dict(type=kind, args=args)])))
+                for binary in (GO, RUST):
+                    result = subprocess.run([binary, "config", "check", "-c", path], cwd=folder,
+                                            capture_output=True, timeout=4, env=ENV)
+                    self.assertNotEqual(result.returncode, 0, (kind, args, binary))
 
     def test_domain_and_ip_sets(self):
         with tempfile.TemporaryDirectory() as folder:

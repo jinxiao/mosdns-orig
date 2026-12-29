@@ -350,7 +350,7 @@ MOSDNS_GO="$PWD/mosdns-go" "$bin" start -c config.yaml
 
 设置 MOSDNS_GO 后，如原生配置编译失败，启动器在绑定端口之前通过 exec 把原始 CLI 参数和整份配置交给 Go 校验或运行，终端会明确提示。此时处理请求的是 Go。未设置时直接退出。需要验证 Rust 时请清除 MOSDNS_GO，并检查启动消息中的 native UDP 或 native TCP。监听端口绑定失败不会触发回退。
 
-**注意空域名规则的匹配范围。** 与 Go 一致，字符串 `"domain:"`、`"keyword:"` 和 `"regexp:"` 会匹配所有域名，包括根域。`"full:"` 只匹配根域。`domain_set.exps` 中的空字符串也会匹配所有域名，文本文件的空行则会跳过。生成规则时请过滤意外的空值。类型留空时采用插件默认值，例如 `":example.test"` 在域名集合和 `qname` 中也能匹配子域，在 `hosts`、`redirect` 中只匹配该域名本身。
+**注意空域名规则的匹配范围。** 与 Go 一致，字符串 `"domain:"`、`"keyword:"` 和 `"regexp:"` 会匹配所有域名，包括根域。`"full:"` 只匹配根域。`domain_set.exps` 列表中的空字符串和 `null` 也会匹配所有域名。请区分 `exps: [null]`（匹配全部）和 `exps: null`（没有内联规则）。文本文件的空行以及 `domain_set` 和 `ip_set` 的 `files` 列表中的空字符串和 `null` 均会跳过。生成规则时请过滤意外的空值。类型留空时采用插件默认值，例如 `":example.test"` 在域名集合和 `qname` 中也能匹配子域，在 `hosts`、`redirect` 中只匹配该域名本身。
 
 ## 并发、缓存和故障
 
