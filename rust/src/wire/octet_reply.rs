@@ -75,7 +75,12 @@ impl Query<'_> {
     // question. Later records cannot depend on offsets in an earlier RDATA.
     // Failure anywhere, including a mixed or signed answer, keeps all bytes.
     #[cold]
-    pub(super) fn pack_octets(&self, data: &[u8], limit: usize) -> Option<Vec<u8>> {
+    pub(super) fn pack_octets(
+        &self,
+        data: &[u8],
+        limit: usize,
+        spellings: Option<&crate::zone::Spellings>,
+    ) -> Option<Vec<u8>> {
         let kind = self.qtype();
         if self.dnssec
             || self.qclass() != 1
@@ -89,7 +94,8 @@ impl Query<'_> {
         let mut pos = self.end;
         let mut out = Vec::new();
         let mut copied = 0;
-        for _ in 0..word(data, 6) {
+        let mut saved = spellings.into_iter().flatten().peekable();
+        for ordinal in 0..word(data, 6) {
             let header = data.get(pos..pos + 12)?;
             if header[..2] != [192, 12] || word(header, 2) != kind || word(header, 4) != 1 {
                 return None;
@@ -113,6 +119,10 @@ impl Query<'_> {
                     out.push(0);
                 }
                 257 => {
+                    let local = saved.next_if(|(i, _)| *i == ordinal);
+                    if matches!(local, Some((_, crate::zone::Spelling::LocalCaa { .. }))) {
+                        continue;
+                    }
                     let (prefix, raw) = body.split_at_checked(2 + usize::from(*body.get(1)?))?;
                     if raw.len() > 1025 {
                         return None;
@@ -190,7 +200,7 @@ mod tests {
             rr.extend_from_slice(b"\0\x05issue\\097");
             rr.resize(19 + usize::from(n), b'x');
             let reply = query.records(1, &rr);
-            assert_eq!(query.pack_octets(&reply, 1200).is_some(), n == 1025);
+            assert_eq!(query.pack_octets(&reply, 1200, None).is_some(), n == 1025);
         }
         let raw = b"\0\x01\x01\0\0\x01\0\0\0\0\0\0\x04test\0\0\x14\0\x01";
         let query = Query::parse(raw).unwrap();
@@ -199,7 +209,7 @@ mod tests {
             let mut records = rr.repeat(2);
             records[rr.len() + 12..].copy_from_slice(&invalid);
             let reply = query.records(2, &records);
-            assert!(query.pack_octets(&reply, 512).is_none());
+            assert!(query.pack_octets(&reply, 512, None).is_none());
         }
     }
 
@@ -230,7 +240,7 @@ mod tests {
         let single = query.records(1, rr);
         assert!(
             query
-                .pack_octets(&single, 512)
+                .pack_octets(&single, 512, None)
                 .unwrap()
                 .ends_with(b"issuea")
         );
@@ -238,12 +248,12 @@ mod tests {
             let mut records = rr.repeat(2);
             records[rr.len() + 2..rr.len() + 4].copy_from_slice(&kind.to_be_bytes());
             let reply = query.records(2, &records);
-            assert!(query.pack_octets(&reply, 512).is_none());
+            assert!(query.pack_octets(&reply, 512, None).is_none());
         }
         for flag in [2, 0x20, 0x200, 0x800] {
             let mut reply = single.clone();
             reply[2..4].copy_from_slice(&(word(&single, 2) | flag).to_be_bytes());
-            assert!(query.pack_octets(&reply, 512).is_none());
+            assert!(query.pack_octets(&reply, 512, None).is_none());
         }
     }
 }

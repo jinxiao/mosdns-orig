@@ -122,9 +122,20 @@ pub(super) fn message(
                 .ok()?;
                 continue;
             }
+            // A redirect may prepend CNAMEs and drop records
+            // from the tail. Count only the original RRset.
+            let spelling = if label == answer
+                && matches!(kind, 50 | 52 | 53 | 55 | 63..=65 | 256 | 257 | 260)
+            {
+                let hint = saved.next_if(|(i, _)| *i == ordinal);
+                ordinal += 1;
+                hint.map(|(_, text)| text)
+            } else {
+                None
+            };
             if kind == 257 {
                 write!(out, "{}\tCAA\t", class_name(rr.class().to_int())).ok()?;
-                rdata::caa(&mut out, data)?;
+                rdata::caa(&mut out, data, spelling)?;
                 out.push('\n');
                 continue;
             }
@@ -147,16 +158,6 @@ pub(super) fn message(
                     type_name(kind)
                 )
                 .ok()?;
-                // A redirect may prepend CNAMEs and drop records
-                // from the tail. Count only the original RRset.
-                let spelling =
-                    if label == answer && matches!(kind, 50 | 52 | 53 | 55 | 63..=65 | 256 | 260) {
-                        let hint = saved.next_if(|(i, _)| *i == ordinal);
-                        ordinal += 1;
-                        hint.map(|(_, text)| text)
-                    } else {
-                        None
-                    };
                 match record.data() {
                     // Use Go's escaping for embedded names too, including
                     // names decoded from compression pointers.

@@ -988,6 +988,61 @@ class Parity(unittest.TestCase):
                     self.assertFalse(select.select([up], [], [], .05)[0])
                 resolve(binary, plugins, [], env=env, exchange=exchange)
 
+    def test_zone_octet_budget(self):
+        for kind, fields, size in [(256, "URI 0 1", 4), (257, "CAA 0 issue", 7),
+                                   (257, r"CAA 0 x\097", 7)]:
+            for extra in (b"", bytes.fromhex("0000290200000000000000")):
+                for delta in (-1, 0, 1):
+                    for multiline in (False, True):
+                        # The owner is compressed. The octets in the target,
+                        # tag and value are counted in source spelling.
+                        n = 512 - 22 - 12 - size - len(extra) + delta
+                        value = r"\097"*(n//4) + "x"*(n%4)
+                        if multiline:
+                            value = r"\097"*((n-2)//4) + "\ny" + "x"*((n-2)%4)
+                        rule = f'test. 120 IN {fields} "{value}"'
+                        plugins = [dict(tag="zone", type="arbitrary", args=dict(rules=[rule])),
+                                   dict(tag="store", type="cache", args=dict(size=32)),
+                                   sequence("main", "$store", dict(matches="has_resp", exec="accept"), "$zone")]
+                        def check(client, addr):
+                            for i in range(2):
+                                q = b"\x04test\0" + struct.pack("!HH", kind, 1)
+                                client.sendto(struct.pack("!6H", i, 256, 1, 0, 0, bool(extra)) + q + extra, addr)
+                                r = client.recv(4096)
+                                flags = 0x8380 if delta > 0 else 0x8180
+                                self.assertEqual(r[:12], struct.pack("!6H", i, flags, 1, int(delta<=0), 0, bool(extra)))
+                        for binary in (GO, RUST):
+                            with self.subTest(binary=binary, fields=fields, delta=delta, multiline=multiline, opt=bool(extra)):
+                                resolve(binary, plugins, [], exchange=check)
+
+    def test_caa_mixed_sources(self):
+        rules = [r'test. 60 IN CAA 0 issue "a\\b"', r'test. 60 IN TYPE257 \# 11 000569737375655c303937']
+        plugins = [dict(type="arbitrary", tag="zone", args=dict(rules=rules)),
+                   dict(type="cache", tag="store", args=dict(size=32)),
+                   sequence("main", "$store", dict(matches="has_resp", exec="accept"), "$zone")]
+        for binary, mode in [(GO,"1"), (RUST,"1"), (RUST,"0")]:
+            def check(client, addr):
+                for i in range(2):
+                    packet = struct.pack("!6H", i, 256, 1, 0, 0, 0) + b"\x04test\0\x01\x01\0\x01"
+                    client.sendto(packet, addr)
+                    reply = client.recv(4096)
+                    self.assertEqual(reply[6:8], b"\0\x02")
+                    self.assertIn(b"\0\x0a\0\x05issue" + br"a\b", reply)
+                    self.assertTrue(reply.endswith(b"\0\x05issue" + (b"a" if mode=="1" else br"\097")), reply)
+            resolve(binary, plugins, [], env=dict(ENV, MOSDNS_GO_CAA=mode), exchange=check)
+
+    def test_zone_caa_tags(self):
+        samples = [
+            r'CAA 0 issue ""', r'CAA 128 x-vendor "ca.example; a=\\097"',
+            r'CAA 255 x.test "a\.b"', r'CAA 1 tag\097 "ca.test"',
+            r'CAA 0 x\032tag "ca.test; x=\097"', r'CAA 0 tag\255 "x"',
+            r'CAA 0 foo "one\032two"', r'TYPE257 \# 6 8003782d7901',
+        ]
+        for rr in samples:
+            with self.subTest(rr=rr):
+                self.compare_zone_samples({257: rr})
+        self.compare_zone_redirect(["target.test. 300 IN " + rr for rr in samples], (257,))
+
     def test_local_caa_octets(self):
         rule = r'test. 120 IN CAA 0 issue "ca.example; foo=a\\097"'
         plugins = [dict(type="arbitrary", tag="zone", args=dict(rules=[rule])),
@@ -1471,6 +1526,7 @@ class Parity(unittest.TestCase):
             (42, bytes.fromhex("00011804c0000201"), bytes.fromhex("00011803c00002")),
             (42, bytes.fromhex("00011803c000020002218520010db8ff0001000401020304000108010a"),
                  bytes.fromhex("00011803c000020002218520010db88000010000000108010a")),
+            (256, b"\x80\x02", b"\x80\x02\0\0"), (257, b"\x80", b"\x80\0"),
             (10, b"", b""), (42, b"", b""), (20, b"\x041234", b"\x041234\0"),
             (20, b"\0", b"\0\0"), (20, b"\0\0", b"\0\0"),
         ]:

@@ -55,6 +55,9 @@ fn string_overhead(kind: u16, data: &[u8]) -> usize {
     let (mut fields, count) = match kind {
         13 | 16 | 19 | 20 | 27 | 56 | 99 | 100 | 258 | 261 => (data, usize::MAX),
         35 if data.len() >= 4 => (&data[4..], 3),
+        // CAA tags use unpackString. The value is an octet string and
+        // does not expand when read from a DNS message.
+        257 if data.len() >= 2 => (&data[1..], 1),
         _ => return 0,
     };
     let mut extra = usize::from(
@@ -120,6 +123,12 @@ pub fn truncate(
             };
             extra += match spelling {
                 Some((_, crate::zone::Spelling::StringOverhead(n))) => *n,
+                Some((_, crate::zone::Spelling::LocalCaa { tag, value })) if rr.kind == 257 => {
+                    (2 + tag.len() + value.len()).saturating_sub(cursor.pos - (rr.ttl + 6))
+                }
+                Some((_, crate::zone::Spelling::Uri(target))) if rr.kind == 256 => {
+                    (4 + target.len()).saturating_sub(cursor.pos - (rr.ttl + 6))
+                }
                 _ => string_overhead(rr.kind, &data[rr.ttl + 6..cursor.pos]),
             };
             if cursor.pos + opt_len + extra > limit {

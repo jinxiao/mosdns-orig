@@ -176,7 +176,12 @@ pub(super) struct Encoded {
 }
 
 pub(super) fn encode(parser: &Zonefile, kind: &str, mut input: &str) -> Result<Option<Encoded>> {
-    if input.contains('\n') {
+    // The URI and CAA scanners pack raw quoted text themselves. Preserve
+    // a literal LF as one source byte for Go's pre-pack size calculation.
+    if input.contains('\n')
+        && !kind.eq_ignore_ascii_case("URI")
+        && !kind.eq_ignore_ascii_case("CAA")
+    {
         return encode(parser, kind, &input.replace('\n', r"\010"));
     }
     // Avoid allocating a temporary string for every ordinary A or AAAA.
@@ -225,6 +230,7 @@ pub(super) fn encode(parser: &Zonefile, kind: &str, mut input: &str) -> Result<O
         "EUI48" => 108,
         "EUI64" => 109,
         "URI" => 256,
+        "CAA" => 257,
         "AVC" => 258,
         "RESINFO" => 261,
         "TA" => 32768,
@@ -347,6 +353,36 @@ pub(super) fn encode(parser: &Zonefile, kind: &str, mut input: &str) -> Result<O
             }
             ensure!(next_field(&mut input).is_none(), "unexpected address field");
         }
+        257 => {
+            data.push(u8::try_from(number(field(&mut input)?)?)?);
+            let tag = field(&mut input)?;
+            ensure!(!tag.starts_with('"'), "quoted CAA tag");
+            let label = character_strings(tag)?;
+            ensure!(
+                label.len() == 1 + usize::from(label[0]),
+                "expected one CAA tag"
+            );
+            data.extend_from_slice(&label);
+            let target = character_strings(input)?;
+            ensure!(
+                target.len() == 1 + usize::from(target[0]),
+                "expected one CAA value"
+            );
+            data.extend_from_slice(&target[1..]);
+            // Keep the source spelling for debug_print. The wire value
+            // already has the zone scanner's escapes removed.
+            if tag.contains('\\') || !tag.is_ascii() || input.contains('\\') {
+                let token = field(&mut input)?;
+                let value = token
+                    .strip_prefix('"')
+                    .and_then(|s| s.strip_suffix('"'))
+                    .unwrap_or(token);
+                spelling = Some(super::Spelling::LocalCaa {
+                    tag: tag.into(),
+                    value: value.into(),
+                });
+            }
+        }
         256 => {
             for _ in 0..2 {
                 data.extend(number(field(&mut input)?)?.to_be_bytes());
@@ -355,7 +391,7 @@ pub(super) fn encode(parser: &Zonefile, kind: &str, mut input: &str) -> Result<O
             let (&n, text) = target.split_first().context("missing URI target")?;
             ensure!(usize::from(n) == text.len(), "expected one URI target");
             data.extend_from_slice(text);
-            if text.contains(&b'\\') || input.contains(r"\.") {
+            if input.contains('\\') {
                 let token = field(&mut input)?;
                 let raw = token
                     .strip_prefix('"')

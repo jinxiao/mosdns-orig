@@ -54,6 +54,24 @@ pub(crate) fn caa_fields(data: &[u8]) -> Option<(&[u8], &[u8])> {
     data.get(2..)?.split_at_checked(usize::from(data[1]))
 }
 
+// miekg/dns stops at a field boundary and fills any missing fields
+// with zeroes on output. It never accepts a partial integer or tag.
+pub(crate) fn octet_data(kind: u16, data: &[u8]) -> Option<Cow<'_, [u8]>> {
+    match kind {
+        256 if data.len() >= 4 => return Some(Cow::Borrowed(data)),
+        257 if data.len() >= 2 => {
+            caa_fields(data)?;
+            return Some(Cow::Borrowed(data));
+        }
+        256 if matches!(data.len(), 0 | 2) => (),
+        257 => (),
+        _ => return None,
+    }
+    let mut full = data.to_vec();
+    full.resize(empty_len(kind)?, 0);
+    Some(Cow::Owned(full))
+}
+
 pub(super) fn rrset_sig(data: &[u8]) -> bool {
     let Some(rest) = data.get(18..) else {
         return false;
@@ -70,7 +88,7 @@ pub(super) fn normalize(kind: u16, data: &[u8]) -> Option<Cow<'_, [u8]>> {
         260 if data.len() == 1 => return Some(Cow::Owned(vec![data[0], 0])),
         260 => amtrelay_len(data)? == data.len(),
         19 | 20 | 27 | 56 | 99 | 100 | 258 | 261 => strings(kind, data),
-        25 | 57 | 256 | 32768 | 32769 => data.len() >= 4,
+        25 | 57 | 32768 | 32769 => data.len() >= 4,
         29 => data.len() == 16,
         37 => data.len() >= 5,
         42 => return prefixes(data),

@@ -24,7 +24,10 @@ pub struct Options {
 
 pub enum Spelling {
     StringOverhead(usize),
-    LocalCaa,
+    LocalCaa {
+        tag: Box<str>,
+        value: Box<str>,
+    },
     // The Go text parser retains the gateway for debug_print even when
     // its wire encoder emits only precedence and the discovery/type byte.
     AmtRelay(Box<[u8]>),
@@ -107,17 +110,27 @@ impl Zone {
             wire[..n].make_ascii_lowercase();
             // RFC 3597 hex form can also represent known types. Reparse in
             // isolation and reject truncated, padded or compressed encodings.
+            let mut padded = None;
             if let ZoneRecordData::Unknown(raw) = record.data() {
                 let data: &[u8] = raw.data().as_ref();
-                let mut src = Parser::from_ref(data);
-                let parsed = ZoneRecordData::parse_rdata(record.rtype(), &mut src)?
-                    .context("invalid record type")?;
-                let mut normalized = Vec::new();
-                parsed.compose_rdata(&mut normalized)?;
-                ensure!(
-                    src.remaining() == 0 && normalized == data,
-                    "invalid raw record"
-                );
+                if matches!(record.rtype().to_int(), 256 | 257) {
+                    if let std::borrow::Cow::Owned(body) =
+                        crate::wire::extra::octet_data(record.rtype().to_int(), data)
+                            .context("invalid octet record")?
+                    {
+                        padded = Some(body);
+                    }
+                } else {
+                    let mut src = Parser::from_ref(data);
+                    let parsed = ZoneRecordData::parse_rdata(record.rtype(), &mut src)?
+                        .context("invalid record type")?;
+                    let mut normalized = Vec::new();
+                    parsed.compose_rdata(&mut normalized)?;
+                    ensure!(
+                        src.remaining() == 0 && normalized == data,
+                        "invalid raw record"
+                    );
+                }
             }
             let builder = match zone.entry(wire.clone()) {
                 std::collections::hash_map::Entry::Occupied(o) => o.into_mut(),
@@ -131,7 +144,12 @@ impl Zone {
                     })
                 }
             };
-            if let ZoneRecordData::Unknown(raw) = record.data()
+            if let Some(body) = padded {
+                use domain::base::{Record, rdata::UnknownRecordData};
+                let raw = UnknownRecordData::from_octets(record.rtype(), body)?;
+                Record::new(record.owner(), record.class(), record.ttl(), raw)
+                    .compose(&mut builder.wire)?;
+            } else if let ZoneRecordData::Unknown(raw) = record.data()
                 && record.rtype().to_int() == 260
             {
                 use domain::base::{Record, rdata::UnknownRecordData};
@@ -175,6 +193,37 @@ impl Zone {
 mod tests {
     use super::*;
     use hickory_proto::op::Message;
+
+    #[test]
+    fn caa_property_fields() {
+        let parse = |body: &str| {
+            Zone::new(Options {
+                rules: vec![format!("example. 60 IN CAA {body}")],
+                files: vec![],
+            })
+        };
+        for bad in [
+            r#"0 "issue" "ca.test""#,
+            r#"0 issue "a" "b""#,
+            "0 issue",
+            "256 issue x",
+            r"\# 3 000261",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+        for n in [255, 256] {
+            assert_eq!(
+                parse(&format!("0 issue {}", "x".repeat(n))).is_ok(),
+                n == 255
+            );
+            assert_eq!(parse(&format!("0 {} x", "x".repeat(n))).is_ok(), n == 255);
+        }
+        let zone = parse(r#"128 x-vendor "ca.example; x=\\097""#).unwrap();
+        let q = Query::parse(b"\0\x01\x01\0\0\x01\0\0\0\0\0\0\x07example\0\x01\x01\0\x01").unwrap();
+        let (wire, saved) = zone.answer(&q).unwrap();
+        assert!(saved.is_some());
+        assert!(wire.ends_with(b"\x80\x08x-vendorca.example; x=\\097"));
+    }
 
     #[test]
     fn read_zone_and_keep_record_order() {

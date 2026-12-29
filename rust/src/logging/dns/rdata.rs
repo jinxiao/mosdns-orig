@@ -361,10 +361,16 @@ pub(super) fn special(
     Some(true)
 }
 
-pub(super) fn caa(out: &mut String, data: &[u8]) -> Option<()> {
+pub(super) fn caa(out: &mut String, data: &[u8], spelling: Option<&Spelling>) -> Option<()> {
     let (tag, value) = crate::wire::extra::caa_fields(data)?;
     write!(out, "{} ", data[0]).ok()?;
-    escaped(out, tag, Quoting::Text);
+    let value = if let Some(Spelling::LocalCaa { tag, value }) = spelling {
+        out.push_str(tag);
+        value.as_bytes()
+    } else {
+        escaped(out, tag, Quoting::Text);
+        value
+    };
     out.push_str(" \"");
     quoted_octets(out, value);
     Some(())

@@ -288,14 +288,17 @@ fn ordinary_additional(packet: &[u8], end: usize) -> Option<Cow<'_, [u8]>> {
         out.resize(out.len() + len, 0);
         return Some(Cow::Owned(out));
     }
-    if kind == 257 {
+    if matches!(kind, 256 | 257) {
         // The zone parser restricts CAA tags to alphanumeric text. The
         // DNS wire format carries a length-prefixed byte string instead.
-        extra::caa_fields(data)?;
+        let body = extra::octet_data(kind, data)?;
         let mut out = Vec::with_capacity(packet.len());
         out.extend_from_slice(&packet[..end]);
         rr.owner().compose(&mut out).ok()?;
-        out.extend_from_slice(&packet[packet.len() - data.len() - 10..]);
+        let start = packet.len() - data.len() - 10;
+        out.extend_from_slice(&packet[start..start + 8]);
+        out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        out.extend_from_slice(&body);
         return (out.len() + 11 <= usize::from(u16::MAX)).then_some(Cow::Owned(out));
     }
     let record = rr.to_record::<ZoneRecordData<_, _>>().ok()??;
@@ -781,10 +784,9 @@ impl<'a> Query<'a> {
     ) -> Vec<u8> {
         if options.is_empty() || !self.edns {
             let out = self.finish_limit(out, self.limit, spellings);
-            if (self.qtype() == 20
-                || (self.qtype() == 257 && spellings.is_none() && *octet_reply::GO_CAA))
+            if (self.qtype() == 20 || (self.qtype() == 257 && *octet_reply::GO_CAA))
                 && !out.is_empty()
-                && let Some(repacked) = self.pack_octets(&out, self.limit)
+                && let Some(repacked) = self.pack_octets(&out, self.limit, spellings)
             {
                 return repacked;
             }
@@ -1148,7 +1150,7 @@ mod tests {
             (109, &[0; 9]),
             (128, &[0]),
             (256, &[0; 3]),
-            (257, &[0]),
+            (256, &[0]),
             (257, &[0, 2, 65]),
             (260, &[0, 0x83, 192, 12]),
             (260, &[0, 1, 127, 0, 0]),

@@ -251,10 +251,6 @@ fn string_spelling(kind: &str, mut fields: &str) -> Option<super::Spelling> {
     {
         return None;
     }
-    // CAA presentation text was already unescaped by the zone scanner.
-    if kind.eq_ignore_ascii_case("CAA") {
-        return Some(super::Spelling::LocalCaa);
-    }
     let (skip, take) = match kind.to_ascii_uppercase().as_str() {
         "TXT" | "NINFO" | "SPF" | "AVC" | "RESINFO" | "ISDN" => (0, usize::MAX),
         "X25" | "UINFO" => (0, 1),
