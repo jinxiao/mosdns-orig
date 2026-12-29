@@ -40,37 +40,23 @@ pub(super) fn run(words: &[String], descriptions: bool) -> Result<()> {
 
 fn candidates(
     root: &Command,
-    mut args: &[String],
+    args: &[String],
     prefix: &str,
     mut emit: impl FnMut(&str, &str) -> io::Result<()>,
 ) -> io::Result<bool> {
-    let mut command = root;
-    let help = args.first().is_some_and(|word| word == "help");
-    if help {
-        args = &args[1..];
-    }
-    while !help && let Some((name, rest)) = args.split_first() {
-        if name == "help" || name.starts_with('-') {
-            break;
-        }
-        let Some(child) = command.find_subcommand(name) else {
-            break;
-        };
-        command = child;
-        args = rest;
-    }
+    let mut words = args.iter().map(String::as_str).collect();
+    let Some((path, mut command)) = super::arguments::select(root, &mut words) else {
+        return Ok(false);
+    };
+    let help = path == ["help"];
+    let args = words.as_slice();
 
     // Parse only the completed words. Missing required flags and positional
     // arguments are normal here. Keep the original value parsers for switches
     // and numbers, including hidden flags which must never be suggested.
-    let mut flags: Vec<_> = command
-        .get_arguments()
-        .filter(|a| !help && a.get_long().is_some() && a.get_id() != "help")
-        .cloned()
-        .collect();
+    let mut flags = super::arguments::flags(if help { root } else { command });
     let root_level = std::ptr::eq(command, root);
     let shell = flags.iter().any(|a| a.get_id() == "no-descriptions");
-    flags.push(super::switch("help").short('h'));
     // Cobra checks for a pending value before parsing the preceding
     // words. For example, in "start -h -c <tab>" help is already set.
     let context = value_context(&flags, args, prefix);
@@ -78,26 +64,16 @@ fn candidates(
         ValueContext::Pending(rest) => rest,
         _ => args,
     };
-    let mut parser = Command::new("complete")
-        .no_binary_name(true)
-        .disable_help_flag(true)
-        .args_override_self(true)
-        .args(
-            flags
-                .iter()
-                .cloned()
-                .map(|a| a.required(false).allow_hyphen_values(true)),
-        )
-        .arg(Arg::new("args").num_args(0..));
+    let mut parser = super::arguments::partial(&flags);
     let Ok(parsed) = parser.try_get_matches_from_mut(args) else {
         return Ok(false);
     };
     let used = |name: &str| parsed.value_source(name) == Some(ValueSource::CommandLine);
     // Like Cobra, distinguish a terminator from "--" consumed by a flag
     // such as --config. Only the former makes another "--" positional.
-    let terminated = args.iter().any(|a| a == "--")
+    let terminated = args.contains(&"--")
         && parser
-            .try_get_matches_from_mut(args.iter().map(String::as_str).chain(["--"]))
+            .try_get_matches_from_mut(args.iter().copied().chain(["--"]))
             .is_ok_and(|trial| {
                 trial.get_raw("args").map_or(0, |v| v.len())
                     > parsed.get_raw("args").map_or(0, |v| v.len())
@@ -137,21 +113,19 @@ fn candidates(
     if help {
         // The arguments of "help" become the command path after parsing
         // its own flags, so "help -- config" also selects config.
-        for word in parsed.get_many::<String>("args").into_iter().flatten() {
-            if word == "--" {
-                break;
-            }
-            if word.is_empty() || word.starts_with('-') {
-                continue;
-            }
-            let Some(child) = command.find_subcommand(word).filter(|_| word != "help") else {
-                if std::ptr::eq(command, root) {
-                    return Ok(true);
-                }
-                break;
-            };
-            command = child;
+        let mut names = parsed
+            .get_many::<String>("args")
+            .into_iter()
+            .flatten()
+            .map(String::as_str)
+            .collect();
+        let Some((target, child)) = super::arguments::select(root, &mut names) else {
+            return Ok(true);
+        };
+        if target == ["help"] {
+            return Ok(true);
         }
+        command = child;
     } else if positional {
         return Ok(false);
     }
@@ -179,12 +153,12 @@ fn candidates(
 
 enum ValueContext<'a> {
     None,
-    Pending(&'a [String]),
+    Pending(&'a [&'a str]),
     Inline(&'a str),
     Unknown,
 }
 
-fn value_context<'a>(flags: &[Arg], args: &'a [String], prefix: &'a str) -> ValueContext<'a> {
+fn value_context<'a>(flags: &[Arg], args: &'a [&'a str], prefix: &'a str) -> ValueContext<'a> {
     let (key, context) = if prefix.starts_with('-') {
         let Some((key, value)) = prefix.split_once('=') else {
             return ValueContext::None;
@@ -194,10 +168,10 @@ fn value_context<'a>(flags: &[Arg], args: &'a [String], prefix: &'a str) -> Valu
         let Some((last, rest)) = args.split_last() else {
             return ValueContext::None;
         };
-        if !last.starts_with('-') || matches!(last.as_str(), "-" | "--") || last.contains('=') {
+        if !last.starts_with('-') || matches!(*last, "-" | "--") || last.contains('=') {
             return ValueContext::None;
         }
-        (last.as_str(), ValueContext::Pending(rest))
+        (*last, ValueContext::Pending(rest))
     };
     // For grouped shorthands Cobra considers only the last letter.
     match flags.iter().find(|a| match key.strip_prefix("--") {

@@ -3,6 +3,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_yaml_ng::Value;
 use std::{fs, io::Write, path::Path};
 
+mod arguments;
 mod complete;
 mod dotenv;
 mod json;
@@ -317,25 +318,17 @@ pub fn parse(args: &[String]) -> Result<Option<Options>> {
         complete::run(words, request == "__complete")?;
         return Ok(None);
     }
-    let matches = match commands(true)
-        .try_get_matches_from(std::iter::once("mosdns-rust").chain(args.iter().map(String::as_str)))
-    {
-        Ok(matches) => matches,
-        Err(e) if e.kind() == clap::error::ErrorKind::DisplayHelp => {
-            e.print()?;
-            return Ok(None);
-        }
-        Err(e) => return Err(e.into()),
-    };
-    let mut options = Options::default();
-    let Some((command, flags)) = matches.subcommand() else {
-        commands(true).print_help()?;
+    let mut root = commands(true);
+    root.build();
+    let Some((path, flags)) = arguments::parse(&root, args)? else {
         return Ok(None);
     };
-    match command {
-        "start" => {
-            options.file = value(flags, "config").into();
-            options.dir = value(flags, "dir").into();
+    let mut options = Options::default();
+    let opts = &flags;
+    match path.as_slice() {
+        ["start"] => {
+            options.file = value(opts, "config").into();
+            options.dir = value(opts, "dir").into();
             options.as_service = flags.get_flag("as-service");
             options.workers = flags
                 .get_one::<isize>("cpu")
@@ -344,59 +337,45 @@ pub fn parse(args: &[String]) -> Result<Option<Options>> {
                 .max(0) as usize;
             return Ok(Some(options));
         }
-        "version" => println!("mosdns-rust {}", env!("CARGO_PKG_VERSION")),
-        _ => {
-            let Some((sub, opts)) = flags.subcommand() else {
-                commands(true)
-                    .find_subcommand_mut(command)
-                    .unwrap()
-                    .print_help()?;
-                return Ok(None);
-            };
-            match command {
-                "config" => match sub {
-                    "check" => {
-                        options.check = true;
-                        options.file = value(opts, "config").into();
-                        return Ok(Some(options));
-                    }
-                    "gen" => write(
-                        value(opts, "file"),
-                        serde_yaml_ng::from_str(DEFAULT_YAML)?,
-                        None,
-                    )?,
-                    "conv" => {
-                        let source = value(opts, "in");
-                        let target = value(opts, "out");
-                        let ext = output_format(target).context("missing output file extension")?;
-                        if is_dotenv(source) && matches!(ext, "env" | "dotenv") {
-                            save(target, &dotenv::transcode(source)?, Some(source))?;
-                        } else {
-                            write(target, read_for(source, ext)?, Some(source))?;
-                        }
-                    }
-                    _ => bail!("unknown config command"),
-                },
-                "probe" => crate::probe::run(sub, value(opts, "address"))?,
-                "service" => {
-                    if sub == "install" {
-                        options.file = value(opts, "config").into();
-                        options.dir = value(opts, "dir").into();
-                    }
-                    service::run(sub, options)?;
-                }
-                "completion" => {
-                    let shell = sub
-                        .parse::<clap_complete::Shell>()
-                        .map_err(|_| anyhow::anyhow!("unsupported shell"))?;
-                    let mut spec = commands(!opts.get_flag("no-descriptions"));
-                    let mut output = Vec::new();
-                    clap_complete::generate(shell, &mut spec, "mosdns-rust", &mut output);
-                    std::io::stdout().write_all(&output)?;
-                }
-                _ => bail!("unknown command"),
+        ["version"] => println!("mosdns-rust {}", env!("CARGO_PKG_VERSION")),
+        ["config", "check"] => {
+            options.check = true;
+            options.file = value(opts, "config").into();
+            return Ok(Some(options));
+        }
+        ["config", "gen"] => write(
+            value(opts, "file"),
+            serde_yaml_ng::from_str(DEFAULT_YAML)?,
+            None,
+        )?,
+        ["config", "conv"] => {
+            let source = value(opts, "in");
+            let target = value(opts, "out");
+            let ext = output_format(target).context("missing output file extension")?;
+            if is_dotenv(source) && matches!(ext, "env" | "dotenv") {
+                save(target, &dotenv::transcode(source)?, Some(source))?;
+            } else {
+                write(target, read_for(source, ext)?, Some(source))?;
             }
         }
+        ["probe", sub] => crate::probe::run(sub, value(opts, "address"))?,
+        ["service", sub] => {
+            if *sub == "install" {
+                options.file = value(opts, "config").into();
+                options.dir = value(opts, "dir").into();
+            }
+            service::run(sub, options)?;
+        }
+        ["completion", sub] => {
+            let shell = sub
+                .parse::<clap_complete::Shell>()
+                .map_err(|_| anyhow::anyhow!("unsupported shell"))?;
+            let mut spec = commands(!opts.get_flag("no-descriptions"));
+            let mut output = Vec::new();
+            clap_complete::generate(shell, &mut spec, "mosdns-rust", &mut output);
+            std::io::stdout().write_all(&output)?;
+        }
+        _ => bail!("unknown command"),
     }
     Ok(None)
 }
@@ -404,6 +383,57 @@ pub fn parse(args: &[String]) -> Result<Option<Options>> {
 #[cfg(test)]
 mod tests {
     use super::parse;
+    #[test]
+    fn options_before_commands_and_help_values() {
+        let args = |words: &[&str]| words.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let opts = parse(&args(&[
+            "-c", "service", "--cpu=3", "start", "-h=0", "extra",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(opts.file, "service");
+        assert_eq!(opts.workers, 3);
+        for (words, file, dir) in [
+            (&["start", "-c=", "-d="][..], "=", "="),
+            (&["start", "-hc=", "-hd", "-c=", "-h=0"], "=", "-c="),
+            (&["--config=", "start", "--dir="], "", ""),
+            (&["start", "-c", "-d=", "--dir", "-c="], "-d=", "-c="),
+            (&["start", "--", "-d=", "-c="], "", ""),
+        ] {
+            let opts = parse(&args(words)).unwrap().unwrap();
+            assert_eq!(opts.file, file);
+            assert_eq!(opts.dir, dir);
+        }
+        // Inspect the selected service operation without installing anything.
+        let mut root = super::commands(true);
+        root.build();
+        let (path, flags) = super::arguments::parse(
+            &root,
+            &args(&["-d", "config", "service", "-c", "-local.yaml", "install"]),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(path, ["service", "install"]);
+        assert_eq!(super::value(&flags, "config"), "-local.yaml");
+        assert_eq!(super::value(&flags, "dir"), "config");
+        let (_, conv) = super::arguments::parse(&root, &args(&["-i=", "config", "conv", "-o="]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(super::value(&conv, "in"), "=");
+        assert_eq!(super::value(&conv, "out"), "=");
+        for words in [
+            &["config", "gen", "--help=0"][..],
+            &["config", "conv", "-h=false", "-i", "example.json"],
+            &["service", "install", "--help", "-c"],
+            &["service", "install", "--bad", "-h"],
+        ] {
+            assert!(
+                super::arguments::parse(&root, &args(words)).is_err(),
+                "{words:?}"
+            );
+        }
+    }
+
     #[test]
     fn cpu_and_service_flags() {
         for (text, expected) in [

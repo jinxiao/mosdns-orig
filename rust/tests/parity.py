@@ -3834,8 +3834,10 @@ class Parity(unittest.TestCase):
             for words in ["", "s", "unknown", "-", "--", "help ", "help config c", "help start ",
                           "help unknown ", "help service -", "help -- config ", "help config -- check ",
                           "help -- config --help=c", "completion bash -- --no-descriptions=",
-
-                          "start --help -c ", "start -h --cpu ", "start -h -c -", "completion ", "completion bash ", "completion fish -",
+                          "start --help -c ", "start -h --cpu ", "start -h -c -",
+                          "-c a config check -", "config -c a check -", "--cpu 3 start -",
+                          "-i foo config conv -", "config --in=foo conv ", "-h config check -",
+                          "completion ", "completion bash ", "completion fish -",
                           "completion bash --no-descriptions=1 -", "probe ", "probe pipeline ",
                           "service ", "service install -", "service install -c a --", "config ",
                           "config --", "config invalid ", "config check -", "config conv ",
@@ -3858,6 +3860,71 @@ class Parity(unittest.TestCase):
                 output = Path(folder) / "unused.yaml"
                 query(RUST, mode, ["config", "gen", output, ""])
                 self.assertFalse(output.exists())
+
+    def test_cli_go_option_order_and_help(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            (root / "config.yaml").write_text("plugins: [")
+            for name in ("-ok.yaml", "--ok.yaml", "-h=ok.yaml"):
+                (root / name).write_text("plugins: []")
+            for binary in (GO, RUST):
+                def run(*args, ok=True):
+                    proc = subprocess.run([binary, *args], env=ENV, cwd=root, timeout=4,
+                                          capture_output=True, text=True)
+                    self.assertEqual(proc.returncode == 0, ok, (binary, args, proc.stderr))
+                    return proc.stdout + proc.stderr
+                for args in [
+                    ["config", "check", "-c", "-ok.yaml"],
+                    ["config", "check", "--config", "--ok.yaml"],
+                    ["config", "check", "-c", "-h=ok.yaml"],
+                    ["config", "-c", "-ok.yaml", "check"],
+                    ["--config=-ok.yaml", "config", "check"],
+                    ["-c", "-ok.yaml", "config", "check"],
+                    ["-c", "bad", "config", "check", "--config", "-ok.yaml"],
+                    ["config", "check", "-h", "-h=false", "-c", "-ok.yaml"],
+                    ["config", "check", "--help=0", "-c", "-ok.yaml"],
+                ]:
+                    with self.subTest(binary=binary, args=args):
+                        self.assertIn("configuration OK", run(*args))
+                for value in ("1", "t", "T", "TRUE", "True", "true"):
+                    for flag in ("--help=", "-h="):
+                        self.assertIn("--in", run("config", "conv", flag + value))
+                        self.assertIn("--cpu", run("start", flag + value))
+                for value in ("0", "f", "F", "FALSE", "False", "false"):
+                    for flag in ("--help=", "-h="):
+                        self.assertIn("configuration OK", run("config", "check",
+                                                              flag + value, "-c", "-ok.yaml"))
+                        run("config", "conv", flag + value, ok=False)
+                for args in [["--help=invalid"], ["-h=invalid"], ["-hF"], ["-h", "--unknown"],
+                             ["--help", "-c"], ["-h", "-h=false", "-c", "missing.yaml"]]:
+                    run("config", "check", *args, ok=False)
+                for args in [["help", "--", "config"], ["help", "config", "bad"],
+                             ["config", "unknown"], ["help", "--help=0", "config"]]:
+                    self.assertIn("conv", run(*args))
+                unknown = subprocess.run([binary, "help", "unknown"], env=ENV, cwd=root,
+                                         capture_output=True, text=True, timeout=4)
+                self.assertEqual(unknown.returncode, 0)
+                self.assertEqual(unknown.stdout, "")
+                self.assertIn("Unknown help topic", unknown.stderr)
+                self.assertIn("config", unknown.stderr)
+                self.assertIn("help", run("help", "--help"))
+                run("help", "--unknown", ok=False)
+                run("version", "extra")
+                run("unknown", "--help", ok=False)
+                run("--help", "config", "check", ok=False)
+                run("--", "config")
+                run("config", "conv", "--in", "-ok.yaml", "-o", "--result.json")
+                result = root / "--result.json"
+                self.assertEqual(json.loads(result.read_text()), {"plugins": []})
+                result.unlink()
+                (root / "config.yaml").write_text("plugins: []")
+                run("config", "check", "-c=", ok=False)
+                for group in ("-hc", "-hhc"):
+                    run("config", "check", group + "=", "-h=0", ok=False)
+                    self.assertIn("configuration OK", run("config", "check", group, "-c=",
+                                                          "-c", "config.yaml", "-h=0"))
+                self.assertIn("configuration OK", run("config", "check", "--config="))
+                (root / "config.yaml").write_text("plugins: [")
 
     def test_cli_scalar_flags(self):
         for binary in (GO, RUST):

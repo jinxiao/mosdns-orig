@@ -152,6 +152,8 @@ listen 可指定 IP、主机名或带作用域的 IPv6 地址，例如 `localhos
 
 `start --cpu` 按 Go 的整数语法解析，支持十进制、二进制、八进制和十六进制。例如 `0x10` 表示 16，`010` 表示 8。正值优先于 `MOSDNS_WORKERS`，运行时最多 256 个工作线程。命令行布尔开关接受 `1`、`t`、`T`、`true`、`True`、`TRUE` 或对应的 `0`、`f`、`F`、`false`、`False`、`FALSE`。指定值时使用等号，例如 `--no-descriptions=1`。
 
+`--help` 和 `-h` 也接受上述布尔值。`--help=false` 会正常执行命令，重复开关以最后一个值为准。和 Go 一样，可把带值的选项放到命令名前，例如 `mosdns-rust -c config.yaml config check`。需要值的选项会使用下一个参数，即使它以连字符开头。查看帮助时请直接运行 `mosdns-rust help config check`，不要把 `--help` 放在缺少文件名的 `-c` 后面。启动时请用 `-c` 指定配置文件，`start` 忽略额外的位置参数。
+
 使用 `mosdns-rust help` 或 `mosdns-rust help service install` 查看命令。用 `mosdns-rust completion bash` 输出补全脚本，也支持 zsh、fish 和 powershell。可加 `--no-descriptions` 省略说明。差分测试会在可用时调用 Bash 和 Zsh 检查语法，并通过 Fish 和 PowerShell（`pwsh`）验证实际补全结果。
 
 如果将 Rust 二进制安装为 `mosdns`，旧版 Go 生成的补全脚本仍可调用 `__complete` 和 `__completeNoDesc`。这两个入口只解析命令行，不执行子命令。旧脚本的候选说明可用 `MOSDNS_COMPLETION_DESCRIPTIONS=false` 关闭。
