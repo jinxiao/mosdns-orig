@@ -3229,6 +3229,52 @@ class Parity(unittest.TestCase):
                 self.assertFalse(select.select([client], [], [], .1)[0])
             resolve(binary, [sequence("main", "reject 3")], [], exchange=check)
 
+    def test_extended_rcode_record_packing(self):
+        from itertools import product
+        # Exercise all 12-bit response codes. A custom option is added
+        # after the temporary OPT used for estimating record sizes.
+        q = b"\x04test\0\0\xff\0\1"
+        custom = struct.pack("!HH", 65001, 3) + b"opt"
+        def run(binary):
+            rows = []
+            with socket.socket(type=socket.SOCK_DGRAM) as up:
+                up.bind(("127.0.0.1", 0))
+                up.settimeout(2)
+                plugins = [sequence("main", "forward_edns0opt 65001", f"forward 127.0.0.1:{up.getsockname()[1]}")]
+                def check(client, addr):
+                    for high, low in product(range(256), range(16)):
+                        seq = (high << 4) | low
+                        count = 42 if low & 1 else 1
+                        do = 0x8000 if low & 2 else 0
+                        extra = custom if low & 4 else b""
+                        kind, body, padding = (256, b"\0\1", 2) if low & 8 else (20, b"\1x", 1)
+                        def opt(size, code):
+                            return struct.pack("!BHHIH", 0, 41, size, (code << 24) | do, len(extra)) + extra
+                        client.sendto(struct.pack("!6H", seq, 256, 1, 0, 0, 1) + q + opt(512, 0), addr)
+                        req, peer = up.recvfrom(4096)
+                        self.assertEqual(req[12:22], q)
+                        header = struct.pack("!5H", 0x81c0 | low, 1, count, 0, 1)
+                        rr = struct.pack("!HHHIH", 0xc00c, kind, 1, 120, len(body)) + body
+                        up.sendto(req[:2]+header+q+rr*count+opt(1200, high), peer)
+                        r = client.recv(4096)
+                        kept = int.from_bytes(r[6:8], "big")
+                        self.assertTrue(0 < kept <= count)
+                        self.assertLessEqual(len(r), 512)
+                        flags = (0x83c0 if kept < count else 0x81c0) | low
+                        self.assertEqual(r[:22], struct.pack("!6H", seq, flags, 1, kept, 0, 1) + q)
+                        expected = struct.pack("!HHIH", kind, 1, 120, len(body)+padding) + body + bytes(padding)
+                        pos = 22
+                        for _ in range(kept):
+                            name, pos = self.read_wire_name(r, pos)
+                            self.assertEqual(name, [b"test"])
+                            self.assertEqual(r[pos:pos+len(expected)], expected, (binary, seq))
+                            pos += len(expected)
+                        self.assertEqual(r[pos:], opt(1200, high), (binary, seq))
+                        rows.append(kept)
+                resolve(binary, plugins, [], exchange=check)
+            return rows
+        self.assertEqual(run(GO), run(RUST))
+
     def test_response_opcode_packing(self):
         # A TCP upstream can return TC without triggering a transport
         # retry. Retain its flag, even when all records fit downstream.

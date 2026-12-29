@@ -114,10 +114,13 @@ impl Query<'_> {
         }
         // DO asks for DNSSEC data. It does not authenticate an unsigned
         // answer. Preserve the flag and still check every RR for signatures.
-        let tail = if self.dnssec {
-            b"\0\0\x29\x04\xb0\0\0\x80\0\0\0".as_slice()
-        } else if self.edns {
-            b"\0\0\x29\x04\xb0\0\0\0\0\0\0".as_slice()
+        let mut opt = *b"\0\0\x29\x04\xb0\0\0\0\0\0\0";
+        let tail = if self.edns {
+            // The high eight bits of RCODE belong to the reply, not the
+            // request. Require a normalized, empty OPT in every other field.
+            opt[5] = *data.get(data.len().checked_sub(6)?)?;
+            opt[7] = if self.dnssec { 0x80 } else { 0 };
+            opt.as_slice()
         } else {
             &[]
         };
