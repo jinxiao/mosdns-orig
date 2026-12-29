@@ -2,6 +2,7 @@
 //! Use the same parser as serde-saphyr to locate complete plain or explicitly
 //! tagged scalars. Only generate numeric literals and escaped strings.
 use anyhow::{Context, Result, ensure};
+mod boundary;
 mod breaks;
 mod indent;
 mod output;
@@ -506,10 +507,7 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
             // actual parser boundary so --- in a quoted or block scalar
             // remains data and subsequent documents cannot affect settings.
             Event::DocumentEnd { .. } => {
-                end = span
-                    .end
-                    .byte_offset()
-                    .context("missing YAML document boundary")?;
+                end = boundary::check(data, span)?;
                 break;
             }
             Event::MappingStart { .. } => stack.push(Some(Keys {

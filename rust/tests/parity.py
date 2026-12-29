@@ -6262,6 +6262,42 @@ merged: {<<: *base, text: '2026-12-1'}
                         self.assertEqual(p.returncode, 0, p.stderr)
                         self.assertEqual(json.loads(out.read_bytes()), expected)
 
+    def test_yaml_document_lookahead(self):
+        cases = [
+            ("---\nfoo\nbar: 1", False), ("---\nfoo\n\tbar: 1", False),
+            ("...\nfoo\n  bar: 1", False), ("...\n---\nfoo\nbar: 1", True),
+            ("---\nfoo\n# note\nbar: 1", True), ("--- x: 1", False),
+            ("---\n'abc", False), ('---\n"bad\\q"', False), ("...\n@name", False),
+            ("---\n%unrecognized", False), ("---\n*unused", True),
+            ("---\na: @name", True), ("---\na: 'abc", True), ("---\na: [", True),
+            ("---\n[x, @bad]", True), ("---\n{x: 'bad}", True), ("...\n---\n[ @bad]", True),
+            ("---\n[ @bad]", False), ("---\n[", True), ("---\n['ok', @bad]", True),
+            ("---\n[|]", False), ("---\n{>}", False), ("---\n[!<bad]", False),
+            ("---\n& [a]", False), ("---\n&x! [a]", False), ("---\n!<bad [a]", False),
+            ("---\n] @bad", False), ("...\n---\n] @bad", True), ("...\n---\n!!str @hi", True),
+            ("--- ---\nfoo\nbar: a", False), ("---\n ---\n@bad", True),
+            ("---\n!foo%ZZ [a]", False), ("---\n!<%ZZ> text", False),
+            ("---\n&x |0", False), ("---\n&x >bad", False),
+            ("...\n---\n%YAML\t1.1", True), ("...\n---\n%YAML invalid", False),
+            ("---\n&x %YAML 1.1", False), ("---\n&x\n%YAML 1.1", True),
+            ("...\n---\n  %YAML 1.1", False), ("---\n!tag %TAG !e! tag:test", False),
+            ("---\n[\n%YAML 1.1", True), ("---\n&x - item", False),
+            ("---\n[&x!]", False), ("---\n[\"a\\q\"]", False), ("---\n" + "[" * 2048, True),
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "in.yaml"
+            for i, (tail, ok) in enumerate(cases):
+                src.write_text("key: first\n" + tail + "\n")
+                for idx, binary in enumerate((GO, RUST)):
+                    with self.subTest(tail=tail, binary=binary):
+                        out = src.with_name(f"{i}-{idx}.json")
+                        res = subprocess.run([binary, "config", "conv", "-i", src, "-o", out],
+                                             env=ENV, capture_output=True, timeout=5)
+                        self.assertEqual(res.returncode, int(not ok), res.stderr)
+                        self.assertEqual(out.exists(), ok)
+                        if ok:
+                            self.assertEqual(json.loads(out.read_bytes()), {"key": "first"})
+
     def test_yaml_document_controls(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "test.yml"
