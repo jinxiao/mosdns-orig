@@ -88,6 +88,8 @@ Linux 集合写入直接使用 netfilter netlink，无需调用外部命令。�
 
 自动发现按以下顺序检查 `config` 文件的扩展名，找到首个文件后停止。顺序为 json、toml、yaml、yml、properties、props、prop、hcl、tfvars、dotenv、env、ini。Go 的 Viper 列出但没有解码器的 properties、props、prop、hcl、tfvars 和 ini 会导致加载失败。配置检查、启动和 include 使用相同的输入文件名规则。
 
+YAML 支持 UTF-8 和带字节序标记（BOM）的 UTF-16 LE、UTF-16 BE。UTF-16 文件须包含完整的编码单元和代理对。请勿重复写入 BOM，Go 在这种情况下可能丢失后续键名的首字符，Rust 保留键名。JSON 和 TOML 文件请使用不带 BOM 的 UTF-8。
+
 JSON 读取时，解码后完全同名的字段保留最后一个值。孤立的 UTF-16 代理码位和无效 UTF-8 字节会替换为 `�`。
 
 配置键忽略大小写。列表以外可混用点分路径和嵌套映射。例如 YAML 的 `log.level: info` 与 `log: {level: info}` 等效。插件列表内的键按字段名处理，不能把 args 和 size 合写为 args.size。避免在同一配置中重复指定相同路径。JSON 转 TOML 时数字按双精度浮点数处理，需要精确保留的长编号请使用字符串。

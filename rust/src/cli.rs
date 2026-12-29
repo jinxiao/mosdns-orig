@@ -46,11 +46,17 @@ fn read_for(path: &str, target: &str) -> Result<Value> {
         matches!(ext, "toml" | "yaml" | "yml"),
         "unsupported configuration file extension"
     );
-    let data = fs::read_to_string(path).with_context(|| format!("read {path}"))?;
-    match ext {
-        "toml" => toml_time::read(&data, target).with_context(|| format!("parse TOML {path}")),
-        _ => yaml::parse(&data, target).with_context(|| format!("parse YAML {path}")),
+    if ext == "toml" {
+        let data = fs::read_to_string(path).with_context(|| format!("read {path}"))?;
+        ensure!(
+            !data.starts_with('\u{feff}'),
+            "unexpected TOML byte order mark"
+        );
+        return toml_time::read(&data, target).with_context(|| format!("parse TOML {path}"));
     }
+    let data = fs::read(path).with_context(|| format!("read {path}"))?;
+    let data = yaml::decode(data).with_context(|| format!("decode YAML {path}"))?;
+    yaml::parse(&data, target).with_context(|| format!("parse YAML {path}"))
 }
 
 #[cfg(test)]

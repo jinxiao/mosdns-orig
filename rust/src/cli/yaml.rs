@@ -13,6 +13,22 @@ use std::{
 };
 pub(super) use time::{Output, display};
 
+// go-yaml selects UTF-16 only from a leading BOM. Unlike dotenv, YAML
+// rejects malformed pairs and odd trailing bytes instead of replacing them.
+pub(super) fn decode(data: Vec<u8>) -> Result<String> {
+    let decode = match data.get(..2) {
+        Some([0xff, 0xfe]) => u16::from_le_bytes,
+        Some([0xfe, 0xff]) => u16::from_be_bytes,
+        _ => return String::from_utf8(data).map_err(|_| anyhow::anyhow!("invalid YAML UTF-8")),
+    };
+    let (pairs, rest) = data[2..].as_chunks::<2>();
+    ensure!(rest.is_empty(), "truncated YAML UTF-16");
+    let units = pairs.iter().copied().map(decode);
+    char::decode_utf16(units)
+        .collect::<Result<String, _>>()
+        .map_err(|_| anyhow::anyhow!("invalid YAML UTF-16"))
+}
+
 enum Number {
     Integer(i128),
     Float(f64),

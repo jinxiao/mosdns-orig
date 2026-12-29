@@ -5014,6 +5014,71 @@ merged: {<<: *base, text: '2026-12-1'}
                                            capture_output=True, env=ENV, timeout=4)
                         self.assertEqual(p.returncode == 0, ok, p.stderr)
 
+    def test_config_unicode_bom(self):
+        with tempfile.TemporaryDirectory() as folder:
+            text = "log: {level: info}\r\nnote: '你好😀'\r\n"
+            cases = [("yaml", text.encode("utf-8-sig"), True),
+                     ("toml", b"\xef\xbb\xbf[log]\nlevel='info'\n", False),
+                     ("toml", b"[log]\nlevel='info'\n", True),
+                     ("json", b'\xef\xbb\xbf{"log":{"level":"info"}}', False)]
+            for enc in ("utf-16-le", "utf-16-be"):
+                prefix = "\ufeff".encode(enc)
+                for raw, ok in [
+                    (prefix, True), (prefix + text.encode(enc), True),
+                    (text.encode(enc), False),
+                    (prefix + text.encode(enc) + b"\x00", False),
+                    (prefix + ("a: \ud800").encode(enc, "surrogatepass"), False),
+                    (prefix + ("a: \udc00").encode(enc, "surrogatepass"), False),
+                    (prefix + ("a: \ud800a").encode(enc, "surrogatepass"), False),
+                    (prefix + ("a: \x7f").encode(enc), False),
+                    (prefix + ("a: ok\n---\n\x00").encode(enc), False),
+                    (prefix + ("a: ok\n---\nb: []").encode(enc), True),
+                    (prefix + ("a: &val 012\nb: *val").encode(enc), True),
+                ]:
+                    cases.append(("yaml", raw, ok))
+                cases.append(("toml", prefix + "x=1".encode(enc), False))
+                cases.append(("json", prefix + "{}".encode(enc), False))
+            for idx, (ext, raw, ok) in enumerate(cases):
+                with self.subTest(idx=idx, ext=ext):
+                    src = Path(folder) / f"test.{ext}"
+                    src.write_bytes(raw)
+                    outputs = []
+                    for i, binary in enumerate((GO, RUST)):
+                        dst = Path(folder) / f"out{idx}-{i}.json"
+                        r = subprocess.run([binary, "config", "conv", "-i", src, "-o", dst],
+                                           env=ENV, timeout=5, capture_output=True)
+                        self.assertEqual(r.returncode == 0, ok, (binary, r.stderr))
+                        self.assertEqual(dst.exists(), ok)
+                        if ok:
+                            outputs.append(dst.read_bytes())
+                    if ok:
+                        self.assertEqual(*outputs)
+
+    def test_yaml_duplicate_bom(self):
+        # go-yaml v3.0.6 tests the start of the buffer on each line,
+        # losing the next key's first character. Never rename a setting.
+        with tempfile.TemporaryDirectory() as folder:
+            for enc in ("utf-8", "utf-16-le", "utf-16-be"):
+                src = Path(folder) / "test.yaml"
+                src.write_bytes("\ufeff\ufefflog: {level: info}\r\nnote: x\r\n".encode(enc))
+                for binary, key in ((GO, "ote"), (RUST, "note")):
+                    with self.subTest(encoding=enc, binary=binary):
+                        dst = Path(folder) / f"{enc}-{key}.json"
+                        subprocess.run([binary, "config", "conv", "-i", src, "-o", dst],
+                                       check=True, env=ENV, timeout=5, capture_output=True)
+                        self.assertEqual(json.loads(dst.read_bytes()), {"log": {"level": "info"}, key: "x"})
+
+    def test_yaml_utf16_runtime(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "include.yml"
+            config = dict(plugins=[sequence("main", "black_hole 192.0.2.11")])
+            for enc in ("utf-16-le", "utf-16-be"):
+                src.write_bytes(("\ufeff# 你好😀\n" + json.dumps(config)).encode(enc))
+                for binary in (GO, RUST):
+                    with self.subTest(encoding=enc, binary=binary):
+                        result = resolve(binary, [], [("a.test", 1)], settings=dict(include=[str(src)]))
+                        self.assertEqual(result[0][-1][-1], socket.inet_aton("192.0.2.11"))
+
     def test_yaml_large_text_runtime(self):
         with tempfile.TemporaryDirectory() as folder:
             src = Path(folder) / "hosts.yml"
