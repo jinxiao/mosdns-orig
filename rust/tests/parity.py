@@ -4773,6 +4773,75 @@ merged: {<<: *base, text: '2026-12-1'}
                             self.assertEqual([v["tag"] for v in plugins], [expected, 3, "last"])
                             self.assertEqual(plugins[0]["args"], {})
 
+    def test_json_input_decoding(self):
+        cases = [
+            (br'{"s":"x\ud800y"}', {"s": "x�y"}),
+            (br'{"s":"\ud800\ud83d\ude00\udfff"}', {"s": "�😀�"}),
+            (br'{"s":"\uD800\uD800\udc00\uDC00"}', {"s": "�𐀀�"}),
+            (br'{"s":"\\uD800 \\\udfff"}', {"s": "\\uD800 \\�"}),
+            (br'{"t\udc00":"\udbff\udfff"}', {"t�": "\U0010ffff"}),
+            (b'{"s":"\xf0\x90\x80\xff"}', {"s": "����"}),
+            (b'{"s":"\xed\xa0\x80\xe2\x82"}', {"s": "�����"}),
+            (b'{"s":"\xff\\ud800\\u4e2d"}', {"s": "��中"}),
+            (br'{"s":"\u0074","s":2}', {"s": 2}),
+            (br'{"\u0073":"one","s":"two"}', {"s": "two"}),
+            (br'{"m":{"a":1},"m":{"b":2}}', {"m": {"b": 2}}),
+            (br'{"s":[{"v":1,"v":2},null],"s2":true,"s2":null}', {"s": [{"v": 2}, None]}),
+            (br'{"m":"\ud800\uZ000"}', None),
+            (br'{"s":"\uDC00\q"}', None),
+            (b'{"s":"\xff\n"}', None),
+            (b'{"s":\xff}', None),
+            (br'{"s":1e999,"s":"ok"}', None),
+            (br'{"s":true} {}', None),
+        ]
+        for raw, expected in cases:
+            for binary in (GO, RUST):
+                with self.subTest(binary=binary, raw=raw), tempfile.TemporaryDirectory() as folder:
+                    src, dest = Path(folder) / "input.json", Path(folder) / "out.json"
+                    src.write_bytes(raw)
+                    p = subprocess.run([binary, "config", "conv", "-i", src, "-o", dest],
+                                       env=ENV, capture_output=True, timeout=5)
+                    if expected is None:
+                        self.assertNotEqual(p.returncode, 0, p.stderr)
+                        self.assertFalse(dest.exists())
+                    else:
+                        self.assertEqual(p.returncode, 0, p.stderr)
+                        self.assertEqual(json.loads(dest.read_bytes()), expected)
+
+    def test_json_literal_keys(self):
+        key = "$serde_json::private::rawvalue"
+        for raw, expected in [
+            (br'{"$serde_json::private::RawValue":"{}"}', {key: "{}"}),
+            (br'{"\u0024serde_json::private::RawValue":"[]"}', {key: "[]"}),
+            (br'{"nested":{"$serde_json::private::RawValue":"{}"}}', {"nested": {key: "{}"}}),
+            (br'{"$serde_json::private::RawValue":"[1,2]","x":1}', {key: "[1,2]", "x": 1}),
+        ]:
+            for binary in (GO, RUST):
+                with self.subTest(binary=binary, raw=raw), tempfile.TemporaryDirectory() as folder:
+                    src, dest = Path(folder) / "input.json", Path(folder) / "out.json"
+                    src.write_bytes(raw)
+                    p = subprocess.run([binary, "config", "check", "-c", src],
+                                       env=ENV, capture_output=True, timeout=5)
+                    self.assertNotEqual(p.returncode, 0)
+                    p = subprocess.run([binary, "config", "conv", "-i", src, "-o", dest],
+                                       env=ENV, capture_output=True, timeout=5)
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    self.assertEqual(json.loads(dest.read_bytes()), expected)
+
+    def test_json_input_runtime(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "included.json"
+            src.write_bytes(br'{"plugins":[{"tag":"local\ud800","type":"unknown","type":"hosts",'
+                            br'"args":{"entries":["json.test 192.0.2.1"],"entries":["json.test 192.0.2.41"]}},'
+                            b'{"tag":"main","type":"sequence","args":[{"exec":"$local\xff"}]}]}')
+            for binary in (GO, RUST):
+                with self.subTest(binary=binary):
+                    p = subprocess.run([binary, "config", "check", "-c", src],
+                                       env=ENV, capture_output=True, timeout=5)
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    result = resolve(binary, [], [("json.test", 1)], settings={"include": [str(src)]})
+                    self.assertEqual(result[0][-1][-1], socket.inet_aton("192.0.2.41"))
+
     def test_nonfinite_config_json(self):
         for ext, template, numbers in (
             ("yaml", "rows: [{{v: {}}}]", [".inf", "+.Inf", "-.INF", ".NaN"]),

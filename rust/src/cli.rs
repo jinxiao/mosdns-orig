@@ -4,6 +4,7 @@ use serde_yaml_ng::Value;
 use std::{fs, io::Write, path::Path};
 
 mod dotenv;
+mod json;
 mod service;
 pub(crate) mod settings;
 mod toml_time;
@@ -37,14 +38,17 @@ fn read_for(path: &str, target: &str) -> Result<Value> {
     if matches!(ext, "env" | "dotenv") {
         return dotenv::read(path, target).with_context(|| format!("read dotenv {path}"));
     }
+    if ext == "json" {
+        let data = fs::read(path).with_context(|| format!("read {path}"))?;
+        return json::read(data).with_context(|| format!("parse JSON {path}"));
+    }
     ensure!(
-        matches!(ext, "toml" | "json" | "yaml" | "yml"),
+        matches!(ext, "toml" | "yaml" | "yml"),
         "unsupported configuration file extension"
     );
     let data = fs::read_to_string(path).with_context(|| format!("read {path}"))?;
     match ext {
         "toml" => toml_time::read(&data, target).with_context(|| format!("parse TOML {path}")),
-        "json" => serde_json::from_str(&data).with_context(|| format!("parse JSON {path}")),
         _ => yaml::parse(&data, target).with_context(|| format!("parse YAML {path}")),
     }
 }
