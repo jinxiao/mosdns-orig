@@ -9,7 +9,7 @@ use hickory_proto::{
 
 pub(super) fn legacy_name(record: &Record) -> bool {
     matches!(record.data(), RData::Unknown { code, .. }
-        if matches!(u16::from(*code), 3 | 4 | 7..=9 | 14 | 17 | 18 | 21 | 23 | 26 | 30 | 36 | 39 | 47 | 58 | 107))
+        if matches!(u16::from(*code), 3 | 4 | 7..=9 | 14 | 17 | 18 | 21 | 23 | 26 | 30 | 36 | 39 | 47 | 55 | 58 | 107))
 }
 
 // Hickory carries these names as opaque RDATA. Resolve them in the
@@ -48,32 +48,7 @@ pub(super) fn expand_legacy(data: &[u8], msg: Message) -> Option<Message> {
         if !legacy_name(rr) {
             continue;
         }
-        let prefix = if matches!(kind, 18 | 21 | 26 | 36 | 107) {
-            2
-        } else {
-            0
-        };
-        let mut flat = body.get(..prefix)?.to_vec();
-        let mut src = BinDecoder::new(&data[..pos]).clone((start + prefix) as u16);
-        for _ in 0..if matches!(kind, 14 | 17 | 26 | 58) {
-            2
-        } else {
-            1
-        } {
-            if src.is_empty() {
-                break;
-            }
-            flat.extend(Name::read(&mut src).ok()?.to_bytes().ok()?);
-        }
-        if matches!(kind, 30 | 47) {
-            // The next name may point into an earlier record. Resolve
-            // it before changing the width of any bitmap in the packet.
-            let bitmap = &data[src.index()..pos];
-            super::extra::windows(bitmap, |_, _| {})?;
-            flat.extend_from_slice(bitmap);
-        } else if !src.is_empty() {
-            return None;
-        }
+        let flat = expand_body(kind, &data[..pos], start)?;
         if flat != body {
             rr.set_data(RData::Unknown {
                 code: rr.record_type(),
@@ -85,6 +60,96 @@ pub(super) fn expand_legacy(data: &[u8], msg: Message) -> Option<Message> {
         return None;
     }
     Some(parts.into())
+}
+
+// Walk compressed names without recursion. The consumed wire range
+// ends at the first pointer, even when the pointed-to name is compressed.
+// Keep following malformed pointers only within Go's bounded diagnostic
+// limit, so loops report the pointer limit instead of overflowing the stack.
+pub(crate) fn walk_name(
+    packet: &[u8],
+    mut pos: usize,
+    mut emit: impl FnMut(&[u8]),
+) -> Result<usize, &'static str> {
+    const SHORT: &str = "buffer size too small";
+    let mut end = None;
+    let mut length = 0;
+    let mut pointers = 0;
+    let mut start = pos;
+    let mut backwards = true;
+    loop {
+        match *packet.get(pos).ok_or(SHORT)? {
+            0 => {
+                if !backwards {
+                    return Err("bad rdata");
+                }
+                emit(&[0]);
+                return Ok(end.unwrap_or(pos + 1));
+            }
+            b @ 1..=63 => {
+                let next = pos + 1 + usize::from(b);
+                let label = packet.get(pos..next).ok_or(SHORT)?;
+                length += label.len();
+                if length >= 255 {
+                    return Err("domain name exceeded 255 wire-format octets");
+                }
+                emit(label);
+                pos = next;
+            }
+            64..=191 => return Err("bad rdata"),
+            b => {
+                let low = *packet.get(pos + 1).ok_or(SHORT)?;
+                pointers += 1;
+                if pointers > 126 {
+                    return Err("too many compression pointers");
+                }
+                end.get_or_insert(pos + 2);
+                pos = usize::from(u16::from_be_bytes([b & 63, low]));
+                backwards &= pos < start;
+                start = pos;
+            }
+        }
+    }
+}
+
+// 'packet' ends at the RDATA boundary. Retain any fixed prefix,
+// then expand only the names defined by this record's wire format.
+pub(super) fn expand_body(kind: u16, packet: &[u8], start: usize) -> Option<Vec<u8>> {
+    let body = packet.get(start..)?;
+    let prefix = match kind {
+        18 | 21 | 26 | 36 | 107 => 2,
+        // A missing HIT and key at the header boundary are valid.
+        // Once either payload starts, both lengths must fit.
+        55 if body.len() <= 4 => {
+            return super::extra::valid_fields(55, body).then(|| body.to_vec());
+        }
+        55 => 4 + usize::from(body[0]) + usize::from(word(body, 2)),
+        _ => 0,
+    };
+    let mut flat = body.get(..prefix)?.to_vec();
+    let mut pos = start + prefix;
+    let names = match kind {
+        14 | 17 | 26 | 58 => 2,
+        55 => packet.len() - pos, // At least one byte per rendezvous server.
+        _ => 1,
+    };
+    for _ in 0..names {
+        if pos == packet.len() {
+            break;
+        }
+        pos = walk_name(packet, pos, |label| flat.extend_from_slice(label)).ok()?;
+        if flat.len() > usize::from(u16::MAX) {
+            return None;
+        }
+    }
+    if matches!(kind, 30 | 47) {
+        let bitmap = packet.get(pos..)?;
+        super::extra::windows(bitmap, |_, _| {})?;
+        flat.extend_from_slice(bitmap);
+    } else if pos != packet.len() {
+        return None;
+    }
+    Some(flat)
 }
 
 // The six RFC 1035 formats below allow compression, including both

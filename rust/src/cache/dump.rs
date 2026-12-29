@@ -216,59 +216,38 @@ impl<W: Write> Write for Limited<W> {
     }
 }
 
-// Distinguish name errors for HTTP diagnostics without trusting offsets,
-// following unbounded pointer chains, or constructing an expanded name.
-#[cold]
-fn name_error(msg: &[u8], mut pos: usize) -> &'static str {
-    let mut pointers = 0;
-    let mut length = 0;
-    while let Some(&label) = msg.get(pos) {
-        pos += 1;
-        match label {
-            0 => return "bad rdata",
-            1..=63 => {
-                pos += usize::from(label);
-                if pos > msg.len() {
-                    break;
-                }
-                length += usize::from(label) + 1;
-                if length >= 255 {
-                    return "domain name exceeded 255 wire-format octets";
-                }
-            }
-            64..=191 => return "bad rdata",
-            _ => {
-                let Some(&lo) = msg.get(pos) else { break };
-                pointers += 1;
-                if pointers > 126 {
-                    return "too many compression pointers";
-                }
-                pos = usize::from(u16::from_be_bytes([label & 63, lo]));
-            }
-        }
-    }
-    "buffer size too small"
-}
-
 // Only static labels and reasons are exposed over HTTP. Use the same
 // field checks as the upstream decoder, even for expired dump entries.
 #[cold]
 fn field_error(kind: u16, msg: &[u8], start: usize) -> Option<String> {
     use crate::wire::extra;
-    use hickory_proto::{
-        rr::Name,
-        serialize::binary::{BinDecodable, BinDecoder},
-    };
     let body = msg.get(start..)?;
+    if kind == 55 && body.len() > 4 {
+        let hit_end = 4 + usize::from(body[0]);
+        if hit_end > body.len() {
+            return Some("dns: overflow unpacking hex".into());
+        }
+        let names = hit_end + usize::from(word(body, 2));
+        if names > body.len() {
+            return Some("dns: overflow unpacking base64".into());
+        }
+        let mut pos = start + names;
+        while pos < msg.len() {
+            match crate::wire::walk_name(msg, pos, |_| {}) {
+                Ok(next) => pos = next,
+                Err(detail) => return Some(format!("HIP.RendezvousServers: dns: {detail}")),
+            }
+        }
+        return None;
+    }
     if matches!(kind, 30 | 47) && !body.is_empty() {
         let record = if kind == 30 { "NXT" } else { "NSEC" };
         // Keep the original pointer base, but never read past this RR.
-        let mut input = BinDecoder::new(msg).clone(u16::try_from(start).ok()?);
-        if Name::read(&mut input).is_err() {
-            let detail = name_error(msg, start);
-            return Some(format!("{record}.NextDomain: dns: {detail}"));
-        }
-        let err = extra::bitmap_windows(msg.get(input.index()..)?, |_, _| {}).err()?;
+        let next = match crate::wire::walk_name(msg, start, |_| {}) {
+            Ok(next) => next,
+            Err(detail) => return Some(format!("{record}.NextDomain: dns: {detail}")),
+        };
+        let err = extra::bitmap_windows(msg.get(next..)?, |_, _| {}).err()?;
         return Some(format!("{record}.TypeBitMap: dns: {err}"));
     }
     if extra::valid_fields(kind, body) {
@@ -362,7 +341,9 @@ fn check_incomplete_message(msg: &[u8]) -> Result<()> {
     for index in 0..word(msg, 4) {
         let start = input.index();
         if Name::read(&mut input).is_err() {
-            let detail = name_error(msg, start);
+            let detail = crate::wire::walk_name(msg, start, |_| {})
+                .err()
+                .unwrap_or("bad rdata");
             return Err(InvalidDump(format!(
                 "failed to decode dns msg, bad question name: dns: {detail}"
             ))

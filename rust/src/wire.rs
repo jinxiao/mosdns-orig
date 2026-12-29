@@ -6,6 +6,7 @@ mod legacy;
 mod octet_reply;
 pub(crate) use decode::decode_message;
 use hickory_proto::op::{Edns, Message, MessageType, OpCode};
+pub(crate) use legacy::walk_name;
 pub(crate) use octet_reply::pack_uri;
 use std::{borrow::Cow, net::IpAddr};
 
@@ -319,6 +320,12 @@ fn ordinary_additional(packet: &[u8], end: usize) -> Option<Cow<'_, [u8]>> {
         // At the exact end of a length field, Go permits an absent
         // payload. ZONEMD's digest has no length field on the wire.
         Some(Cow::Borrowed(data))
+    } else if matches!(kind, 18 | 21 | 23 | 26 | 36 | 55 | 58 | 107) {
+        Some(Cow::Owned(legacy::expand_body(
+            kind,
+            packet,
+            packet.len() - data.len(),
+        )?))
     } else if matches!(kind, 30 | 47 | 50 | 62) {
         Some(extra::additional_bitmap(kind, packet, data)?)
     } else {
@@ -1183,6 +1190,10 @@ mod tests {
         let original = b"\x01A\0";
         for (kind, raw, expected) in [
             (20u16, &b"\x01a"[..], &b"\x01a\0"[..]),
+            (18, &[0, 1, 192, 12], &[0, 1, 1, b'A', 0]),
+            (26, &[0, 1, 0, 192, 12], &[0, 1, 0, 1, b'A', 0]),
+            (55, &[0, 2, 0, 0, 192, 12], &[0, 2, 0, 0, 1, b'A', 0]),
+            (58, &[0], &[0]),
             (21, &[0, 1], &[0, 1]),
             (25, &[0; 3], &[0; 4]),
             (27, &[0, 0], &[0; 3]),
@@ -1232,13 +1243,13 @@ mod tests {
     #[test]
     fn flat_additional_rejects_broken_fields() {
         for (kind, data) in [
-            (18u16, &[0, 1, 192, 12][..]),
+            (18u16, &[0, 1, 192, 255][..]),
             (19, &[0, 0]),
             (20, &[0, 0, 0]),
             (21, &[0]),
             (23, &[1, b'a', 0, 0]),
             (25, &[0; 1]),
-            (26, &[0, 1, 0, 192, 12]),
+            (26, &[0, 1, 0, 192, 255]),
             (27, &[0, 1]),
             (29, &[0; 15]),
             (30, &[0, 1, 1, 128, 1, 1, 128]),
@@ -1253,8 +1264,8 @@ mod tests {
             (50, &[1, 0, 0, 0, 0, 0, 0, 0]),
             (51, &[1, 0, 0, 0, 2, 0]),
             (55, &[1, 2, 255, 255, 0]),
-            (55, &[0, 2, 0, 0, 192, 12]),
-            (58, &[0]),
+            (55, &[0, 2, 0, 0, 192, 255]),
+            (58, &[0, 1]),
             (62, &[0, 0, 0, 0, 0, 0, 0, 32, 1]),
             (99, b"\x03abc\x01"),
             (99, b"\x01"),

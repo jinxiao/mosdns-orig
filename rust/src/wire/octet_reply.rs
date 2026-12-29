@@ -86,6 +86,12 @@ fn missing_overhead(kind: u16, body: &[u8]) -> usize {
             Some(3) => 1,
             _ => 0,
         },
+        // Go estimates the binary key length from padded base64.
+        // Do not charge for an absent key at the header boundary.
+        55 if body.len() > 4 => {
+            let size = usize::from(word(body, 2));
+            size.div_ceil(3) * 3 - size
+        }
         // Go budgets the unpadded base32hex text of the next owner
         // instead of the binary length. Both length octets cost an
         // additional byte and an empty type bitmap costs another two.
@@ -119,7 +125,7 @@ impl Query<'_> {
         if count == 1 {
             let size = usize::from(word(head, 10));
             return size <= 2
-                || matches!(kind, 13 | 20 | 27 | 30 | 33 | 35 | 45 | 47 | 50 | 62)
+                || matches!(kind, 13 | 20 | 27 | 30 | 33 | 35 | 45 | 47 | 50 | 55 | 62)
                 || super::extra::fixed_padding(kind, size).is_some();
         }
         let stride = match kind {
@@ -212,7 +218,7 @@ impl Query<'_> {
             }
             if udp {
                 cost += crate::records::string_overhead(code, body);
-                let extra = if missing.is_some() || code == 50 {
+                let extra = if missing.is_some() || matches!(code, 50 | 55) {
                     missing_overhead(code, body)
                 } else if has_bitmap && type_bitmap(code, body)?.is_empty() {
                     // An empty bitmap without an omitted domain.

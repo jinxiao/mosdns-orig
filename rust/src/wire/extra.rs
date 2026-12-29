@@ -1,7 +1,6 @@
 //! Additional records that domain stores as Unknown. Only accept data that
 //! can move intact when a redirect changes the offsets in the DNS message.
-//! Expand bitmap next names in the original packet. The other opaque
-//! formats below only support literal names.
+//! Expand legacy names in the original packet before moving any data.
 use super::word;
 use octseq::parse::Parser;
 use std::borrow::Cow;
@@ -179,16 +178,9 @@ pub(super) fn additional_bitmap<'a>(
     packet: &[u8],
     data: &'a [u8],
 ) -> Option<Cow<'a, [u8]>> {
-    use hickory_proto::{
-        rr::Name,
-        serialize::binary::{BinDecodable, BinDecoder, BinEncodable},
-    };
     if matches!(kind, 30 | 47) {
-        let start = u16::try_from(packet.len() - data.len()).ok()?;
-        let mut src = BinDecoder::new(packet).clone(start);
-        let mut body = Name::read(&mut src).ok()?.to_bytes().ok()?;
-        let bitmap = packet.get(src.index()..)?;
-        body.extend_from_slice(bitmap);
+        let body = super::legacy::expand_body(kind, packet, packet.len() - data.len())?;
+        let bitmap = type_bitmap(kind, &body)?;
         return Some(Cow::Owned(match compact_bitmap(&body, bitmap)? {
             Cow::Borrowed(_) => body,
             Cow::Owned(bytes) => bytes,
@@ -201,7 +193,6 @@ pub(super) fn normalize(kind: u16, data: &[u8]) -> Option<Cow<'_, [u8]>> {
     let valid = match kind {
         10 => true,
         31 | 32 | 49 => !data.is_empty(),
-        18 | 21 | 23 | 26 | 36 | 55 | 58 | 107 => names(kind, data).is_some(),
         260 => amtrelay_len(data)? == data.len(),
         19 | 20 | 27 | 56 | 99 | 100 | 258 | 261 => strings(kind, data),
         25 | 57 | 32768 | 32769 => data.len() >= 4,
@@ -264,32 +255,6 @@ pub(crate) fn amtrelay_len(data: &[u8]) -> Option<usize> {
         _ => {}
     }
     Some(src.pos())
-}
-
-fn names(kind: u16, data: &[u8]) -> Option<()> {
-    let mut src = Parser::from_ref(data);
-    let parse_name = |src: &mut Parser<'_, [u8]>| domain::base::Name::parse(src).ok().map(drop);
-    match kind {
-        55 => {
-            let hit = src.parse_u8().ok()?;
-            src.advance(1).ok()?;
-            let key = src.parse_u16_be().ok()?;
-            src.advance(usize::from(hit) + usize::from(key)).ok()?;
-            while src.remaining() > 0 {
-                parse_name(&mut src)?;
-            }
-        }
-        _ => {
-            if !matches!(kind, 23 | 58) {
-                src.advance(2).ok()?;
-            }
-            parse_name(&mut src)?;
-            if matches!(kind, 26 | 58) {
-                parse_name(&mut src)?;
-            }
-        }
-    }
-    (src.remaining() == 0).then_some(())
 }
 
 fn prefixes(input: &[u8]) -> Option<Cow<'_, [u8]>> {

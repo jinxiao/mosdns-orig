@@ -440,7 +440,9 @@ fn names(out: &mut String, kind: u16, data: &[u8]) -> Option<()> {
     name(out, &mut src)?;
     if matches!(kind, 26 | 58) {
         out.push(' ');
-        name(out, &mut src)?;
+        if src.remaining() != 0 {
+            name(out, &mut src)?;
+        }
     }
     (src.remaining() == 0).then_some(())
 }

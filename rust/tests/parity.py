@@ -2367,7 +2367,7 @@ class Parity(unittest.TestCase):
                 cases.append((kind, data[:size]))
         self.compare_forwarded_fields(cases, invalid)
 
-    def compare_forwarded_fields(self, cases, invalid=(), qclass=1):
+    def compare_forwarded_fields(self, cases, invalid=(), qclass=1, expanded=None):
         with socket.socket(type=socket.SOCK_DGRAM) as up:
             up.bind(("127.0.0.1", 0))
             up.settimeout(1)
@@ -2403,7 +2403,10 @@ class Parity(unittest.TestCase):
                         self.assertEqual((code, cls, n), (kind, qclass, len(r)-pos-10))
                         self.assertTrue(0 < ttl <= 120)
                         data = r[pos+10:]
-                        self.assertEqual(data, body.ljust(n, b"\0"))
+                        if expanded is not None:
+                            self.assertEqual(data, expanded(body, name))
+                        else:
+                            self.assertEqual(data, body.ljust(n, b"\0"))
                         if binary == GO and not hit:
                             expected[i] = data
                         self.assertEqual(data, expected[i], (kind, body, hit))
@@ -2471,6 +2474,73 @@ class Parity(unittest.TestCase):
                   for kind in (29, 101, 102, 104, 105, 106, 108, 109)]
         self.compare_forwarded_fields(cases, range(len(cases)))
 
+    @staticmethod
+    def hip_rendezvous_cases():
+        # The header may be the entire record. A nonempty payload must
+        # include both the HIT and the public key before any server names.
+        valid = [(55, b"\2\1\0\1"+tail) for tail in
+                 (b"", b"xyz", b"xyz\0", b"xyz\1a\0", b"xyz\xc0\x0c", b"xyz\0\xc0\x0c")]
+        valid += [(55, bytes(4)+tail) for tail in (b"\0", b"\xc0\x0c", b"\1a\0")]
+        bad = [(55, b"\2\1\0\1"+tail) for tail in
+               (b"x", b"xy", b"xyz\1", b"xyz\1a", b"xyz\x80", b"xyz\xc0")]
+        bad += [(55, bytes(4)+tail) for tail in (b"\xc0\xff", b"\x80", b"\xc0")]
+        return valid, bad
+
+    @staticmethod
+    def hip_pointer_chain(offset, count):
+        # Each server is a pointer to the preceding root or pointer.
+        body = bytearray(5)
+        target = offset+4
+        for _ in range(count):
+            body.extend(struct.pack("!H", 0xc000 | target))
+            target = offset+len(body)-2
+        return bytes(body)
+
+    def test_hip_rendezvous(self):
+        valid, bad = self.hip_rendezvous_cases()
+        # 12 header + 15 question + 12 RR header.
+        valid.append((55, self.hip_pointer_chain(39, 126)))
+        bad.append((55, self.hip_pointer_chain(39, 127)))
+        def expanded(body, name):
+            if body == valid[-1][1]:
+                return bytes(5+126)
+            return body[:-2]+name if body.endswith(b"\xc0\x0c") else body
+        self.compare_forwarded_fields(valid, expanded=expanded)
+        self.compare_forwarded_fields(bad, range(len(bad)))
+
+    def test_hip_key_budget(self):
+        # Go rounds the public key length up to a multiple of three
+        # when reserving UDP space. The wire key remains unpadded.
+        with socket.socket(type=socket.SOCK_DGRAM) as up:
+            up.bind(("127.0.0.1", 0))
+            up.settimeout(2)
+            plugins = [sequence("main", f"forward 127.0.0.1:{up.getsockname()[1]}")]
+            def check(client, addr):
+                for name in (b"\2ab\0", b"\3abc\0", b"\4abcd\0"):
+                    q = name+struct.pack("!HH", 55, 1)
+                    for opt in (b"", bytes.fromhex("0000290200000000000000")):
+                        base = 12+len(q)+12+4+len(name)+len(opt)
+                        for n in range(512-base-3, 512-base+2):
+                            body = struct.pack("!BBH", 0, 1, n)+bytes(n)+name
+                            rr = struct.pack("!HHHIH", 0xc00c, 55, 1, 120, len(body))+body
+                            client.sendto(struct.pack("!6H", n, 256, 1, 0, 0, bool(opt))+q+opt, addr)
+                            req, peer = up.recvfrom(4096)
+                            self.assertEqual(req[12:12+len(q)], q)
+                            up.sendto(req[:2]+struct.pack("!5H", 0x8180, 1, 1, 0, 0)+q+rr, peer)
+                            r = client.recv(4096)
+                            fits = base+((n+2)//3)*3 <= 512
+                            header = struct.pack("!6H", n, 0x8180 if fits else 0x8380, 1, fits, 0, bool(opt))
+                            tail = bytes.fromhex("00002904b0000000000000") if opt else b""
+                            self.assertLessEqual(len(r), 512)
+                            self.assertEqual(r[:12+len(q)], header+q, (binary, base, n))
+                            pos = 12+len(q)
+                            if fits:
+                                owner, pos = self.read_wire_name(r, pos)
+                                self.assertEqual(owner, [name[1:-1]])
+                            self.assertEqual(r[pos:], (rr[2:] if fits else b"")+tail, (binary, base, n))
+            for binary in (GO, RUST):
+                resolve(binary, plugins, [], exchange=check)
+
     def test_short_additional_fields(self):
         # Preserve the original owner and next name when redirecting the
         # question. Compare the complete upstream packet except its ID.
@@ -2494,6 +2564,14 @@ class Parity(unittest.TestCase):
         cases += [(63, b"\1\2\3\4\1\1"+bytes(n)) for n in (0, 1, 2, 48)]
         cases += [(50, b"\1\0\0\1"+bytes([len(salt)])+salt+bytes([n]))
                   for salt in (b"", b"\xca\xfe") for n in (0, 1, 20)]
+        cases += [(55, b"\2\1\0\1xyz"+t) for t in
+                  (b"", b"\xc0\x0c", b"\1A\0\xc0\x0c", b"\0\xc0\x0c", b"\xc0\x0c\xc0\x0c")]
+        cases += [(55, bytes(4)+t) for t in (b"\0", b"\xc0\x0c", b"\1a\0", b"\1a\0\xc0\x0c")]
+        cases += [(k, prefix+t) for k, prefix in (
+            (18, b"\0\1"), (21, b"\0\1"), (23, b""), (26, b"\0\1"),
+            (36, b"\0\1"), (58, b""), (107, b"\0\1")) for t in (b"\xc0\x0c", b"\1a\0")]
+        cases += [(k, prefix+t) for k, prefix in ((26, b"\0\1"), (58, b""))
+                  for t in (b"\xc0\x0c\xc0\x0c", b"\1b\0\xc0\x0c", b"\xc0\x0c\1A\0")]
         name = b"\1a\0"
         fields = b"\0\1\0\1"
         target = b"\x04long\x04test\0"+fields
@@ -4321,13 +4399,19 @@ $GENERATE 1-2 new$ A (
                      for kind, prefix in [(30, b"\0"), (47, b"\0"), (30, b"\xc0\x0c"), (47, b"\xc0\x0c"), (50, bytes(6)), (62, bytes(6)), (62, bytes(4)+b"\xff\xff")]
                      for tail in (b"", b"\0\1\x40", b"\0", b"\0\0", b"\0\2\x01", b"\0\x21"+bytes(33), b"\1\1\x40\1\1\x40", b"\1\1\x40\0\1\x40")]
         fields += [(kind, data) for kind in (30,47) for data in (b"\1", b"\3x", b"\xc0", b"\xc0\xff", b"\xc0\x22", b"\x80", b"\x40")]
+        valid_hip, bad_hip = self.hip_rendezvous_cases()
+        fields += valid_hip + bad_hip
+        fields += [(55, self.hip_pointer_chain(34, n)) for n in (126, 127)]
         for i, (kind, body) in enumerate(fields):
             q = b"\x04test\0"+struct.pack("!HH", kind, 1)
             rr = struct.pack("!HHHIH", 0xc00c, kind, 1, 120, len(body))+body
             messages.append(struct.pack("!6H", 0, 0x8180, 1, i%3 == 0, i%3 == 1, i%3 == 2)+q+rr)
+        def varint(n):
+            return bytes([n]) if n < 128 else bytes([128 | (n & 127)]) + varint(n >> 7)
         for msg in messages:
             # CacheDumpBlock.entries[0].msg, without a usable key or expiration.
-            entry = bytes([10, len(msg)+2, 18, len(msg)]) + msg
+            encoded = bytes([18])+varint(len(msg))+msg
+            entry = bytes([10])+varint(len(encoded))+encoded
             samples.append(dump(length(len(entry)) + entry))
 
         def run(binary):
