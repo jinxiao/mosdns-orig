@@ -1,4 +1,5 @@
 //! Match the formats offered by promhttp.HandlerFor with default options.
+mod order;
 use axum::{
     http::{HeaderMap, header},
     response::{IntoResponse, Response},
@@ -52,9 +53,6 @@ impl Format {
 // Names are fixed ASCII identifiers in our registry. The escaping scheme
 // affects their advertised representation, never the label values.
 fn negotiate(accept: &str) -> (Format, &str) {
-    // goautoneg ranks by quality OR specificity (the comparison isn't
-    // transitive). Reproduce Go's insertion order for ordinary short lists,
-    // without allowing quadratic work on arbitrarily long headers.
     let mut choices = Vec::new();
     for clause in accept.split(',') {
         let mut parts = clause.trim_matches(' ').split(';');
@@ -108,28 +106,17 @@ fn negotiate(accept: &str) -> (Format, &str) {
             "allow-utf-8" | "dots" | "values" => escaping,
             _ => "underscores",
         };
-        let rank = (q, ty != "*", sub != "*");
-        choices.push((rank, fmt.map(|f| (f, escaping))));
+        choices.push(order::Offer {
+            quality: q,
+            specific_type: ty != "*",
+            specific_subtype: sub != "*",
+            format: fmt.map(|f| (f, escaping)),
+        });
     }
-    if choices.len() <= 12 {
-        for i in 1..choices.len() {
-            for j in (1..=i).rev() {
-                let (q, ty, sub) = choices[j].0;
-                let (prev_q, prev_ty, prev_sub) = choices[j - 1].0;
-                if q > prev_q || (ty && !prev_ty) || (sub && !prev_sub) {
-                    choices.swap(j, j - 1);
-                } else {
-                    break;
-                }
-            }
-        }
-    } else {
-        choices
-            .sort_by(|(a, _), (b, _)| b.0.total_cmp(&a.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
-    }
+    order::order(&mut choices);
     choices
         .into_iter()
-        .find_map(|(_, fmt)| fmt)
+        .find_map(|choice| choice.format)
         .unwrap_or((Format::Plain("0.0.4"), "underscores"))
 }
 

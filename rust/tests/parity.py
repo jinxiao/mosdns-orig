@@ -502,6 +502,16 @@ class Parity(unittest.TestCase):
         ]]
         cases += [(proto + fmt, "gzip") for fmt in ("delimited", "text", "compact-text")]
 
+        # Exercise both sides of Go's insertion-sort and ninther cutoffs.
+        # Tied media types and conflicting wildcard priorities are observable.
+        offers = ["text/plain;q=0.3", "*;version=1.0.0;q=0.9",
+                  "text/*;version=1.0.0;q=0.5", proto + "text;q=0.5",
+                  proto + "delimited;q=0.3", "application/json;q=1"]
+        for count in (12, 13, 17, 32, 49, 50, 51, 90):
+            for start in range(len(offers)):
+                cases.append((", ".join(offers[(i + start) % len(offers)]
+                                        for i in range(count)), "identity"))
+
         def run(binary):
             results = []
             def scrape(port):
