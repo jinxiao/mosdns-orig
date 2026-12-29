@@ -30,6 +30,14 @@ fn output_format(path: &str) -> Option<&str> {
     Path::new(path).extension()?.to_str()
 }
 
+// Formats listed by Viper without an encoder in the reference build.
+fn missing_encoder(ext: &str) -> bool {
+    matches!(
+        ext,
+        "properties" | "props" | "prop" | "hcl" | "tfvars" | "ini"
+    )
+}
+
 pub fn is_dotenv(path: &str) -> bool {
     matches!(input_format(path), "env" | "dotenv")
 }
@@ -90,32 +98,43 @@ fn write(path: &str, mut value: Value, source: Option<&str>) -> Result<()> {
     let data = match ext {
         "yaml" | "yml" if replace => return save(path, DEFAULT_YAML.as_bytes(), None),
         "toml" if replace => return save(path, DEFAULT_TOML.as_bytes(), None),
-        "yaml" | "yml" => yaml::write(&value)?,
-        "toml" => toml_output::write(&value)?,
-        "json" => json::write(&value)?,
+        "yaml" | "yml" => yaml::write(&value),
+        "toml" => toml_output::write(&value),
+        "json" => json::write(&value),
         "env" | "dotenv" => return save(path, &dotenv::encode(&value)?, source),
+        ext if missing_encoder(ext) => Err(anyhow::anyhow!("no encoder for {ext}")),
         _ => bail!("expected a YAML, TOML, JSON or dotenv output file"),
     };
-    save(path, data.as_bytes(), source)
+    match data {
+        Ok(text) => save(path, text.as_bytes(), source),
+        Err(err) => {
+            // Viper creates the destination before encoding. Reproduce the
+            // empty file, but never truncate existing data on a failed gen.
+            open_output(path, source, false)?;
+            Err(err)
+        }
+    }
 }
 
 fn save(path: &str, data: &[u8], source: Option<&str>) -> Result<()> {
-    let replace = source.is_none();
+    open_output(path, source, source.is_none())?.write_all(data)?;
+    Ok(())
+}
+
+fn open_output(path: &str, source: Option<&str>, replace: bool) -> Result<fs::File> {
     // Converted files may contain values expanded from the environment.
     use std::os::unix::fs::OpenOptionsExt;
     let mut options = fs::OpenOptions::new();
     if source.is_some_and(is_dotenv) {
         options.mode(0o600);
     }
-    let mut file = options
+    options
         .write(true)
         .create_new(!replace)
         .create(replace)
         .truncate(replace)
         .open(path)
-        .with_context(|| format!("write {path}"))?;
-    file.write_all(data)?;
-    Ok(())
+        .with_context(|| format!("write {path}"))
 }
 
 #[derive(Default)]
@@ -370,7 +389,10 @@ pub fn parse(args: &[String]) -> Result<Option<Options>> {
             if is_dotenv(source) && matches!(ext, "env" | "dotenv") {
                 save(target, &dotenv::transcode(source)?, Some(source))?;
             } else {
-                write(target, read_for(source, ext)?, Some(source))?;
+                // Keep binary values intact until the encoder lookup. A bad
+                // source must still fail before we create the output file.
+                let format = if missing_encoder(ext) { "yaml" } else { ext };
+                write(target, read_for(source, format)?, Some(source))?;
             }
         }
         ["probe", sub] => crate::probe::run(sub, value(opts, "address"))?,

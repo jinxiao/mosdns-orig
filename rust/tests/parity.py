@@ -5073,10 +5073,7 @@ class Parity(unittest.TestCase):
                                        capture_output=True, env=ENV, timeout=4)
                     if expected is None:
                         self.assertNotEqual(p.returncode, 0)
-                        if binary == RUST:
-                            self.assertFalse(dest.exists())
-                        else:
-                            self.assertEqual(dest.read_bytes(), b"")
+                        self.assertEqual(dest.read_bytes(), b"")
                     else:
                         self.assertEqual(p.returncode, 0, p.stderr)
                         self.assertEqual(json.loads(dest.read_bytes()), expected)
@@ -5225,9 +5222,9 @@ class Parity(unittest.TestCase):
                             self.assertEqual(result.returncode == 0, ok, result.stderr)
                             if ok:
                                 self.assertEqual(json.loads(dest.read_bytes()), {"a": {"b": "ok"}})
-                            elif binary == RUST:
-                                self.assertFalse(dest.exists())
-                            dest.unlink(missing_ok=True)
+                            else:
+                                self.assertEqual(dest.read_bytes(), b"")
+                            dest.unlink()
 
     def test_dotted_leaf_load(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -5834,9 +5831,8 @@ Time = 2026-01-01T01:02:03-00:00
                     run = subprocess.run([binary, "config", "conv", "-i", src, "-o", dest],
                                          env=ENV, capture_output=True, timeout=5)
                     self.assertNotEqual(run.returncode, 0)
-                    if binary == RUST:
-                        self.assertFalse(dest.exists())
-                    dest.unlink(missing_ok=True)
+                    self.assertEqual(dest.read_bytes(), b"")
+                    dest.unlink()
 
     def test_toml_numeric_bounds(self):
         samples = ["9223372036854775807", "-9223372036854775808", "9223372036854775808",
@@ -6300,8 +6296,7 @@ merged: {<<: *base, text: '2026-12-1'}
                         p = subprocess.run([binary, "config", "conv", "-i", path, "-o", out],
                                            capture_output=True, env=ENV, timeout=4)
                         self.assertNotEqual(p.returncode, 0)
-                        if binary == RUST:
-                            self.assertFalse(out.exists())
+                        self.assertEqual(out.read_bytes(), b"")
 
     def test_yaml_document_boundary(self):
         for raw, expected in [
@@ -7061,7 +7056,9 @@ date: 2026-12-01
                     self.assertEqual(p.returncode == 0, gen, p.stderr)
                     if gen:
                         self.assertTrue(out.read_bytes().startswith(b"log:\n"))
-                    elif binary == RUST:
+                    elif name == "test.hcl":
+                        self.assertEqual(out.read_bytes(), b"")
+                    else:
                         self.assertFalse(out.exists())
                     for src in ("input.yaml", "input.env"):
                         dest = root / src
@@ -7071,8 +7068,64 @@ date: 2026-12-01
                         p = subprocess.run([binary, "config", "conv", "-i", source, "-o", dest / name],
                                            env=ENV, capture_output=True, timeout=5)
                         self.assertEqual(p.returncode == 0, conv, p.stderr)
-                        if not conv and binary == RUST:
+                        if name == "test.hcl":
+                            self.assertEqual((dest / name).read_bytes(), b"")
+                        elif not conv:
                             self.assertFalse((dest / name).exists())
+
+    def test_config_failed_output(self):
+        missing = ("properties", "prop", "props", "hcl", "tfvars", "ini")
+        for binary in (GO, RUST):
+            for ext in (*missing, "json", "toml"):
+                with self.subTest(binary=binary, ext=ext), tempfile.TemporaryDirectory() as d:
+                    root = Path(d)
+                    out = root / f"out.{ext}"
+                    src = root / "in.yaml"
+                    cmd = [binary, "config", "conv", "-i", src, "-o", out]
+
+                    def reject(args):
+                        p = subprocess.run(args, env=ENV, capture_output=True, timeout=5)
+                        self.assertEqual(p.returncode, 1, p.stderr)
+
+                    src.write_text("broken: [\n")
+                    reject(cmd)
+                    self.assertFalse(out.exists())
+                    raw = {"json": "x: .nan", "toml": "x: [null]"}.get(ext, "x: 1")
+                    src.write_text(raw)
+                    reject(cmd)
+                    self.assertEqual(out.read_bytes(), b"")
+                    self.assertEqual(src.read_text(), raw)
+                    src.write_text("x: 1\n")
+                    reject(cmd)
+                    self.assertEqual(out.read_bytes(), b"")
+                    out.write_bytes(b"existing")
+                    src.write_text(raw)
+                    reject(cmd)
+                    self.assertEqual(out.read_bytes(), b"existing")
+                    if ext in missing:
+                        out.unlink()
+                        gen = [binary, "config", "gen", out]
+                        reject(gen)
+                        self.assertEqual(out.read_bytes(), b"")
+                        out.write_bytes(b"existing")
+                        reject(gen)
+                        self.assertEqual(out.read_bytes(), b"existing" if binary == RUST else b"")
+                        out.unlink()
+                        src.write_text("x: !!binary invalid!\n")
+                        reject(cmd)
+                        self.assertFalse(out.exists())
+                        src.write_text("x: !!binary /w==\n")
+                        reject(cmd)
+                        self.assertEqual(out.read_bytes(), b"")
+                        env = root / "in.env"
+                        for data in (b"x=1\n", b"x=\xff\n"):
+                            out.unlink()
+                            env.write_bytes(data)
+                            reject([binary, "config", "conv", "-i", env, "-o", out])
+                            self.assertEqual(out.read_bytes(), b"")
+                            self.assertEqual(env.read_bytes(), data)
+                            if binary == RUST:
+                                self.assertFalse(out.stat().st_mode & 0o077)
 
     def test_config_empty_settings(self):
         # Viper builds settings from non-null leaves. Lists are leaves,

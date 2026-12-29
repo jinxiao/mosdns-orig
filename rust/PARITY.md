@@ -261,7 +261,7 @@ X25 文本地址使用单个未加引号的字段。未转义的双引号和额�
 
 `test_config_default_include` 对照空列表项、空映射、逗号分隔的空路径、默认文件优先级、重复标签与循环引用。另验证自动发现 dotenv 后错误信息仍隐藏展开值。`test_lifecycle_log` 对照嵌套空路径的实际启动和日志中的绝对路径。
 
-`test_config_filename_reading` 对照 23 组输入文件名和内容，含隐藏文件、点号目录、大小写和不支持的后缀。`test_config_filename_writing` 对照 12 种文件名下的模板生成、YAML 与 dotenv 转换。`test_config_discovery_order` 检查 8 个候选名称与 config.yaml、config.env 共存时的优先级及显式 include。模板生成允许无扩展名，检查和启动时需要支持的扩展名。Go 写未注册编码器的格式时可能留下空文件，Rust 在打开文件前拒绝。
+`test_config_filename_reading` 对照 23 组输入文件名和内容，含隐藏文件、点号目录、大小写和不支持的后缀。`test_config_filename_writing` 对照 12 种文件名下的模板生成、YAML 与 dotenv 转换。`test_config_discovery_order` 检查 8 个候选名称与 config.yaml、config.env 共存时的优先级及显式 include。模板生成允许无扩展名，检查和启动时需要支持的扩展名。未知后缀不创建文件，已列出但缺少编码器的格式见下文。
 
 `test_dotted_leaf_precedence` 对照点分键和嵌套写法指定同一标量或列表时的取值，覆盖两种键顺序、最长字面前缀、数组、负零和 null 回退。检查 JSON 与 YAML 输入转换到四种格式的完整字节。`test_dotted_leaf_nonfinite` 验证只在最终写入 JSON 的值中拒绝非有限数，包括列表中的嵌套字段。`test_dotted_leaf_load` 对照直接检查和 include 加载时的日志级别与采样开关，并验证启动后的查询应答。包含的文件仍需解码布尔字段，但仅主配置初始化日志并检查级别名称。
 
@@ -297,7 +297,7 @@ JSON、YAML 和 TOML 的配置键转为小写，列表以外的点分路径可�
 
 `test_toml_datetime_conversion` 对照 TOML 输入的日期、本地时间、本地日期时间和带时区的时间，含表数组、内联表、同名普通字符串和小数末尾的零。比较 JSON、dotenv、Go 回读的 YAML 和 TOML。TOML 转 TOML 在读取时根据原始字段保留本地时间的小数精度，输出时校验时间类型，保留最多九位小数。`test_toml_datetime_load` 核对字符串字段拒绝日期类型，`test_toml_numeric_bounds` 分别在纯数字、含地址和含时间的配置中对照有符号 64 位整数边界。
 
-`test_toml_output_bytes` 用 10 组 JSON、TOML、YAML 和 dotenv 输入，逐字节比较 TOML 输出。覆盖普通表、表数组、混合数组内的表、带引号的键、空键、非有限数、定点小数、小数秒和控制字符。另验证两端都拒绝列表中的 null 和超出有符号 64 位范围的 YAML 整数。Rust 在转换失败时不创建目标文件。
+`test_toml_output_bytes` 用 10 组 JSON、TOML、YAML 和 dotenv 输入，逐字节比较 TOML 输出。覆盖普通表、表数组、混合数组内的表、带引号的键、空键、非有限数、定点小数、小数秒和控制字符。另验证两端都拒绝列表中的 null 和超出有符号 64 位范围的 YAML 整数。这两种编码错误都会留下新建的空文件。
 
 `test_yaml_binary_key_conversion` 用八组 YAML 二进制键及键值间的锚点复用分别对照 JSON、TOML、ENV、DOTENV 和交给 Go 读回的 YAML。键名在大小写转换前按无效字节数替换为 U+FFFD，值按输出格式处理，包括合并映射中跨键和值的别名。
 
@@ -309,7 +309,7 @@ JSON、YAML 和 TOML 的配置键转为小写，列表以外的点分路径可�
 
 config conv 转换时通常省略列表以外的空映射和 null 字段，保留空列表。列表中的映射保留字面点号，转 TOML 时省略映射中的 null。JSON 输入的大整数按双精度浮点数舍入。`test_yaml_numeric_roundtrip_types` 将 JSON、YAML 和 TOML 分别转为 YAML，再经 Go 转为 TOML 对照类型。绝对值小于一百万的整值浮点数读回为整数，负零读回为零，字符串中的负号不变。配置加载保留未知字段检查，忽略根级空 include。大小写归一化后，Rust 只合并值等价的同名字段。展开时会检查保留的字段，拒绝冲突路径。加载服务配置时仍拒绝带空分段的点分键。单次处理最多为点分键增加 100,000 个父节点，转换时深度上限为 64 层，加载时包含根节点最多 32 层。
 
-`test_empty_dotted_components` 用 19 组 YAML 对照 JSON、TOML、dotenv 和由 Go 读回的 YAML，另核对 7 组启动配置检查。转换时 `a..b` 生成两层父映射，第二层的键为空字符串。Go 枚举原始空根键下的字段时不增加路径分隔符，因此 `'': {x: y}` 会消失。全空路径能找到叶子时仍保留，例如 `'': {'': 'v'}`。点号展开生成的空键在本次转换中仍保留。非有限数作根键时保留拼写，再按点号展开。`test_empty_root_selection` 另对照 22 组空根路径回查、列表下标、嵌套 null 键及非有限值。回查先匹配最长的键，遇到 null 再试较短前缀。列表下标允许带符号的零，复制列表元素等选中值时检查展开预算。JSON 转换失败时 Go 可能留下空文件，Rust 在创建目标文件前检查非有限数。
+`test_empty_dotted_components` 用 19 组 YAML 对照 JSON、TOML、dotenv 和由 Go 读回的 YAML，另核对 7 组启动配置检查。转换时 `a..b` 生成两层父映射，第二层的键为空字符串。Go 枚举原始空根键下的字段时不增加路径分隔符，因此 `'': {x: y}` 会消失。全空路径能找到叶子时仍保留，例如 `'': {'': 'v'}`。点号展开生成的空键在本次转换中仍保留。非有限数作根键时保留拼写，再按点号展开。`test_empty_root_selection` 另对照 22 组空根路径回查、列表下标、嵌套 null 键及非有限值。回查先匹配最长的键，遇到 null 再试较短前缀。列表下标允许带符号的零，复制列表元素等选中值时检查展开预算。最终选中的非有限数无法编码为 JSON，两端都会留下新建的空文件。
 
 Go 与 Rust 用相同样例验证了 YAML、YML、TOML、JSON、ENV 和 DOTENV。两种 dotenv 扩展名对照模板生成、默认文件发现、点分键、变量优先级、单引号、双引号、多行值、带 BOM 的 UTF-8 与 UTF-16 以及无效输入。另用环境变量指定 include 引用的 YAML 规则，在两端启动真实 UDP 服务并核对应答。模板中的插件列表在两端都无法从 dotenv 文本还原。Rust 拒绝冲突键和过度展开。另对照美元符号后无变量名时的转义、嵌套引号、引号后的注释、单独的 CR 或 LF、CRLF 和无末尾换行。首行和引号内续行检查 65,535 字节与 65,536 字节的接受边界，UTF-16 另按转换后字节数检查。值不同的大小写冲突键和部分转义仍可能有差异。
 
@@ -321,7 +321,9 @@ Go 与 Rust 用相同样例验证了 YAML、YML、TOML、JSON、ENV 和 DOTENV�
 
 使用 config conv 将 JSON、YAML 或 TOML 转为 env 或 dotenv 时，浮点数按 Go 的默认格式输出。十进制指数小于 −4 或大于等于 6 时使用科学计数法。JSON 数值在这条输出路径上按双精度浮点数格式化，超出精确表示范围的整数可能舍入，需保留原文的编号应写成字符串。YAML 和 TOML 中解析为整数的值保留整数形式。对照含嵌套映射的列表、负零、最小次正规数、最大有限值、非有限值和超过 53 位精度的整数。JSON 浮点解析启用 serde_json 的 float_roundtrip 功能，适用于所有 JSON 读取路径。输出格式对照仅针对 dotenv。
 
-Go 的帮助还列出 properties、props、prop、hcl、tfvars 和 ini。在本次 Go 构建中逐个调用 `config gen` 均返回找不到编码器。Rust 也不生成这些格式，拒绝时不创建空文件。
+Go 的帮助还列出 properties、props、prop、hcl、tfvars 和 ini。在本次 Go 构建中逐个调用 `config gen` 均返回找不到编码器。两端都返回失败并在新路径留下空文件。如果路径已存在，Go 的 config gen 会清空原文件，Rust 保留原内容。
+
+`test_config_failed_output` 逐个检查上述六种后缀，还检查非有限数转 JSON 和含 null 的列表转 TOML。输入解析失败不创建文件，包括无效的 YAML 二进制值。上述编码错误会留下空文件，`config conv` 重试时拒绝覆盖。另核对含非 UTF-8 字节的 YAML 二进制值和 dotenv 值。Rust 对 dotenv 输入产生的新文件仍限制为仅所有者可读写。
 
 ## Linux 静态构建
 
