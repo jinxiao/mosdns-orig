@@ -251,8 +251,10 @@ fn printable(c: char) -> bool {
     if c == 'µ' {
         return true;
     }
-    static PRINT: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"[\pL\pM\pN\pP\pS]").unwrap());
+    // Use the same Go Unicode version as policy expressions. The regex
+    // crate's built-in categories may lag Go's strconv.IsPrint tables.
+    static PRINT: LazyLock<crate::regexp::Patterns> =
+        LazyLock::new(|| crate::regexp::compile([r"[\pL\pM\pN\pP\pS]"]).unwrap());
     PRINT.is_match(c.encode_utf8(&mut [0; 4]))
 }
 
@@ -332,6 +334,10 @@ mod tests {
         assert_eq!(pretty("rcode", &json!(16)), "BADSIG");
         assert_eq!(pretty("rcode", &json!(4094)), "4094");
         assert_eq!(text("测试 🐈", true), "测试 🐈");
+        let added = "\u{88f}\u{10940}\u{1faea}\u{323b0}";
+        assert_eq!(text(added, true), added);
+        assert_eq!(text("\u{1faea}\n", false), "\"\u{1faea}\\n\"");
+        assert_eq!(text("\u{1faed}", false), r#""\U0001faed""#);
         assert_eq!(text("a=b", false), r#""a=b""#);
         assert_eq!(text("\x1b[31m\x07\n", false), r#""\x1b[31m\a\n""#);
         assert_eq!(
@@ -374,6 +380,39 @@ mod tests {
             json!({"elapsed":logger.elapsed(Duration::from_nanos(123)), "error":"\x08\x0c\\b\\f"});
         let line = logger.render("info", "test", "summary", &fields);
         assert!(line.ends_with(r#""elapsed":0.000000123,"error":"\u0008\u000c\\b\\f"}"#));
+    }
+
+    #[test]
+    #[ignore = "requires the stable Go toolchain"]
+    fn log_printable_against_go() {
+        let output = std::process::Command::new("go")
+            .args([
+                "run",
+                "-mod=readonly",
+                "./tests/testdata/logformat",
+                "printable",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(output.stdout.len(), char::MAX as usize + 1);
+        let mut count = 0;
+        let mut different = 0;
+        for c in char::MIN..=char::MAX {
+            count += 1;
+            if u8::from(super::printable(c)) != output.stdout[c as usize] {
+                if different < 4 {
+                    eprintln!("log printable differs at U+{:04X}", c as u32);
+                }
+                different += 1;
+            }
+        }
+        eprintln!("log printable: {count} Unicode scalars, {different} differences");
+        assert_eq!(different, 0);
     }
 
     #[test]

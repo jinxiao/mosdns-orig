@@ -312,6 +312,10 @@ Go 的帮助还列出 properties、props、prop、hcl、tfvars 和 ini。在本�
 - Bash 和 Zsh 脚本已做语法检查。在 Fish 4.0.2 和 PowerShell 7.7.1 中实际加载了两端生成的脚本，带说明和无说明两种模式均验证了 service、config check 及 start 参数的补全。
 - 本机内核拒绝为 Unix 套接字设置 SO_REUSEPORT。抽象套接字的配置检查覆盖两端，TLS 和 HTTP 实际收发只验证了 Rust。
 
+## 日志可打印字符
+
+Rust 的 `pretty` 用 Go 正则字符表判断文本是否需要转义，`console` 对记录器名和消息使用同一判断。`log_printable_against_go` 逐个对照 Go 的 `strconv.IsPrint` 与 Rust 的判断，覆盖全部 1,112,064 个 Unicode 标量。该测试只核对字符分类。Go 的 `console` 直接写入消息，Rust 仍会转义换行等控制字符，确保每条日志占一行。
+
 ## 日志配置边界
 
 `test_log_limits` 分别通过 JSON 和 YAML 对照 `warning` 别名、Unicode 大小写、采样次数和轮转备份数的有符号整数上限。另对照日志缓冲刷新间隔在 1 毫秒和最大纳秒数附近的舍入。Go 的时间解析器用浮点数换算小数部分，每段分别取整。连续两个恰为 2⁶³ 纳秒的分段相加会回绕至零，日志按默认间隔刷新。

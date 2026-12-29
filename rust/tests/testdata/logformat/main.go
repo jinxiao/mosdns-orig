@@ -5,13 +5,27 @@ package main
 import (
 	"encoding/json"
 	"os"
+	"strconv"
 	"time"
+	"unicode"
 
 	"github.com/IrineSistiana/mosdns/v5/mlog"
 	"go.uber.org/zap"
 )
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "printable" {
+		flags := make([]byte, unicode.MaxRune+1)
+		for i := range flags {
+			if strconv.IsPrint(rune(i)) {
+				flags[i] = 1
+			}
+		}
+		if _, err := os.Stdout.Write(flags); err != nil {
+			panic(err)
+		}
+		return
+	}
 	var durations []time.Duration
 	if err := json.NewDecoder(os.Stdin).Decode(&durations); err != nil {
 		panic(err)
