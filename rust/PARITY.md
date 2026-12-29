@@ -269,7 +269,7 @@ config conv 转换时省略列表以外的空映射和 null 字段，保留空�
 
 Go 与 Rust 用相同样例验证了 YAML、YML、TOML、JSON、ENV 和 DOTENV。两种 dotenv 扩展名对照模板生成、默认文件发现、点分键、变量优先级、单引号、双引号、多行值、带 BOM 的 UTF-8 与 UTF-16 以及无效输入。另用环境变量指定 include 引用的 YAML 规则，在两端启动真实 UDP 服务并核对应答。模板中的插件列表在两端都无法从 dotenv 文本还原。Rust 拒绝冲突键和过度展开。另对照美元符号后无变量名时的转义、嵌套引号、引号后的注释、单独的 CR 或 LF、CRLF 和无末尾换行。首行和引号内续行检查 65,535 字节与 65,536 字节的接受边界，UTF-16 另按转换后字节数检查。值不同的大小写冲突键和部分转义仍可能有差异。
 
-`test_dotenv_key_paths` 用 7 组赋值逐一对照 JSON、TOML、交给 Go 读回的 YAML、ENV 和 DOTENV。检查变量覆盖、同值异名、前导点、尾随点和连续点。转为 dotenv 时，首个非空分段之前的点不生成下划线。扁平化会导致键名重复时 Rust 拒绝输出。另检查值经 JSON 替换后看起来相同、原始字节不同的冲突键。配置检查和 include 中的同值字段见 `test_equivalent_configuration_keys`。
+`test_dotenv_key_paths` 用 7 组赋值逐一对照 JSON、TOML、交给 Go 读回的 YAML、ENV 和 DOTENV。检查变量覆盖、同值异名、前导点、尾随点和连续点。转为 dotenv 时，首个非空分段之前的点不生成下划线。扁平化后同名且输出值不同的字段仍拒绝导出。另检查值经 JSON 替换后看起来相同、原始字节不同的冲突键。配置检查和 include 中的同值字段见 `test_equivalent_configuration_keys`。
 
 `test_dotenv_bom_decoding` 对照 51 组带 BOM 的文件。UTF-8 按最长有效前缀划分错误序列并替换为 U+FFFD。UTF-16 分别检查大端和小端、代理对、孤立代理、连续低代理、奇数尾字节及跨行处理。两个连续的低代理只产生一个替换字符。文件末尾有待解码字节时，Go 扫描器可能同时收到最后一批字符和文件结束标志，此时无换行的末行恰好占 65,536 字节仍可接受。对照前后相邻长度、普通替换字符和换行的情况。
 
@@ -352,7 +352,9 @@ Go 在拼接字面量、合并相邻字符和提取公共前缀之后限制表�
 
 Go 1.27.5 的字符表为 Unicode 17。Rust 1.101 的标准库为 Unicode 18，正则库使用另一套字符表。配置键、域名规则和地理数据选择器使用逐字符小写，dotenv 导出使用逐字符大写，均保留 Go 字符表中没有大小写映射的字符。遍历 1,112,064 个 Unicode 标量，将 Rust 的大写和小写结果与 Go 的 unicode.ToUpper 和 unicode.ToLower 逐个比较，2,989 个至少有一项发生变化，两侧结果相同。升级工具链后可运行 `cargo test --locked simple_case_against_go -- --ignored` 复测。
 
-`test_simple_case_conversion` 对照 JSON 和 YAML 转为 JSON 和 dotenv 的结果，覆盖德语字母、连字、希腊语带下标的元音、大小写新增映射、嵌套路径和列表。实际导出时仍拒绝多个键变成同一个输出名。
+`test_simple_case_conversion` 对照 JSON 和 YAML 转为 JSON 和 dotenv 的结果，覆盖德语字母、连字、希腊语带下标的元音、大小写新增映射、嵌套路径和列表。
+
+`test_dotenv_output_names` 对照 11 种配置分别转为 ENV 和 DOTENV 的完整字节。扁平化产生的同名键只有在写出值相同时才合并，覆盖字符串、列表、数值、数字与字符串的同值输出和非 UTF-8 字节。大小写转换在键名排序之后，因此仅转大写后出现的同名键会逐行写出。另检查正负浮点零和列表内嵌映射的值冲突。
 
 ## Unicode 正则对照
 

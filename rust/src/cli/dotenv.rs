@@ -396,10 +396,12 @@ pub(super) fn transcode(path: &str) -> Result<Vec<u8>> {
     let mut flattened = BTreeMap::new();
     for (key, bytes) in fields {
         let name = key.trim_start_matches('.').replace('.', "_");
-        ensure!(
-            flattened.insert(name, bytes).is_none(),
-            "duplicate flattened dotenv key"
-        );
+        match flattened.entry(name) {
+            Entry::Vacant(e) => {
+                e.insert(bytes);
+            }
+            Entry::Occupied(e) => ensure!(e.get() == &bytes, "duplicate flattened dotenv key"),
+        }
     }
     let mut result = Vec::new();
     for (name, bytes) in flattened {
@@ -539,6 +541,7 @@ pub(super) fn encode(value: &Value, json: bool) -> Result<Vec<u8>> {
         dest: &mut BTreeMap<String, &'a Value>,
         prefix: &str,
         map: &'a Mapping,
+        json: bool,
         depth: usize,
         budget: &mut usize,
     ) -> Result<()> {
@@ -555,12 +558,16 @@ pub(super) fn encode(value: &Value, json: bool) -> Result<Vec<u8>> {
                 } else {
                     format!("{key}_")
                 };
-                flatten(dest, &next, child, depth + 1, budget)?;
-            } else if !value.is_null() {
-                ensure!(
-                    dest.insert(key, value).is_none(),
-                    "duplicate flattened dotenv key"
-                );
+                flatten(dest, &next, child, json, depth + 1, budget)?;
+            } else if !value.is_null()
+                && let Some(previous) = dest.insert(key, value)
+            {
+                // Go map iteration can choose either value. Accept the
+                // collision only when both choices write identical bytes.
+                let (mut left, mut right, mut scratch) = (Vec::new(), Vec::new(), String::new());
+                display(&mut left, previous, 0, json, &mut scratch)?;
+                display(&mut right, value, 0, json, &mut scratch)?;
+                ensure!(left == right, "duplicate flattened dotenv key");
             }
         }
         Ok(())
@@ -571,20 +578,16 @@ pub(super) fn encode(value: &Value, json: bool) -> Result<Vec<u8>> {
         &mut fields,
         "",
         value.as_mapping().context("expected a map")?,
+        json,
         0,
         &mut budget,
     )?;
     let mut out = Vec::new();
-    // Simple uppercasing can merge distinct keys, e.g. i and dotless ı.
-    let mut emitted = std::collections::HashSet::with_capacity(fields.len());
+    // Viper sorts the flattened names before uppercasing. Different
+    // names such as i and dotless ı still produce separate output lines.
     let mut scratch = String::new();
     for (name, val) in fields {
-        let uppercase = crate::case::upper(&name);
-        write!(out, "{uppercase}=")?;
-        ensure!(
-            emitted.insert(uppercase),
-            "conflicting uppercase dotenv keys"
-        );
+        write!(out, "{}=", crate::case::upper(&name))?;
         display(&mut out, val, 0, json, &mut scratch)?;
         out.push(b'\n');
     }
@@ -652,8 +655,8 @@ mod tests {
         assert!(decode(b"api.status=true\nAPI.STATUS=false").is_err());
         let collision: Value = serde_yaml_ng::from_str("A: x\na: y").unwrap();
         assert!(encode(&collision, false).is_err());
-        let collision: Value = serde_yaml_ng::from_str("i: x\nı: y").unwrap();
-        assert!(encode(&collision, false).is_err());
+        let repeated: Value = serde_yaml_ng::from_str("i: x\nı: y").unwrap();
+        assert_eq!(encode(&repeated, false).unwrap(), b"I=x\nI=y\n");
         assert_eq!(decode(b"A=one\nA=two").unwrap()["a"], "two");
         assert!(decode(&[0xfe, 0xff, 0x41]).is_err());
         assert!(

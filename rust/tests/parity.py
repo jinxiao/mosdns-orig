@@ -4284,6 +4284,44 @@ class Parity(unittest.TestCase):
                             results.append(json.loads(out.read_bytes()) if target == "json" else out.read_bytes())
                         self.assertEqual(*results)
 
+    def test_dotenv_output_names(self):
+        cases = [
+            ("yaml", "i: one\nı: two", b"I=one\nI=two\n"),
+            ("json", '{"σ": "a", "ς": "b", "ι": "c", "ͅ": "d"}', "Ι=d\nΙ=c\nΣ=b\nΣ=a\n".encode()),
+            ("toml", '["group"]\n"ı"="c"\ni="a"\nj="b"', b"GROUP_I=a\nGROUP_J=b\nGROUP_I=c\n"),
+            ("yaml", "a: {b: x}\na_b: x", b"A_B=x\n"),
+            ("yaml", 'a: {b: 42}\na_b: "42"', b"A_B=42\n"),
+            ("yaml", "a: {b: [x, y]}\na_b: [x, y]", b"A_B=[x y]\n"),
+            ("json", '{"a.b": 1000000, "a_b": 1e6}', b"A_B=1e+06\n"),
+            ("toml", "a_b = 42\n[a]\nb = 42", b"A_B=42\n"),
+            ("env", b"a.b=\xff\na_b=\xff", b"A_B=\xff\n"),
+            ("dotenv", ".a=z\na=z", b"A=z\n"),
+            ("env", "a..b=x\na__b=x", b"A__B=x\n"),
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for ext, data, expected in cases:
+                src = root / ("in." + ext)
+                src.write_bytes(data if isinstance(data, bytes) else data.encode())
+                for target in ("env", "dotenv"):
+                    for binary in (GO, RUST):
+                        with self.subTest(source=ext, data=data, target=target, binary=binary):
+                            dest = root / ("out." + target)
+                            proc = subprocess.run([binary, "config", "conv", "-i", src, "-o", dest],
+                                                  capture_output=True, env=ENV, timeout=5)
+                            self.assertEqual(proc.returncode, 0, proc.stderr)
+                            actual = dest.read_bytes()
+                            dest.unlink()
+                            self.assertEqual(actual, expected)
+            for data in ("a.b: -0.0\na_b: 0.0", "a.b: [{x: 1}]\na_b: [{x: 2}]"):
+                src = root / "conflict.yaml"
+                src.write_text(data)
+                dest = root / "conflict.env"
+                proc = subprocess.run([RUST, "config", "conv", "-i", src, "-o", dest],
+                                      capture_output=True, env=ENV, timeout=5)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertFalse(dest.exists())
+
     def test_dotenv_numbers(self):
         with tempfile.TemporaryDirectory() as folder:
             def convert(raw, ext, dest):
@@ -4564,7 +4602,7 @@ class Parity(unittest.TestCase):
     def test_dotenv_sensitive_errors(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
-            for source in ("i: x\nı: y", "A: x\na: y", "a: {b: x}\na_b: y"):
+            for source in ("A: x\na: y", "a: {b: x}\na_b: y"):
                 (root / "keys.yaml").write_text(source, encoding="utf-8")
                 proc = subprocess.run([RUST, "config", "conv", "-i", "keys.yaml", "-o", "keys.env"],
                                       env=ENV, cwd=root, capture_output=True, timeout=5)
