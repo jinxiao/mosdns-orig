@@ -5571,6 +5571,58 @@ Time = 2026-01-01T01:02:03-00:00
                                 "name": "hello", "hello": "world", "v": "ab", "other": "*k: text",
                             })
 
+    def test_yaml_block_tab_indentation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "in.yaml"
+            for style, explicit in (("|", False), (">-", False), ("|2", True), (">+2", True)):
+                for sep in ("\n", "\x85", "\u2028", "\u2029"):
+                    for prefix in ("x: ", '"key |2 #": ', "x: !!str ", "? "):
+                        for first, needs_digit in (("\ttext", True), ("\n  \ttext", True),
+                                                   ("a\ttext", False), ("a\n  \ttext", False)):
+                            text = f"{prefix}{style} # |3\n  {first}{sep}  b\n"
+                            if prefix == "? ":
+                                text += ": 1\n"
+                            src.write_text(text)
+                            with self.subTest(text=text):
+                                outputs = []
+                                for binary in (GO, RUST):
+                                    dest = src.with_suffix(".json")
+                                    proc = subprocess.run([binary, "config", "conv", "-i", src, "-o", dest],
+                                                          env=ENV, capture_output=True, timeout=5)
+                                    self.assertEqual(proc.returncode == 0, explicit or not needs_digit,
+                                                     (binary, proc.stderr))
+                                    if not proc.returncode:
+                                        outputs.append(json.loads(dest.read_bytes()))
+                                    dest.unlink(missing_ok=True)
+                                if outputs:
+                                    self.assertEqual(*outputs)
+            for style, ok in (("|-", False), ("|2-", True)):
+                src.write_text(f"plugins:\n  - type: hosts\n    tag: {style}\n      \tname\n")
+                for binary in (GO, RUST):
+                    res = subprocess.run([binary, "config", "check", "-c", src], cwd=folder,
+                                         env=ENV, capture_output=True, timeout=5)
+                    self.assertEqual(res.returncode == 0, ok, (binary, res.stderr))
+
+    def test_yaml_block_tab_continuations(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "in.yaml"
+            for style in ("|", ">2+"):
+                for sep in ("\n", "\u2028"):
+                    for spaces in (0, 1, 2, 3):
+                        for tail in ("", "# note", "text"):
+                            text = f"x: {style}\n  a{sep}{' ' * spaces}\t{tail}\ny: 1\n"
+                            src.write_text(text)
+                            with self.subTest(text=text):
+                                outputs = []
+                                for binary in (GO, RUST):
+                                    dest = src.with_suffix(".json")
+                                    proc = subprocess.run([binary, "config", "conv", "-i", src, "-o", dest],
+                                                          env=ENV, capture_output=True, timeout=5)
+                                    self.assertEqual(proc.returncode == 0, spaces >= 2, proc.stderr)
+                                    outputs.append(json.loads(dest.read_bytes()) if spaces >= 2 else None)
+                                    dest.unlink(missing_ok=True)
+                                self.assertEqual(*outputs)
+
     def test_yaml_unicode_block_keys(self):
         with tempfile.TemporaryDirectory() as folder:
             src = Path(folder) / "in.yaml"

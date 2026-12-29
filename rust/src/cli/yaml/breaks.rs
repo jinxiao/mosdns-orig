@@ -153,11 +153,19 @@ pub(super) fn normalize<'a>(data: &'a str, budget: &serde_saphyr::Budget) -> Res
 // Alias normalization can insert blanks, so match breaks in order rather
 // than using offsets from the unmodified file.
 pub(super) fn layout<'a>(data: &'a str, budget: &serde_saphyr::Budget) -> Result<Cow<'a, str>> {
-    if !data.contains(UNICODE) {
+    let unicode = data.contains(UNICODE);
+    if !unicode && !(data.contains('\t') && data.contains(['|', '>'])) {
         return Ok(data.into());
     }
-    let lf = data.replace(UNICODE, "\n");
-    let input = super::alias_keys(&lf, budget)?;
+    // Tab-only checks can reuse the already normalized source. Only
+    // rewriting Unicode breaks can expose new alias keys.
+    let lf;
+    let input = if unicode {
+        lf = data.replace(UNICODE, "\n");
+        super::alias_keys(&lf, budget)?
+    } else {
+        Cow::Borrowed(data)
+    };
     let mut separators = input
         .match_indices('\n')
         .zip(data.matches(['\n', '\u{85}', '\u{2028}', '\u{2029}']))
@@ -197,6 +205,13 @@ pub(super) fn layout<'a>(data: &'a str, budget: &serde_saphyr::Budget) -> Result
             ScalarStyle::Literal { .. } | ScalarStyle::Folded { .. }
         );
         if block {
+            // The scanner stops the block before a tab that appears
+            // short of the required indentation on a later line. Go
+            // rejects it even when only whitespace or a comment follows.
+            ensure!(
+                input.as_bytes().get(range.end) != Some(&b'\t'),
+                "tab in YAML block indentation"
+            );
             // Block spans start at the first content character. Include
             // the header and any preceding empty lines in the replacement.
             let prefix = input[lower..range.start].trim_end_matches([' ', '\t', '\r', '\n']);
@@ -214,7 +229,24 @@ pub(super) fn layout<'a>(data: &'a str, budget: &serde_saphyr::Budget) -> Result
             }) else {
                 continue;
             };
+            // With implicit indentation, go-yaml is still scanning
+            // indentation spaces at the first nonempty line. A tab
+            // there is invalid. An explicit digit ends that scan before
+            // the content, so tabs after the required spaces are data.
+            if input.as_bytes().get(range.start) == Some(&b'\t') {
+                let indicator = line[pos + 1..]
+                    .split([' ', '\t'])
+                    .next()
+                    .unwrap_or_default();
+                ensure!(
+                    indicator.bytes().any(|b| b.is_ascii_digit()),
+                    "tab in YAML block indentation"
+                );
+            }
             range.start = lower + prefix.len() - line.len() + pos;
+        }
+        if !unicode {
+            continue;
         }
         while separators.next_if(|&(i, _)| i < range.start).is_some() {}
         if separators.peek().is_none_or(|&(i, _)| i >= range.end) {
@@ -275,6 +307,9 @@ pub(super) fn layout<'a>(data: &'a str, budget: &serde_saphyr::Budget) -> Result
         output.push_str(&input[last..range.start]);
         output.push_str(&replacement);
         last = range.end;
+    }
+    if !unicode {
+        return Ok(data.into());
     }
     output.push_str(&input[last..]);
     Ok(output.into())
