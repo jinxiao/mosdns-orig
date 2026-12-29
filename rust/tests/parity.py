@@ -427,6 +427,34 @@ class Parity(unittest.TestCase):
             return results
         self.assertEqual(run(GO), run(RUST))
 
+    def test_status_trace_octet_limit(self):
+        from concurrent.futures import ThreadPoolExecutor
+        # The status API reads the in-memory answer, bypassing client packing.
+        with socket.socket(type=socket.SOCK_DGRAM) as up:
+            up.bind(("127.0.0.1", 0))
+            up.settimeout(2)
+            plugins = [sequence("main", f"forward 127.0.0.1:{up.getsockname()[1]}"),
+                       dict(type="tcp_server", args=dict(entry="main", listen="127.0.0.1:0"))]
+            def check(port):
+                with ThreadPoolExecutor(max_workers=1) as pool:
+                    for entry in (0, 1):
+                        for kind, prefix in [(256, b"\0\1\0\2"), (257, b"\0\5issue")]:
+                            trace = pool.submit(self.status_request, port, "/trace", dict(entry=entry, name="test"))
+                            query, peer = up.recvfrom(2048)
+                            answer = bytes.fromhex("c00c000100010000001e0004c0000201")
+                            value = prefix + b"x"*1026
+                            additional = struct.pack("!HHHIH", 0xc00c, kind, 1, 120, len(value)) + value
+                            fields = struct.pack("!5H", 0x8180, 1, 1, 0, 1)
+                            up.sendto(query[:2] + fields + query[12:22] + answer + additional, peer)
+                            code, _, body = trace.result()
+                            self.assertEqual(code, 200)
+                            result = json.loads(body)
+                            self.assertEqual(result["answers"], ["192.0.2.1"])
+                            self.assertEqual(result["truncated"], entry == 1)
+            for binary in (GO, RUST):
+                with self.subTest(binary=binary):
+                    resolve(binary, plugins, [], after=check, api_options=dict(status=True))
+
     def test_status_forward_stats(self):
         from concurrent.futures import ThreadPoolExecutor
         with socket.socket(type=socket.SOCK_DGRAM) as upstream:
@@ -1224,6 +1252,58 @@ class Parity(unittest.TestCase):
                             self.assertIn(struct.pack("!H", len(data)) + data, reply)
                 resolve(writer, plugins("$zone"), [], exchange=lambda c,a: check(c,a,False), dump_path=path)
                 resolve(reader, plugins("reject 5"), [], exchange=lambda c,a: check(c,a,True))
+
+    def test_uri_caa_packing_limit(self):
+        # The source is checked before decoding and only after UDP truncation.
+        opt = bytes.fromhex("00002904b0000000000000")
+        for kind, prefix in [(256, b"\0\1\0\2"), (257, b"\0\5issue")]:
+            for n, suffix in [(1025, b"abc"), (1026, b"abc"), (1026, br"\097")]:
+                body = prefix + b"x"*(n-len(suffix)) + suffix
+                for binary in (GO, RUST):
+                    with self.subTest(binary=binary, kind=kind, n=n, suffix=suffix), \
+                            tempfile.TemporaryDirectory() as folder, socket.socket(type=socket.SOCK_DGRAM) as up:
+                        up.bind(("127.0.0.1", 0))
+                        up.settimeout(2)
+                        log = Path(folder) / "packing.log"
+                        plugins = [dict(type="cache", tag="store", args=dict(size=1024)),
+                                   sequence("main", "$store", dict(matches="has_resp", exec="accept"),
+                                            f"forward 127.0.0.1:{up.getsockname()[1]}")]
+                        def exchange(client, addr):
+                            q = b"\4test\0" + struct.pack("!HH", kind, 1)
+                            for i, extra in enumerate([b"", opt, b""]):
+                                client.sendto(struct.pack("!6H", i, 256, 1, 0, 0, bool(extra)) + q + extra, addr)
+                                if not i:
+                                    query, peer = up.recvfrom(2048)
+                                    answer = query[:2] + struct.pack("!5H", 0x8180, 1, 1, 0, 0) + q
+                                    rr = struct.pack("!HHHIH", 0xc00c, kind, 1, 120, len(body))
+                                    up.sendto(answer + rr + body, peer)
+                                if not extra:
+                                    self.assertEqual(client.recv(2048), struct.pack("!6H", i, 0x8380, 1, 0, 0, 0) + q)
+                                elif n > 1025:
+                                    self.assertFalse(select.select([client], [], [], .15)[0])
+                                else:
+                                    r = client.recv(2048)
+                                    self.assertEqual(r[:22], struct.pack("!6H", i, 0x8180, 1, 1, 0, 1) + q)
+                                    self.assertTrue(r.endswith(body + opt))
+                            self.assertFalse(select.select([up], [], [], .02)[0])
+                        def export(port):
+                            conn = HTTPConnection("127.0.0.1", port, timeout=3)
+                            try:
+                                conn.request("GET", "/plugins/store/dump")
+                                r = conn.getresponse()
+                                data = r.read()
+                                if n > 1025:
+                                    self.assertEqual(r.status, 500)
+                                    self.assertEqual(data, b"failed to pack msg, dns: buffer size too small\n")
+                                else:
+                                    self.assertEqual(r.status, 200)
+                                    self.assertIn(body, gzip.decompress(data))
+                            finally:
+                                conn.close()
+                        resolve(binary, plugins, [], exchange=exchange, after=export, log=log)
+                        events = [json.loads(line) for line in log.read_text().splitlines()]
+                        errors = [e["error"] for e in events if e["msg"] == "internal err: failed to pack resp msg"]
+                        self.assertEqual(errors, ["dns: buffer size too small"] if n > 1025 else [])
 
     def test_uri_response_octets(self):
         # Go stores original targets in memory but packs them on both output

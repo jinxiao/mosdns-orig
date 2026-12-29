@@ -467,6 +467,12 @@ impl Cache {
                 if let Some((_, reason)) = crate::records::oversized_string(spellings.as_deref()) {
                     return Err(InvalidDump(format!("failed to pack msg, {reason}")).into());
                 }
+                if crate::records::oversized_octets(msg.message()) {
+                    return Err(InvalidDump(
+                        "failed to pack msg, dns: buffer size too small".into(),
+                    )
+                    .into());
+                }
                 let stored = wall.saturating_sub(age);
                 let saved = stored.as_secs() as i64;
                 let key = dump_key(&key);

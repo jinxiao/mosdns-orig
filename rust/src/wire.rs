@@ -866,6 +866,11 @@ impl<'a> Query<'a> {
         mut out: Vec<u8>,
         spellings: Option<&crate::zone::Spellings>,
     ) -> Vec<u8> {
+        // Status traces inspect the in-memory result. Stream listeners
+        // have no UDP budget and never run the client message packer here.
+        if self.limit == usize::from(u16::MAX) {
+            return out;
+        }
         if crate::records::rcode(&out) <= 15 {
             return self
                 .finish_limit(out, self.limit, spellings)
@@ -941,6 +946,12 @@ impl<'a> Query<'a> {
             return Err(PackError {
                 rcode: crate::records::rcode(&out),
                 reason,
+            });
+        }
+        if crate::records::oversized_octets(&out) {
+            return Err(PackError {
+                rcode: crate::records::rcode(&out),
+                reason: "dns: buffer size too small",
             });
         }
         out[..2].copy_from_slice(&self.raw[..2]);

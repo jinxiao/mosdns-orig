@@ -141,6 +141,31 @@ pub(crate) fn rdata_overhead(kind: u16, data: &[u8]) -> usize {
     extra
 }
 
+// Go's packOctetString checks the original byte count before decoding
+// escapes. Run on the retained records for replies and the full snapshot
+// for cache exports. Local text sources fit the zone parser's 255 octets.
+pub(crate) fn oversized_octets(data: &[u8]) -> bool {
+    // Header, root question, root RR header, flags and empty CAA tag.
+    if data.len() <= 12 + 5 + 11 + 2 + 1025 {
+        return false;
+    }
+    let Some(mut cursor) = Cursor::new(data, false) else {
+        return false;
+    };
+    while let Some(rr) = cursor.next(data) {
+        let body = &data[rr.ttl + 6..cursor.pos];
+        let prefix = match rr.kind {
+            256 => 4,
+            257 if body.len() >= 2 => 2 + usize::from(body[1]),
+            _ => continue,
+        };
+        if body.len() > prefix + 1025 {
+            return true;
+        }
+    }
+    false
+}
+
 // Each arbitrary RRset has one type. The only records added ahead
 // of it are aliases, and truncation can only remove a suffix.
 pub(crate) fn oversized_string(
