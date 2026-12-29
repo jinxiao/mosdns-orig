@@ -5182,6 +5182,84 @@ class Parity(unittest.TestCase):
                                      [("dotted.test", 1)], after=check, api_options={}, settings=settings)
                     self.assertEqual(result[0][-1][1], socket.inet_aton("192.0.2.94"))
 
+    def test_dotted_leaf_precedence(self):
+        cases = [
+            ({"a": {"b": "one"}, "a.b": "two"}, {"a": {"b": "two"}}),
+            ({"a": {"b.c": "one"}, "A.B": {"c": False}}, {"a": {"b": {"c": False}}}),
+            ({"a.b": {"c": ["one"]}, "A.B.C": []}, {"a": {"b": {"c": []}}}),
+            ({"a": {"b": True}, "A.B": [{"Key.X": 1}]}, {"a": {"b": [{"key.x": 1}]}}),
+            ({"a.b": {"c": 1}, "a": {"b.c": 2}, "A.B.C": 3}, {"a": {"b": {"c": 3}}}),
+            ({"a.b": None, "a": {"b": 0}}, {"a": {"b": 0}}),
+            ({"a": {"b": 0.0}, "A.B": -0.0}, {"a": {"b": -0.0}}),
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for source in (root / "in.json", root / "in.yaml"):
+                for doc, expected in cases:
+                    for data in (doc, dict(reversed(doc.items()))):
+                        source.write_text(json.dumps(data))
+                        for suffix in ("json", "yaml", "toml", "env"):
+                            with self.subTest(source=source, data=data, suffix=suffix):
+                                outputs = []
+                                for binary in (GO, RUST):
+                                    dest = root / ("out." + suffix)
+                                    subprocess.run([binary, "config", "conv", "-i", source, "-o", dest],
+                                                   check=True, capture_output=True, env=ENV, timeout=5)
+                                    outputs.append(dest.read_bytes())
+                                    dest.unlink()
+                                self.assertEqual(*outputs)
+                                if suffix == "json":
+                                    self.assertEqual(json.loads(outputs[0]), expected)
+
+    def test_dotted_leaf_nonfinite(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "in.yaml"
+            for bad in (".inf", "-.inf", ".nan", "[.inf]", "[{x: .nan}]"):
+                for nested, direct, ok in ((bad, "ok", True), ("ok", bad, False), (bad, "null", False)):
+                    src.write_text(f"a: {{b: {nested}}}\na.b: {direct}\n")
+                    for binary in (GO, RUST):
+                        with self.subTest(binary=binary, nested=nested, direct=direct):
+                            dest = src.with_suffix(".json")
+                            result = subprocess.run([binary, "config", "conv", "-i", src, "-o", dest],
+                                                    capture_output=True, env=ENV, timeout=5)
+                            self.assertEqual(result.returncode == 0, ok, result.stderr)
+                            if ok:
+                                self.assertEqual(json.loads(dest.read_bytes()), {"a": {"b": "ok"}})
+                            elif binary == RUST:
+                                self.assertFalse(dest.exists())
+                            dest.unlink(missing_ok=True)
+
+    def test_dotted_leaf_load(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            source = root / "entry.json"
+            inc = root / "include.yaml"
+            inc.write_text("include: [entry.json]\n")
+            # Includes decode typed fields, but only the main configuration
+            # initializes the logger and validates its level name.
+            for doc, ok, include_ok in (
+                ({"LOG": {"level": "invalid"}, "Log.Level": "info"}, True, True),
+                ({"LOG": {"level": "info"}, "Log.Level": "invalid"}, False, True),
+                ({"LOG": {"level": "warn"}, "Log.Level": "debug"}, True, True),
+                ({"LOG": {"level": "invalid"}, "Log.Level": None}, False, True),
+                ({"log": {"sampling": {"enabled": "bad"}}, "Log.Sampling.Enabled": False}, True, True),
+                ({"log": {"sampling": {"enabled": False}}, "Log.Sampling.Enabled": "bad"}, False, False),
+                ({"log": {"sampling": {"enabled": "bad"}}, "Log.Sampling.Enabled": None}, False, False),
+            ):
+                for data in (doc, dict(reversed(doc.items()))):
+                    source.write_text(json.dumps(data))
+                    for binary in (GO, RUST):
+                        for path, expected in ((source, ok), (inc, include_ok)):
+                            with self.subTest(binary=binary, data=data, path=path):
+                                res = subprocess.run([binary, "config", "check", "-c", path],
+                                                     cwd=root, capture_output=True, env=ENV, timeout=5)
+                                self.assertEqual(res.returncode == 0, expected, res.stderr)
+            for binary in (GO, RUST):
+                answer = resolve(binary, [sequence("main", "black_hole 192.0.2.42")],
+                                 [("dotted.test", 1)], log=root / f"startup-{binary == RUST}.log",
+                                 log_options={"level": "invalid"}, settings={"LOG.Level": "info"})
+                self.assertEqual(answer[0][-1][1], socket.inet_aton("192.0.2.42"))
+
     def test_conversion_selected_maps(self):
         cases = []
         for mapping in ({}, {"enabled": None}, {"metadata": {}}, {"value": 1, "extra": None},

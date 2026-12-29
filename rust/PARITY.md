@@ -257,6 +257,8 @@ X25 文本地址使用单个未加引号的字段。未转义的双引号和额�
 
 `test_config_filename_reading` 对照 23 组输入文件名和内容，含隐藏文件、点号目录、大小写和不支持的后缀。`test_config_filename_writing` 对照 12 种文件名下的模板生成、YAML 与 dotenv 转换。`test_config_discovery_order` 检查 8 个候选名称与 config.yaml、config.env 共存时的优先级及显式 include。模板生成允许无扩展名，检查和启动时需要支持的扩展名。Go 写未注册编码器的格式时可能留下空文件，Rust 在打开文件前拒绝。
 
+`test_dotted_leaf_precedence` 对照点分键和嵌套写法指定同一标量或列表时的取值，覆盖两种键顺序、最长字面前缀、数组、负零和 null 回退。检查 JSON 与 YAML 输入转换到四种格式的完整字节。`test_dotted_leaf_nonfinite` 验证只在最终写入 JSON 的值中拒绝非有限数，包括列表中的嵌套字段。`test_dotted_leaf_load` 对照直接检查和 include 加载时的日志级别与采样开关，并验证启动后的查询应答。包含的文件仍需解码布尔字段，但仅主配置初始化日志并检查级别名称。
+
 `test_equivalent_configuration_keys` 对照九组 JSON、TOML、YAML 和 dotenv 的直接检查、include 加载和转换结果。实际启动含等值重复字段的 sequence 插件并验证 UDP 应答。大小写折叠后同名的映射忽略键顺序，列表保留元素顺序。若值冲突，Rust 仍然拒绝，避免依赖 Go 映射的遍历顺序。
 
 `test_json_equivalent_numbers` 对照六组 JSON 数值。与 Go 相同，整数、小数和指数形式均按双精度数值比较，负零保留符号。另验证不同值、相反符号的零以及 YAML 和 TOML 的不同数值类型仍会被判为冲突。`test_float_plugin_tags` 用 21 组 JSON、YAML 和 TOML 配置引用数值标签，覆盖最短十进制表示的舍入临界点、大小指数、负零、无穷大和 NaN。

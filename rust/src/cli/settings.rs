@@ -455,14 +455,13 @@ fn visit(
             }
             if dotted {
                 let mut old: Vec<_> = std::mem::take(map).into_iter().collect();
-                if target == Target::Load {
-                    // Viper looks up the longest literal prefix first. Merge
-                    // shorter spellings first so an explicit dotted leaf can
-                    // replace a nested map that has no settings of its own.
-                    old.sort_by_cached_key(|(k, _)| {
-                        k.as_str().unwrap_or_default().matches('.').count()
-                    });
-                }
+                // Viper looks up the longest literal prefix first. Two
+                // names can overlap here only if one is a dotted prefix
+                // of the other. Merge that shorter prefix first, so the
+                // longer one supplies the final non-null leaf.
+                old.sort_by_cached_key(|(k, _)| {
+                    k.as_str().unwrap_or_default().matches('.').count()
+                });
                 for (key, item) in old {
                     let name = key.as_str().context("expected a configuration key")?;
                     let mut dst = &mut *map;
@@ -518,12 +517,8 @@ fn visit(
                 visit(child, target, false, depth + 1, remaining)?;
             }
         }
-        Value::Number(n) if target == Target::Json && n.is_f64() => {
-            ensure!(
-                n.as_f64().is_some_and(f64::is_finite),
-                "non-finite JSON number"
-            );
-        }
+        // The JSON writer checks finiteness on the final tree. A
+        // non-finite number here may be replaced by a longer literal key.
         _ => {}
     }
     Ok(())
@@ -553,8 +548,9 @@ fn whole_map(value: Value) -> Value {
     }))
 }
 
-// Disjoint or equivalent leaves may share a parent. Do not silently overwrite a
-// setting based on the iteration order of a source mapping.
+// Equal spellings after case folding have already passed check_duplicate.
+// Overlapping subtrees arrive in order of increasing literal prefix length.
+// An array is one leaf, even if it contains records with dotted keys.
 fn merge(dst: &mut Mapping, key: Value, item: Value, target: Target) -> Result<()> {
     if let Some(existing) = dst.get_mut(&key) {
         match (existing, item) {
@@ -582,6 +578,9 @@ fn merge(dst: &mut Mapping, key: Value, item: Value, target: Target) -> Result<(
                 *left = right;
             }
             (left, Value::Null) if target == Target::Load && !left.is_mapping() => {}
+            (left, right) if !left.is_mapping() && !right.is_mapping() && !right.is_null() => {
+                *left = right;
+            }
             (left, mut right) => {
                 ensure!(
                     equivalent(left, &mut right, 0)?,
@@ -604,7 +603,7 @@ mod tests {
     }
 
     #[test]
-    fn dotted_paths_merge_without_overwrites() {
+    fn dotted_paths_merge_by_literal_prefix() {
         for raw in [
             "Log.Buffer.Enabled: true\nlog: {buffer: {size: 8}}",
             "LOG: {Buffer: {size: 8}}\nlog.buffer.enabled: true",
@@ -615,7 +614,22 @@ mod tests {
         }
         for raw in [
             "log: {Level: warn}\nLOG.level: info",
-            "Log.Level: warn\nlog: {level: info}",
+            "Log.Level: info\nlog: {level: warn}",
+        ] {
+            for mode in [
+                Target::Load,
+                Target::Other,
+                Target::Yaml,
+                Target::Json,
+                Target::Toml,
+            ] {
+                let mut value = yaml(raw);
+                prepare(&mut value, mode).unwrap();
+                assert_eq!(value, yaml("log: {level: info}"));
+            }
+        }
+        for raw in [
+            "Log.Level: info\nlog.level: warn",
             "log: true\nlog.level: info",
             "log.level: info\nlog: true",
             "log: {level: warn, LEVEL: info}",
@@ -655,7 +669,7 @@ mod tests {
         for raw in [
             "a: [{x.y: 1}]\nA: [{x: {y: 1}}]",
             "a: [0.0]\nA: [-0.0]",
-            "a: {b: 0.0}\nA.B: -0.0",
+            "a.b: 0.0\nA.B: -0.0",
             "a: 1\nA: 1.0",
             "a: 1\nA: '1'",
             "a: [1, 2]\nA: [2, 1]",
