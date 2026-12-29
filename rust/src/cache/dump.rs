@@ -250,6 +250,81 @@ fn name_error(msg: &[u8], mut pos: usize) -> &'static str {
     "buffer size too small"
 }
 
+// Only static labels and reasons are exposed over HTTP. Use the same
+// field checks as the upstream decoder, even for expired dump entries.
+#[cold]
+fn field_error(kind: u16, body: &[u8]) -> Option<String> {
+    use crate::wire::extra;
+    if extra::valid_fields(kind, body) {
+        return None;
+    }
+    let (field, ty) = match (kind, body.len()) {
+        (25, 1) => ("KEY.Flags", "uint16"),
+        (29, 5..=7) => ("LOC.Latitude", "uint32"),
+        (29, 9..=11) => ("LOC.Longitude", "uint32"),
+        (29, 13..=15) => ("LOC.Altitude", "uint32"),
+        (37, 1) => ("CERT.Type", "uint16"),
+        (37, 3) => ("CERT.KeyTag", "uint16"),
+        (43, 1) => ("DS.KeyTag", "uint16"),
+        (48, 1) => ("DNSKEY.Flags", "uint16"),
+        (50, 3) => ("NSEC3.Iterations", "uint16"),
+        (51, 3) => ("NSEC3PARAM.Iterations", "uint16"),
+        (50 | 51, n @ 6..) if n < 5 + usize::from(body[4]) => {
+            return Some("dns: overflow unpacking hex".into());
+        }
+        (50, n @ 6..) => {
+            let pos = 5 + usize::from(body[4]);
+            if n == pos {
+                ("NSEC3.HashLength", "uint8")
+            } else {
+                let end = pos + 1 + usize::from(body[pos]);
+                let Some(bitmap) = body.get(end..) else {
+                    return Some("dns: overflow unpacking base32".into());
+                };
+                let err = extra::bitmap_windows(bitmap, |_, _| {}).err()?;
+                return Some(format!("NSEC3.TypeBitMap: dns: {err}"));
+            }
+        }
+        (55, 3) => ("HIP.PublicKeyLength", "uint16"),
+        (57, 1) => ("RKEY.Flags", "uint16"),
+        (59, 1) => ("CDS.KeyTag", "uint16"),
+        (60, 1) => ("CDNSKEY.Flags", "uint16"),
+        (62, 1..=3) => ("CSYNC.Serial", "uint32"),
+        (62, 5) => ("CSYNC.Flags", "uint16"),
+        (63, 1..=3) => ("ZONEMD.Serial", "uint32"),
+        (101, 1..=3) => ("UID.Uid", "uint32"),
+        (102, 1..=3) => ("GID.Gid", "uint32"),
+        (104, 1) => ("NID.Preference", "uint16"),
+        (104, 3..=9) => ("NID.NodeID", "uint64"),
+        (105, 1) => ("L32.Preference", "uint16"),
+        (105, 3..=5) => ("L32.Locator32", "a"),
+        (106, 1) => ("L64.Preference", "uint16"),
+        (106, 3..=9) => ("L64.Locator64", "uint64"),
+        (108, 1..=5) => ("EUI48.Address", "uint64 as uint48"),
+        (109, 1..=7) => ("EUI64.Address", "uint64"),
+        (32768, 1) => ("TA.KeyTag", "uint16"),
+        (32769, 1) => ("DLV.KeyTag", "uint16"),
+        _ => return Some("dns: bad rdlength".into()),
+    };
+    Some(format!("{field}: dns: overflow unpacking {ty}"))
+}
+
+fn first_field_error(msg: &[u8], mut pos: usize) -> Option<String> {
+    for _ in 0..[6, 8, 10]
+        .iter()
+        .map(|&i| usize::from(word(msg, i)))
+        .sum::<usize>()
+    {
+        let start = crate::records::after_name(msg, pos)?;
+        let head = msg.get(start..start + 10)?;
+        pos = start + 10 + usize::from(word(head, 8));
+        if let Some(detail) = field_error(word(head, 0), msg.get(start + 10..pos)?) {
+            return Some(detail);
+        }
+    }
+    None
+}
+
 // Called only after the normal decoder rejects an entry. Go also accepts
 // header-only messages and questions ending exactly after a name or type.
 // These can never supply a usable cached answer.
@@ -285,7 +360,8 @@ fn check_incomplete_message(msg: &[u8]) -> Result<()> {
             }
         }
     }
-    Err(InvalidDump("failed to decode dns msg, dns: bad rdata".into()).into())
+    let detail = first_field_error(msg, input.index()).unwrap_or_else(|| "dns: bad rdata".into());
+    Err(InvalidDump(format!("failed to decode dns msg, {detail}")).into())
 }
 
 fn write_block(writer: &mut impl Write, block: &mut Block) -> Result<()> {
@@ -442,7 +518,10 @@ impl Cache {
         if e.msg.len() > MAX_WIRE {
             return Ok(None);
         }
-        let Ok(mut msg) = crate::wire::decode_message(&e.msg) else {
+        let Some(mut msg) = crate::wire::decode_message(&e.msg)
+            .ok()
+            .filter(crate::wire::valid_response_records)
+        else {
             check_incomplete_message(&e.msg)?;
             return Ok(None);
         };
@@ -472,7 +551,6 @@ impl Cache {
             || msg.truncated()
             || msg.queries().len() != 1
             || !msg.signature().is_empty()
-            || !crate::wire::valid_response_records(&msg)
             || (e.key[0] & 8 != 0) != msg.recursion_desired()
         {
             return Ok(None);
@@ -676,8 +754,16 @@ mod tests {
                 saved: 1000,
                 fresh: 1120,
             };
-            let restored = cache.parse_entry(entry, 1001, Instant::now()).unwrap();
-            assert_eq!(restored.is_some(), n != 1);
+            let restored = cache.parse_entry(entry, 1001, Instant::now());
+            if n == 1 {
+                let error = restored.err().unwrap();
+                assert_eq!(
+                    error.to_string(),
+                    "failed to decode dns msg, KEY.Flags: dns: overflow unpacking uint16"
+                );
+            } else {
+                assert!(restored.unwrap().is_some());
+            }
         }
     }
 

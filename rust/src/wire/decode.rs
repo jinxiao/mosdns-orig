@@ -122,7 +122,9 @@ fn read_octets(src: &mut BinDecoder<'_>) -> Option<Record> {
     let value = match kind {
         // A complete prefix with no name cannot contain any name
         // pointers. Defer padding to the unsigned client writer.
-        _ if short => RData::Unknown {
+        // A five-byte CERT header need not include a certificate.
+        // The remaining octets are opaque even for an unknown type.
+        _ if short || (u16::from(kind) == 37 && size >= 5) => RData::Unknown {
             code: kind,
             rdata: NULL::with(src.read_slice(size).ok()?.unverified().to_vec()),
         },

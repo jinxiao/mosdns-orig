@@ -4177,6 +4177,19 @@ $GENERATE 1-2 new$ A (
             b"\x03", b"\x02a", b"\0", b"\0\0", b"\0\0\x01", b"\0\0\x01\0", b"\0\0\x01\0\x01",
             b"\xc0", b"\xc0\xff", b"\x80", b"\x40", b"\x01a\x40", b"\xc0\x0c",
         )]
+        # The DNS payload is checked even without a valid key or expiry.
+        # Exercise complete fields, truncated integers and excess bytes
+        # in each section, without importing anything into the live cache.
+        fields = [(kind, bytes(n)) for kind, (end, _) in self.fixed_prefixes().items()
+                  for n in range(end+1)]
+        fields += [(kind, bytes(self.fixed_prefixes()[kind][0]+1))
+                   for kind in (29, 101, 102, 104, 105, 106, 108, 109)]
+        fields += [(50, b"\1\0\0\1"+s) for s in (b"\1x", b"\2x", b"\0\2x", b"\0\0\0\1")]
+        fields += [(51, b"\1\0\0\1"+s) for s in (b"\2x", b"\1xy")]
+        for i, (kind, body) in enumerate(fields):
+            q = b"\x04test\0"+struct.pack("!HH", kind, 1)
+            rr = struct.pack("!HHHIH", 0xc00c, kind, 1, 120, len(body))+body
+            messages.append(struct.pack("!6H", 0, 0x8180, 1, i%3 == 0, i%3 == 1, i%3 == 2)+q+rr)
         for msg in messages:
             # CacheDumpBlock.entries[0].msg, without a usable key or expiration.
             entry = bytes([10, len(msg)+2, 18, len(msg)]) + msg

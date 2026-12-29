@@ -83,7 +83,7 @@ pub(super) fn nsec3_tail(body: &[u8]) -> Option<(&[u8], &[u8])> {
 
 // Hickory stores several fixed-format records as opaque RDATA. Do not
 // accept a partial integer as a complete field or cache those bytes.
-pub(super) fn valid_fields(kind: u16, body: &[u8]) -> bool {
+pub(crate) fn valid_fields(kind: u16, body: &[u8]) -> bool {
     let size = body.len();
     if size == 0 {
         return true;
@@ -315,18 +315,33 @@ fn prefixes(input: &[u8]) -> Option<Cow<'_, [u8]>> {
 
 // The same window framing is used by NSEC, NSEC3, NXT and CSYNC. A
 // strictly increasing window number also bounds the expanded list.
-pub(crate) fn windows(mut data: &[u8], mut visit: impl FnMut(u8, &[u8])) -> Option<()> {
+pub(crate) fn windows(data: &[u8], visit: impl FnMut(u8, &[u8])) -> Option<()> {
+    bitmap_windows(data, visit).ok()
+}
+
+pub(crate) fn bitmap_windows(
+    mut data: &[u8],
+    mut visit: impl FnMut(u8, &[u8]),
+) -> Result<(), &'static str> {
     let mut previous = None;
     while !data.is_empty() {
-        let header = data.get(..2)?;
+        let header = data.get(..2).ok_or("overflow unpacking NSEC(3)")?;
         let len = usize::from(header[1]);
-        if previous.is_some_and(|window| window >= header[0]) || !(1..=32).contains(&len) {
-            return None;
+        if previous.is_some_and(|window| window >= header[0]) {
+            return Err("out of order NSEC(3) block in type bitmap");
+        }
+        if len == 0 {
+            return Err("empty NSEC(3) block in type bitmap");
+        }
+        if len > 32 {
+            return Err("NSEC(3) block too long in type bitmap");
         }
         previous = Some(header[0]);
-        let (block, tail) = data[2..].split_at_checked(len)?;
+        let (block, tail) = data[2..]
+            .split_at_checked(len)
+            .ok_or("overflowing NSEC(3) block in type bitmap")?;
         visit(header[0], block);
         data = tail;
     }
-    Some(())
+    Ok(())
 }
