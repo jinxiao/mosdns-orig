@@ -1617,6 +1617,93 @@ class Parity(unittest.TestCase):
                 self.assertIn(";; ADDITIONAL SECTION:", go)
                 self.assertEqual(go, rust)
 
+    def test_empty_forwarded_records(self):
+        samples = json.loads((Path(__file__).parent / "testdata" / "zone.json").read_text())
+        cases = [(int(k), b"") for k in samples if k not in ("24", "46")]
+        cases.extend([(256, b"\x80\x03"), (257, b"\x80")])
+        with socket.socket(type=socket.SOCK_DGRAM) as up:
+            up.bind(("127.0.0.1", 0))
+            up.settimeout(1)
+            plugins = [dict(type="cache", tag="store", args=dict(size=1024)),
+                       sequence("main", "$store", dict(matches="has_resp", exec="accept"),
+                                f"forward 127.0.0.1:{up.getsockname()[1]}")]
+            expected = {}
+            def check(client, addr):
+                for i, (kind, body) in enumerate(cases):
+                    name = b"\x04" + f"{i:04}".encode() + b"\x04test\0"
+                    q = name + struct.pack("!HH", kind, 1)
+                    rr = struct.pack("!HHHIH", 0xc00c, kind, 1, 120, len(body)) + body
+                    for hit in (0, 1):
+                        client.sendto(struct.pack("!6H", i*2+hit, 256, 1, 0, 0, 0) + q, addr)
+                        if not hit:
+                            req, peer = up.recvfrom(4096)
+                            self.assertEqual(req[12:12+len(q)], q)
+                            up.sendto(req[:2] + struct.pack("!5H", 0x8180, 1, 1, 0, 0) + q + rr, peer)
+                        self.assertEqual(select.select([client, up], [], [], 2)[0], [client], (i, hit))
+                        r = client.recv(4096)
+                        header = struct.pack("!6H", i*2+hit, 0x8180, 1, 1, 0, 0) + q
+                        self.assertTrue(r.startswith(header))
+                        pos = len(header)
+                        owner = b"\xc0\x0c" if r[pos] == 192 else name
+                        self.assertEqual(r[pos:pos+len(owner)], owner)
+                        pos += len(owner)
+                        code, cls, ttl, n = struct.unpack_from("!HHIH", r, pos)
+                        self.assertEqual((code, cls, n), (kind, 1, len(r)-pos-10))
+                        self.assertTrue(0 < ttl <= 120)
+                        data = r[pos+10:]
+                        self.assertEqual(data, body.ljust(n, b"\0"))
+                        if binary == GO and not hit:
+                            expected[i] = data
+                        self.assertEqual(data, expected[i], (kind, body, hit))
+            for binary in (GO, RUST):
+                resolve(binary, plugins, [], exchange=check)
+
+    def test_empty_forwarded_budget(self):
+        samples = json.loads((Path(__file__).parent / "testdata" / "zone.json").read_text())
+        cases = [(name, int(k), n, opt) for k in samples if k not in ("24", "46")
+                 for name in (b"\0", b"\x04test\0") for n in (1, 48)
+                 for opt in (b"", bytes.fromhex("0000290200000000000000"))]
+        def run(binary):
+            rows = []
+            with socket.socket(type=socket.SOCK_DGRAM) as up:
+                up.bind(("127.0.0.1", 0))
+                up.settimeout(2)
+                plugins = [sequence("main", f"forward 127.0.0.1:{up.getsockname()[1]}")]
+                def check(client, addr):
+                    for i, (name, kind, count, opt) in enumerate(cases):
+                        q = name + struct.pack("!HH", kind, 1)
+                        rr = struct.pack("!HHHIH", 0xc00c, kind, 1, 120, 0)
+                        client.sendto(struct.pack("!6H", i, 256, 1, 0, 0, bool(opt)) + q + opt, addr)
+                        p, peer = up.recvfrom(4096)
+                        self.assertEqual(p[12:12+len(q)], q)
+                        up.sendto(p[:2] + struct.pack("!5H", 0x8180, 1, count, 0, 0) + q + rr*count, peer)
+                        r = client.recv(4096)
+                        self.assertLessEqual(len(r), 512)
+                        pos = 12 + len(q)
+                        self.assertEqual(r[12:pos], q)
+                        n = int.from_bytes(r[6:8], "big")
+                        self.assertTrue(0 < n <= count)
+                        flags = 0x8380 if n < count else 0x8180
+                        self.assertEqual(r[:12], struct.pack("!6H", i, flags, 1, n, 0, bool(opt)))
+                        sizes = set()
+                        for _ in range(n):
+                            owner = b"\xc0\x0c" if r[pos] == 192 else name
+                            self.assertEqual(r[pos:pos+len(owner)], owner)
+                            pos += len(owner)
+                            code, cls, ttl, size = struct.unpack_from("!HHIH", r, pos)
+                            self.assertEqual((code, cls, ttl), (kind, 1, 120))
+                            pos += 10
+                            self.assertEqual(r[pos:pos+size], bytes(size))
+                            sizes.add(size)
+                            pos += size
+                        self.assertEqual(r[pos:], bytes.fromhex("00002904b0000000000000") if opt else b"")
+                        self.assertEqual(len(sizes), 1)
+                        rows.append((n, sizes.pop()))
+                resolve(binary, plugins, [], exchange=check)
+            return rows
+        for case, go, rust in zip(cases, run(GO), run(RUST), strict=True):
+            self.assertEqual(go, rust, case)
+
     def test_empty_additional_debug(self):
         samples = json.loads((Path(__file__).parent / "testdata" / "zone.json").read_text())
         cases = [(int(kind), cls) for kind in samples if kind != "24" for cls in (1, 254, 255)]

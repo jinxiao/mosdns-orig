@@ -71,6 +71,96 @@ pub(crate) fn pack_uri(data: &[u8], spellings: Option<&crate::zone::Spellings>) 
 }
 
 impl Query<'_> {
+    // Go emits zero-valued fixed fields for empty RDATA. Keep original
+    // bytes for cache reads and redirects: the padded form may still lack
+    // a mandatory name (MX or SOA). Validate the whole answer even when
+    // only a prefix fits. No retained name can depend on moved offsets.
+    #[cold]
+    pub(super) fn pack_defaults(&self, data: &[u8], limit: usize) -> Option<Vec<u8>> {
+        let kind = self.qtype();
+        let width = super::extra::empty_len(kind)?;
+        let count = usize::from(word(data, 6));
+        if kind == 46
+            || count == 0
+            || self.dnssec
+            || self.qclass() != 1
+            || self.raw[2] & 0x78 != 0
+            || word(data, 2) & 0xfa6f != 0x8000
+            || word(data, 4) != 1
+            || word(data, 8) != 0
+            || word(data, 10) != u16::from(self.edns)
+            || !data
+                .get(12..self.end)?
+                .eq_ignore_ascii_case(&self.raw[12..self.end])
+        {
+            return None;
+        }
+        let tail = if self.edns {
+            b"\0\0\x29\x04\xb0\0\0\0\0\0\0".as_slice()
+        } else {
+            &[]
+        };
+        let owner = if self.end == 17 {
+            &[0][..]
+        } else {
+            &[192, 12][..]
+        };
+        let base = self.end + tail.len();
+        let rr_len = owner.len() + 10 + width;
+        // miekg/dns estimates one byte per absent domain, two per empty
+        // type bitmap and two more for NSEC3's salt/hash length fields.
+        let overhead = match kind {
+            2..=5 | 7..=9 | 12 | 15 | 18 | 21 | 23 | 33 | 35 | 36 | 39 | 64 | 65 | 107 => 1,
+            6 | 14 | 17 | 26 | 58 | 62 => 2,
+            30 | 47 => 3,
+            50 => 4,
+            _ => 0,
+        };
+        let keep = if self.limit == usize::from(u16::MAX) {
+            if base + count * rr_len > limit {
+                return None;
+            }
+            count
+        } else {
+            count.min(limit.checked_sub(base)? / (rr_len + overhead))
+        };
+        if width == 0 && keep == count {
+            return None;
+        }
+        let mut packed = Vec::with_capacity(base + keep * rr_len);
+        packed.extend_from_slice(&data[..self.end]);
+        let mut records = &data[self.end..];
+        for i in 0..count {
+            let rest = records.strip_prefix(owner)?;
+            let (head, rest) = rest.split_at_checked(10)?;
+            let n = usize::from(word(head, 8));
+            if word(head, 0) != kind
+                || word(head, 2) != 1
+                || !matches!((kind, n), (_, 0) | (256, 2) | (257, 1))
+            {
+                return None;
+            }
+            let (body, rest) = rest.split_at_checked(n)?;
+            if i < keep {
+                packed.extend_from_slice(owner);
+                packed.extend_from_slice(&head[..8]);
+                packed.extend_from_slice(&(width as u16).to_be_bytes());
+                packed.extend_from_slice(body);
+                packed.resize(packed.len() + width - n, 0);
+            }
+            records = rest;
+        }
+        if records != tail {
+            return None;
+        }
+        if keep < count {
+            packed[2] |= 2;
+            packed[6..8].copy_from_slice(&(keep as u16).to_be_bytes());
+        }
+        packed.extend_from_slice(tail);
+        Some(packed)
+    }
+
     // Only rewrite complete unsigned IN RRsets with owners pointing at the
     // question. Later records cannot depend on offsets in an earlier RDATA.
     // Failure anywhere, including a mixed or signed answer, keeps all bytes.
@@ -157,6 +247,43 @@ impl Query<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_fields_are_atomic_and_budgeted() {
+        let raw = b"\0\x01\x01\0\0\x01\0\0\0\0\0\0\x04test\0\0\x06\0\x01";
+        let query = Query::parse(raw).unwrap();
+        let rr = b"\xc0\x0c\0\x06\0\x01\0\0\0\x3c\0\0";
+        let reply = query.records(16, &rr.repeat(16));
+        let packed = query.finish(reply.clone());
+        assert_eq!(packed.len(), query.end + 14 * 32);
+        assert_eq!(word(&packed, 6), 14);
+        assert_eq!(word(&packed, query.end + 10), 20);
+        assert_eq!(packed[2] & 2, 2);
+        for flag in [2, 0x20, 0x200, 0x800] {
+            let mut copy = reply.clone();
+            copy[2..4].copy_from_slice(&(word(&reply, 2) | flag).to_be_bytes());
+            assert_eq!(query.finish(copy.clone()), copy);
+        }
+        for kind in [1u16, 5, 24, 46, 250] {
+            let mut mixed = reply.clone();
+            let n = mixed.len();
+            mixed[n - 10..n - 8].copy_from_slice(&kind.to_be_bytes());
+            assert_eq!(query.finish(mixed.clone()), mixed);
+        }
+        let huge = query.records(2048, &rr.repeat(2048));
+        assert_eq!(query.finish(huge), packed);
+        let mut client = raw.to_vec();
+        client[11] = 1;
+        client.extend_from_slice(b"\0\0\x29\x04\xb0\0\0\x80\0\0\0");
+        let dnssec = Query::parse(&client).unwrap();
+        assert!(dnssec.pack_defaults(&dnssec.records(1, rr), 1200).is_none());
+        client[29] = 0;
+        let plain = Query::parse(&client).unwrap();
+        assert_eq!(
+            plain.finish(plain.records(1, rr)).len(),
+            raw.len() + 32 + 11
+        );
+    }
 
     #[test]
     fn uri_packing_is_atomic_and_skips_authenticated_data() {

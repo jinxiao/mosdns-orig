@@ -101,7 +101,11 @@ fn read_octets(src: &mut BinDecoder<'_>) -> Option<Record> {
             // Keep flags, tag and value verbatim. These fields cannot contain
             // DNS name pointers, but the length octet must fit this RDATA.
             let body = src.read_slice(size).ok()?.unverified();
-            super::extra::caa_fields(body)?;
+            // A lone flags byte ends on a field boundary. Preserve it
+            // until client packing so authenticated bytes stay intact.
+            if size != 1 {
+                super::extra::caa_fields(body)?;
+            }
             RData::Unknown {
                 code: kind,
                 rdata: NULL::with(body.to_vec()),

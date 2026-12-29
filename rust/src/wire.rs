@@ -855,6 +855,12 @@ impl<'a> Query<'a> {
             return Vec::new();
         }
         out[3] |= 128;
+        if out.len() >= self.end + 11
+            && (self.end == 17 || (out.len() >= self.end + 12 && word(&out, self.end + 10) <= 2))
+            && let Some(packed) = self.pack_defaults(&out, limit)
+        {
+            out = packed;
+        }
         if self.needs_budget(out.len(), limit)
             && crate::records::truncate(&mut out, limit, self.edns, spellings).is_none()
         {
