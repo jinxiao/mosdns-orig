@@ -166,10 +166,11 @@ impl Edits<'_> {
             let decoded = super::dotenv::scalar(raw, target)?;
             STANDARD.encode(decoded.as_str().context("invalid binary conversion")?)
         } else {
-            ensure!(
-                !key && matches!(target, "env" | "dotenv" | "yaml" | "yml"),
-                "invalid UTF-8 in YAML binary field"
-            );
+            // A discarded default never enters a Rust setting. Keep the
+            // validation attached to its definition in case an alias uses it.
+            if key || !matches!(target, "env" | "dotenv" | "yaml" | "yml") {
+                return self.defer_error(span, keys);
+            }
             // Keep the octets in a tagged value for byte-preserving output.
             // Only generated markers change in the comparison document.
             let tag = "!<tag:yaml.org,2002:str>";

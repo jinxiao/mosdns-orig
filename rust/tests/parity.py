@@ -4850,6 +4850,27 @@ date: 2026-12-01
                                        capture_output=True, env=ENV, timeout=4)
                     self.assertEqual(p.returncode == 0, ok, p.stderr)
 
+    def test_yaml_binary_overridden(self):
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "in.yml"
+            for bad in ("/w==", "4oI=", "broken"):
+                default = "tag: &raw !!binary " + bad
+                cfg = "plugins: [{<<: {" + default + "}, type: hosts, tag: local}]"
+                for binary in (GO, RUST):
+                    with self.subTest(binary=binary, bad=bad):
+                        src.write_text(cfg + "\n")
+                        p = subprocess.run([binary, "config", "check", "-c", src],
+                                           capture_output=True, env=ENV, timeout=4)
+                        self.assertEqual(p.returncode, 0, p.stderr)
+                # Used binary settings must still be valid Rust strings,
+                # including a reference to the ignored default elsewhere.
+                for raw in (cfg.replace(", tag: local", ""),
+                            cfg[:-1] + ", {type: hosts, tag: *raw}]"):
+                    src.write_text(raw + "\n")
+                    p = subprocess.run([RUST, "config", "check", "-c", src],
+                                       capture_output=True, env=ENV, timeout=4)
+                    self.assertNotEqual(p.returncode, 0)
+
     def test_yaml_duplicate_scalar_keys(self):
         cases = [
             ("m: {08: first, '08': last}", None),
@@ -5028,6 +5049,7 @@ date: 2026-12-01
             source = Path(folder) / "shared.yaml"
             source.write_text("""plugins:
   - &base
+    <<: {tag: !!binary /w==}
     type: hosts
     tag: base
     args: &args

@@ -217,7 +217,7 @@ JSON、YAML 和 TOML 的配置键转为小写，列表以外的点分路径可�
 
 `test_toml_datetime_conversion` 对照 TOML 输入的日期、本地时间、本地日期时间和带时区的时间，含表数组、内联表、同名普通字符串和小数末尾的零。比较 JSON、dotenv、Go 回读的 YAML 和 TOML。TOML 转 TOML 使用解析器提供的位置恢复本地时间的小数精度，最多九位。`test_toml_datetime_load` 核对字符串字段拒绝日期类型，`test_toml_numeric_bounds` 分别在纯数字、含地址和含时间的配置中对照有符号 64 位整数边界。
 
-`test_yaml_binary_conversion` 用 UTF-8 文本、单字节错误、残缺的多字节序列、块文本、别名和继承值对照 YAML 的 `!!binary`。JSON 每个无效字节写出一个替换字符，TOML 使用对应码位，dotenv 保留原始字节。用 Go 读回 Rust 生成的 YAML，检查无效字节不会与相同内容的普通字符串混淆。`test_yaml_binary_base64` 检查 Base64 的填充、未使用的尾位和换行。Rust 加载配置时仍要求合法 UTF-8，转换保留原始字节的逻辑只用于值，二进制键和别名组合尚未完全覆盖。
+`test_yaml_binary_conversion` 用 UTF-8 文本、单字节错误、残缺的多字节序列、块文本、别名和继承值对照 YAML 的 `!!binary`。JSON 每个无效字节写出一个替换字符，TOML 使用对应码位，dotenv 保留原始字节。用 Go 读回 Rust 生成的 YAML，检查无效字节不会与相同内容的普通字符串混淆。`test_yaml_binary_base64` 检查 Base64 的填充、未使用的尾位和换行。`test_yaml_binary_overridden` 和实际 UDP 查询检查被覆盖的默认值不会阻止启动。Rust 加载实际使用的配置值时仍要求合法 UTF-8，包括在其他位置引用的别名。转换保留原始字节的逻辑只用于值，二进制键和别名组合尚未完全覆盖。
 
 config conv 转换时省略列表以外的空映射和 null 字段，保留空列表。列表中的映射保留字面点号，转 TOML 时省略映射中的 null。JSON 转 TOML 的大整数按双精度浮点数舍入。YAML 输出的数值零读回为整数零，包括负零，字符串中的负号不变。配置加载保留未知字段检查，忽略根级空 include。Rust 拒绝大小写归一化后重复的字段。展开时会检查保留的字段，拒绝冲突路径和带空分段的点分键。单次处理最多为点分键增加 100,000 个父节点，转换时深度上限为 64 层，加载时包含根节点最多 32 层。
 
