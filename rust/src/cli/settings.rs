@@ -327,9 +327,19 @@ fn visit(
                     let name = key.as_str().context("expected a configuration key")?;
                     let mut dst = &mut *map;
                     let mut path = name.split('.').peekable();
+                    let mut inside_whole_map = false;
                     while let Some(part) = path.next() {
                         if target == Target::Load {
                             ensure!(!part.is_empty(), "empty configuration path component");
+                        }
+                        // A later dotted key wasn't part of the original map.
+                        // Omit a missing branch if it adds no leaf settings.
+                        if inside_whole_map && !dst.contains_key(part) && !has_leaf(&item) {
+                            ensure!(
+                                path.all(|p| !p.is_empty()),
+                                "empty configuration path component"
+                            );
+                            break;
                         }
                         if path.peek().is_none() {
                             merge(dst, part.into(), item, target)?;
@@ -347,6 +357,8 @@ fn visit(
                         if target == Target::Load && parent.is_null() {
                             *parent = Value::Mapping(Mapping::new());
                         }
+                        inside_whole_map |=
+                            matches!(parent, Value::Tagged(t) if t.tag == WHOLE_MAP);
                         dst = parent
                             .as_mapping_mut()
                             .context("conflicting configuration paths")?;
@@ -381,6 +393,21 @@ fn has_leaf(value: &Value) -> bool {
     }
 }
 
+// When a dotted and a nested spelling refer to a null and a map,
+// Viper enumerates the null path as a leaf, but Get returns the map.
+// Keep that whole map for typed decoding, including empty/unknown fields.
+// This marker exists only between path expansion and settings pruning.
+// YAML input tags have already been resolved by the reader.
+pub(crate) const WHOLE_MAP: &str = "mosdns-internal-whole-map";
+
+fn whole_map(value: Value) -> Value {
+    use serde_yaml_ng::value::{Tag, TaggedValue};
+    Value::Tagged(Box::new(TaggedValue {
+        tag: Tag::new(WHOLE_MAP),
+        value,
+    }))
+}
+
 // Disjoint or equivalent leaves may share a parent. Do not silently overwrite a
 // setting based on the iteration order of a source mapping.
 fn merge(dst: &mut Mapping, key: Value, item: Value, target: Target) -> Result<()> {
@@ -390,6 +417,12 @@ fn merge(dst: &mut Mapping, key: Value, item: Value, target: Target) -> Result<(
                 for (k, v) in children {
                     merge(parent, k, v, target)?;
                 }
+            }
+            (left @ Value::Null, right @ Value::Mapping(_)) if target == Target::Load => {
+                *left = whole_map(right);
+            }
+            (left @ Value::Mapping(_), Value::Null) if target == Target::Load => {
+                *left = whole_map(std::mem::take(left));
             }
             (left, right)
                 if target == Target::Load

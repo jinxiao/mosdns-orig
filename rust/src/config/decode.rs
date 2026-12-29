@@ -5,12 +5,22 @@ use super::{Config, Value, from_value};
 use anyhow::{Context, Result, ensure};
 
 pub(super) fn decode(mut raw: Value) -> Result<Config> {
+    // A separate dotted map can be absent from the settings rebuilt
+    // under an explicitly selected sampling map, but still satisfy IsSet.
+    let dotted_enabled = raw.as_mapping().is_some_and(|map| {
+        map.iter().any(|(k, v)| {
+            v.is_mapping()
+                && k.as_str().is_some_and(|key| {
+                    key.contains('.') && crate::case::lower(key) == "log.sampling.enabled"
+                })
+        })
+    });
     crate::cli::settings::prepare(&mut raw, crate::cli::settings::Target::Load)?;
     // Viper's IsSet sees a map even when none of its leaves survive
     // Unmarshal. coremain uses these two presence checks for log defaults.
     let production = raw["log"]["production"].is_mapping();
-    let enabled = raw["log"]["sampling"]["enabled"].is_mapping();
-    retain_settings(&mut raw);
+    let enabled = dotted_enabled || raw["log"]["sampling"]["enabled"].is_mapping();
+    retain_settings(&mut raw, false);
     if production && raw["log"]["production"].is_null() {
         raw["log"]["production"] = false.into();
     }
@@ -24,13 +34,19 @@ pub(super) fn decode(mut raw: Value) -> Result<Config> {
 
 // Rebuild the settings tree from non-null leaves. A plugin list is a
 // leaf, so unknown fields inside its records still reach the decoder.
-fn retain_settings(value: &mut Value) -> bool {
+fn retain_settings(value: &mut Value, whole: bool) -> bool {
     match value {
-        Value::Mapping(map) => {
-            map.retain(|_, child| retain_settings(child));
-            !map.is_empty()
+        Value::Tagged(t) if t.tag == crate::cli::settings::WHOLE_MAP => {
+            *value = std::mem::take(&mut t.value);
+            // Nested dotted keys may have selected another complete map.
+            // Strip its marker too before weak typing walks these fields.
+            retain_settings(value, true)
         }
-        Value::Null => false,
+        Value::Mapping(map) => {
+            map.retain(|_, child| retain_settings(child, whole));
+            whole || !map.is_empty()
+        }
+        Value::Null => whole,
         _ => true,
     }
 }

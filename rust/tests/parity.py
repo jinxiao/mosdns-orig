@@ -6681,6 +6681,47 @@ date: 2026-12-01
                              settings={"unused": {"a": None, "b": {}}, "log.level": {}})
             self.assertEqual(result[0][-1][-1], socket.inet_aton("192.0.2.9"))
 
+    def test_config_dotted_null_mappings(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "entry.yml"
+            for key, valid in (("sampling", {"initial": 1}), ("rotation", {"max_size": 1}),
+                               ("buffer", {"size": 1024}), ("level", {})):
+                for mapping, ok in ((valid, key != "level"), ({}, key != "level"),
+                                    ({"enabled": None}, key != "level"), ({"unknown": None}, False),
+                                    ({"unknown": {}}, False), ({"enabled": {}}, False)):
+                    for direct, nested in ((mapping, None), (None, mapping)):
+                        config = {"log." + key: direct, "log": {key: nested}}
+                        for order in (config, dict(reversed(config.items()))):
+                            path.write_text(json.dumps(order))
+                            for binary in (GO, RUST):
+                                with self.subTest(binary=binary, config=order):
+                                    p = subprocess.run([binary, "config", "check", "-c", path],
+                                                       cwd=folder, capture_output=True, env=ENV, timeout=4)
+                                    self.assertEqual(p.returncode == 0, ok, p.stderr)
+
+    def test_config_nested_null_mappings(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "entry.json"
+            def check(config, ok):
+                path.write_text(json.dumps(config))
+                for binary in (GO, RUST):
+                    with self.subTest(binary=binary, config=config):
+                        p = subprocess.run([binary, "config", "check", "-c", path],
+                                           cwd=folder, capture_output=True, env=ENV, timeout=4)
+                        self.assertEqual(p.returncode == 0, ok, p.stderr)
+            for enabled in ("true", "false", "invalid", False, 1, None):
+                args = dict(upstreams=[dict(addr="127.0.0.1:53")], health_check=dict(enabled=enabled))
+                check({"plugins": dict(type="forward", args=args), "plugins.args": None,
+                       "plugins.args.health_check": None}, enabled != "invalid")
+            for name in ("unknown", "unknown.sub"):
+                for value in (None, {}, {"x": None}):
+                    check({"log": {"sampling": {"initial": 1}}, "log.sampling": None,
+                           "log.sampling." + name: value}, True)
+            path.write_text(json.dumps({"log": {"sampling": {"initial": 1}}, "log.sampling": None,
+                                        "log.sampling.unknown..sub": None}))
+            self.assertNotEqual(subprocess.run([RUST, "config", "check", "-c", path],
+                                               cwd=folder, capture_output=True, env=ENV, timeout=4).returncode, 0)
+
     def test_config_empty_log_defaults(self):
         with tempfile.TemporaryDirectory() as folder, socket.socket(type=socket.SOCK_DGRAM) as up:
             up.bind(("127.0.0.1", 0))
@@ -6689,19 +6730,26 @@ date: 2026-12-01
                     dict(addr="127.0.0.1:%d" % up.getsockname()[1], tag="primary")])),
                 sequence("main", "$resolver"),
             ]
-            for i, options in enumerate([
+            cases = [
                 {"production": {}}, {"production": None}, {"production": {"x": None}},
                 {"sampling": {"initial": 1, "enabled": {}}},
                 {"sampling": {"initial": 1, "enabled": None}},
                 {"sampling": {"initial": 1}}, {"sampling": {"enabled": {}}},
                 {"sampling.enabled": {}, "sampling.initial": 1},
-            ]):
+                {"sampling": {"initial": 1, "enabled": False}},
+            ]
+            variants = [(opts, {}) for opts in cases]
+            variants += [({"sampling": {"initial": 1}},
+                          {"log.sampling": None, "LOG.Sampling.Enabled": value})
+                         for value in ({}, None, {"x": None})]
+            for i, (options, settings) in enumerate(variants):
                 def run(binary):
                     log = Path(folder) / f"{i}-{binary == RUST}.log"
-                    resolve(binary, plugins, [("timeout.test", 1)] * 3, log=log, log_options=options)
+                    resolve(binary, plugins, [("timeout.test", 1)] * 3, log=log,
+                            log_options=options, settings=settings)
                     lines = log.read_text().splitlines()
                     return "\t" in lines[0], sum("uqid" in line for line in lines)
-                with self.subTest(options=options):
+                with self.subTest(options=options, settings=settings):
                     self.assertEqual(run(GO), run(RUST))
 
     def test_config_default_include(self):
