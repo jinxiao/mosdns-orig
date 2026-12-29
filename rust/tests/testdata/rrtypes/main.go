@@ -10,15 +10,17 @@ import (
 )
 
 func main() {
-	var types []uint16
+	var types, decoders []uint16
 	for kind := range dns.TypeToRR {
+		decoders = append(decoders, kind)
 		types = append(types, kind)
 	}
 	for kind := range dns.TypeToString {
 		types = append(types, kind)
 	}
 	slices.Sort(types)
-	if err := json.NewEncoder(os.Stdout).Encode([]any{slices.Compact(types), dns.TypeToString}); err != nil {
+	slices.Sort(decoders)
+	if err := json.NewEncoder(os.Stdout).Encode([]any{slices.Compact(types), dns.TypeToString, decoders}); err != nil {
 		panic(err)
 	}
 }

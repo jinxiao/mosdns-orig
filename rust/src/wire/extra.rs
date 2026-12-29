@@ -20,7 +20,6 @@ pub(crate) fn empty_len(kind: u16) -> Option<usize> {
         | 23
         | 28
         | 30..=32
-        | 34
         | 39
         | 42
         | 47
@@ -29,8 +28,8 @@ pub(crate) fn empty_len(kind: u16) -> Option<usize> {
         | 58
         | 61
         | 99
-        | 103
         | 128
+        | 255
         | 258
         | 261 => 0,
         19 | 100 => 1,
@@ -60,7 +59,7 @@ pub(super) fn rrset_sig(data: &[u8]) -> bool {
 pub(super) fn normalize(kind: u16, data: &[u8]) -> Option<Cow<'_, [u8]>> {
     let valid = match kind {
         10 => true,
-        31 | 32 | 34 | 49 | 103 => !data.is_empty(),
+        31 | 32 | 49 => !data.is_empty(),
         18 | 21 | 23 | 26 | 30 | 36 | 55 | 58 | 107 => names(kind, data).is_some(),
         260 if data.len() == 1 => return Some(Cow::Owned(vec![data[0], 0])),
         260 => amtrelay_len(data)? == data.len(),

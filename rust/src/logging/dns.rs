@@ -123,9 +123,7 @@ pub(super) fn message(
                 continue;
             }
             let record = rr.to_record::<ZoneRecordData<_, _>>().ok()??;
-            if matches!(kind, 34 | 103)
-                || (crate::wire::opaque_type(kind)
-                    && matches!(record.data(), ZoneRecordData::Unknown(_)))
+            if crate::wire::opaque_type(kind) && matches!(record.data(), ZoneRecordData::Unknown(_))
             {
                 write!(
                     out,

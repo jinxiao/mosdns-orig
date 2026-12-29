@@ -1293,6 +1293,46 @@ class Parity(unittest.TestCase):
                             with self.subTest(binary=binary, forward=forward, extra=extra, opcode=opcode):
                                 resolve(binary, plugins, [], exchange=exchange)
 
+    def test_unusual_additional_wire(self):
+        # Type 255 has a Go RR implementation with no fields. The other
+        # codes here have names for questions but opaque record data.
+        cases = [(kind, data) for kind in (0, 34, 103, 251, 252, 253, 254, 65535)
+                 for data in (b"", b"abc", b"\xc0\x0c")]
+        cases.append((255, b""))
+        cases.extend((260, bytes.fromhex(s)) for s in (
+            "2a", "2a01", "2a02", "2a03", "2a04", "2a81", "2a82", "2a83", "2aff"))
+        question = b"\x01a\0\0\1\0\1"
+        opt = bytes.fromhex("00002904b0000000000000")
+        def run(binary):
+            with socket.socket(type=socket.SOCK_DGRAM) as upstream, tempfile.TemporaryDirectory() as tmp:
+                upstream.bind(("127.0.0.1", 0))
+                upstream.settimeout(2)
+                log = Path(tmp) / "events.log"
+                plugins = [sequence("main", "debug_print packet",
+                                    f"forward 127.0.0.1:{upstream.getsockname()[1]}")]
+                def check(client, addr):
+                    for i, (kind, data) in enumerate(cases):
+                        with self.subTest(binary=binary, kind=kind, data=data):
+                            rr = struct.pack("!HHHIH", 0xc00c, kind, 1, 60, len(data)) + data
+                            client.sendto(struct.pack("!6H", i, 256, 1, 0, 0, 1) + question + rr, addr)
+                            packet, peer = upstream.recvfrom(4096)
+                            expected = b"\x2a\0" if kind == 260 and len(data) == 1 else data
+                            flat = b"\x01a\0" + struct.pack("!HHIH", kind, 1, 60, len(expected)) + expected
+                            self.assertEqual(packet[2:], struct.pack("!5H", 256, 1, 0, 0, 2) + question + flat + opt)
+                            reply = struct.pack("!5H", 0x8183, 1, 0, 0, 0) + question
+                            upstream.sendto(packet[:2] + reply, peer)
+                            self.assertEqual(client.recvfrom(4096), (struct.pack("!H", i) + reply, addr))
+
+                resolve(binary, plugins, [], exchange=check, log=log)
+                events = [json.loads(line) for line in log.read_text().splitlines()]
+                rows = [event["query"] for event in events if event["msg"] == "packet" and "query" in event]
+                self.assertEqual(len(rows), len(cases))
+                return rows
+        for case, go, rust in zip(cases, run(GO), run(RUST), strict=True):
+            with self.subTest(case=case):
+                self.assertIn(";; ADDITIONAL SECTION:", go)
+                self.assertEqual(go, rust)
+
     def test_empty_additional_debug(self):
         samples = json.loads((Path(__file__).parent / "testdata" / "zone.json").read_text())
         cases = [(int(kind), cls) for kind in samples if kind != "24" for cls in (1, 254, 255)]

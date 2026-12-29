@@ -156,8 +156,14 @@ pub(crate) fn write_label(name: &mut impl std::fmt::Write, label: &[u8]) -> std:
 
 // Go uses RFC 3597 encoding for every gap in its registry. The data is
 // opaque even when another registry assigns a mnemonic to the type.
-pub(crate) fn opaque_type(kind: u16) -> bool {
+fn unassigned_type(kind: u16) -> bool {
     matches!(kind, 11 | 22 | 38 | 40 | 54 | 66..=98 | 110..=127 | 129..=248 | 259 | 262..=32767 | 32770..=65534)
+}
+
+// A name in TypeToString does not imply an RR decoder in TypeToRR.
+// These eight types keep their question mnemonics but carry RFC 3597 data.
+pub(crate) fn opaque_type(kind: u16) -> bool {
+    matches!(kind, 0 | 34 | 103 | 251..=254 | 65535) || unassigned_type(kind)
 }
 
 // Logging follows the Go registry, which differs from the zone parser's.
@@ -166,7 +172,7 @@ pub(crate) fn type_mnemonic(kind: u16) -> Option<&'static str> {
         0 => Some("None"),
         23 => Some("NSAP-PTR"),
         65535 => Some("Reserved"),
-        _ if opaque_type(kind) => None,
+        _ if unassigned_type(kind) => None,
         _ => domain::base::iana::Rtype::from_int(kind).to_mnemonic_str(),
     }
 }
@@ -257,7 +263,10 @@ fn ordinary_additional(packet: &[u8], end: usize) -> Option<Cow<'_, [u8]>> {
     decoder.advance(end).ok()?;
     let rr = ParsedRecord::parse(&mut decoder).ok()?;
     let kind = rr.rtype().to_int();
-    if decoder.remaining() != 0 || matches!(kind, 0 | 41 | 249 | 250 | 65535) {
+    if decoder.remaining() != 0
+        || matches!(kind, 41 | 249 | 250)
+        || (kind == 255 && rr.rdlen() != 0)
+    {
         return None;
     }
     // SIG(0) authenticates the transaction and cannot survive a rewrite.
@@ -995,7 +1004,7 @@ mod tests {
         let mut bad = packet.clone();
         bad.push(0);
         assert!(Query::parse(&bad).is_none());
-        for kind in [0, 24, 41, 249, 250, 65535] {
+        for kind in [24, 41, 249, 250, 255] {
             let mut bad = packet.clone();
             bad[21..23].copy_from_slice(&u16::to_be_bytes(kind));
             assert!(Query::parse(&bad).is_none());
@@ -1017,8 +1026,11 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&result.stderr)
         );
-        let (known, names): (Vec<u16>, std::collections::BTreeMap<u16, String>) =
-            serde_json::from_slice(&result.stdout).unwrap();
+        let (known, names, decoders): (
+            Vec<u16>,
+            std::collections::BTreeMap<u16, String>,
+            Vec<u16>,
+        ) = serde_json::from_slice(&result.stdout).unwrap();
         // Exercise one arbitrary answer per registered type, excluding
         // reserved values, OPT, transaction records and QTYPE-only codes.
         let samples: std::collections::BTreeMap<u16, String> =
@@ -1032,7 +1044,12 @@ mod tests {
 
         for kind in 0..=u16::MAX {
             let expected = known.binary_search(&kind).is_err();
-            assert_eq!(opaque_type(kind), expected, "type {kind}");
+            assert_eq!(unassigned_type(kind), expected, "type {kind}");
+            assert_eq!(
+                opaque_type(kind),
+                decoders.binary_search(&kind).is_err(),
+                "decoder {kind}"
+            );
             assert_eq!(
                 type_mnemonic(kind),
                 names.get(&kind).map(String::as_str),
@@ -1139,7 +1156,10 @@ mod tests {
             packet.extend([0, 1, 0, 0, 0, 60, 0, 0]);
             assert_eq!(
                 Query::parse(&packet).is_some(),
-                matches!(kind, 6 | 11 | 22 | 38 | 40 | 54 | 99)
+                matches!(
+                    kind,
+                    0 | 6 | 11 | 22 | 38 | 40 | 54 | 99 | 251..=255 | 65535
+                )
             );
             packet.push(0);
             assert!(Query::parse(&packet).is_none());
