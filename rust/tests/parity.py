@@ -4406,6 +4406,97 @@ class Parity(unittest.TestCase):
                     values = json.loads(convert(reader, converted, "json"), parse_int=float)
                     self.assertEqual(values["numbers"], [float(2**53),float(2**64),"9007199254740993"])
 
+    def test_yaml_timestamp_load(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "in.yaml"
+            for tag, ok in [
+                ("2026-12-01", False), ("'2026-12-01'", True), ("!!str 2026-12-01", True),
+                ("2024-2-29T0:1:2Z", False), ("2025-2-29", True),
+                ("2026-11-14T01:02:03", True), ("2026-11-14 01:02:03", False),
+                ('!!timestamp "2026-12-01"', False), ("!!timestamp never", False),
+            ]:
+                path.write_text(f"plugins: [{{type: hosts, tag: {tag}}}]\n")
+                for binary in (GO, RUST):
+                    with self.subTest(tag=tag, binary=binary):
+                        p = subprocess.run([binary, "config", "check", "-c", path],
+                                           capture_output=True, env=dict(ENV, TZ="UTC"), timeout=4)
+                        self.assertEqual(p.returncode == 0, ok, p.stderr)
+
+    def test_yaml_timestamp_conversion(self):
+        import tomllib
+        raw = """2026-1-1: key
+date: &date 2026-12-1
+repeat: *date
+*date : *date
+keys: {*date : *date}
+block: !!timestamp |-
+  2026-12-1
+quoted: '2026-12-01T00:00:00Z'
+list:
+- 2024-02-29
+- 2025-2-29
+- 2026-1-2t3:4:5.0100+05:30
+- 2026-01-02T03:04:05.123456789123-07:15
+- 2026-1-2 3:4:5,050
+- 2026-1-2T3:4:5-00:00
+- 2026-01-01T01:02:03
+- 2026-01-01T01:02:03z
+- 2026-01-01 01:02:03Z
+- !!timestamp "2026-1-1"
+- !<tag:yaml.org,2002:timestamp> 2026-1-2
+- !!str 2026-12-1
+- '2026-12-1'
+- 2026-12-1.example
+- |-
+  2026-12-1
+nested: &base {value: 2026-12-1, text: '2026-12-01T00:00:00Z'}
+merged: {<<: *base, text: '2026-12-1'}
+"""
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "in.yaml"
+            src.write_text(raw)
+            def convert(binary, source, name):
+                out = src.with_name(name)
+                p = subprocess.run([binary, "config", "conv", "-i", source, "-o", out],
+                                   capture_output=True, env=dict(ENV, TZ="UTC"), timeout=4)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                return out
+            for ext in ("json", "env", "toml", "yaml"):
+                with self.subTest(ext=ext):
+                    def result(binary, name):
+                        out = convert(binary, src, f"{name}.{ext}")
+                        if ext == "toml":
+                            return tomllib.loads(out.read_text())
+                        if ext == "yaml":
+                            # Reading back as env distinguishes typed timestamps
+                            # from strings with the same RFC3339 spelling.
+                            out = convert(GO, out, f"again-{name}.env")
+                        if ext == "json":
+                            return json.loads(out.read_text())
+                        return sorted(out.read_text().splitlines())
+                    reference = result(GO, "go")
+                    self.assertEqual(result(RUST, "rs"), reference)
+                    if ext == "json":
+                        self.assertEqual(reference["date"], "2026-12-01T00:00:00Z")
+                        self.assertEqual(reference["list"][2], "2026-01-02T03:04:05.01+05:30")
+                        self.assertEqual(reference["list"][-1], "2026-12-1")
+
+    def test_yaml_timestamp_zones(self):
+        for zone, normalized in [("+24:00", "+2400"), ("-23:60", "-2400"), ("+24:60", "+2500")]:
+            for binary in (GO, RUST):
+                with self.subTest(zone=zone, binary=binary), tempfile.TemporaryDirectory() as d:
+                    src = Path(d) / "in.yml"
+                    src.write_text(f"t: 2026-12-01T00:00:00{zone}\n")
+                    for ext in ("json", "env"):
+                        out = src.with_suffix("." + ext)
+                        p = subprocess.run([binary, "config", "conv", "-i", src, "-o", out],
+                                           capture_output=True, env=dict(ENV, TZ="UTC"), timeout=4)
+                        if ext == "json":
+                            self.assertNotEqual(p.returncode, 0)
+                        else:
+                            self.assertEqual(p.returncode, 0, p.stderr)
+                            self.assertEqual(out.read_text().strip(), f"T=2026-12-01 00:00:00 {normalized} {normalized}")
+
     def test_yaml_numeric_scalars(self):
         samples = (
             "00 010 -010 08 -09 09 00_18 +012 0xFF -0X11 0b11 0o12 0O12 1_000 0_100 "

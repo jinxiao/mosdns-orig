@@ -1,10 +1,12 @@
 //! Resolve exceptional Go YAML spellings before Serde discards scalar style.
-//! Use the same parser as serde-saphyr. Only splice complete, unescaped plain
-//! tokens and generate numeric literals or escaped strings, never YAML syntax.
-use anyhow::{Result, ensure};
+//! Use the same parser as serde-saphyr to locate complete plain or explicitly
+//! tagged scalars. Only generate numeric literals and escaped strings.
+use anyhow::{Context, Result, ensure};
+mod time;
 use serde_saphyr::granit_parser::{Event, Parser, ScalarStyle, Span};
 use serde_yaml_ng::Value;
 use std::{borrow::Cow, collections::HashMap};
+pub(super) use time::Output;
 
 enum Number {
     Integer(i128),
@@ -99,12 +101,40 @@ struct Edits<'a> {
     output: String,
     last: usize,
     bytes: usize,
+    dates: Vec<usize>,
 }
 
 impl Edits<'_> {
     fn charge(&mut self, count: usize) -> Result<()> {
         ensure!(count <= self.bytes, "YAML scalar budget exceeded");
         self.bytes -= count;
+        Ok(())
+    }
+
+    fn date(
+        &mut self,
+        span: Span,
+        role: Role,
+        raw: &str,
+        canonical: &str,
+        block: bool,
+    ) -> Result<()> {
+        let text = match role {
+            Role::RootKey => raw.to_owned(),
+            Role::Key => time::display(canonical),
+            Role::Value => canonical.to_owned(),
+        };
+        let new = if block {
+            text
+        } else {
+            serde_json::to_string(&text)?
+        };
+        self.charge(new.len())?;
+        self.replace(span, &new)?;
+        if role == Role::Value {
+            self.dates
+                .push(self.output.len() - new.len() + usize::from(!block));
+        }
         Ok(())
     }
 
@@ -153,31 +183,59 @@ fn read_yaml(data: &str) -> Result<Value> {
     Ok(serde_saphyr::from_str_with_options(data, options)?)
 }
 
-pub(crate) fn parse(data: &str) -> Result<Value> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+    RootKey,
+    Key,
+    Value,
+}
+
+pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
     let budget = serde_saphyr::Budget::default();
     let mut edits = Edits {
         data,
         output: String::new(),
         last: 0,
         bytes: budget.max_total_scalar_bytes,
+        dates: Vec::new(),
     };
     let mut aliases = 0;
     let mut anchors: HashMap<usize, (bool, String)> = HashMap::new();
-    let mut depth = 0;
-    let mut key = false;
+    let mut stack: Vec<Option<bool>> = Vec::new();
+    let mut date_anchors: HashMap<usize, (Role, String, String)> = HashMap::new();
     for (idx, item) in Parser::new_from_str(data).enumerate() {
         ensure!(idx < budget.max_events, "too many YAML events");
         let (event, span) = item.map_err(|_| anyhow::anyhow!("invalid YAML"))?;
-        if depth == 1 && event.is_node() {
-            key = !key;
-        }
-        let root_key = depth == 1 && key;
+        let key = if let Some(Some(current)) = stack.last_mut()
+            && event.is_node()
+        {
+            *current = !*current;
+            *current
+        } else {
+            false
+        };
+        let root_key = stack.len() == 1 && key;
+        let role = if root_key {
+            Role::RootKey
+        } else if key {
+            Role::Key
+        } else {
+            Role::Value
+        };
         match event {
-            Event::MappingStart { .. } | Event::SequenceStart { .. } => depth += 1,
-            Event::MappingEnd { .. } | Event::SequenceEnd { .. } => depth -= 1,
+            Event::MappingStart { .. } => stack.push(Some(false)),
+            Event::SequenceStart { .. } => stack.push(None),
+            Event::MappingEnd { .. } | Event::SequenceEnd { .. } => {
+                stack.pop();
+            }
             Event::Alias { anchor_id, .. } => {
                 aliases += 1;
                 ensure!(aliases <= budget.max_aliases, "too many YAML aliases");
+                if let Some((original, raw, stamp)) = date_anchors.get(&anchor_id)
+                    && *original != role
+                {
+                    edits.date(span, role, raw, stamp, false)?;
+                }
                 if let Some((is_key, other)) = anchors.get(&anchor_id)
                     && *is_key != root_key
                 {
@@ -206,6 +264,36 @@ pub(crate) fn parse(data: &str) -> Result<Value> {
                         ..
                     }
                 );
+                let timestamp = tag.as_ref().is_some_and(|t| {
+                    t.suffix_in_namespace("tag:yaml.org,2002:").as_deref() == Some("timestamp")
+                });
+                if timestamp || (plain && tag.is_none()) {
+                    if let Some(stamp) = time::canonical(&value) {
+                        if timestamp {
+                            edits.replace(span.tag_span().context("missing timestamp tag")?, "")?;
+                        }
+                        if anchor_id != 0 {
+                            ensure!(
+                                date_anchors.len() < budget.max_anchors,
+                                "too many YAML anchors"
+                            );
+                            date_anchors
+                                .insert(anchor_id, (role, value.to_string(), stamp.clone()));
+                        }
+                        edits.date(
+                            span,
+                            role,
+                            &value,
+                            &stamp,
+                            matches!(
+                                style,
+                                ScalarStyle::Literal { .. } | ScalarStyle::Folded { .. }
+                            ),
+                        )?;
+                        continue;
+                    }
+                    ensure!(!timestamp, "invalid YAML timestamp");
+                }
                 if !int
                     && !float
                     && (tag.is_some() || !plain || span.slice(data) != Some(value.as_ref()))
@@ -266,6 +354,18 @@ pub(crate) fn parse(data: &str) -> Result<Value> {
         &edits.output
     };
     let mut value = read_yaml(input)?;
+    if !edits.dates.is_empty() {
+        let mut mask = edits.output.into_bytes();
+        for offset in edits.dates {
+            ensure!(
+                mask.get(offset).is_some_and(u8::is_ascii_digit),
+                "invalid timestamp location"
+            );
+            mask[offset] = b'X';
+        }
+        let shadow = read_yaml(std::str::from_utf8(&mask)?)?;
+        time::resolve(&mut value, &shadow, target)?;
+    }
     if let Some(map) = value.as_mapping_mut() {
         // A null key cannot be decoded into Go's string-keyed root.
         map.remove(Value::Null);

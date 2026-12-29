@@ -38,11 +38,14 @@ fn read_for(path: &str, target: &str) -> Result<Value> {
         "toml" => toml::from_str(&data).with_context(|| format!("parse TOML {path}")),
         "json" => serde_json::from_str(&data).with_context(|| format!("parse JSON {path}")),
         // Preserve support for explicit YAML configuration paths without an extension.
-        _ => yaml(&data).with_context(|| format!("parse YAML {path}")),
+        _ => yaml::parse(&data, target).with_context(|| format!("parse YAML {path}")),
     }
 }
 
-pub(crate) use yaml::parse as yaml;
+#[cfg(test)]
+pub(crate) fn yaml(data: &str) -> Result<Value> {
+    yaml::parse(data, "")
+}
 
 fn write(path: &str, mut value: Value, source: Option<&str>) -> Result<()> {
     let replace = source.is_none();
@@ -62,9 +65,9 @@ fn write(path: &str, mut value: Value, source: Option<&str>) -> Result<()> {
         "" if replace => serde_yaml_ng::to_string(&value)?,
         "yaml" | "yml" if source.is_some_and(is_dotenv) => dotenv::yaml(&value)?,
         // Literal << keys must stay quoted when the output is read back.
-        "yaml" | "yml" if !replace => serde_saphyr::to_string(&value)?,
+        "yaml" | "yml" if !replace => serde_saphyr::to_string(&yaml::Output::<false>(&value))?,
         "yaml" | "yml" => serde_yaml_ng::to_string(&value)?,
-        "toml" => toml::to_string_pretty(&value)?,
+        "toml" => toml::to_string_pretty(&yaml::Output::<true>(&value))?,
         "json" => serde_json::to_string_pretty(&value)?,
         "env" | "dotenv" => dotenv::encode(&value, json)?,
         _ => bail!("expected a YAML, TOML, JSON or dotenv output file"),
