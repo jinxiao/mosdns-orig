@@ -329,6 +329,10 @@ Go 的帮助还列出 properties、props、prop、hcl、tfvars 和 ini。在本�
 
 静态版在回环 API 上设置 `MOSDNS_PPROF=1` 后启用工作线程追踪与命令行查询。测试在双线程配置下边追踪边查询，检查访问限制、采样中断、接口目录和未编译的接口返回 404。CPU、堆、任务栈三项专项采样测试仅在 GNU 版运行。复测步骤见 [README](README.md#验证)。
 
+## YAML 缩进中的制表符
+
+`test_yaml_indentation_tabs` 对照块映射键、空行和注释的缩进限制，并检查行内集合分隔符、多行文本和块标量中合法的制表符。
+
 ## YAML 文档内的字节顺序标记
 
 `test_yaml_interior_bom` 对照 UTF-8 和两种端序的 UTF-16 输入。正文中标量开头的 U+FEFF 属于键名或字符串内容。另核对带标记的未知配置键被拒绝，并从 include 加载带标记的插件标签，核对本地应答。`test_yaml_bom_after_comments` 覆盖文首空行或注释后首个键名中的 U+FEFF。

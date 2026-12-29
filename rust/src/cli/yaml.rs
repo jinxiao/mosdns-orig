@@ -3,6 +3,7 @@
 //! tagged scalars. Only generate numeric literals and escaped strings.
 use anyhow::{Context, Result, ensure};
 mod breaks;
+mod indent;
 mod output;
 mod text;
 mod time;
@@ -34,10 +35,14 @@ pub(super) fn decode(data: Vec<u8>) -> Result<String> {
 
 // After the encoding prefix, Go treats a BOM at the start of a
 // scalar as data. Use the same rule for span discovery and deserialization.
-fn parser(data: &str) -> Parser<'_, StrInput<'_>> {
+fn options() -> Options {
     let mut options = Options::default();
     options.bom_inside_document_as_content = true;
-    Parser::new_from_str_with_options(data, options)
+    options
+}
+
+fn parser(data: &str) -> Parser<'_, StrInput<'_>> {
+    Parser::new_from_str_with_options(data, options())
 }
 
 enum Number {
@@ -403,7 +408,8 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
     let normalized = alias_keys(&source, &budget)?;
     let quoted = breaks::normalize(&normalized, &budget)?;
     let layout = breaks::layout(&quoted, &budget)?;
-    let data = layout.as_ref();
+    let indented = indent::normalize(&layout, &budget)?;
+    let data = indented.as_ref();
     let mut edits = Edits {
         data,
         output: String::new(),

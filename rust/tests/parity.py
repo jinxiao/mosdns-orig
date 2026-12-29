@@ -5571,6 +5571,41 @@ Time = 2026-01-01T01:02:03-00:00
                                 "name": "hello", "hello": "world", "v": "ab", "other": "*k: text",
                             })
 
+    def test_yaml_indentation_tabs(self):
+        cases = [
+            ("\tkey: 1", None), ("\ufeff \tkey: 2", None), ("\n\t\ufeffkey: v", None),
+            ("# intro\n\tkey: v", None), ("---\n \tkey: 1", None), ("\t# note\nkey: 1", None),
+            ("key:\n \tchild: v", None), ("key: []\n  \t# note", None),
+            ("key: a\n\t\nother: 2", None), ("key: a\n \t\nother: 2", {"key": "a", "other": 2}),
+            ("key: [\n\titem]", {"key": ["item"]}), ("key: {\n\tx: 2}", {"key": {"x": 2}}),
+            ("key: 'a\n\tb'", {"key": "a b"}), ("key: a\n  \tb", {"key": "a b"}),
+            ("key: |2\n  \ttext", {"key": "\ttext\n"}),
+            ("# intro\n\t# more\nkey: 3", {"key": 3}),
+            ("key: 1\n---\n\tfoo: 2", None), ("key: 1\n...\n\tfoo: 2", None),
+            ("key: 1\n---\nfoo: 2\n\tx: 3", {"key": 1}),
+            ("key: [x\n\t]", None), ("key: [x,\n\ty]", {"key": ["x", "y"]}),
+            ("key: {x: abc\n\t}", None), ("{key: abc\n\tdef}", {"key": "abc def"}),
+            ("# first\n\t\n\t# second\nkey: 1", {"key": 1}),
+            ("#" + "a" * 600 + "\n\t# next\nkey: 1", {"key": 1}),
+            ("\ufeff# first\n\t# next\nkey: 1", {"key": 1}),
+            ("# first" + " " * 600 + "\n\t# next\nkey: 1", {"key": 1}),
+            ("# first\n" + " " * 512 + "\t# next\nkey: 1", None),
+            ("key:\n- a\n \ttext", {"key": ["a text"]}),
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "input.yaml"
+            for i, (text, expected) in enumerate(cases):
+                src.write_text(text + "\n", encoding="utf-8")
+                for idx, binary in enumerate((GO, RUST)):
+                    with self.subTest(text=text, binary=binary):
+                        out = src.with_name(f"{i}-{idx}.json")
+                        result = subprocess.run([binary, "config", "conv", "-i", src, "-o", out],
+                                                timeout=5, capture_output=True, env=ENV)
+                        self.assertEqual(result.returncode, int(expected is None), result.stderr)
+                        self.assertEqual(out.exists(), expected is not None)
+                        if out.exists():
+                            self.assertEqual(json.loads(out.read_bytes()), expected)
+
     def test_yaml_block_tab_indentation(self):
         with tempfile.TemporaryDirectory() as folder:
             src = Path(folder) / "in.yaml"
