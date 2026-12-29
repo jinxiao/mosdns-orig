@@ -533,6 +533,7 @@ pub(super) fn parse(
     let mut parser = zonefile();
     let mut record = LogicalLine::default();
     let mut generated = 0usize;
+    let mut has_owner = false;
     let mut raw = String::new();
     loop {
         raw.clear();
@@ -550,10 +551,11 @@ pub(super) fn parse(
         if !terminated && !record.commented && incomplete_header(line, &parser)? {
             break;
         }
-        if line
-            .split_ascii_whitespace()
-            .next()
-            .is_some_and(|s| s.eq_ignore_ascii_case("$GENERATE"))
+        if line.starts_with('$')
+            && line
+                .split_ascii_whitespace()
+                .next()
+                .is_some_and(|s| s.eq_ignore_ascii_case("$GENERATE"))
         {
             // A nested generator inherits the current origin, but has its
             // own default TTL and does not change the parent's last owner.
@@ -583,7 +585,18 @@ pub(super) fn parse(
                 }
             }
             load(&mut child, None)?;
+        } else if !has_owner && line.starts_with([' ', '\t']) && !line.trim().is_empty() {
+            // Until the first explicit owner, Go stores indented records
+            // under the empty string. No query, even for ".", can match it.
+            // Validate through the normal loader and retain the parser's
+            // TTL state, but never insert the temporary owner in the zone.
+            load(&mut parser, None)?;
+            let (_, spelling) = header(&format!(".{line}"), &mut parser)?;
+            super::Zone::load(&mut super::Builders::new(), &mut parser, spelling)?;
         } else {
+            if !line.is_empty() && !line.starts_with([' ', '\t', '$']) {
+                has_owner = true;
+            }
             let (_, spelling) = header(line, &mut parser)?;
             // Flush on a saved spelling so it always belongs to the last
             // record, even with directives and raw TYPE records intermixed.

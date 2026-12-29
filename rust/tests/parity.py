@@ -7744,6 +7744,41 @@ date: 2026-12-01
         self.assertEqual(keep[-1][1], socket.inet_aton("192.0.2.2"))
         self.assertEqual(skip[0] & 15, 3)
 
+    def test_arbitrary_initial_indentation(self):
+        for prefix, ttl in (("", 180), ("$ORIGIN example.\n", 180), ("$TTL 45\n", 45),
+                            ("$GENERATE 1-2 host$. A 192.0.2.$\n", 180)):
+            records = (prefix + " 50 IN A 192.0.2.3\n  3m IN TXT \"ab\\065\"\n"
+                       "keep. IN A 192.0.2.55\n IN AAAA 2001:db8::55")
+            plugins = [dict(type="arbitrary", tag="zone", args=dict(
+                rules=["old. 10 IN A 192.0.2.2", records])),
+                sequence("main", "$zone", dict(matches="!has_resp", exec="reject 3"))]
+
+            def exchange(client, addr):
+                for kind in (1, 16):
+                    client.sendto(struct.pack("!6HBHH", 1, 256, 1, 0, 0, 0, 0, kind, 1), addr)
+                    reply = struct.unpack_from("!6H", client.recv(2048))
+                    self.assertEqual((reply[1] & 15, reply[3]), (3, 0))
+
+            for binary in (GO, RUST):
+                with self.subTest(binary=binary, prefix=prefix):
+                    a, aaaa, old, origin = resolve(binary, plugins, [
+                        ("keep", 1), ("keep", 28), ("old", 1), ("example", 1)], exchange=exchange)
+                    self.assertEqual(a[-1], ((1, 1, ttl, 4), socket.inet_aton("192.0.2.55")))
+                    self.assertEqual(aaaa[-1], ((28, 1, ttl, 16), socket.inet_pton(socket.AF_INET6, "2001:db8::55")))
+                    self.assertEqual(old[2], 1)
+                    self.assertEqual(origin[0] & 15, 3)
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "cfg.json"
+            for text in (" A bad", " 3m IN AAAA not-an-address", " IN NS @",
+                         " $GENERATE 1-2 host$. A 192.0.2.$",
+                         "old. IN A 192.0.2.5\n\t$generate 1-2 host$. A 192.0.2.$"):
+                src.write_text(json.dumps(dict(plugins=[dict(type="arbitrary", args=dict(rules=[text]))])))
+                for binary in (GO, RUST):
+                    with self.subTest(binary=binary, text=text):
+                        p = subprocess.run([binary, "config", "check", "-c", src], cwd=folder,
+                                           capture_output=True, env=ENV, timeout=5)
+                        self.assertNotEqual(p.returncode, 0)
+
     def test_arbitrary_zone(self):
         with tempfile.TemporaryDirectory() as folder:
             zone = Path(folder) / "data.zone"
