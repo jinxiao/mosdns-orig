@@ -67,3 +67,15 @@ scripts/openwrt/test-install.sh v0.0.0-rc.1
 ```
 
 产物位于 `release/openwrt/`。CI 在 OpenWrt 23.05、24.10、25.12 的 x86_64 根文件系统中检查安装、版本、配置及 TCP/UDP 监听。其他架构进行交叉编译和打包检查，未在对应硬件上运行。
+
+## Rust 测试包
+
+在 Linux x86-64 上安装稳定版 Rust、musl-tools、binutils、GNU tar 和 Docker。以下命令从仓库根目录构建静态程序并使用三个 OpenWrt 根文件系统测试安装。构建脚本的第三个参数选择 Rust，省略时仍构建 Go。
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+scripts/openwrt/build.sh amd64 v0.0.0-rc.1 rust
+scripts/openwrt/test-install.sh v0.0.0-rc.1 rust
+```
+
+Rust 的 IPK 和 APK 只写入 `release/openwrt-rust/`，不进入默认 Go 发布目录。当前只接受 `amd64`。两个实现使用相同的包名、可执行文件和配置路径，不能同时安装。切换前请备份配置并停止原服务。同版本的另一种构建不会自动作为升级安装。测试时目录内只保留一个版本的包。

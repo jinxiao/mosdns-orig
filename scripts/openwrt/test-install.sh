@@ -2,8 +2,13 @@
 # Exercise both OpenWrt package managers on the native GitHub runner architecture.
 set -euo pipefail
 tag=${1:?expected a release tag}
+case "${2:-go}" in
+    go) packages="$PWD/release/openwrt" ;;
+    rust) packages="$PWD/release/openwrt-rust" ;;
+    *) echo "Unknown engine: $2" >&2; exit 1 ;;
+esac
 check_install() {
-    docker run --rm --network none -v "$PWD/release/openwrt:/packages:ro" \
+    docker run --rm --network none -v "$packages:/packages:ro" \
         "openwrt/rootfs:$1" sh -ec '
             mkdir -p /var/lock
             if command -v opkg >/dev/null; then

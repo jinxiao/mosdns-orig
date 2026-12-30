@@ -11,6 +11,21 @@ MOSDNS_WORKERS=2 "$bin" start -c rust/examples/core.yaml
 
 在另一终端用 `dig @127.0.0.1 -p 5353 local.test A` 检查本地应答。示例把其他域名发给回环地址的 5301 和 5302 端口，部署前需换成自己的上游。示例配置可同时用于原版 Go 和 Rust。
 
+## 在 Linux x86-64 构建容器和 OpenWrt 安装包
+
+在仓库根目录运行。需要稳定版 Rust、musl-tools、binutils 和 Docker。构建脚本在本地编译静态程序，只将可执行文件复制到 Alpine 容器中。第二个参数是构建版本，省略时为 `dev/unknown`。
+
+```sh
+rustup target add x86_64-unknown-linux-musl
+scripts/rust/build-image.sh mosdns-rust:local v0.0.0-rc.1
+docker run --rm mosdns-rust:local version
+docker run --rm -v "$PWD/rust/examples:/etc/mosdns:ro" mosdns-rust:local config check -c core.yaml
+```
+
+镜像默认运行 `mosdns start -c config.yaml`，工作目录为 `/etc/mosdns`。请挂载包含配置的目录。要从宿主机访问容器，请按配置选择容器内的监听地址并映射对应的 UDP 或 TCP 端口。使用文件缓存或文件日志时需要额外挂载可写路径。
+
+[OpenWrt 构建说明](../docs/openwrt.md#rust-测试包)介绍 IPK 和 APK 的生成和安装。运行 `scripts/rust/test-packages.sh` 可测试两种包的安装、容器启动及本地 DNS 查询，另需 GNU tar。现有 Go 容器和发布脚本的默认行为不变。
+
 ## 原生兼容范围
 
 [兼容性验证记录](PARITY.md)列出 Go 插件入口清单、差分测试范围、性能数据和未验证项。
