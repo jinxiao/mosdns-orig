@@ -78,4 +78,16 @@ scripts/openwrt/build.sh amd64 v0.0.0-rc.1 rust
 scripts/openwrt/test-install.sh v0.0.0-rc.1 rust
 ```
 
-Rust 的 IPK 和 APK 只写入 `release/openwrt-rust/`，不进入默认 Go 发布目录。当前只接受 `amd64`。两个实现使用相同的包名、可执行文件和配置路径，不能同时安装。切换前请备份配置并停止原服务。同版本的另一种构建不会自动作为升级安装。测试时目录内只保留一个版本的包。
+Rust 的 IPK 和 APK 只写入 `release/openwrt-rust/`，不进入默认 Go 发布目录。支持 `amd64` 和 `arm64`。两个实现使用相同的包名、可执行文件和配置路径，不能同时安装。切换前请备份配置并停止原服务。同版本的另一种构建不会自动作为升级安装。测试时目录内只保留一个版本的包。
+
+### 交叉构建 ARM64
+
+在 Linux x86-64 上准备 Zig（测试用 0.14.1）、QEMU 用户态模拟器（`qemu-aarch64`）、Python 3 和前述工具。已有 ARM64 musl 交叉工具链时，可自行配置 Cargo 链接器、C 编译器和归档工具。默认通过 Zig 编译本地依赖，用 Rust 工具链自带的链接器链接。
+
+```sh
+rustup target add aarch64-unknown-linux-musl
+scripts/openwrt/build.sh arm64 v0.0.0-rc.1 rust
+scripts/rust/test-arm64.sh
+```
+
+生成 `aarch64_generic`、`aarch64_cortex-a53`、`aarch64_cortex-a72` 和 `aarch64_cortex-a76` 四组 IPK 与 APK。测试脚本另构建 ARM64 容器镜像，逐个比较安装包与镜像中的程序，并用 QEMU 运行 hosts、缓存隔离、UDP 截断后转 TCP 的测试。这里未在 ARM64 路由器上运行包管理器或验证开机启动。

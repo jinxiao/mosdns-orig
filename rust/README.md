@@ -13,7 +13,7 @@ MOSDNS_WORKERS=2 "$bin" start -c rust/examples/core.yaml
 
 ## 在 Linux x86-64 构建容器和 OpenWrt 安装包
 
-在仓库根目录运行。需要稳定版 Rust、musl-tools、binutils 和 Docker。构建脚本在本地编译静态程序，只将可执行文件复制到 Alpine 容器中。第二个参数是构建版本，省略时为 `dev/unknown`。
+在仓库根目录运行。需要稳定版 Rust、musl-tools、binutils 和 Docker。构建脚本在本地编译静态程序，只将可执行文件复制到 Alpine 容器中。第二个参数是构建版本，省略时为 `dev/unknown`。第三个参数默认是 `amd64`，也可传 `arm64`，交叉编译环境见 [ARM64 构建说明](../docs/openwrt.md#交叉构建-arm64)。
 
 ```sh
 rustup target add x86_64-unknown-linux-musl

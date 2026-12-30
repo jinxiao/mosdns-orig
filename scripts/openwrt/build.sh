@@ -52,8 +52,8 @@ case "$engine" in
         test "$(go env CGO_ENABLED)" = 0
         out="$PWD/release/openwrt" ;;
     rust)
-        if [[ $target != amd64 ]]; then
-            echo "Rust packaging currently requires amd64" >&2
+        if [[ $target != amd64 && $target != arm64 ]]; then
+            echo "Rust packaging requires amd64 or arm64" >&2
             exit 1
         fi
         out="$PWD/release/openwrt-rust" ;;
@@ -64,8 +64,7 @@ trap 'rm -rf "$tmp"' EXIT
 root="$tmp/root"
 mkdir -p "$out" "$tmp/control" "$tmp/ipk" "$root/usr/bin"
 if [[ $engine == rust ]]; then
-    scripts/rust/build-static.sh "$tag" "$root/usr/bin/mosdns"
-    "$root/usr/bin/mosdns" config check -c scripts/openwrt/config.yaml
+    scripts/rust/build-static.sh "$tag" "$root/usr/bin/mosdns" "$target" scripts/openwrt/config.yaml
 else
     go build -mod=readonly -trimpath -ldflags "-s -w -X main.version=$tag" -o "$root/usr/bin/mosdns" .
 fi
