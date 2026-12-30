@@ -4420,6 +4420,34 @@ class Parity(unittest.TestCase):
                             self.assertEqual(results[split:], ["NEXT", "--out", "NEXT", "--config",
                                                                "--=bash", "--help=service"])
 
+    def test_listener_field_presence(self):
+        # A null value can supply a default only for a supported field.
+        with tempfile.TemporaryDirectory() as folder:
+            cert, key = self.quic_certificate(folder)
+            listeners = {
+                "udp_server": (dict(entry="main"), ("entries", "src_ip_header", "idle_timeout", "cert", "key")),
+                "tcp_server": (dict(entry="main", cert=None, key=None, idle_timeout=None),
+                               ("entries", "Src_IP_Header")),
+                "quic_server": (dict(entry="main", cert=str(cert), key=str(key), idle_timeout=None),
+                                ("entries", "src_ip_header")),
+                "http_server": (dict(entries=[dict(path="/", exec="main")], src_ip_header=None,
+                                     cert=None, key=None, idle_timeout=None), ("entry",)),
+            }
+            for extension in ("json", "yaml"):
+                path = Path(folder) / ("listener." + extension)
+                for kind, (base, invalid) in listeners.items():
+                    for field in (None, *invalid, "unknown"):
+                        args = dict(base, listen=None)
+                        if field:
+                            args[field] = None
+                        path.write_text(json.dumps(dict(plugins=[
+                            sequence("main", "reject 3"), dict(type=kind, args=args)])))
+                        for binary in (GO, RUST):
+                            with self.subTest(ext=extension, kind=kind, field=field, binary=binary):
+                                p = subprocess.run([binary, "config", "check", "-c", path],
+                                                   env=ENV, capture_output=True, timeout=5)
+                                self.assertEqual(p.returncode, int(field is not None), (p.stdout, p.stderr))
+
     def test_weak_config_types(self):
         plugins = [
             dict(type="sleep", tag="wait", args=dict(Duration="0x1")),

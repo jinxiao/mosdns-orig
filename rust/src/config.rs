@@ -806,8 +806,32 @@ fn build(mut cfg: Config, sensitive: &mut bool, check: bool) -> Result<Plan> {
                 Action::Call(Arc::new(rules))
             }
             "udp_server" | "tcp_server" | "http_server" | "quic_server" => {
-                let s: Server = from_value(args)?;
                 let is_http = kind == "http_server";
+                // Check key presence before Option turns explicit null into
+                // None. Go rejects fields outside the listener's own schema.
+                if let Some(fields) = args.as_mapping() {
+                    if is_http {
+                        ensure!(
+                            !fields.contains_key("entry"),
+                            "http_server does not support entry"
+                        );
+                    } else {
+                        ensure!(
+                            !fields.contains_key("entries")
+                                && !fields.contains_key("src_ip_header"),
+                            "HTTP options require http_server"
+                        );
+                    }
+                    if kind == "udp_server" {
+                        ensure!(
+                            !["idle_timeout", "cert", "key"]
+                                .iter()
+                                .any(|k| fields.contains_key(*k)),
+                            "TCP options on udp_server"
+                        );
+                    }
+                }
+                let s: Server = from_value(args)?;
                 let quic = if kind == "quic_server" {
                     Some(crate::quic::Server::new(
                         idle_timeout(s.idle_timeout.unwrap_or_default(), 30),
@@ -828,10 +852,6 @@ fn build(mut cfg: Config, sensitive: &mut bool, check: bool) -> Result<Plan> {
                         is_http,
                     )?)
                 } else {
-                    ensure!(
-                        s.idle_timeout.is_none() && s.cert.is_none() && s.key.is_none(),
-                        "TCP options on udp_server"
-                    );
                     None
                 };
                 let listen = match s.listen.as_str() {
@@ -854,7 +874,6 @@ fn build(mut cfg: Config, sensitive: &mut bool, check: bool) -> Result<Plan> {
                     }
                 }
                 let (entry, http) = if is_http {
-                    ensure!(s.entry.is_none(), "http_server does not support entry");
                     let routes = crate::http::Routes::new(
                         s.entries.unwrap_or_default(),
                         s.src_ip_header.as_deref().unwrap_or_default(),
@@ -862,10 +881,6 @@ fn build(mut cfg: Config, sensitive: &mut bool, check: bool) -> Result<Plan> {
                     )?;
                     (Arc::new(Vec::new()), Some(routes))
                 } else {
-                    ensure!(
-                        s.entries.is_none() && s.src_ip_header.is_none(),
-                        "HTTP options require http_server"
-                    );
                     (resolve(&s.entry.context("missing entry")?)?, None)
                 };
                 let max = if s.max_concurrent == 0 {
