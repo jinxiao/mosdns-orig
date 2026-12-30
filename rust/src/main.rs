@@ -196,6 +196,11 @@ fn run(plan: config::Plan, workers: usize, options: &cli::Options, file: &str) -
         }
         groups.push(group);
     }
+    let udp_instances = groups
+        .iter()
+        .flatten()
+        .filter(|(socket, _)| matches!(socket, Bound::Udp(_)))
+        .count();
     let snapshots = plan.snapshots;
     for cache in &snapshots {
         if let Err(e) = cache.restore() {
@@ -239,7 +244,9 @@ fn run(plan: config::Plan, workers: usize, options: &cli::Options, file: &str) -
                         for (socket, s) in group {
                             match socket {
                                 Bound::Quic(socket) => listeners.spawn(quic::serve(socket, s)),
-                                Bound::Udp(socket) => listeners.spawn(udp::serve(socket, s)),
+                                Bound::Udp(socket) => {
+                                    listeners.spawn(udp::serve(socket, s, udp_instances))
+                                }
                                 Bound::Unix(socket) => listeners.spawn(tcp::serve_unix(socket, s)),
                                 Bound::Tcp(socket) => listeners.spawn(tcp::serve(socket, s)),
                             };

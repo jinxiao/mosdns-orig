@@ -591,3 +591,37 @@ fn abstract_listener_lengths_and_protocol() {
     assert!(!check("tcp_server", 108));
     assert!(!check("udp_server", 5));
 }
+
+#[tokio::test(start_paused = true)]
+async fn saturated_listener_rejects_synchronously_and_releases_on_drop() {
+    let yaml = r#"
+plugins:
+  - tag: main
+    type: sequence
+    args:
+      - exec: sleep 500
+      - exec: black_hole 192.0.2.1
+  - type: udp_server
+    args: {entry: main, max_concurrent: 1}
+"#;
+    let listener = config::compile(yaml).unwrap().servers.remove(0);
+    let pkt = packet();
+    let std::ops::ControlFlow::Continue(first) =
+        engine::resolve(&listener, Query::parse(&pkt).unwrap())
+    else {
+        panic!("first query should acquire the single permit");
+    };
+    let std::ops::ControlFlow::Break(rejected) =
+        engine::resolve(&listener, Query::parse(&pkt).unwrap())
+    else {
+        panic!("saturated query should fail inline without spawning");
+    };
+    assert_eq!(rejected[3] & 15, 2);
+    drop(first);
+    let std::ops::ControlFlow::Continue(resumed) =
+        engine::resolve(&listener, Query::parse(&pkt).unwrap())
+    else {
+        panic!("dropping an unpolled query must release its permit");
+    };
+    assert_eq!(resumed.await[3] & 15, 0);
+}

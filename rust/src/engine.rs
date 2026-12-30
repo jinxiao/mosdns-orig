@@ -492,7 +492,7 @@ impl Request {
 pub fn resolve(
     listener: &Arc<Listener>,
     query: Query<'_>,
-) -> ControlFlow<Vec<u8>, impl Future<Output = Vec<u8>> + use<>> {
+) -> ControlFlow<Vec<u8>, impl Future<Output = Vec<u8>> + Send + use<>> {
     resolve_at(listener, query, &listener.entry)
 }
 
@@ -500,7 +500,7 @@ pub fn resolve_at(
     listener: &Arc<Listener>,
     query: Query<'_>,
     rules: &Arc<Vec<Rule>>,
-) -> ControlFlow<Vec<u8>, impl Future<Output = Vec<u8>> + use<>> {
+) -> ControlFlow<Vec<u8>, impl Future<Output = Vec<u8>> + Send + use<>> {
     let deadline = Instant::now() + Duration::from_secs(5);
     let req = if let Some(cache) = crate::config::entry_cache(rules) {
         let partition = crate::edns::Partition::default();
@@ -618,7 +618,13 @@ pub async fn diagnose(
     let q = Arc::new(q.into_owned());
     let result = match req.advance(listener, &q) {
         Break(result) => result,
-        Continue(pending) => req.resume(listener, &q, pending, deadline, false).await,
+        Continue(pending) => {
+            let mut guard = PermitGuard {
+                listener: listener.clone(),
+                held: false,
+            };
+            req.resume(&mut guard, &q, pending, deadline, false).await
+        }
     };
     if result.is_err() {
         req.failed(&q, deadline);
@@ -635,6 +641,35 @@ pub async fn diagnose(
     }
 }
 
+struct PermitGuard {
+    listener: Arc<Listener>,
+    held: bool,
+}
+
+impl PermitGuard {
+    fn acquire(&mut self, background: bool) -> Result<(), ()> {
+        if !background && !self.held {
+            let permit = self.listener.permits.try_acquire().map_err(|_| ())?;
+            permit.forget();
+            self.held = true;
+        }
+        Ok(())
+    }
+
+    fn release(&mut self) {
+        if self.held {
+            self.held = false;
+            self.listener.permits.add_permits(1);
+        }
+    }
+}
+
+impl Drop for PermitGuard {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
 fn drive(
     listener: &Arc<Listener>,
     query: Query<'_>,
@@ -646,14 +681,23 @@ fn drive(
         Break(result) => return Break(req.finish(listener, &query, result, background, deadline)),
         Continue(pending) => pending,
     };
+    if !background {
+        let Ok(permit) = listener.permits.try_acquire() else {
+            return Break(req.finish(listener, &query, Err(()), background, deadline));
+        };
+        permit.forget();
+    }
     // Only suspended queries outlive the receive buffer and need a task and a permit.
+    let mut guard = PermitGuard {
+        listener: listener.clone(),
+        held: !background,
+    };
     let q = Arc::new(query.into_owned());
-    let listener = listener.clone();
     Continue(async move {
         let result = req
-            .resume(&listener, &q, pending, deadline, background)
+            .resume(&mut guard, &q, pending, deadline, background)
             .await;
-        req.finish(&listener, &q, result, background, deadline)
+        req.finish(&guard.listener, &q, result, background, deadline)
     })
 }
 
@@ -765,7 +809,7 @@ impl Request {
 
     async fn resume(
         &mut self,
-        listener: &Arc<Listener>,
+        guard: &mut PermitGuard,
         q: &Arc<Query<'static>>,
         mut pending: Pending,
         deadline: Instant,
@@ -773,12 +817,8 @@ impl Request {
     ) -> Result<(), ()> {
         loop {
             // Lazy refreshes already hold a separate bounded background slot.
-            let Ok(slot) = (!background)
-                .then(|| listener.permits.try_acquire())
-                .transpose()
-            else {
-                return Err(());
-            };
+            guard.acquire(background)?;
+            let listener = &guard.listener;
             if matches!(pending, Pending::Prefer(_) | Pending::Fallback(_))
                 && listener.logger.enabled(Level::Warn)
                 && self.log.is_none()
@@ -861,11 +901,11 @@ impl Request {
                     tokio::time::sleep(delay).await;
                 }
             }
-            drop(slot);
+            guard.release();
             if Instant::now() >= deadline {
                 return Err(());
             }
-            match self.advance(listener, q) {
+            match self.advance(&guard.listener, q) {
                 Break(reply) => return reply,
                 Continue(next) => pending = next,
             }

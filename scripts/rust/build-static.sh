@@ -29,6 +29,8 @@ if (( ${#runner[@]} )); then
     command -v "${runner[0]}" >/dev/null || { echo "Install ${runner[0]} for cross tests" >&2; exit 1; }
 fi
 output=${CARGO_TARGET_DIR:-"$PWD/rust/target"}
+CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-1}" \
+CARGO_PROFILE_RELEASE_STRIP="${CARGO_PROFILE_RELEASE_STRIP:-symbols}" \
 MOSDNS_BUILD_VERSION="$version" cargo build --locked --release \
     --manifest-path rust/Cargo.toml --target-dir "$output" --target "$target" --bin mosdns-rust
 bin="$output/$target/release/mosdns-rust"

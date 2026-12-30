@@ -62,7 +62,13 @@ impl Request {
             }
             let result = match branch.advance(&listener, &q) {
                 Break(result) => result,
-                Continue(pending) => branch.resume(&listener, &q, pending, deadline, true).await,
+                Continue(pending) => {
+                    let mut guard = super::PermitGuard {
+                        listener,
+                        held: false,
+                    };
+                    branch.resume(&mut guard, &q, pending, deadline, true).await
+                }
             };
             if result.is_err() {
                 branch.failed(&q, deadline);
