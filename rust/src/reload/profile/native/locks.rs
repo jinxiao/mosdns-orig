@@ -2,7 +2,7 @@
 use super::*;
 use crate::contention::{Counts, snapshot};
 use pprof::protos::ValueType;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 pub(super) async fn report(uri: Uri) -> Result<Response, StatusCode> {
     let holder = uri.path().ends_with("/mutex");
@@ -12,10 +12,7 @@ pub(super) async fn report(uri: Uri) -> Result<Response, StatusCode> {
         let mut duration_nanos = 0;
         if let Some(duration) = duration {
             let start = Instant::now();
-            if !matches!(
-                cancel.recv_timeout(duration),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ) {
+            if !wait_sample(&cancel, duration) {
                 return Ok(Vec::new());
             }
             let mut end = snapshot(holder);
@@ -36,26 +33,13 @@ pub(super) async fn report(uri: Uri) -> Result<Response, StatusCode> {
         }
     })
     .await?;
-    if text {
-        return Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], bytes).into_response());
-    }
     let filename = match (holder, duration.is_some()) {
         (false, false) => "block",
         (true, false) => "mutex",
         (false, true) => "block-delta",
         (true, true) => "mutex-delta",
     };
-    Ok((
-        [
-            (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
-            (
-                header::CONTENT_DISPOSITION,
-                format!("attachment; filename=\"{filename}\""),
-            ),
-        ],
-        bytes,
-    )
-        .into_response())
+    Ok(report_response(text, filename, bytes))
 }
 
 fn render(counts: &Counts, holder: bool) -> anyhow::Result<Vec<u8>> {
@@ -80,10 +64,7 @@ fn encode(counts: &Counts, duration_nanos: i64) -> anyhow::Result<Profile> {
         sample_type: vec![ValueType { ty: 1, unit: 2 }, ValueType { ty: 3, unit: 4 }],
         period_type: Some(ValueType { ty: 1, unit: 2 }),
         period: 1,
-        time_nanos: SystemTime::now()
-            .duration_since(UNIX_EPOCH)?
-            .as_nanos()
-            .try_into()?,
+        time_nanos: unix_nanos()?,
         duration_nanos,
         ..Profile::default()
     };

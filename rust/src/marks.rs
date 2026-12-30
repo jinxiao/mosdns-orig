@@ -35,10 +35,10 @@ impl From<Vec<u32>> for Marks {
 }
 
 impl Marks {
-    fn contains(&self, mark: &u32) -> bool {
+    fn contains(&self, mark: u32) -> bool {
         match self {
-            Self::Inline { values, len } => values[..*len as usize].contains(mark),
-            Self::Many(set) => set.contains(mark),
+            Self::Inline { values, len } => values[..*len as usize].contains(&mark),
+            Self::Many(set) => set.contains(&mark),
         }
     }
 
@@ -46,7 +46,7 @@ impl Marks {
         match (self, other) {
             (Self::Many(a), Self::Many(b)) => !a.is_disjoint(b),
             (Self::Inline { values, len }, set) | (set, Self::Inline { values, len }) => {
-                values[..*len as usize].iter().any(|v| set.contains(v))
+                values[..*len as usize].iter().any(|&v| set.contains(v))
             }
         }
     }
@@ -59,7 +59,7 @@ impl Marks {
         match other {
             Self::Inline { values, len } => {
                 for &v in &values[..*len as usize] {
-                    if self.contains(&v) {
+                    if self.contains(v) {
                         continue;
                     }
                     match self {
@@ -123,8 +123,8 @@ mod tests {
                     let mut found = false;
                     for n in (0..=4096).chain([u32::MAX]) {
                         let expected = left.contains(&n) || right.contains(&n);
-                        assert_eq!(combined.contains(&n), expected);
-                        assert_eq!(child.contains(&n), expected || extra.contains(&n));
+                        assert_eq!(combined.contains(n), expected);
+                        assert_eq!(child.contains(n), expected || extra.contains(&n));
                         found |= expected && extra.contains(&n);
                     }
                     assert_eq!(combined.intersects(c), found);

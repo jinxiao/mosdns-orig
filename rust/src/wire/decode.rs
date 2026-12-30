@@ -64,12 +64,11 @@ fn retry(data: &[u8]) -> Option<Message> {
                 }
             };
             match u16::from(record.record_type()) {
-                // Exclude all SIG, TKEY and TSIG records from this fallback.
-                24 | 249 | 250 => return None,
                 41 if additional && edns.is_none() => {
                     edns = Some(hickory_proto::op::Edns::from(&record))
                 }
-                41 => return None,
+                // Exclude all SIG, TKEY, TSIG and unexpected/duplicate OPT records.
+                24 | 41 | 249 | 250 => return None,
                 _ => records.push(record),
             }
         }

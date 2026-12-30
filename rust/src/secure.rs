@@ -3,7 +3,7 @@
 use crate::forward::{Exchange, Fault};
 use crate::{dial::Dial, metrics::Socket};
 use crate::{
-    pool::{Lease, Pool},
+    pool::Pool,
     wire::{Query, word},
 };
 use anyhow::{Result, ensure};
@@ -88,24 +88,9 @@ impl Dot {
     }
 
     pub async fn exchange(&self, q: &Query<'_>) -> Exchange {
-        let mut sent = q.upstream();
-        let mut id = word(&sent, 0);
-        if let Some(mut lease) = self.streams.take(&mut id) {
-            sent[..2].copy_from_slice(&id.to_be_bytes());
-            if let Ok(buf) = crate::forward::tcp_exchange(&mut lease.socket, &sent).await {
-                let reply = q.validate(&buf, &sent).ok_or(Fault::Invalid)?;
-                self.streams.put(lease);
-                return Ok(reply);
-            }
-            // Start a replacement stream independently of the stale one.
-            id = rand::random();
-            sent[..2].copy_from_slice(&id.to_be_bytes());
-        }
-        let mut stream = self.connect().await?;
-        let buf = crate::forward::tcp_exchange(&mut stream, &sent).await?;
-        let reply = q.validate(&buf, &sent).ok_or(Fault::Invalid)?;
-        self.streams.put(Lease::stream(stream, id));
-        Ok(reply)
+        let sent = q.upstream();
+        let id = word(&sent, 0);
+        crate::forward::pooled_exchange(&self.streams, || self.connect(), q, sent, id).await
     }
 }
 

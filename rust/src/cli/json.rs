@@ -110,15 +110,7 @@ fn repair_unicode(data: &mut Vec<u8>) -> bool {
         }
     }
     if std::str::from_utf8(data).is_err() {
-        let mut text = String::with_capacity(data.len());
-        for chunk in data.utf8_chunks() {
-            text.push_str(chunk.valid());
-            text.extend(std::iter::repeat_n(
-                char::REPLACEMENT_CHARACTER,
-                chunk.invalid().len(),
-            ));
-        }
-        *data = text.into_bytes();
+        *data = super::replace_invalid(data).into_bytes();
         changed = true;
     }
     changed

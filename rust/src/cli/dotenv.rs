@@ -280,8 +280,8 @@ fn settings(env: Fields, target: &str) -> Result<Value> {
 
 // Go's JSON encoder and Unicode key normalization replace each
 // invalid byte separately, including truncated multi-byte sequences.
-pub(super) fn replace_invalid(bytes: &[u8]) -> String {
-    let mut text = String::new();
+pub fn replace_invalid(bytes: &[u8]) -> String {
+    let mut text = String::with_capacity(bytes.len());
     for chunk in bytes.utf8_chunks() {
         text.push_str(chunk.valid());
         text.extend(std::iter::repeat_n(

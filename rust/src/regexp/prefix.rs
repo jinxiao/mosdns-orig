@@ -729,7 +729,7 @@ impl Program<'_> {
 
 pub(super) fn translate(out: String, markers: &[(usize, u32)]) -> Result<String> {
     match ast::parse::Parser::new().parse(&out) {
-        Ok(ast) => rewrite(out, markers, ast),
+        Ok(ast) => Ok(rewrite(out, markers, ast)),
         Err(e) if matches!(e.kind(), ast::ErrorKind::NestLimitExceeded(_)) => {
             super::depth::on_stack(|| {
                 // Unlike general parsing this visitor descends into
@@ -738,14 +738,14 @@ pub(super) fn translate(out: String, markers: &[(usize, u32)]) -> Result<String>
                     .nest_limit(1024)
                     .build()
                     .parse(&out)?;
-                rewrite(out, markers, ast)
+                Ok(rewrite(out, markers, ast))
             })
         }
         Err(e) => Err(e.into()),
     }
 }
 
-fn rewrite(out: String, markers: &[(usize, u32)], ast: Ast) -> Result<String> {
+fn rewrite(out: String, markers: &[(usize, u32)], ast: Ast) -> String {
     let mut program = Program {
         source: &out,
         sets: Vec::new(),
@@ -758,7 +758,7 @@ fn rewrite(out: String, markers: &[(usize, u32)], ast: Ast) -> Result<String> {
         size: 2,
     };
     if program.visit(&ast, &mut Flags::default()).is_none() || !program.one_pass() {
-        return Ok(out);
+        return out;
     }
     let mut edits = Vec::new();
     for step in program
@@ -771,28 +771,28 @@ fn rewrite(out: String, markers: &[(usize, u32)], ast: Ast) -> Result<String> {
             Step::Char(Rune::Surrogate(_), pos, limits, _) => {
                 edits.push(Edit {
                     pos,
-                    replacement: "�".into(),
+                    replacement: "\u{fffd}".into(),
                 });
                 edits.extend(limits);
             }
-            Step::Char(Rune::Literal(c), ..) if c != '�' => (),
+            Step::Char(Rune::Literal(c), ..) if c != '\u{fffd}' => (),
             _ => break,
         }
     }
     if edits.is_empty() {
-        return Ok(out);
+        return out;
     }
     edits.sort_unstable_by_key(|edit| edit.pos.start);
     let mut start = 0;
     let mut result = String::with_capacity(out.len());
     for edit in edits {
         let Some(prefix) = out.get(start..edit.pos.start) else {
-            return Ok(out);
+            return out;
         };
         result.push_str(prefix);
         result.push_str(&edit.replacement);
         start = edit.pos.end;
     }
     result.push_str(&out[start..]);
-    Ok(result)
+    result
 }

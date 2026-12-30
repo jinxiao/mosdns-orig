@@ -574,25 +574,39 @@ impl Plain {
                 }
             }
         }
-        // Retry a stale connection only on transport failure. A mismatched
-        // answer retires the stream without replaying the query.
-        if let Some(mut lease) = self.streams.take(&mut id) {
-            sent[..2].copy_from_slice(&id.to_be_bytes());
-            if let Ok(buf) = tcp_exchange(&mut lease.socket, &sent).await {
-                let reply = q.validate(&buf, &sent).ok_or(Fault::Invalid)?;
-                self.streams.put(lease);
-                return Ok(reply);
-            }
-            // Start a replacement stream independently of the stale one.
-            id = rand::random();
-            sent[..2].copy_from_slice(&id.to_be_bytes());
-        }
-        let mut stream = Box::pin(self.dial.connect()).await?;
-        let buf = tcp_exchange(&mut stream, &sent).await?;
-        let reply = q.validate(&buf, &sent).ok_or(Fault::Invalid)?;
-        self.streams.put(Lease::stream(stream, id));
-        Ok(reply)
+        pooled_exchange(&self.streams, || Box::pin(self.dial.connect()), q, sent, id).await
     }
+}
+
+pub async fn pooled_exchange<S, Fut>(
+    streams: &Pool<S>,
+    connect: impl FnOnce() -> Fut,
+    q: &Query<'_>,
+    mut sent: Vec<u8>,
+    mut id: u16,
+) -> Exchange
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    Fut: Future<Output = std::io::Result<S>>,
+{
+    // Retry a stale connection only on transport failure. A mismatched
+    // answer retires the stream without replaying the query.
+    if let Some(mut lease) = streams.take(&mut id) {
+        sent[..2].copy_from_slice(&id.to_be_bytes());
+        if let Ok(buf) = tcp_exchange(&mut lease.socket, &sent).await {
+            let reply = q.validate(&buf, &sent).ok_or(Fault::Invalid)?;
+            streams.put(lease);
+            return Ok(reply);
+        }
+        // Start a replacement stream independently of the stale one.
+        id = rand::random();
+        sent[..2].copy_from_slice(&id.to_be_bytes());
+    }
+    let mut stream = connect().await?;
+    let buf = tcp_exchange(&mut stream, &sent).await?;
+    let reply = q.validate(&buf, &sent).ok_or(Fault::Invalid)?;
+    streams.put(Lease::stream(stream, id));
+    Ok(reply)
 }
 
 pub async fn tcp_exchange(

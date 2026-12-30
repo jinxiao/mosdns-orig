@@ -220,7 +220,7 @@ where
     fn poll_job(
         &self,
         idx: usize,
-        cx: &mut std::task::Context<'_>,
+        cx: &std::task::Context<'_>,
     ) -> std::task::Poll<Option<(Peer, F)>> {
         let mut state = self.state.lock().unwrap();
         let PoolState {

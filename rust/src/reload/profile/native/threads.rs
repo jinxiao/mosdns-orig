@@ -1,15 +1,10 @@
 //! Cumulative confirmed thread starts, grouped by role and parent stack.
 use super::*;
 use pprof::protos::ValueType;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::Instant;
 
 pub(super) fn options(uri: &Uri) -> Result<(bool, Option<Duration>), StatusCode> {
-    let debug = uri
-        .query()
-        .unwrap_or_default()
-        .split('&')
-        .find_map(|p| p.strip_prefix("debug="));
-    let text = match debug {
+    let text = match query_param(uri, "debug=") {
         None | Some("0") => false,
         Some("1" | "2") => true,
         _ => return Err(StatusCode::BAD_REQUEST),
@@ -32,10 +27,7 @@ pub(super) async fn snapshot(uri: Uri) -> Result<Response, StatusCode> {
         let start = Instant::now();
         let mut duration_nanos = 0;
         if let Some(duration) = duration {
-            if !matches!(
-                cancel.recv_timeout(duration),
-                Err(mpsc::RecvTimeoutError::Timeout)
-            ) {
+            if !wait_sample(&cancel, duration) {
                 return Ok(Vec::new());
             }
             // Sites are append-only and a slot changes only its count.
@@ -52,10 +44,7 @@ pub(super) async fn snapshot(uri: Uri) -> Result<Response, StatusCode> {
             sample_type: vec![ValueType { ty: 1, unit: 2 }],
             period_type: Some(ValueType { ty: 1, unit: 2 }),
             period: 1,
-            time_nanos: SystemTime::now()
-                .duration_since(UNIX_EPOCH)?
-                .as_nanos()
-                .try_into()?,
+            time_nanos: unix_nanos()?,
             duration_nanos,
             ..Profile::default()
         };
@@ -72,24 +61,12 @@ pub(super) async fn snapshot(uri: Uri) -> Result<Response, StatusCode> {
         }
     })
     .await?;
-    if text {
-        return Ok(([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], bytes).into_response());
-    }
-    Ok((
-        [
-            (header::CONTENT_TYPE, "application/octet-stream"),
-            (
-                header::CONTENT_DISPOSITION,
-                if duration.is_some() {
-                    "attachment; filename=\"threadcreate-delta\""
-                } else {
-                    "attachment; filename=\"threadcreate\""
-                },
-            ),
-        ],
-        bytes,
-    )
-        .into_response())
+    let filename = if duration.is_some() {
+        "threadcreate-delta"
+    } else {
+        "threadcreate"
+    };
+    Ok(report_response(text, filename, bytes))
 }
 
 // Locations and functions are assigned dense one-based IDs by fill_stacks.

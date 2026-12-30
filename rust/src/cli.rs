@@ -7,6 +7,7 @@ mod arguments;
 pub(crate) use arguments::config_diagnostic;
 mod complete;
 mod dotenv;
+pub use dotenv::replace_invalid;
 mod help;
 mod json;
 mod service;

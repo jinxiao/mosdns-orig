@@ -460,7 +460,7 @@ mod tests {
         assert_eq!(word(&short, 6), 1);
         assert_ne!(short[2] & 2, 0);
         assert!(short.ends_with(b"\0\x05\0\x5c\0\x01a"));
-        let mut ad = reply.clone();
+        let mut ad = reply;
         ad[3] |= 0x20;
         assert!(snapshot(&ad).is_none());
         let mut client = raw.to_vec();

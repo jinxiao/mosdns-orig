@@ -20,12 +20,7 @@ pub(super) async fn snapshot(
     axum::Extension(workers): axum::Extension<Workers>,
     uri: Uri,
 ) -> Result<Response, StatusCode> {
-    let text = match uri
-        .query()
-        .unwrap_or_default()
-        .split('&')
-        .find_map(|p| p.strip_prefix("debug="))
-    {
+    let text = match query_param(&uri, "debug=") {
         None | Some("0") => false,
         Some("1" | "2") => true,
         _ => return Err(StatusCode::BAD_REQUEST),
@@ -70,7 +65,7 @@ pub(super) async fn snapshot(
     check_deadline(deadline)?;
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        if text {
+        let bytes = if text {
             let mut bytes = Vec::new();
             for (worker, dump) in dumps {
                 for task in dump.tasks().iter() {
@@ -86,22 +81,11 @@ pub(super) async fn snapshot(
                     }
                 }
             }
-            return Ok(
-                ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], bytes).into_response(),
-            );
-        }
-        let bytes = encode(dumps)?;
-        Ok((
-            [
-                (header::CONTENT_TYPE, "application/octet-stream"),
-                (
-                    header::CONTENT_DISPOSITION,
-                    "attachment; filename=\"goroutine\"",
-                ),
-            ],
-            bytes,
-        )
-            .into_response())
+            bytes
+        } else {
+            encode(dumps)?
+        };
+        Ok(report_response(text, "goroutine", bytes))
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
@@ -181,11 +165,7 @@ fn encode(dumps: Vec<(usize, Dump)>) -> Result<Vec<u8>, StatusCode> {
     if profile.encoded_len() > MAX_BYTES {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-    encoder
-        .write_all(&profile.encode_to_vec())
-        .and_then(|()| encoder.finish())
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    compressed(&profile).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 #[tokio::test(start_paused = true)]

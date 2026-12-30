@@ -79,17 +79,7 @@ impl Expression {
             Operator::Contains(values) => path
                 .utf8_chunks()
                 .any(|chunk| values.iter().any(|v| chunk.valid().contains(v))),
-            Operator::Regex(re) => {
-                let mut text = String::with_capacity(path.len());
-                for chunk in path.utf8_chunks() {
-                    text.push_str(chunk.valid());
-                    text.extend(std::iter::repeat_n(
-                        char::REPLACEMENT_CHARACTER,
-                        chunk.invalid().len(),
-                    ));
-                }
-                re.is_match(&text)
-            }
+            Operator::Regex(re) => re.is_match(&crate::cli::replace_invalid(path)),
         }
     }
 }

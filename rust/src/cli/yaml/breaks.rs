@@ -104,13 +104,7 @@ pub(super) fn normalize<'a>(data: &'a str, budget: &serde_saphyr::Budget) -> Res
         return Ok(data.into());
     }
     let input = block_comments(mask_continuations(data), budget);
-    let mut edits = Edits {
-        data,
-        output: String::new(),
-        last: 0,
-        bytes: budget.max_total_scalar_bytes,
-        markers: Vec::new(),
-    };
+    let mut edits = Edits::new(data, budget);
     let mut depth = 0;
     for item in parser(&input).take(budget.max_events) {
         let Ok((event, span)) = item else { break };

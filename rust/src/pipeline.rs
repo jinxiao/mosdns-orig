@@ -148,7 +148,7 @@ impl Pipeline {
                 Ok(Err(fault)) if reservation.fresh => return Err(fault),
                 Err(_) if reservation.fresh => return Err(Fault::Other),
                 Ok(Err(fault)) => failure = fault,
-                Err(_) => continue,
+                Err(_) => {}
             }
         }
         Err(failure)
@@ -271,7 +271,7 @@ async fn pump(
                 }
             }
             tokio::select! {
-                _ = notify.notified() => continue,
+                _ = notify.notified() => {}
                 result = &mut read => {
                     let data = result?;
                     if let Some(job) = pending.remove(&word(&data, 0)) {

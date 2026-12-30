@@ -154,7 +154,17 @@ struct Edits<'a> {
     markers: Vec<usize>,
 }
 
-impl Edits<'_> {
+impl<'a> Edits<'a> {
+    fn new(data: &'a str, budget: &serde_saphyr::Budget) -> Self {
+        Self {
+            data,
+            output: String::new(),
+            last: 0,
+            bytes: budget.max_total_scalar_bytes,
+            markers: Vec::new(),
+        }
+    }
+
     // Spanned keys refer to their definition in the normalized input,
     // including those replayed through a mapping alias.
     fn position(&self, span: Span) -> Result<usize> {
@@ -423,13 +433,7 @@ pub(super) fn parse(data: &str, target: &str) -> Result<Value> {
     let layout = breaks::layout(&quoted, &budget)?;
     let indented = indent::normalize(&layout, &budget)?;
     let data = indented.as_ref();
-    let mut edits = Edits {
-        data,
-        output: String::new(),
-        last: 0,
-        bytes: budget.max_total_scalar_bytes,
-        markers: Vec::new(),
-    };
+    let mut edits = Edits::new(data, &budget);
     let mut keys = value::KeyInfo::default();
     let mut end = data.len();
     let mut aliases = 0;

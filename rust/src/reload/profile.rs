@@ -106,21 +106,39 @@ async fn index(mode: super::Profile) -> Html<String> {
     ))
 }
 
-async fn cmdline() -> Response {
-    use std::os::unix::ffi::OsStringExt;
-    let parts: Vec<_> = std::env::args_os().map(OsStringExt::into_vec).collect();
+fn text_response(bytes: Vec<u8>) -> Response {
+    ([(header::CONTENT_TYPE, "text/plain; charset=utf-8")], bytes).into_response()
+}
+
+fn attachment(content_type: &'static str, filename: &str, bytes: Vec<u8>) -> Response {
     (
-        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
-        parts.join(&0),
+        [
+            (header::CONTENT_TYPE, content_type.to_owned()),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{filename}\""),
+            ),
+        ],
+        bytes,
     )
         .into_response()
 }
 
-fn seconds(uri: &Uri) -> Option<&str> {
+fn query_param<'a>(uri: &'a Uri, prefix: &str) -> Option<&'a str> {
     uri.query()
         .unwrap_or_default()
         .split('&')
-        .find_map(|pair| pair.strip_prefix("seconds="))
+        .find_map(|pair| pair.strip_prefix(prefix))
+}
+
+async fn cmdline() -> Response {
+    use std::os::unix::ffi::OsStringExt;
+    let parts: Vec<_> = std::env::args_os().map(OsStringExt::into_vec).collect();
+    text_response(parts.join(&0))
+}
+
+fn seconds(uri: &Uri) -> Option<&str> {
+    query_param(uri, "seconds=")
 }
 
 async fn capture(
@@ -149,33 +167,13 @@ async fn trace(
         .map(Duration::from_secs_f64)
         .filter(|d| !d.is_zero())
         .ok_or(StatusCode::BAD_REQUEST)?;
-    let format = uri
-        .query()
-        .unwrap_or_default()
-        .split('&')
-        .find_map(|arg| arg.strip_prefix("format="));
-    let (go, content_type, disposition) = match format {
-        None | Some("go") => (
-            true,
-            "application/octet-stream",
-            "attachment; filename=\"trace\"",
-        ),
-        Some("chrome") => (
-            false,
-            "application/json",
-            "attachment; filename=\"trace.json\"",
-        ),
+    let (go, content_type, filename) = match query_param(&uri, "format=") {
+        None | Some("go") => (true, "application/octet-stream", "trace"),
+        Some("chrome") => (false, "application/json", "trace.json"),
         _ => return Err(StatusCode::BAD_REQUEST),
     };
     let bytes = capture(move |cancel| worker_trace(duration, cancel, workers, go)).await?;
-    Ok((
-        [
-            (header::CONTENT_TYPE, content_type),
-            (header::CONTENT_DISPOSITION, disposition),
-        ],
-        bytes,
-    )
-        .into_response())
+    Ok(attachment(content_type, filename, bytes))
 }
 
 fn worker_trace(

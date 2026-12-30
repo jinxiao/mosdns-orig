@@ -129,12 +129,11 @@ impl Line {
         for b in bytes {
             match &mut self.state {
                 State::Method if *b == b' ' => self.state = State::Target(0),
-                State::Method => (),
                 State::Target(_) | State::OtherTarget if *b == b' ' => {
                     self.state = State::Version(0)
                 }
                 State::Target(0) if *b != b'/' => self.state = State::OtherTarget,
-                State::OtherTarget => (),
+                State::Method | State::OtherTarget => (),
                 State::Version(8) if *b == b'\r' => self.state = State::Cr,
                 State::Version(8) | State::Cr if *b == b'\n' => self.state = State::Done,
                 State::Version(n) if *n < 8 => {

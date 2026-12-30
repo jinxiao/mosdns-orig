@@ -61,21 +61,15 @@ async fn heap_snapshot(cumulative: bool) -> Result<Response, StatusCode> {
         )
             .into_response());
     }
-    Ok((
-        [
-            (header::CONTENT_TYPE, "application/octet-stream"),
-            (
-                header::CONTENT_DISPOSITION,
-                if cumulative {
-                    "attachment; filename=\"allocs.pb.gz\""
-                } else {
-                    "attachment; filename=\"heap.pb.gz\""
-                },
-            ),
-        ],
+    Ok(attachment(
+        "application/octet-stream",
+        if cumulative {
+            "allocs.pb.gz"
+        } else {
+            "heap.pb.gz"
+        },
         bytes,
-    )
-        .into_response())
+    ))
 }
 
 async fn symbol(State(symbols): State<Symbols>, uri: Uri) -> String {
@@ -108,17 +102,29 @@ async fn cpu(State(symbols): State<Symbols>, uri: Uri) -> Result<Response, Statu
         return Err(StatusCode::CONFLICT);
     }
     let bytes = capture(move |cancel| collect(duration, cancel, symbols)).await?;
-    Ok((
-        [
-            (header::CONTENT_TYPE, "application/octet-stream"),
-            (
-                header::CONTENT_DISPOSITION,
-                "attachment; filename=\"profile\"",
-            ),
-        ],
-        bytes,
+    Ok(attachment("application/octet-stream", "profile", bytes))
+}
+
+fn wait_sample(cancel: &mpsc::Receiver<()>, duration: Duration) -> bool {
+    matches!(
+        cancel.recv_timeout(duration),
+        Err(mpsc::RecvTimeoutError::Timeout)
     )
-        .into_response())
+}
+
+fn unix_nanos() -> anyhow::Result<i64> {
+    Ok(std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_nanos()
+        .try_into()?)
+}
+
+fn report_response(text: bool, filename: &str, bytes: Vec<u8>) -> Response {
+    if text {
+        text_response(bytes)
+    } else {
+        attachment("application/octet-stream", filename, bytes)
+    }
 }
 
 fn collect(
@@ -138,10 +144,7 @@ fn collect(
             "vdso",
         ])
         .build()?;
-    if !matches!(
-        cancel.recv_timeout(duration),
-        Err(mpsc::RecvTimeoutError::Timeout)
-    ) {
+    if !wait_sample(&cancel, duration) {
         return Ok(Vec::new());
     }
     // Stop SIGPROF before symbol resolution, which takes allocator and

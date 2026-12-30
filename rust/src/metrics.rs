@@ -297,32 +297,45 @@ impl Drop for Connection {
 // counters only when diagnostics are requested, never per packet.
 pub type Workers = Arc<[std::sync::OnceLock<tokio::runtime::Handle>]>;
 
+pub(super) fn new_family(name: &str, kind: MetricType, help: &str) -> MetricFamily {
+    let mut family = MetricFamily::new();
+    family.set_name(name.to_owned());
+    family.set_help(help.to_owned());
+    family.set_type(kind);
+    family
+}
+
+pub(super) fn set_metric_value(
+    metric: &mut prometheus::proto::Metric,
+    kind: MetricType,
+    value: f64,
+) {
+    use prometheus::proto::{Counter, Gauge};
+    if kind == MetricType::COUNTER {
+        let mut counter = Counter::new();
+        counter.set_value(value);
+        metric.set_counter(counter);
+    } else {
+        let mut gauge = Gauge::new();
+        gauge.set_value(value);
+        metric.set_gauge(gauge);
+    }
+}
+
 fn worker_metrics(workers: &Workers, families: &mut Vec<MetricFamily>) {
-    use prometheus::proto::{Counter, Gauge, LabelPair, Metric};
+    use prometheus::proto::{LabelPair, Metric};
     let mut series = |name: &str,
                       kind: MetricType,
                       help: &str,
                       get: fn(&tokio::runtime::RuntimeMetrics) -> f64| {
-        let mut family = MetricFamily::new();
-        family.set_name(name.to_owned());
-        family.set_help(help.to_owned());
-        family.set_type(kind);
+        let mut family = new_family(name, kind, help);
         for (index, worker) in workers.iter().enumerate() {
             if let Some(handle) = worker.get() {
                 let mut label = LabelPair::new();
                 label.set_name("worker".into());
                 label.set_value(index.to_string());
                 let mut metric = Metric::from_label(vec![label]);
-                let value = get(&handle.metrics());
-                if kind == MetricType::COUNTER {
-                    let mut counter = Counter::new();
-                    counter.set_value(value);
-                    metric.set_counter(counter);
-                } else {
-                    let mut gauge = Gauge::new();
-                    gauge.set_value(value);
-                    metric.set_gauge(gauge);
-                }
+                set_metric_value(&mut metric, kind, get(&handle.metrics()));
                 family.metric.push(metric);
             }
         }

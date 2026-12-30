@@ -381,14 +381,15 @@ fn ordinary_additional(packet: &[u8], end: usize, allow_trailing: bool) -> Optio
     let record = rr.to_record::<ZoneRecordData<_, _>>().ok()??;
     // Transparent data must be relocatable or opaque to the reference decoder.
     let opaque = matches!(record.data(), ZoneRecordData::Unknown(_));
-    let mut normalized = None;
-    if opaque
+    let normalized = if opaque
         && kind != 24
         && !opaque_type(kind)
         && let Cow::Owned(bytes) = extra::normalize(kind, data)?
     {
-        normalized = Some(bytes);
-    }
+        Some(bytes)
+    } else {
+        None
+    };
     // These RDATA formats have no DNS name compression. Without an
     // owner pointer the validated record is already safe to move, so
     // local answers can keep borrowing even large opaque payloads.

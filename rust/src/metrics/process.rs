@@ -4,7 +4,7 @@ use procfs::{
     process::{LimitValue, Process},
 };
 use prometheus::proto::{
-    Counter, Gauge, Metric, MetricFamily,
+    Metric, MetricFamily,
     MetricType::{COUNTER, GAUGE},
 };
 use std::fs;
@@ -47,20 +47,9 @@ pub(super) fn append(families: &mut Vec<MetricFamily>) {
     };
     let start = families.len();
     let mut sample = |name: &str, kind, help: &str, value| {
-        let mut family = MetricFamily::new();
-        family.set_name(name.into());
-        family.set_help(help.into());
-        family.set_type(kind);
+        let mut family = super::new_family(name, kind, help);
         let mut metric = Metric::new();
-        if kind == COUNTER {
-            let mut counter = Counter::new();
-            counter.set_value(value);
-            metric.set_counter(counter);
-        } else {
-            let mut gauge = Gauge::new();
-            gauge.set_value(value);
-            metric.set_gauge(gauge);
-        }
+        super::set_metric_value(&mut metric, kind, value);
         family.metric.push(metric);
         families.push(family);
     };
