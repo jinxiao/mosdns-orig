@@ -239,42 +239,52 @@ impl Cache {
     pub fn lookup(&self, q: &Query, partition: Partition) -> Option<Hit> {
         let mut buf = [0; 278];
         let key = q.cache_key(&mut buf, partition)?;
-        let mut shard = self.shard(key).lock().unwrap();
-        let entry = shard.get_mut(key)?;
-        let age = entry.saved.elapsed();
-        if age >= Duration::from_nanos(entry.retain_ns) {
-            shard.pop(key);
-            return None;
-        }
-        let age = age.as_secs();
-        let stale = age >= u64::from(entry.wire.lifetime);
-        // Only the first stale reader claims a refresh. Dropping the ticket
-        // (including on failure or cancellation) allows another attempt.
-        let refresh = if stale && entry.refresh.strong_count() == 0 {
-            let mut keys = self.updating.lock().unwrap();
-            if keys.contains(key) {
-                None
-            } else {
-                let key: Arc<[u8]> = key.into();
-                keys.insert(key.clone());
-                let ticket = Arc::new(Ticket {
-                    key,
-                    updating: self.updating.clone(),
-                });
-                entry.refresh = Arc::downgrade(&ticket);
-                Some(ticket)
+        let (wire, age, stale, refresh, scope, spellings) = {
+            let mut shard = self.shard(key).lock().unwrap();
+            let entry = shard.get_mut(key)?;
+            let age = entry.saved.elapsed();
+            if age >= Duration::from_nanos(entry.retain_ns) {
+                shard.pop(key);
+                return None;
             }
-        } else {
-            None
+            let age = age.as_secs();
+            let stale = age >= u64::from(entry.wire.lifetime);
+            // Only the first stale reader claims a refresh. Dropping the ticket
+            // (including on failure or cancellation) allows another attempt.
+            let refresh = if stale && entry.refresh.strong_count() == 0 {
+                let mut keys = self.updating.lock().unwrap();
+                if keys.contains(key) {
+                    None
+                } else {
+                    let key: Arc<[u8]> = key.into();
+                    keys.insert(key.clone());
+                    let ticket = Arc::new(Ticket {
+                        key,
+                        updating: self.updating.clone(),
+                    });
+                    entry.refresh = Arc::downgrade(&ticket);
+                    Some(ticket)
+                }
+            } else {
+                None
+            };
+            (
+                entry.wire.clone(),
+                age,
+                stale,
+                refresh,
+                entry.scope.clone(),
+                entry.spellings.clone(),
+            )
         };
-        let message = entry.wire.message();
+        let message = wire.message();
         let mut out = Vec::with_capacity(message.len() + 11);
         out.extend_from_slice(message);
         q.cache_opt(&mut out);
         // No record has aged in the first second. Lazy entries still
         // require their synthetic TTL even if loaded already expired.
         if age != 0 || stale {
-            for pos in entry.wire.positions() {
+            for pos in wire.positions() {
                 let v = if stale {
                     5
                 } else {
@@ -287,8 +297,8 @@ impl Cache {
             stale,
             data: out,
             refresh,
-            scope: entry.scope.clone(),
-            spellings: entry.spellings.clone(),
+            scope,
+            spellings,
         })
     }
     #[cfg(test)]

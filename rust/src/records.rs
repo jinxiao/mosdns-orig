@@ -335,6 +335,109 @@ pub fn any_ip(data: &[u8], mut accept: impl FnMut(std::net::IpAddr) -> bool) -> 
     false
 }
 
+fn cname_target<'b>(
+    data: &[u8],
+    start: usize,
+    end: usize,
+    buf: &'b mut [u8; 255],
+) -> Option<std::borrow::Cow<'b, str>> {
+    let mut pos = start;
+    let mut wire_len = 0usize;
+    let mut pointers = 0usize;
+    let mut consumed_end = None;
+    let mut used = 0usize;
+    let mut escaped: Option<String> = None;
+    loop {
+        match *data.get(pos)? {
+            0 => {
+                if consumed_end.unwrap_or(pos + 1) != end {
+                    return None;
+                }
+                return Some(match escaped {
+                    Some(s) => std::borrow::Cow::Owned(s),
+                    None => std::borrow::Cow::Borrowed(std::str::from_utf8(&buf[..used]).ok()?),
+                });
+            }
+            n @ 1..=63 => {
+                let len = usize::from(n);
+                let next = pos + 1 + len;
+                let label = data.get(pos + 1..next)?;
+                wire_len += 1 + len;
+                if wire_len >= 255 {
+                    return None;
+                }
+                if let Some(out) = &mut escaped {
+                    crate::wire::push_label(out, label);
+                } else if label
+                    .iter()
+                    .any(|&b| !b.is_ascii_graphic() || crate::wire::special(b))
+                {
+                    let mut out = String::with_capacity(used + len + 8);
+                    if used != 0 {
+                        out.push_str(std::str::from_utf8(&buf[..used]).ok()?);
+                    }
+                    crate::wire::push_label(&mut out, label);
+                    escaped = Some(out);
+                } else {
+                    if used != 0 {
+                        buf[used] = b'.';
+                        used += 1;
+                    }
+                    buf[used..used + len].copy_from_slice(label);
+                    buf[used..used + len].make_ascii_lowercase();
+                    used += len;
+                }
+                pos = next;
+            }
+            b @ 192..=255 => {
+                let low = *data.get(pos + 1)?;
+                pointers += 1;
+                if pointers > 126 {
+                    return None;
+                }
+                consumed_end.get_or_insert(pos + 2);
+                pos = usize::from(u16::from_be_bytes([b & 63, low]));
+            }
+            _ => return None,
+        }
+    }
+}
+
+pub fn any_cname(
+    data: &[u8],
+    aliases: &crate::redirect::Aliases,
+    mut accept: impl FnMut(&str) -> bool,
+) -> bool {
+    if data.len() < 12 || word(data, 6) == 0 {
+        return false;
+    }
+    let Some(mut cursor) = Cursor::new(data, true) else {
+        return false;
+    };
+    let mut buf = [0u8; 255];
+    let mut index = 0usize;
+    while let Some(record) = cursor.next(data) {
+        let i = index;
+        index += 1;
+        if record.kind != 5 {
+            continue;
+        }
+        if let Some(text) = aliases.get(i) {
+            if accept(text) {
+                return true;
+            }
+            continue;
+        }
+        let Some(target) = cname_target(data, record.ttl + 6, cursor.pos, &mut buf) else {
+            return false;
+        };
+        if accept(target.as_ref()) {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn visit_addresses(data: &mut [u8], mut visit: impl FnMut(std::net::IpAddr, &mut u32)) {
     let Some(mut cursor) = Cursor::new(data, true) else {
         return;

@@ -1,9 +1,9 @@
 //! Translate Go regexp escapes once, when a policy or rule file is loaded.
 //! Search and capture-free set matching still use Rust's regex automata.
 use anyhow::{Result, ensure};
+use hashbrown::HashSet;
 use regex_automata::{Input, MatchKind, PatternSet, meta::Regex, nfa::thompson::WhichCaptures};
 use regex_syntax::hir::{Hir, HirKind, Look};
-use std::collections::HashSet;
 mod depth;
 mod prefix;
 #[cfg(test)]
@@ -76,11 +76,11 @@ pub fn compile(patterns: impl IntoIterator<Item = impl AsRef<str>>) -> Result<Pa
     compile_set(patterns, None)
 }
 
-pub fn compile_domains(patterns: Vec<String>, full: &mut HashSet<String>) -> Result<Patterns> {
+pub fn compile_domains(patterns: Vec<String>, full: &mut HashSet<Box<str>>) -> Result<Patterns> {
     compile_set(patterns, Some(full))
 }
 
-fn exact_name(hir: &Hir) -> Option<String> {
+fn exact_name(hir: &Hir) -> Option<Box<str>> {
     // HIR distinguishes text anchors from line anchors and resolves
     // escapes, alternatives and flags before indexing.
     let HirKind::Concat(parts) = hir.kind() else {
@@ -92,7 +92,7 @@ fn exact_name(hir: &Hir) -> Option<String> {
     match (start.kind(), text.kind(), end.kind()) {
         (HirKind::Look(Look::Start), HirKind::Literal(bytes), HirKind::Look(Look::End)) => {
             // Never lowercase a case-sensitive literal or trim a final dot.
-            Some(std::str::from_utf8(&bytes.0).ok()?.to_owned())
+            Some(Box::from(std::str::from_utf8(&bytes.0).ok()?))
         }
         _ => None,
     }
@@ -100,7 +100,7 @@ fn exact_name(hir: &Hir) -> Option<String> {
 
 fn compile_set(
     patterns: impl IntoIterator<Item = impl AsRef<str>>,
-    mut full: Option<&mut HashSet<String>>,
+    mut full: Option<&mut HashSet<Box<str>>>,
 ) -> Result<Patterns> {
     let mut budget = MAX_EXPANSION;
     let mut expressions = Vec::new();
@@ -828,7 +828,7 @@ mod tests {
         assert_eq!(
             full,
             ["A.test", "q.test", "x+y.test", "end."]
-                .map(String::from)
+                .map(Box::<str>::from)
                 .into()
         );
         for name in [

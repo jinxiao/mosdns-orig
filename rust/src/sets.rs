@@ -10,11 +10,12 @@ use crate::{
 };
 use aho_corasick::AhoCorasick;
 use anyhow::{Context, Result, bail, ensure};
-use hickory_proto::rr::RData;
+use hashbrown::HashSet;
 use ipnet::IpNet;
 use serde::Deserialize;
 use std::{
-    collections::{HashMap, HashSet},
+    borrow::Cow,
+    collections::HashMap,
     fs,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     sync::Arc,
@@ -64,25 +65,33 @@ pub fn lines(paths: &[String], mut add: impl FnMut(&str) -> Result<()>) -> Resul
 #[derive(Default)]
 struct Builder {
     check: bool,
-    full: HashSet<String>,
-    domains: HashSet<String>,
+    full: HashSet<Box<str>>,
+    domains: HashSet<Box<str>>,
     keywords: Vec<String>,
     regex: Vec<String>,
 }
 
-pub fn normalized(raw: &str) -> String {
-    lower(raw.strip_suffix('.').unwrap_or(raw)).into_owned()
+fn normalized_cow(raw: &str) -> Cow<'_, str> {
+    lower(raw.strip_suffix('.').unwrap_or(raw))
 }
 
-pub fn domain_key(raw: &str) -> String {
+fn domain_key_cow(raw: &str) -> Cow<'_, str> {
     // Go normalizes once, then the reverse label scanner trims one more
     // trailing dot. A remaining empty label must not become a wildcard.
     let name = raw.strip_suffix('.').unwrap_or(raw);
     let name = name.strip_suffix('.').unwrap_or(name);
     if name == "." {
-        return name.to_owned();
+        return Cow::Borrowed(name);
     }
-    lower(name.strip_prefix('.').unwrap_or(name)).into_owned()
+    lower(name.strip_prefix('.').unwrap_or(name))
+}
+
+pub fn normalized(raw: &str) -> String {
+    normalized_cow(raw).into_owned()
+}
+
+pub fn domain_key(raw: &str) -> String {
+    domain_key_cow(raw).into_owned()
 }
 
 // Go's MixMatcher uses the plugin default when the kind is absent
@@ -102,10 +111,16 @@ impl Builder {
             // checks never query it. Still compile keywords and regexps.
             "domain" | "full" if self.check => {}
             "domain" => {
-                self.domains.insert(domain_key(raw));
+                let key = domain_key_cow(raw);
+                if !self.domains.contains(key.as_ref()) {
+                    self.domains.insert(Box::from(key.as_ref()));
+                }
             }
             "full" => {
-                self.full.insert(normalized(raw));
+                let key = normalized_cow(raw);
+                if !self.full.contains(key.as_ref()) {
+                    self.full.insert(Box::from(key.as_ref()));
+                }
             }
             "keyword" => self.keywords.push(normalized(raw)),
             "regexp" => self.regex.push(raw.to_owned()),
@@ -120,8 +135,8 @@ impl Builder {
 }
 
 struct Domains {
-    full: HashSet<String>,
-    domains: HashSet<String>,
+    full: HashSet<Box<str>>,
+    domains: HashSet<Box<str>>,
     keywords: Option<AhoCorasick>,
     regex: Patterns,
 }
@@ -138,7 +153,7 @@ pub fn suffixes(name: &str) -> impl Iterator<Item = &str> {
 
 impl Domains {
     fn matches(&self, name: &str) -> bool {
-        if self.full.contains(name)
+        if (!self.full.is_empty() && self.full.contains(name))
             || (!self.domains.is_empty() && suffixes(name).any(|s| self.domains.contains(s)))
         {
             return true;
@@ -150,20 +165,39 @@ impl Domains {
 pub struct Names(Vec<Arc<Snapshot<Domains>>>);
 pub struct Networks(Vec<Arc<Snapshot<IpIndex>>>);
 
+const V4_MAPPED_START: u128 = 0x0000_0000_0000_0000_0000_ffff_0000_0000;
+const V4_MAPPED_END: u128 = 0x0000_0000_0000_0000_0000_ffff_ffff_ffff;
+
 struct IpIndex {
-    text: Vec<IpNet>,
-    geo: Vec<IpNet>,
+    v4: Vec<(u32, u32)>,
+    v6: Vec<(u128, u128)>,
 }
 
-fn aggregate(nets: Vec<IpNet>) -> Vec<IpNet> {
-    let mut index = IpNet::aggregate(&nets);
-    index.sort_unstable_by_key(|net| net.network());
-    index
+fn merge_ranges<T: Ord + Copy>(
+    mut ranges: Vec<(T, T)>,
+    max: T,
+    succ: impl Fn(T) -> T,
+) -> Vec<(T, T)> {
+    ranges.sort_unstable_by_key(|&(start, _)| start);
+    let mut merged: Vec<(T, T)> = Vec::new();
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut()
+            && (last.1 == max || start <= succ(last.1))
+        {
+            if end > last.1 {
+                last.1 = end;
+            }
+        } else {
+            merged.push((start, end));
+        }
+    }
+    merged.shrink_to_fit();
+    merged
 }
 
-fn contains(index: &[IpNet], ip: IpAddr) -> bool {
-    let n = index.partition_point(|net| net.network() <= ip);
-    n != 0 && index[n - 1].contains(&ip)
+fn contains_range<T: Ord + Copy>(ranges: &[(T, T)], value: T) -> bool {
+    let n = ranges.partition_point(|&(start, _)| start <= value);
+    n != 0 && value <= ranges[n - 1].1
 }
 
 #[derive(Default)]
@@ -308,41 +342,60 @@ impl Sets {
         };
         let check = self.check;
         group.push(registry.register(tag, opts, files, move || {
-            let mut nets = Vec::new();
-            let mut add = |value: &str| -> Result<()> {
+            let mut v4 = Vec::new();
+            let mut v6 = Vec::new();
+            let mut add_text = |value: &str| -> Result<()> {
                 let net = if value.contains('/') {
                     value.parse::<IpNet>()?
                 } else {
                     IpNet::from(value.parse::<IpAddr>()?)
                 };
-                // Text lists in Go use IPv4-mapped IPv6. GeoIP keeps address
-                // families separate, even for a catch-all IPv6 prefix.
-                let net = match net {
-                    IpNet::V4(v4) => {
-                        IpNet::new(v4.addr().to_ipv6_mapped().into(), v4.prefix_len() + 96)?
+                if check {
+                    return Ok(());
+                }
+                // Text lists in Go use IPv4-mapped IPv6, so an IPv6 text prefix
+                // overlapping ::ffff:0:0/96 (including ::/0) also matches IPv4.
+                match net {
+                    IpNet::V4(net) => {
+                        v4.push((u32::from(net.network()), u32::from(net.broadcast())));
                     }
-                    IpNet::V6(_) => net,
-                };
-                nets.push(net.trunc());
+                    IpNet::V6(net) => {
+                        let start = u128::from(net.network());
+                        let end = u128::from(net.broadcast());
+                        if start <= V4_MAPPED_END && end >= V4_MAPPED_START {
+                            let lo = (start.max(V4_MAPPED_START) - V4_MAPPED_START) as u32;
+                            let hi = (end.min(V4_MAPPED_END) - V4_MAPPED_START) as u32;
+                            v4.push((lo, hi));
+                        }
+                        v6.push((start, end));
+                    }
+                }
                 Ok(())
             };
             for ip in &args.ips {
-                add(ip)?;
+                add_text(ip)?;
             }
             lines(&args.files, |line| {
-                add(line.split_whitespace().next().unwrap())
+                add_text(line.split_whitespace().next().unwrap())
             })?;
-            let mut geo = Vec::new();
             for src in &args.geoip {
                 src.networks(|net| {
                     if !check {
-                        geo.push(net);
+                        // GeoIP keeps address families separate, even for a catch-all IPv6 prefix.
+                        match net {
+                            IpNet::V4(net) => {
+                                v4.push((u32::from(net.network()), u32::from(net.broadcast())));
+                            }
+                            IpNet::V6(net) => {
+                                v6.push((u128::from(net.network()), u128::from(net.broadcast())));
+                            }
+                        }
                     }
                 })?;
             }
             Ok(IpIndex {
-                text: aggregate(nets),
-                geo: aggregate(geo),
+                v4: merge_ranges(v4, u32::MAX, |n| n + 1),
+                v6: merge_ranges(v6, u128::MAX, |n| n + 1),
             })
         })?);
         Ok(Networks(group))
@@ -389,36 +442,26 @@ impl Names {
     }
 
     pub fn cname(&self, data: &[u8], aliases: &crate::redirect::Aliases) -> bool {
-        crate::wire::decode_message(data).is_ok_and(|msg| {
-            msg.answers().iter().enumerate().any(|(i, r)| {
-                if let RData::CNAME(name) = r.data() {
-                    if let Some(text) = aliases.get(i) {
-                        return self.matches(text);
-                    }
-                    let mut target = String::new();
-                    for label in name.iter() {
-                        crate::wire::push_label(&mut target, label);
-                    }
-                    self.matches(&target)
-                } else {
-                    false
-                }
-            })
-        })
+        records::any_cname(data, aliases, |target| self.matches(target))
     }
 }
 
 impl Networks {
     pub fn matches(&self, ip: IpAddr) -> bool {
-        let mapped = match ip {
-            IpAddr::V4(v4) => v4.to_ipv6_mapped().into(),
-            other => other,
-        };
-        self.0.iter().any(|set| {
-            set.with(|index| {
-                contains(&index.text, mapped) || contains(&index.geo, ip.to_canonical())
-            })
-        })
+        match ip.to_canonical() {
+            IpAddr::V4(v4) => {
+                let value = u32::from(v4);
+                self.0
+                    .iter()
+                    .any(|set| set.with(|index| contains_range(&index.v4, value)))
+            }
+            IpAddr::V6(v6) => {
+                let value = u128::from(v6);
+                self.0
+                    .iter()
+                    .any(|set| set.with(|index| contains_range(&index.v6, value)))
+            }
+        }
     }
 
     pub fn response(&self, data: &[u8]) -> bool {
@@ -501,5 +544,145 @@ mod tests {
             assert_eq!(names.matches("a.y"), !check);
             assert!(Sets::new(check).domains(&["full:x", "regexp:("]).is_err());
         }
+    }
+
+    #[test]
+    fn split_ip_index_matches_ipv4_ipv6_and_mapped_prefixes() {
+        let sets = Sets::new(false);
+        let nets = sets
+            .ips(&[
+                "192.0.2.0/25",
+                "192.0.2.128/25",
+                "::ffff:10.0.0.0/104",
+                "2001:db8::/32",
+                "255.255.255.255/32",
+            ])
+            .unwrap();
+        for addr in [
+            "192.0.2.0",
+            "192.0.2.127",
+            "192.0.2.128",
+            "192.0.2.255",
+            "::ffff:192.0.2.42",
+            "10.1.2.3",
+            "::ffff:10.255.255.255",
+            "2001:db8::1",
+            "255.255.255.255",
+        ] {
+            assert!(nets.matches(addr.parse().unwrap()), "{addr} should match");
+        }
+        for addr in [
+            "0.0.0.0",
+            "192.0.1.255",
+            "192.0.3.0",
+            "11.0.0.1",
+            "::ffff:11.0.0.1",
+            "2001:db9::1",
+            "::1",
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        ] {
+            assert!(
+                !nets.matches(addr.parse().unwrap()),
+                "{addr} should not match"
+            );
+        }
+
+        // Catch-all ::/0 in a text list covers IPv4 via IPv4-mapped IPv6.
+        let all_text = sets.ips(&["::/0"]).unwrap();
+        assert!(all_text.matches("1.2.3.4".parse().unwrap()));
+        assert!(all_text.matches("::ffff:1.2.3.4".parse().unwrap()));
+        assert!(all_text.matches("2001:db8::1".parse().unwrap()));
+
+        // Catch-all 0.0.0.0/0 matches IPv4 and IPv4-mapped IPv6, not native IPv6.
+        let all_v4 = sets.ips(&["0.0.0.0/0"]).unwrap();
+        assert!(all_v4.matches("0.0.0.0".parse().unwrap()));
+        assert!(all_v4.matches("255.255.255.255".parse().unwrap()));
+        assert!(all_v4.matches("::ffff:8.8.8.8".parse().unwrap()));
+        assert!(!all_v4.matches("2001:db8::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn wire_cname_scanner_matches_compressed_escaped_and_aliased_targets() {
+        // Question: www.example.test. (offset 12..30, "example.test." at offset 16)
+        // Answer 0: A 1.2.3.4 (non-CNAME before CNAME)
+        // Answer 1: CNAME pointing to "CDN.example.test." using compression pointer -> 16
+        // Answer 2: CNAME with escaped label "a.b" + pointer -> 16 ("a\.b.example.test")
+        // Answer 3: CNAME pointing to root "."
+        let mut msg = vec![
+            0x12, 0x34, 0x81, 0x80, 0, 1, 0, 4, 0, 0, 0, 0, // header (qd=1, an=4)
+            3, b'w', b'w', b'w', 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e', 4, b't', b'e', b's',
+            b't', 0, // qname (12..30)
+            0, 1, 0, 1, // A IN
+        ];
+        // Answer 0: A 1.2.3.4
+        msg.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
+        // Answer 1: CNAME -> 3,"CDN", ptr(16)
+        msg.extend_from_slice(&[
+            0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 6, 3, b'C', b'D', b'N', 0xc0, 16,
+        ]);
+        // Answer 2: CNAME -> 3,"a.b", ptr(16)
+        msg.extend_from_slice(&[
+            0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 6, 3, b'a', b'.', b'b', 0xc0, 16,
+        ]);
+        // Answer 3: CNAME -> root (0)
+        msg.extend_from_slice(&[0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 1, 0]);
+
+        let sets = Sets::new(false);
+        let empty = crate::redirect::Aliases::default();
+        assert!(
+            sets.domains(&["full:cdn.example.test"])
+                .unwrap()
+                .cname(&msg, &empty)
+        );
+        assert!(
+            sets.domains(&["full:a\\.b.example.test"])
+                .unwrap()
+                .cname(&msg, &empty)
+        );
+        assert!(sets.domains(&["full:"]).unwrap().cname(&msg, &empty));
+        assert!(
+            !sets
+                .domains(&["full:miss.example.test"])
+                .unwrap()
+                .cname(&msg, &empty)
+        );
+
+        // Aliases override at index 1 replaces "cdn.example.test" with "override.test".
+        let mut aliases = crate::redirect::Aliases::default();
+        aliases.prepend(Some(&Arc::from("override.test")));
+        aliases.prepend(None);
+        assert!(
+            sets.domains(&["full:override.test"])
+                .unwrap()
+                .cname(&msg, &aliases)
+        );
+        assert!(
+            !sets
+                .domains(&["full:cdn.example.test"])
+                .unwrap()
+                .cname(&msg, &aliases)
+        );
+
+        // Pointer loop in CNAME RDATA safely returns false.
+        let mut bad = msg[..34].to_vec();
+        bad[7] = 1;
+        let rdata_offset = bad.len() + 12;
+        bad.extend_from_slice(&[
+            0xc0,
+            12,
+            0,
+            5,
+            0,
+            1,
+            0,
+            0,
+            0,
+            60,
+            0,
+            2,
+            0xc0 | ((rdata_offset >> 8) as u8),
+            (rdata_offset & 0xff) as u8,
+        ]);
+        assert!(!sets.domains(&["domain:test"]).unwrap().cname(&bad, &empty));
     }
 }
