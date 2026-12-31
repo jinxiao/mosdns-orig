@@ -132,6 +132,32 @@ impl Context {
         data
     }
 
+    pub fn emit_summary(
+        &self,
+        tag: &str,
+        msg: &str,
+        q: &Query,
+        reply: Option<&[u8]>,
+        err: Option<&str>,
+    ) {
+        if !self.logger.enabled(Level::Info) {
+            return;
+        }
+        let mut buf = [0u8; 256];
+        let qname = qname_literal(q, &mut buf);
+        let summary = super::format::Summary {
+            id: self.id,
+            client: q.client,
+            qname: qname.as_ref(),
+            qtype: q.qtype(),
+            qclass: q.qclass(),
+            rcode: reply.map(records::rcode),
+            elapsed: self.since.elapsed(),
+            error: err,
+        };
+        self.logger.emit_summary(tag, msg, &summary);
+    }
+
     pub fn debug(
         &self,
         label: &Label,
@@ -166,4 +192,50 @@ impl Context {
             self.logger.emit(Level::Info, &label.logger, msg, fields);
         }
     }
+}
+
+fn qname_literal<'b>(q: &Query, buf: &'b mut [u8; 256]) -> std::borrow::Cow<'b, str> {
+    if let Some(spelling) = &q.spelling {
+        if spelling.len() < buf.len() {
+            let n = spelling.len();
+            buf[..n].copy_from_slice(spelling.as_bytes());
+            buf[n] = b'.';
+            return std::borrow::Cow::Borrowed(std::str::from_utf8(&buf[..n + 1]).unwrap());
+        }
+        let mut name = String::with_capacity(spelling.len() + 1);
+        name.push_str(spelling);
+        name.push('.');
+        return std::borrow::Cow::Owned(name);
+    }
+    let mut src = q.name();
+    let mut used = 0usize;
+    while src[0] != 0 {
+        let n = src[0] as usize;
+        let label = &src[1..=n];
+        if label
+            .iter()
+            .any(|&b| !b.is_ascii_graphic() || crate::wire::special(b))
+        {
+            let mut name = String::with_capacity(used + src.len() + 8);
+            if used != 0 {
+                name.push_str(std::str::from_utf8(&buf[..used]).unwrap());
+            }
+            while src[0] != 0 {
+                let n = src[0] as usize;
+                crate::wire::push_literal(&mut name, &src[1..=n]);
+                src = &src[1 + n..];
+            }
+            name.push('.');
+            return std::borrow::Cow::Owned(name);
+        }
+        if used != 0 {
+            buf[used] = b'.';
+            used += 1;
+        }
+        buf[used..used + n].copy_from_slice(label);
+        used += n;
+        src = &src[1 + n..];
+    }
+    buf[used] = b'.';
+    std::borrow::Cow::Borrowed(std::str::from_utf8(&buf[..used + 1]).unwrap())
 }

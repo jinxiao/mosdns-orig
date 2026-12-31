@@ -125,6 +125,92 @@ fn encoded<T: Serialize + ?Sized>(value: &T, console: bool) -> String {
     String::from_utf8(serializer.into_inner()).expect("JSON is UTF-8")
 }
 
+pub(super) struct Summary<'a> {
+    pub id: u32,
+    pub client: Option<std::net::IpAddr>,
+    pub qname: &'a str,
+    pub qtype: u16,
+    pub qclass: u16,
+    pub rcode: Option<u16>,
+    pub elapsed: std::time::Duration,
+    pub error: Option<&'a str>,
+}
+
+pub(super) fn write_elapsed_text(out: &mut String, duration: std::time::Duration) {
+    if duration.is_zero() {
+        out.push_str("0s");
+    } else if duration.as_secs() < 60 {
+        write!(out, "{duration:?}").unwrap();
+    } else {
+        let seconds = duration.as_secs();
+        let minutes = seconds / 60;
+        if minutes >= 60 {
+            write!(out, "{}h{}m", minutes / 60, minutes % 60).unwrap();
+        } else {
+            write!(out, "{minutes}m").unwrap();
+        }
+        write!(out, "{}", seconds % 60).unwrap();
+        if duration.subsec_nanos() != 0 {
+            let start = out.len();
+            write!(out, ".{:09}", duration.subsec_nanos()).unwrap();
+            let trimmed = out[start..].trim_end_matches('0').len();
+            out.truncate(start + trimmed);
+        }
+        out.push('s');
+    }
+}
+
+fn write_zap_f64(out: &mut String, value: f64) {
+    let mut buffer = ryu::Buffer::new();
+    let s = buffer.format_finite(value);
+    if s.contains('e') {
+        out.push_str(&crate::scalar::decimal(value, true));
+    } else {
+        out.push_str(s.strip_suffix(".0").unwrap_or(s));
+    }
+}
+
+fn write_zap_str(out: &mut String, value: &str) {
+    out.push('"');
+    let bytes = value.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let escape = match b {
+            b'"' => r#"\""#,
+            b'\\' => r"\\",
+            b'\n' => r"\n",
+            b'\r' => r"\r",
+            b'\t' => r"\t",
+            0x00..=0x1f => {
+                if start < i {
+                    out.push_str(&value[start..i]);
+                }
+                write!(out, "\\u{b:04x}").unwrap();
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&value[start..i]);
+        }
+        out.push_str(escape);
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&value[start..]);
+    }
+    out.push('"');
+}
+
+fn class_mnemonic(n: u16) -> Option<&'static str> {
+    match n {
+        2 => Some("CS"),
+        255 => Some("ANY"),
+        _ => domain::base::iana::Class::from_int(n).to_mnemonic_str(),
+    }
+}
+
 impl Logger {
     // NULL RDATA can place control codes or invalid UTF-8 in a DNS dump. Keep
     // these bytes separate from Value::String until the final encoding.
@@ -177,8 +263,172 @@ impl Logger {
         self.write_line(line);
     }
 
+    pub(super) fn emit_summary(&self, tag: &str, msg: &str, summary: &Summary<'_>) {
+        self.write_line(self.render_summary_at(Timestamp::now(), tag, msg, summary));
+    }
+
+    pub(super) fn render_summary_at(
+        &self,
+        now: Timestamp,
+        tag: &str,
+        msg: &str,
+        summary: &Summary<'_>,
+    ) -> String {
+        let mut line = String::with_capacity(256);
+        match self.format {
+            Format::Json => {
+                line.push_str(r#"{"level":"info","ts":"#);
+                write_zap_f64(&mut line, now.as_nanosecond() as f64 / 1e9);
+                if !tag.is_empty() {
+                    line.push_str(r#","logger":"#);
+                    write_zap_str(&mut line, tag);
+                }
+                line.push_str(r#","msg":"#);
+                write_zap_str(&mut line, msg);
+                write!(line, r#","uqid":{}"#, summary.id).unwrap();
+                if let Some(client) = summary.client {
+                    write!(line, r#","client":"{client}""#).unwrap();
+                }
+                line.push_str(r#","qname":"#);
+                write_zap_str(&mut line, summary.qname);
+                write!(
+                    line,
+                    r#","qtype":{},"qclass":{}"#,
+                    summary.qtype, summary.qclass
+                )
+                .unwrap();
+                if let Some(rcode) = summary.rcode {
+                    write!(line, r#","rcode":{rcode}"#).unwrap();
+                }
+                line.push_str(r#","elapsed":"#);
+                write_zap_f64(&mut line, summary.elapsed.as_nanos() as f64 / 1e9);
+                if let Some(err) = summary.error {
+                    line.push_str(r#","error":"#);
+                    write_zap_str(&mut line, err);
+                }
+                line.push('}');
+            }
+            Format::Console => {
+                let offset = self.zone.to_offset(now);
+                let dt = offset.to_datetime(now);
+                write!(
+                    line,
+                    "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}",
+                    dt.year(),
+                    dt.month(),
+                    dt.day(),
+                    dt.hour(),
+                    dt.minute(),
+                    dt.second(),
+                    dt.millisecond(),
+                )
+                .unwrap();
+                let secs = offset.seconds();
+                if secs == 0 {
+                    line.push('Z');
+                } else {
+                    let sign = if secs < 0 { '-' } else { '+' };
+                    let abs = secs.unsigned_abs();
+                    write!(line, "{sign}{:02}{:02}", abs / 3600, (abs % 3600) / 60).unwrap();
+                }
+                line.push_str("\tINFO");
+                if !tag.is_empty() {
+                    line.push('\t');
+                    write_pretty_text(&mut line, tag, true);
+                }
+                if !msg.is_empty() {
+                    line.push('\t');
+                    write_pretty_text(&mut line, msg, true);
+                }
+                write!(line, "\t{{\"uqid\": {}", summary.id).unwrap();
+                if let Some(client) = summary.client {
+                    write!(line, ", \"client\": \"{client}\"").unwrap();
+                }
+                line.push_str(", \"qname\": ");
+                write_zap_str(&mut line, summary.qname);
+                write!(
+                    line,
+                    ", \"qtype\": {}, \"qclass\": {}",
+                    summary.qtype, summary.qclass
+                )
+                .unwrap();
+                if let Some(rcode) = summary.rcode {
+                    write!(line, ", \"rcode\": {rcode}").unwrap();
+                }
+                line.push_str(", \"elapsed\": \"");
+                write_elapsed_text(&mut line, summary.elapsed);
+                line.push('"');
+                if let Some(err) = summary.error {
+                    line.push_str(", \"error\": ");
+                    write_zap_str(&mut line, err);
+                }
+                line.push('}');
+            }
+            Format::Pretty => {
+                let dt = self.zone.to_datetime(now);
+                write!(
+                    line,
+                    "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03} [INFO]",
+                    dt.year(),
+                    dt.month(),
+                    dt.day(),
+                    dt.hour(),
+                    dt.minute(),
+                    dt.second(),
+                    dt.millisecond(),
+                )
+                .unwrap();
+                if !tag.is_empty() {
+                    line.push_str(" [");
+                    write_pretty_text(&mut line, tag, false);
+                    line.push(']');
+                }
+                if !msg.is_empty() {
+                    line.push(' ');
+                    write_pretty_text(&mut line, msg, true);
+                }
+                write!(line, " uqid={}", summary.id).unwrap();
+                if let Some(client) = summary.client {
+                    write!(line, " client={client}").unwrap();
+                }
+                line.push_str(" domain=");
+                write_pretty_text(&mut line, summary.qname, false);
+                line.push_str(" type=");
+                match crate::wire::type_mnemonic(summary.qtype) {
+                    Some(name) => line.push_str(name),
+                    None => write!(line, "{}", summary.qtype).unwrap(),
+                }
+                line.push_str(" class=");
+                match class_mnemonic(summary.qclass) {
+                    Some(name) => line.push_str(name),
+                    None => write!(line, "{}", summary.qclass).unwrap(),
+                }
+                if let Some(rcode) = summary.rcode {
+                    write!(line, " status={}", crate::records::rcode_text(rcode)).unwrap();
+                }
+                line.push_str(" elapsed=");
+                write_elapsed_text(&mut line, summary.elapsed);
+                if let Some(err) = summary.error {
+                    line.push_str(" error=");
+                    write_pretty_text(&mut line, err, false);
+                }
+            }
+        }
+        line
+    }
+
     pub(super) fn render(&self, level: &str, tag: &str, msg: &str, fields: &Value) -> String {
-        let now = Timestamp::now();
+        self.render_at(Timestamp::now(), level, tag, msg, fields)
+    }
+
+    fn render_at(
+        &self,
+        now: Timestamp,
+        level: &str,
+        tag: &str,
+        msg: &str,
+        fields: &Value,
+    ) -> String {
         let fields = Fields::new(fields);
         match self.format {
             Format::Json => encoded(
@@ -258,12 +508,30 @@ fn printable(c: char) -> bool {
     PRINT.is_match(c.encode_utf8(&mut [0; 4]))
 }
 
+fn needs_no_quoting(value: &str, message: bool) -> bool {
+    if value.is_empty() {
+        return false;
+    }
+    if value.is_ascii() {
+        return value.bytes().all(|b| {
+            (0x20..=0x7e).contains(&b) && (message || !matches!(b, b' ' | b'=' | b'"' | b'\\'))
+        });
+    }
+    value
+        .chars()
+        .all(|c| printable(c) && (message || !matches!(c, ' ' | '=' | '"' | '\\')))
+}
+
+fn write_pretty_text(out: &mut String, value: &str, message: bool) {
+    if needs_no_quoting(value, message) {
+        out.push_str(value);
+    } else {
+        quote(out, value.as_bytes());
+    }
+}
+
 fn text(value: &str, message: bool) -> Cow<'_, str> {
-    if !value.is_empty()
-        && value
-            .chars()
-            .all(|c| printable(c) && (message || !matches!(c, ' ' | '=' | '"' | '\\')))
-    {
+    if needs_no_quoting(value, message) {
         return Cow::Borrowed(value);
     }
     let mut escaped = String::with_capacity(value.len() + 2);
@@ -307,9 +575,7 @@ pub(super) fn pretty<'a>(key: &str, value: &'a Value) -> Cow<'a, str> {
     if let Some(n) = value.as_u64().and_then(|v| u16::try_from(v).ok()) {
         let mnemonic = match key {
             "qtype" => crate::wire::type_mnemonic(n),
-            "qclass" if n == 2 => Some("CS"),
-            "qclass" if n == 255 => Some("ANY"),
-            "qclass" => domain::base::iana::Class::from_int(n).to_mnemonic_str(),
+            "qclass" => class_mnemonic(n),
             "rcode" => return crate::records::rcode_text(n),
             _ => None,
         };
@@ -502,5 +768,98 @@ mod tests {
         }
         assert!(lines.next().is_none());
         assert_eq!(failures, 0);
+    }
+
+    #[test]
+    fn direct_summary_matches_generic_render() {
+        use std::time::Duration;
+        let now = Timestamp::from_nanosecond(1_767_139_200_123_456_789).unwrap();
+        let cases = [
+            (
+                "query_summary",
+                "query summary",
+                Summary {
+                    id: 42,
+                    client: Some("127.0.0.1".parse().unwrap()),
+                    qname: "Example.COM.",
+                    qtype: 1,
+                    qclass: 1,
+                    rcode: Some(0),
+                    elapsed: Duration::from_micros(345),
+                    error: None,
+                },
+            ),
+            (
+                "",
+                "custom title\twith\ncontrol",
+                Summary {
+                    id: 7,
+                    client: Some("2001:db8::1".parse().unwrap()),
+                    qname: "a\\.b.test.",
+                    qtype: 65400,
+                    qclass: 2,
+                    rcode: Some(16),
+                    elapsed: Duration::from_millis(60_005),
+                    error: Some("failed: \x08\x0c\0\t\n\r\x1f\"\\=中文😀"),
+                },
+            ),
+            (
+                "tag=1",
+                "",
+                Summary {
+                    id: 999,
+                    client: None,
+                    qname: ".",
+                    qtype: 28,
+                    qclass: 255,
+                    rcode: None,
+                    elapsed: Duration::ZERO,
+                    error: Some("context deadline exceeded"),
+                },
+            ),
+            (
+                "plain",
+                "tiny",
+                Summary {
+                    id: 1,
+                    client: None,
+                    qname: "tiny.test.",
+                    qtype: 0,
+                    qclass: 65001,
+                    rcode: Some(4094),
+                    elapsed: Duration::from_nanos(123),
+                    error: None,
+                },
+            ),
+        ];
+        for fmt in ["pretty", "console", "json"] {
+            let logger = Config {
+                format: fmt.into(),
+                ..Default::default()
+            }
+            .prepare()
+            .unwrap();
+            for (tag, msg, summary) in &cases {
+                let mut fields = json!({
+                    "uqid": summary.id,
+                    "qname": summary.qname,
+                    "qtype": summary.qtype,
+                    "qclass": summary.qclass,
+                    "elapsed": logger.elapsed(summary.elapsed),
+                });
+                if let Some(ip) = summary.client {
+                    fields["client"] = json!(ip);
+                }
+                if let Some(rcode) = summary.rcode {
+                    fields["rcode"] = json!(rcode);
+                }
+                if let Some(err) = summary.error {
+                    fields["error"] = json!(err);
+                }
+                let expected = logger.render_at(now, "info", tag, msg, &fields);
+                let actual = logger.render_summary_at(now, tag, msg, summary);
+                assert_eq!(actual, expected, "format={fmt} tag={tag:?} msg={msg:?}");
+            }
+        }
     }
 }

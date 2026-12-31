@@ -423,11 +423,12 @@ impl Request {
                     After::Metrics(timer) => timer.finish(false, self.answer.is_some()),
                     After::Summary(label, title) => {
                         if let Some(log) = &self.log {
-                            log.logger.emit(
-                                Level::Info,
+                            log.emit_summary(
                                 &label.logger,
                                 &title,
-                                log.summary(q, self.answer.as_deref(), None),
+                                q,
+                                self.answer.as_deref(),
+                                None,
                             );
                         }
                     }
@@ -736,11 +737,12 @@ impl Request {
                     After::Summary(label, title) => {
                         let Some(log) = &self.log else { continue };
                         let q = self.current.as_deref().unwrap_or(original);
-                        log.logger.emit(
-                            Level::Info,
+                        log.emit_summary(
                             &label.logger,
                             &title,
-                            log.summary(q, self.answer.as_deref(), Some(self.failure)),
+                            q,
+                            self.answer.as_deref(),
+                            Some(self.failure),
                         );
                     }
                     After::Restore(prev) => self.current = prev,

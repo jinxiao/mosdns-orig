@@ -302,23 +302,9 @@ impl Logger {
     pub fn elapsed(&self, duration: Duration) -> Value {
         match self.format {
             Format::Json => json!(duration.as_nanos() as f64 / 1e9),
-            _ if duration.is_zero() => json!("0s"),
-            _ if duration.as_secs() < 60 => json!(format!("{duration:?}")),
             _ => {
-                let seconds = duration.as_secs();
-                let minutes = seconds / 60;
-                let mut text = if minutes >= 60 {
-                    format!("{}h{}m", minutes / 60, minutes % 60)
-                } else {
-                    format!("{minutes}m")
-                };
-                use std::fmt::Write;
-                write!(text, "{}", seconds % 60).unwrap();
-                if duration.subsec_nanos() != 0 {
-                    write!(text, ".{:09}", duration.subsec_nanos()).unwrap();
-                    text.truncate(text.trim_end_matches('0').len());
-                }
-                text.push('s');
+                let mut text = String::new();
+                format::write_elapsed_text(&mut text, duration);
                 Value::String(text)
             }
         }
