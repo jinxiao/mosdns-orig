@@ -54,6 +54,28 @@ pub(crate) fn lower(value: &str) -> Cow<'_, str> {
     {
         return Cow::Borrowed(value);
     }
+    if value.is_ascii() {
+        return Cow::Owned(value.to_ascii_lowercase());
+    }
+    Cow::Owned(value.chars().map(simple_lower).collect())
+}
+
+pub(crate) fn lower_into<'a>(value: &'a str, buf: &'a mut [u8; 64]) -> Cow<'a, str> {
+    if value
+        .bytes()
+        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    {
+        return Cow::Borrowed(value);
+    }
+    if value.is_ascii() && value.len() <= buf.len() {
+        let dst = &mut buf[..value.len()];
+        dst.copy_from_slice(value.as_bytes());
+        dst.make_ascii_lowercase();
+        return Cow::Borrowed(std::str::from_utf8(dst).unwrap());
+    }
+    if value.is_ascii() {
+        return Cow::Owned(value.to_ascii_lowercase());
+    }
     Cow::Owned(value.chars().map(simple_lower).collect())
 }
 

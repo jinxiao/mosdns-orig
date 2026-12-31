@@ -1,7 +1,6 @@
 //! Translate Go regexp escapes once, when a policy or rule file is loaded.
 //! Search and capture-free set matching still use Rust's regex automata.
 use anyhow::{Result, ensure};
-use hashbrown::HashSet;
 use regex_automata::{Input, MatchKind, PatternSet, meta::Regex, nfa::thompson::WhichCaptures};
 use regex_syntax::hir::{Hir, HirKind, Look};
 mod depth;
@@ -19,6 +18,7 @@ const MAX_EXPANSION: usize = 4 << 20;
 const NFA_LIMIT: usize = 10 << 20;
 const MAX_SETS: usize = 8;
 
+#[derive(Default)]
 pub struct Patterns(Vec<Regex>);
 
 impl Patterns {
@@ -73,14 +73,17 @@ impl Patterns {
 }
 
 pub fn compile(patterns: impl IntoIterator<Item = impl AsRef<str>>) -> Result<Patterns> {
-    compile_set(patterns, None)
+    compile_set(patterns, None::<&mut fn(&str) -> Result<()>>)
 }
 
-pub fn compile_domains(patterns: Vec<String>, full: &mut HashSet<Box<str>>) -> Result<Patterns> {
-    compile_set(patterns, Some(full))
+pub fn compile_domains(
+    patterns: Vec<String>,
+    mut add_full: impl FnMut(&str) -> Result<()>,
+) -> Result<Patterns> {
+    compile_set(patterns, Some(&mut add_full))
 }
 
-fn exact_name(hir: &Hir) -> Option<Box<str>> {
+fn exact_name(hir: &Hir) -> Option<&str> {
     // HIR distinguishes text anchors from line anchors and resolves
     // escapes, alternatives and flags before indexing.
     let HirKind::Concat(parts) = hir.kind() else {
@@ -92,15 +95,15 @@ fn exact_name(hir: &Hir) -> Option<Box<str>> {
     match (start.kind(), text.kind(), end.kind()) {
         (HirKind::Look(Look::Start), HirKind::Literal(bytes), HirKind::Look(Look::End)) => {
             // Never lowercase a case-sensitive literal or trim a final dot.
-            Some(Box::from(std::str::from_utf8(&bytes.0).ok()?))
+            std::str::from_utf8(&bytes.0).ok()
         }
         _ => None,
     }
 }
 
-fn compile_set(
+fn compile_set<F: FnMut(&str) -> Result<()>>(
     patterns: impl IntoIterator<Item = impl AsRef<str>>,
-    mut full: Option<&mut HashSet<Box<str>>>,
+    mut add_full: Option<&mut F>,
 ) -> Result<Patterns> {
     let mut budget = MAX_EXPANSION;
     let mut expressions = Vec::new();
@@ -133,10 +136,10 @@ fn compile_set(
         };
         // Only boolean domain matchers can merge literals into full names.
         // For value lookups (hosts, redirect) this would change precedence.
-        if let Some(full) = &mut full
+        if let Some(add_full) = &mut add_full
             && let Some(name) = exact_name(&hir)
         {
-            full.insert(name);
+            add_full(name)?;
         } else {
             expressions.push(hir);
         }
@@ -823,12 +826,16 @@ mod tests {
             r"^$",
         ];
         let original = compile(patterns).unwrap();
-        let mut full = HashSet::new();
-        let rest = compile_domains(patterns.map(String::from).into(), &mut full).unwrap();
+        let mut full = hashbrown::HashSet::new();
+        let rest = compile_domains(patterns.map(String::from).into(), |name| {
+            full.insert(name.to_owned());
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(
             full,
             ["A.test", "q.test", "x+y.test", "end."]
-                .map(Box::<str>::from)
+                .map(String::from)
                 .into()
         );
         for name in [
@@ -854,7 +861,7 @@ mod tests {
                 "{name:?}"
             );
         }
-        assert!(compile_domains(vec![r"^bad[$".into()], &mut full).is_err());
+        assert!(compile_domains(vec![r"^bad[$".into()], |_| Ok(())).is_err());
     }
 
     #[test]

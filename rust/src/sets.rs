@@ -10,15 +10,16 @@ use crate::{
 };
 use aho_corasick::AhoCorasick;
 use anyhow::{Context, Result, bail, ensure};
-use hashbrown::HashSet;
+use hashbrown::{DefaultHashBuilder, HashTable};
 use ipnet::IpNet;
 use serde::Deserialize;
 use std::{
     borrow::Cow,
     collections::HashMap,
     fs,
+    hash::BuildHasher,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 // An empty file path is skipped, but an empty expression matches all domains.
@@ -62,11 +63,187 @@ pub fn lines(paths: &[String], mut add: impl FnMut(&str) -> Result<()>) -> Resul
     Ok(())
 }
 
+// Compact hash table referencing strings stored contiguously in a shared byte
+// arena. Keeps each slot to 8 bytes with zero per-domain heap allocations.
+struct StringTable {
+    hasher: DefaultHashBuilder,
+    table: HashTable<(u32, u32)>,
+    min_len: usize,
+    max_len: usize,
+    label_mask: u64,
+}
+
+impl Default for StringTable {
+    fn default() -> Self {
+        Self {
+            hasher: DefaultHashBuilder::default(),
+            table: HashTable::new(),
+            min_len: usize::MAX,
+            max_len: 0,
+            label_mask: 0,
+        }
+    }
+}
+
+#[inline]
+fn arena_bytes(arena: &[u8], (off, len): (u32, u32)) -> &[u8] {
+    let start = off as usize;
+    &arena[start..start + len as usize]
+}
+
+#[inline]
+fn arena_str(arena: &[u8], entry: (u32, u32)) -> &str {
+    std::str::from_utf8(arena_bytes(arena, entry)).expect("arena stores valid UTF-8")
+}
+
+impl StringTable {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            table: HashTable::with_capacity(cap),
+            ..Self::default()
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.table.is_empty()
+    }
+
+    fn reserve(&mut self, arena: &[u8], additional: usize) {
+        let hasher = &self.hasher;
+        self.table.reserve(additional, |&entry| {
+            hasher.hash_one(arena_bytes(arena, entry))
+        });
+    }
+
+    fn shrink_to_fit(&mut self, arena: &[u8]) {
+        let hasher = &self.hasher;
+        self.table
+            .shrink_to_fit(|&entry| hasher.hash_one(arena_bytes(arena, entry)));
+    }
+
+    fn insert_unique_unchecked(&mut self, arena: &mut Vec<u8>, value: &str) -> Result<()> {
+        let bytes = value.as_bytes();
+        let hash = self.hasher.hash_one(bytes);
+        let off = u32::try_from(arena.len()).context("domain set arena exceeds 4 GiB")?;
+        let len = u32::try_from(bytes.len()).context("domain rule exceeds 4 GiB")?;
+        arena.extend_from_slice(bytes);
+        let hasher = &self.hasher;
+        self.table.insert_unique(hash, (off, len), |&entry| {
+            hasher.hash_one(arena_bytes(arena, entry))
+        });
+        self.min_len = self.min_len.min(bytes.len());
+        self.max_len = self.max_len.max(bytes.len());
+        let dots = bytes.iter().filter(|&&b| b == b'.').count();
+        self.label_mask |= 1u64 << dots.min(63);
+        Ok(())
+    }
+
+    fn insert(&mut self, arena: &mut Vec<u8>, value: &str) -> Result<bool> {
+        let bytes = value.as_bytes();
+        let hash = self.hasher.hash_one(bytes);
+        if self
+            .table
+            .find(hash, |&entry| arena_bytes(arena, entry) == bytes)
+            .is_some()
+        {
+            return Ok(false);
+        }
+        let off = u32::try_from(arena.len()).context("domain set arena exceeds 4 GiB")?;
+        let len = u32::try_from(bytes.len()).context("domain rule exceeds 4 GiB")?;
+        arena.extend_from_slice(bytes);
+        let hasher = &self.hasher;
+        self.table.insert_unique(hash, (off, len), |&entry| {
+            hasher.hash_one(arena_bytes(arena, entry))
+        });
+        self.min_len = self.min_len.min(bytes.len());
+        self.max_len = self.max_len.max(bytes.len());
+        let dots = bytes.iter().filter(|&&b| b == b'.').count();
+        self.label_mask |= 1u64 << dots.min(63);
+        Ok(true)
+    }
+
+    #[inline]
+    fn contains_bytes(&self, arena: &[u8], bytes: &[u8]) -> bool {
+        let hash = self.hasher.hash_one(bytes);
+        self.table
+            .find(hash, |&entry| arena_bytes(arena, entry) == bytes)
+            .is_some()
+    }
+
+    #[inline]
+    fn contains(&self, arena: &[u8], value: &str) -> bool {
+        let bytes = value.as_bytes();
+        bytes.len() >= self.min_len
+            && bytes.len() <= self.max_len
+            && self.contains_bytes(arena, bytes)
+    }
+
+    fn matches_domain(&self, arena: &[u8], name: &str) -> bool {
+        if self.table.is_empty() {
+            return false;
+        }
+        let mut cur = name.strip_suffix('.').unwrap_or(name);
+        if cur.is_empty() || cur.len() < self.min_len {
+            return false;
+        }
+        let mut dots = cur.bytes().filter(|&b| b == b'.').count();
+        loop {
+            if cur.len() < self.min_len {
+                return false;
+            }
+            if cur.len() <= self.max_len
+                && (self.label_mask & (1u64 << dots.min(63))) != 0
+                && self.contains_bytes(arena, cur.as_bytes())
+            {
+                return true;
+            }
+            match cur.split_once('.') {
+                Some((_, next)) if !next.is_empty() => {
+                    cur = next;
+                    dots -= 1;
+                }
+                _ => return false,
+            }
+        }
+    }
+}
+
+fn has_parent_domain(domains: &StringTable, arena: &[u8], name: &str) -> bool {
+    let mut dots = name.bytes().filter(|&b| b == b'.').count();
+    if dots == 0 {
+        return false;
+    }
+    let lower_mask = if dots >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << dots) - 1
+    };
+    if (domains.label_mask & lower_mask) == 0 {
+        return false;
+    }
+    let mut rest = name;
+    while let Some((_, next)) = rest.split_once('.') {
+        if next.is_empty() || next.len() < domains.min_len {
+            return false;
+        }
+        dots -= 1;
+        if next.len() <= domains.max_len
+            && (domains.label_mask & (1u64 << dots.min(63))) != 0
+            && domains.contains_bytes(arena, next.as_bytes())
+        {
+            return true;
+        }
+        rest = next;
+    }
+    false
+}
+
 #[derive(Default)]
 struct Builder {
     check: bool,
-    full: HashSet<Box<str>>,
-    domains: HashSet<Box<str>>,
+    arena: Vec<u8>,
+    full: StringTable,
+    domains: StringTable,
     keywords: Vec<String>,
     regex: Vec<String>,
 }
@@ -105,6 +282,14 @@ pub(crate) fn expression<'a>(expr: &'a str, default: &'static str) -> (&'a str, 
 }
 
 impl Builder {
+    fn reserve_bytes(&mut self, bytes: usize) {
+        if self.check || bytes == 0 {
+            return;
+        }
+        self.arena.reserve(bytes * 2 / 3);
+        self.domains.reserve(&self.arena, bytes / 32);
+    }
+
     fn add(&mut self, kind: &str, raw: &str) -> Result<()> {
         match kind {
             // A literal needs no further validation. Offline
@@ -112,15 +297,11 @@ impl Builder {
             "domain" | "full" if self.check => {}
             "domain" => {
                 let key = domain_key_cow(raw);
-                if !self.domains.contains(key.as_ref()) {
-                    self.domains.insert(Box::from(key.as_ref()));
-                }
+                self.domains.insert(&mut self.arena, key.as_ref())?;
             }
             "full" => {
                 let key = normalized_cow(raw);
-                if !self.full.contains(key.as_ref()) {
-                    self.full.insert(Box::from(key.as_ref()));
-                }
+                self.full.insert(&mut self.arena, key.as_ref())?;
             }
             "keyword" => self.keywords.push(normalized(raw)),
             "regexp" => self.regex.push(raw.to_owned()),
@@ -132,11 +313,112 @@ impl Builder {
         let (kind, raw) = expression(expr, "domain");
         self.add(kind, raw)
     }
+
+    fn finish(mut self) -> Result<Domains> {
+        let check = self.check;
+        let regex = crate::regexp::compile_domains(self.regex, |name| {
+            if !check {
+                self.full.insert(&mut self.arena, name)?;
+            }
+            Ok(())
+        })?;
+        let keywords = if self.keywords.is_empty() {
+            None
+        } else {
+            let mut seen = hashbrown::HashSet::with_capacity(self.keywords.len());
+            let unique: Vec<&str> = self
+                .keywords
+                .iter()
+                .map(String::as_str)
+                .filter(|&k| seen.insert(k))
+                .collect();
+            Some(AhoCorasick::new(unique)?)
+        };
+        if self.domains.contains(&self.arena, "") {
+            return Ok(Domains {
+                match_all: true,
+                arena: Box::default(),
+                full: StringTable::default(),
+                domains: StringTable::default(),
+                keywords: None,
+                regex: Patterns::default(),
+            });
+        }
+        // Drop domain/full entries already subsumed by a shorter parent in
+        // `domains` in a single pass, shrinking memory and hash load with
+        // identical matching semantics.
+        let (arena, full, domains) = if !self.domains.is_empty() {
+            let mut kept_domains = Vec::with_capacity(self.domains.table.len());
+            let mut kept_full = Vec::with_capacity(self.full.table.len());
+            let mut kept_bytes = 0usize;
+            let can_subsume_domains =
+                self.domains.label_mask.count_ones() > 1 || (self.domains.label_mask >> 63) != 0;
+            if can_subsume_domains {
+                for &entry in &self.domains.table {
+                    let text = arena_str(&self.arena, entry);
+                    if !has_parent_domain(&self.domains, &self.arena, text) {
+                        kept_domains.push(entry);
+                        kept_bytes += text.len();
+                    }
+                }
+            } else {
+                kept_domains.extend(self.domains.table.iter().copied());
+                kept_bytes += kept_domains
+                    .iter()
+                    .map(|&(_, len)| len as usize)
+                    .sum::<usize>();
+            }
+            for &entry in &self.full.table {
+                let text = arena_str(&self.arena, entry);
+                if !self.domains.matches_domain(&self.arena, text) {
+                    kept_full.push(entry);
+                    kept_bytes += text.len();
+                }
+            }
+            if kept_domains.len() == self.domains.table.len()
+                && kept_full.len() == self.full.table.len()
+            {
+                if self.domains.table.capacity() > self.domains.table.len() * 2 {
+                    self.domains.shrink_to_fit(&self.arena);
+                }
+                if self.full.table.capacity() > self.full.table.len() * 2 {
+                    self.full.shrink_to_fit(&self.arena);
+                }
+                (self.arena.into_boxed_slice(), self.full, self.domains)
+            } else {
+                let mut arena = Vec::with_capacity(kept_bytes);
+                let mut domains = StringTable::with_capacity(kept_domains.len());
+                let mut full = StringTable::with_capacity(kept_full.len());
+                for entry in kept_domains {
+                    domains.insert_unique_unchecked(&mut arena, arena_str(&self.arena, entry))?;
+                }
+                for entry in kept_full {
+                    full.insert_unique_unchecked(&mut arena, arena_str(&self.arena, entry))?;
+                }
+                (arena.into_boxed_slice(), full, domains)
+            }
+        } else {
+            if self.full.table.capacity() > self.full.table.len() * 2 {
+                self.full.shrink_to_fit(&self.arena);
+            }
+            (self.arena.into_boxed_slice(), self.full, self.domains)
+        };
+        Ok(Domains {
+            match_all: false,
+            arena,
+            full,
+            domains,
+            keywords,
+            regex,
+        })
+    }
 }
 
 struct Domains {
-    full: HashSet<Box<str>>,
-    domains: HashSet<Box<str>>,
+    match_all: bool,
+    arena: Box<[u8]>,
+    full: StringTable,
+    domains: StringTable,
     keywords: Option<AhoCorasick>,
     regex: Patterns,
 }
@@ -153,8 +435,9 @@ pub fn suffixes(name: &str) -> impl Iterator<Item = &str> {
 
 impl Domains {
     fn matches(&self, name: &str) -> bool {
-        if (!self.full.is_empty() && self.full.contains(name))
-            || (!self.domains.is_empty() && suffixes(name).any(|s| self.domains.contains(s)))
+        if self.match_all
+            || self.full.contains(&self.arena, name)
+            || self.domains.matches_domain(&self.arena, name)
         {
             return true;
         }
@@ -205,6 +488,9 @@ pub struct Sets {
     check: bool,
     names: HashMap<String, Names>,
     networks: HashMap<String, Networks>,
+    // Shared across domain_set / ip_set plugins during startup, then dropped
+    // with `Sets` so no directory index stays resident in memory.
+    geo: Arc<Mutex<crate::geo::IndexCache>>,
 }
 
 fn append<T>(out: &mut Vec<Arc<T>>, items: &[Arc<T>]) {
@@ -269,6 +555,7 @@ impl Sets {
             seconds: args.reload_interval,
         };
         let check = self.check;
+        let geo_cache = Arc::downgrade(&self.geo);
         group.push(registry.register(tag, opts, files, move || {
             let mut rules = Builder {
                 check,
@@ -284,25 +571,30 @@ impl Sets {
                 );
                 rules.parse(line)
             })?;
-            for src in &args.geosite {
-                // Offline validation still decodes every selected record
-                // and compiles regexps, but needs no lookup indexes.
-                src.sites(|kind, value| {
-                    if !check || kind == "regexp" {
-                        rules.add(kind, value)?;
-                    }
-                    Ok(())
-                })?;
+            if !args.geosite.is_empty() {
+                let shared = geo_cache.upgrade();
+                let mut local = (shared.is_none() && args.geosite.len() > 1)
+                    .then(crate::geo::IndexCache::default);
+                let mut guard = shared.as_ref().map(|c| c.lock().unwrap());
+                for src in &args.geosite {
+                    let cache = guard.as_deref_mut().or(local.as_mut());
+                    // Offline validation still decodes every selected record
+                    // and compiles regexps, but needs no lookup indexes.
+                    src.sites_with(cache, |item| match item {
+                        crate::geo::SiteItem::Hint(bytes) => {
+                            rules.reserve_bytes(bytes);
+                            Ok(())
+                        }
+                        crate::geo::SiteItem::Rule(kind, value) => {
+                            if !check || kind == "regexp" {
+                                rules.add(kind, value)?;
+                            }
+                            Ok(())
+                        }
+                    })?;
+                }
             }
-            let regex = crate::regexp::compile_domains(rules.regex, &mut rules.full)?;
-            Ok(Domains {
-                full: rules.full,
-                domains: rules.domains,
-                keywords: (!rules.keywords.is_empty())
-                    .then(|| AhoCorasick::new(rules.keywords))
-                    .transpose()?,
-                regex,
-            })
+            rules.finish()
         })?);
         Ok(Names(group))
     }
@@ -341,6 +633,7 @@ impl Sets {
             seconds: args.reload_interval,
         };
         let check = self.check;
+        let geo_cache = Arc::downgrade(&self.geo);
         group.push(registry.register(tag, opts, files, move || {
             let mut v4 = Vec::new();
             let mut v6 = Vec::new();
@@ -378,20 +671,40 @@ impl Sets {
             lines(&args.files, |line| {
                 add_text(line.split_whitespace().next().unwrap())
             })?;
-            for src in &args.geoip {
-                src.networks(|net| {
-                    if !check {
-                        // GeoIP keeps address families separate, even for a catch-all IPv6 prefix.
-                        match net {
-                            IpNet::V4(net) => {
-                                v4.push((u32::from(net.network()), u32::from(net.broadcast())));
-                            }
-                            IpNet::V6(net) => {
-                                v6.push((u128::from(net.network()), u128::from(net.broadcast())));
+            if !args.geoip.is_empty() {
+                let shared = geo_cache.upgrade();
+                let mut local = (shared.is_none() && args.geoip.len() > 1)
+                    .then(crate::geo::IndexCache::default);
+                let mut guard = shared.as_ref().map(|c| c.lock().unwrap());
+                for src in &args.geoip {
+                    let cache = guard.as_deref_mut().or(local.as_mut());
+                    src.networks_with(cache, |item| match item {
+                        crate::geo::NetItem::Hint(bytes) => {
+                            if !check {
+                                v4.reserve(bytes / 12);
                             }
                         }
-                    }
-                })?;
+                        crate::geo::NetItem::Net(net) => {
+                            if !check {
+                                // GeoIP keeps address families separate, even for a catch-all IPv6 prefix.
+                                match net {
+                                    IpNet::V4(net) => {
+                                        v4.push((
+                                            u32::from(net.network()),
+                                            u32::from(net.broadcast()),
+                                        ));
+                                    }
+                                    IpNet::V6(net) => {
+                                        v6.push((
+                                            u128::from(net.network()),
+                                            u128::from(net.broadcast()),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    })?;
+                }
             }
             Ok(IpIndex {
                 v4: merge_ranges(v4, u32::MAX, |n| n + 1),
@@ -534,8 +847,8 @@ mod tests {
             assert_eq!(rules.full.is_empty(), check);
             assert_eq!(rules.domains.is_empty(), check);
             if !check {
-                assert!(rules.full.contains("dns"));
-                assert!(rules.domains.contains("example"));
+                assert!(rules.full.contains(&rules.arena, "dns"));
+                assert!(rules.domains.contains(&rules.arena, "example"));
             }
             assert_eq!(rules.keywords, ["word"]);
             assert_eq!(rules.regex, ["abc"]);
@@ -684,5 +997,132 @@ mod tests {
             (rdata_offset & 0xff) as u8,
         ]);
         assert!(!sets.domains(&["domain:test"]).unwrap().cname(&bad, &empty));
+    }
+
+    #[test]
+    fn arena_subsumption_and_label_pruning() {
+        let mut rules = Builder::default();
+        for expr in [
+            "domain:example.test",
+            "domain:sub.example.test",
+            "domain:deep.sub.example.test",
+            "full:www.example.test",
+            "full:exact.only",
+            r"regexp:^Mixed\.example\.test$",
+            r"regexp:^Example\.test$",
+            "keyword:dup",
+            "keyword:DUP",
+        ] {
+            rules.parse(expr).unwrap();
+        }
+        let compiled = rules.finish().unwrap();
+        // Child domains and entries whose suffix matches `example.test` are pruned.
+        assert_eq!(compiled.domains.table.len(), 1);
+        // `exact.only` and case-sensitive `Example.test` remain in `full`.
+        assert_eq!(compiled.full.table.len(), 2);
+        for hit in [
+            "example.test",
+            "sub.example.test",
+            "a.b.c.sub.example.test",
+            "www.example.test",
+            "exact.only",
+            "Mixed.example.test",
+            "Example.test",
+            "has-dup-inside.org",
+        ] {
+            assert!(compiled.matches(hit), "{hit} should match");
+        }
+        for miss in ["test", "other.test", "mixed.only", "sub.exact.only", ""] {
+            assert!(!compiled.matches(miss), "{miss} should not match");
+        }
+
+        // Empty domain rule turns into O(1) match_all without keeping tables.
+        let mut all = Builder::default();
+        all.parse("domain:").unwrap();
+        all.parse("full:unused.test").unwrap();
+        let all = all.finish().unwrap();
+        assert!(all.match_all);
+        assert!(all.arena.is_empty());
+        assert!(all.matches("anything.test"));
+        assert!(all.matches(""));
+
+        // Deep domain (> 64 dots) must still match without shifting overflow.
+        let deep = format!("{}leaf", "a.".repeat(70));
+        let deep_set = Sets::new(false)
+            .domains(&[&format!("domain:{deep}")])
+            .unwrap();
+        assert!(deep_set.matches(&deep));
+        assert!(deep_set.matches(&format!("x.{deep}")));
+        assert!(!deep_set.matches(&format!("{}leaf", "a.".repeat(69))));
+    }
+
+    #[test]
+    fn shared_geosite_index_cache_across_sets() {
+        fn field(tag: u8, data: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag * 8 + 2];
+            let mut n = data.len();
+            while n >= 128 {
+                out.push(128 | (n as u8 & 127));
+                n >>= 7;
+            }
+            out.push(n as u8);
+            out.extend_from_slice(data);
+            out
+        }
+        let cn_rule = [
+            vec![8, 2],
+            field(2, b"cn.example"),
+            field(3, &field(1, b"cn")),
+        ]
+        .concat();
+        let ads_rule = [
+            vec![8, 2],
+            field(2, b"ads.example"),
+            field(3, &field(1, b"ads")),
+        ]
+        .concat();
+        let g1 = [field(1, b"CN"), field(2, &cn_rule), field(2, &ads_rule)].concat();
+        let g2 = [
+            field(1, b"GOOGLE"),
+            field(2, &[vec![8, 3], field(2, b"www.google.test")].concat()),
+        ]
+        .concat();
+        let dat = [field(1, &g1), field(1, &g2)].concat();
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("geosite.dat");
+        fs::write(&path, &dat).unwrap();
+        let file = path.to_string_lossy().into_owned();
+
+        let mut sets = Sets::new(false);
+        let mut reg = Registry::default();
+        sets.add_domains(
+            "cn".into(),
+            DomainOptions {
+                geosite: vec![Source {
+                    file: file.clone(),
+                    tags: vec!["cn@!ads".into()],
+                }],
+                ..Default::default()
+            },
+            &mut reg,
+        )
+        .unwrap();
+        sets.add_domains(
+            "google".into(),
+            DomainOptions {
+                geosite: vec![Source {
+                    file,
+                    tags: vec!["google".into()],
+                }],
+                ..Default::default()
+            },
+            &mut reg,
+        )
+        .unwrap();
+        assert!(sets.names["cn"].matches("sub.cn.example"));
+        assert!(!sets.names["cn"].matches("ads.example"));
+        assert!(sets.names["google"].matches("www.google.test"));
+        assert!(!sets.names["google"].matches("sub.www.google.test"));
     }
 }
