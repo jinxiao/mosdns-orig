@@ -31,7 +31,7 @@ jobs:
           version=v0.0.0-rc.1
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
             [[ "$GITHUB_REF_NAME" =~ ^rust-v[0-9]{4}\.([1-9]|1[0-2])\.[1-9][0-9]*-rc\.[1-9][0-9]*$ ]]
-            git merge-base --is-ancestor HEAD origin/rust
+            git merge-base --is-ancestor HEAD origin/main
             test -s "docs/releases/$GITHUB_REF_NAME.md"
             version=${GITHUB_REF_NAME#rust-}
           fi
