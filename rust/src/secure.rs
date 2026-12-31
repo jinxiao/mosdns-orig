@@ -88,9 +88,9 @@ impl Dot {
     }
 
     pub async fn exchange(&self, q: &Query<'_>) -> Exchange {
-        let sent = q.upstream();
+        let mut sent = q.upstream_buf();
         let id = word(&sent, 0);
-        crate::forward::pooled_exchange(&self.streams, || self.connect(), q, sent, id).await
+        crate::forward::pooled_exchange(&self.streams, || self.connect(), q, &mut sent, id).await
     }
 }
 

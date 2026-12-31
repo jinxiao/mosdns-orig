@@ -147,8 +147,9 @@ impl Health {
             sleep(monitor.interval).await;
             let _slot = monitor.slots.acquire().await.unwrap();
             self.failures.store(-2, Relaxed);
-            let end = Instant::now() + monitor.timeout;
-            if let Ok(Ok(_)) = timeout_at(end, target.exchange(&monitor.question, end)).await
+            let now = Instant::now();
+            let end = now + monitor.timeout;
+            if let Ok(Ok(_)) = timeout_at(end, target.exchange(&monitor.question, end, now)).await
                 && Instant::now() < end
             {
                 if let Some(stats) = &target.stats {

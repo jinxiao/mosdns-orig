@@ -11,7 +11,7 @@ use crate::{
     pipeline::{Dialer, Pipeline},
     pool::{Lease, Pool},
     secure::{Doh, Dot},
-    wire::{Query, word},
+    wire::Query,
 };
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -25,7 +25,6 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpStream, UdpSocket},
-    task::JoinSet,
     time::{Instant, timeout_at},
 };
 
@@ -442,19 +441,30 @@ impl Target {
         self.stats.as_ref().map(metrics::Upstream::start)
     }
 
+    #[cfg(test)]
     async fn ask(
         self: &Arc<Self>,
         q: &Query<'_>,
         deadline: Instant,
         attempt: Option<metrics::Attempt>,
     ) -> Exchange {
+        self.ask_at(q, deadline, Instant::now(), attempt).await
+    }
+
+    async fn ask_at(
+        self: &Arc<Self>,
+        q: &Query<'_>,
+        deadline: Instant,
+        now: Instant,
+        attempt: Option<metrics::Attempt>,
+    ) -> Exchange {
         // A local scheduling delay is a timeout for the caller, but tells
         // us nothing about an upstream we never contacted.
-        let started = Instant::now() < deadline;
+        let started = now < deadline;
         let result = if !started {
             Err(Fault::Timeout)
         } else {
-            match timeout_at(deadline, self.exchange(q, deadline)).await {
+            match timeout_at(deadline, self.exchange(q, deadline, now)).await {
                 Ok(outcome) if Instant::now() < deadline => outcome,
                 _ => Err(Fault::Timeout),
             }
@@ -468,21 +478,21 @@ impl Target {
         result
     }
 
-    async fn exchange(&self, q: &Query<'_>, deadline: Instant) -> Exchange {
+    async fn exchange(&self, q: &Query<'_>, deadline: Instant, now: Instant) -> Exchange {
         let n = self.endpoints.len();
         if n == 1 {
-            return self.endpoints[0].exchange(q, deadline).await;
+            return self.endpoints[0].exchange(q, deadline, now).await;
         }
         let start = self.next.fetch_add(1, Ordering::Relaxed) % n;
         let mut error = Fault::Timeout;
         for i in 0..n {
-            let now = Instant::now();
+            let now = if i == 0 { now } else { Instant::now() };
             if now >= deadline {
                 return Err(Fault::Timeout);
             }
             let until = now + (deadline - now) / (n - i) as u32;
             let endpoint = &self.endpoints[(start + i) % n];
-            error = match timeout_at(until, endpoint.exchange(q, until)).await {
+            error = match timeout_at(until, endpoint.exchange(q, until, now)).await {
                 Ok(Ok(reply)) if Instant::now() < until => return Ok(reply),
                 Ok(Err(kind)) => kind,
                 _ => Fault::Timeout,
@@ -493,11 +503,11 @@ impl Target {
 }
 
 impl Endpoint {
-    async fn exchange(&self, q: &Query<'_>, deadline: Instant) -> Exchange {
+    async fn exchange(&self, q: &Query<'_>, deadline: Instant, now: Instant) -> Exchange {
         match self {
             Self::Quic(client) => Box::pin(client.exchange(q, deadline)).await,
             Self::Pipeline(pipeline) => Box::pin(pipeline.exchange(q, deadline)).await,
-            Self::Plain(plain) => plain.exchange(q, deadline).await,
+            Self::Plain(plain) => plain.exchange(q, deadline, now).await,
             Self::Tls(tls) => Box::pin(tls.exchange(q)).await,
             Self::Https(https) => Box::pin(https.exchange(q)).await,
         }
@@ -521,18 +531,30 @@ impl Plain {
         }
     }
 
-    async fn exchange(&self, q: &Query<'_>, deadline: Instant) -> Exchange {
-        let mut sent = q.upstream();
-        let mut id = word(&sent, 0);
+    async fn exchange(&self, q: &Query<'_>, deadline: Instant, now: Instant) -> Exchange {
+        let mut id: u16 = rand::random();
         if !self.tcp {
             let lease = match self.datagrams.take(&mut id) {
                 Some(lease) => lease,
-                None => Lease::datagram(Box::pin(self.dial.udp()).await?, id),
+                None => Lease::datagram(self.dial.udp()?, id),
             };
-            sent[..2].copy_from_slice(&id.to_be_bytes());
             let socket = &lease.socket.inner;
-            socket.send(&sent).await?;
-            let mut resend = Instant::now() + Duration::from_secs(1);
+            // Build and send on the stack so the query buffer never lives across
+            // an await point in Plain::exchange's future state machine.
+            let sent = {
+                let packet = q.upstream_buf_with_id(id);
+                socket.try_send(&packet)
+            };
+            match sent {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    Box::pin(send_udp_slow(socket, q, id)).await?;
+                }
+                Err(e) => return Err(e.into()),
+            }
+            let mut resend = now + Duration::from_secs(1);
+            let resend_timer = tokio::time::sleep_until(resend);
+            tokio::pin!(resend_timer);
             // A slow resolver may keep thousands of queries in flight. Share
             // one full-size receive buffer per worker, never across an await.
             thread_local! {
@@ -544,12 +566,14 @@ impl Plain {
                 if resend < deadline {
                     tokio::select! {
                         biased;
-                        _ = tokio::time::sleep_until(resend) => {
-                            if Instant::now() >= deadline {
+                        _ = &mut resend_timer => {
+                            let now = Instant::now();
+                            if now >= deadline {
                                 return Err(Fault::Timeout);
                             }
-                            socket.send(&sent).await?;
-                            resend = Instant::now() + Duration::from_secs(1);
+                            Box::pin(send_udp_slow(socket, q, id)).await?;
+                            resend = now + Duration::from_secs(1);
+                            resend_timer.as_mut().reset(resend);
                             continue;
                         }
                         ready = socket.readable() => ready?,
@@ -558,7 +582,7 @@ impl Plain {
                     socket.readable().await?;
                 }
                 let packet = UDP_BUF.with_borrow_mut(|buf| {
-                    socket.try_recv(buf).map(|n| q.validate(&buf[..n], &sent))
+                    socket.try_recv(buf).map(|n| q.validate_id(&buf[..n], id))
                 });
                 let reply = match packet {
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
@@ -574,15 +598,32 @@ impl Plain {
                 }
             }
         }
-        pooled_exchange(&self.streams, || Box::pin(self.dial.connect()), q, sent, id).await
+        Box::pin(async {
+            let mut sent = q.upstream_buf_with_id(id);
+            pooled_exchange(
+                &self.streams,
+                || Box::pin(self.dial.connect()),
+                q,
+                &mut sent,
+                id,
+            )
+            .await
+        })
+        .await
     }
+}
+
+#[cold]
+async fn send_udp_slow(socket: &UdpSocket, q: &Query<'_>, id: u16) -> std::io::Result<usize> {
+    let packet = q.upstream_buf_with_id(id);
+    socket.send(&packet).await
 }
 
 pub async fn pooled_exchange<S, Fut>(
     streams: &Pool<S>,
     connect: impl FnOnce() -> Fut,
     q: &Query<'_>,
-    mut sent: Vec<u8>,
+    sent: &mut [u8],
     mut id: u16,
 ) -> Exchange
 where
@@ -593,8 +634,8 @@ where
     // answer retires the stream without replaying the query.
     if let Some(mut lease) = streams.take(&mut id) {
         sent[..2].copy_from_slice(&id.to_be_bytes());
-        if let Ok(buf) = tcp_exchange(&mut lease.socket, &sent).await {
-            let reply = q.validate(&buf, &sent).ok_or(Fault::Invalid)?;
+        if let Ok(buf) = tcp_exchange(&mut lease.socket, sent).await {
+            let reply = q.validate(&buf, sent).ok_or(Fault::Invalid)?;
             streams.put(lease);
             return Ok(reply);
         }
@@ -603,8 +644,8 @@ where
         sent[..2].copy_from_slice(&id.to_be_bytes());
     }
     let mut stream = connect().await?;
-    let buf = tcp_exchange(&mut stream, &sent).await?;
-    let reply = q.validate(&buf, &sent).ok_or(Fault::Invalid)?;
+    let buf = tcp_exchange(&mut stream, sent).await?;
+    let reply = q.validate(&buf, sent).ok_or(Fault::Invalid)?;
     streams.put(Lease::stream(stream, id));
     Ok(reply)
 }
@@ -862,10 +903,13 @@ impl Forward {
                 },
             );
         };
-        let end = end.min(Instant::now() + self.budget);
+        let now = Instant::now();
+        let end = end.min(now + self.budget);
         if let Some(trace) = trace.as_deref() {
             // A diagnostic query must record its own attempted and selected upstreams.
-            let (i, answer) = self.race(q, end, Some((trace, plugin)), &mut warn).await?;
+            let (i, answer) = self
+                .race(q, end, now, Some((trace, plugin)), &mut warn)
+                .await?;
             if trace.recording()
                 && let Some(context) = log
             {
@@ -897,7 +941,7 @@ impl Forward {
             }
         };
         let out = self
-            .race(q, end, None, &mut warn)
+            .race(q, end, now, None, &mut warn)
             .await
             .map(|(_, reply)| reply);
         // Exclude late subscribers before publishing: a new receiver
@@ -910,8 +954,9 @@ impl Forward {
 
     async fn race(
         &self,
-        q: &Arc<Query<'static>>,
+        q: &Query<'_>,
         end: Instant,
+        first_now: Instant,
         trace: Trace<'_>,
         warn: &mut impl FnMut(&Target, Fault),
     ) -> Result<(usize, crate::wire::Reply), &'static str> {
@@ -925,8 +970,13 @@ impl Forward {
         let n = self.targets.len();
         let mut pos = self.start();
         let mut error = UNAVAILABLE;
-        for remaining in (1..=self.retries + 1).rev() {
-            let now = Instant::now();
+        let attempts = self.retries + 1;
+        for remaining in (1..=attempts).rev() {
+            let now = if remaining == attempts {
+                first_now
+            } else {
+                Instant::now()
+            };
             if now >= end {
                 return Err(TIMEOUT);
             }
@@ -958,7 +1008,7 @@ impl Forward {
             }
             if count == 1 {
                 let target = &self.targets[group[0]];
-                match target.ask(q, deadline, target.begin()).await {
+                match target.ask_at(q, deadline, now, target.begin()).await {
                     Ok(reply) => return Ok(selected(group[0], reply)),
                     Err(kind) => {
                         error = kind.category();
@@ -967,43 +1017,99 @@ impl Forward {
                 }
                 continue;
             }
-            let mut tasks = JoinSet::new();
-            for &i in &group[..count] {
-                let target = self.targets[i].clone();
-                let q = q.clone();
-                // Count even a loser dropped before Tokio first polls its task.
-                let attempt = target.begin();
-                tasks.spawn(async move { (i, target.ask(&q, deadline, attempt).await) });
-            }
-            // Each worker enforces the deadline. Let timed-out attempts
+            // Count even a loser dropped before its future is first polled.
+            let t0 = &self.targets[group[0]];
+            let t1 = &self.targets[group[1]];
+            let f0 = t0.ask_at(q, deadline, now, t0.begin());
+            let f1 = t1.ask_at(q, deadline, now, t1.begin());
+            let f2 = (count == 3).then(|| {
+                let t2 = &self.targets[group[2]];
+                t2.ask_at(q, deadline, now, t2.begin())
+            });
+            // Each attempt enforces the deadline. Let timed-out attempts
             // record their health before selecting the next retry group.
+            let mut winner = None;
             let mut fallback = None;
             error = TIMEOUT;
-            while let Some(result) = tasks.join_next().await {
-                if let Ok((i, reply)) = result {
-                    let reply = match reply {
-                        Ok(answer) => answer,
-                        Err(kind) => {
-                            if kind.category() != TIMEOUT {
-                                error = kind.category();
-                            }
-                            warn(&self.targets[i], kind);
-                            continue;
+            // Box the multi-target race future so single-target forwards do not
+            // carry three copies of Target::ask_at in their async state machine.
+            Box::pin(poll_race(group, f0, f1, f2, |i, reply| {
+                let reply = match reply {
+                    Ok(answer) => answer,
+                    Err(kind) => {
+                        if kind.category() != TIMEOUT {
+                            error = kind.category();
                         }
-                    };
-                    if matches!(reply.rcode, 0 | 3) {
-                        return Ok(selected(i, reply));
+                        warn(&self.targets[i], kind);
+                        return false;
                     }
-                    fallback = Some((i, reply));
+                };
+                if matches!(reply.rcode, 0 | 3) {
+                    winner = Some(selected(i, reply));
+                    return true;
                 }
+                fallback = Some((i, reply));
+                false
+            }))
+            .await;
+            // Dropping the pinned futures cancels outstanding sockets, including losers.
+            if let Some(win) = winner {
+                return Ok(win);
             }
-            // Dropping the JoinSet cancels outstanding sockets, including losers.
             if let Some((i, reply)) = fallback {
                 return Ok(selected(i, reply));
             }
         }
         Err(error)
     }
+}
+
+async fn poll_race<F0, F1, F2, T>(
+    ids: [usize; 3],
+    f0: F0,
+    f1: F1,
+    f2: Option<F2>,
+    mut on_done: impl FnMut(usize, T) -> bool,
+) where
+    F0: Future<Output = T>,
+    F1: Future<Output = T>,
+    F2: Future<Output = T>,
+{
+    tokio::pin!(f0, f1, f2);
+    let mut done = [false, false, f2.is_none()];
+    std::future::poll_fn(|cx| {
+        if !done[0]
+            && let std::task::Poll::Ready(out) = f0.as_mut().poll(cx)
+        {
+            done[0] = true;
+            if on_done(ids[0], out) {
+                return std::task::Poll::Ready(());
+            }
+        }
+        if !done[1]
+            && let std::task::Poll::Ready(out) = f1.as_mut().poll(cx)
+        {
+            done[1] = true;
+            if on_done(ids[1], out) {
+                return std::task::Poll::Ready(());
+            }
+        }
+        if !done[2]
+            && let Some(fut) = f2.as_mut().as_pin_mut()
+            && let std::task::Poll::Ready(out) = fut.poll(cx)
+        {
+            done[2] = true;
+            if on_done(ids[2], out) {
+                return std::task::Poll::Ready(());
+            }
+        }
+        if done[0] && done[1] && done[2] {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
 }
 
 #[cfg(test)]
@@ -1090,5 +1196,68 @@ mod tests {
                 "mosdns_forward_{name}{{tag=\"up\",upstream=\"test\"}} {value}\n"
             )));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn inline_race_cancels_losers_and_waits_past_fallback() {
+        use std::sync::atomic::AtomicBool;
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let flag = dropped.clone();
+        let mut seen = Vec::new();
+        let mut winner = None;
+        poll_race(
+            [10, 20, 30],
+            async {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                2u16 // SERVFAIL fallback
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                0u16 // NOERROR winner
+            },
+            Some(async move {
+                let _guard = DropFlag(flag);
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                0u16
+            }),
+            |i, rcode| {
+                seen.push((i, rcode));
+                if rcode == 0 {
+                    winner = Some(i);
+                    true
+                } else {
+                    false
+                }
+            },
+        )
+        .await;
+        assert_eq!(seen, vec![(10, 2), (20, 0)]);
+        assert_eq!(winner, Some(20));
+        assert!(dropped.load(Ordering::SeqCst));
+
+        // 2-way race where both finish without a winning rcode completes cleanly.
+        let mut two = Vec::new();
+        poll_race(
+            [1, 2, 0],
+            async { 2u16 },
+            async {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                5u16
+            },
+            None::<std::future::Ready<u16>>,
+            |i, rcode| {
+                two.push((i, rcode));
+                false
+            },
+        )
+        .await;
+        assert_eq!(two, vec![(1, 2), (2, 5)]);
     }
 }

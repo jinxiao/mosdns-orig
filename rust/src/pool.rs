@@ -1,7 +1,8 @@
 //! Exclusive leases. Only a fully validated exchange can return a socket.
 //! Cancellation, timeout and malformed stream responses retire the lease.
 use crate::contention::Mutex;
-use std::{collections::VecDeque, sync::Arc, time::Duration};
+use arc_swap::ArcSwap;
+use std::{collections::VecDeque, sync::Arc, thread::ThreadId, time::Duration};
 use tokio::{
     sync::{Semaphore, SemaphorePermit},
     time::{Instant, sleep_until},
@@ -12,8 +13,13 @@ static IDLE: Semaphore = Semaphore::const_new(256);
 const MAX_IDLE: usize = 64;
 const MAX_DATAGRAMS: usize = 64;
 
+struct DatagramIds {
+    used: [u16; MAX_DATAGRAMS],
+    len: u8,
+}
+
 enum Ids {
-    Datagram(Vec<u16>),
+    Datagram(Box<DatagramIds>),
     // Like pipelined streams, start at a random ID and retire before
     // wrapping back to it. No per-query search or allocation is needed.
     Stream { last: u16, remaining: u16 },
@@ -26,9 +32,11 @@ pub struct Lease<T> {
 
 impl<T> Lease<T> {
     pub fn datagram(socket: T, id: u16) -> Self {
+        let mut used = [0; MAX_DATAGRAMS];
+        used[0] = id;
         Self {
             socket,
-            ids: Ids::Datagram(vec![id]),
+            ids: Ids::Datagram(Box::new(DatagramIds { used, len: 1 })),
         }
     }
 
@@ -54,24 +62,61 @@ struct State<T> {
     cleaning: bool,
 }
 
+type Shard<T> = Arc<Mutex<State<T>>>;
+
+// Keep each pooled socket on the worker thread whose current_thread reactor
+// registered it, avoiding cross-thread epoll wakeups and shared-lock contention.
 pub struct Pool<T> {
-    state: Arc<Mutex<State<T>>>,
+    shards: ArcSwap<Vec<(ThreadId, Shard<T>)>>,
+    register: std::sync::Mutex<()>,
     ttl: Duration,
 }
 
 impl<T: Send + 'static> Pool<T> {
     pub fn new(ttl: Duration) -> Self {
         Self {
-            state: Arc::new(Mutex::new(State {
-                idle: VecDeque::new(),
-                cleaning: false,
-            })),
+            shards: ArcSwap::from_pointee(Vec::new()),
+            register: std::sync::Mutex::new(()),
             ttl,
         }
     }
 
+    fn shard_for(&self, tid: ThreadId) -> Shard<T> {
+        let shards = self.shards.load();
+        if let Some((_, shard)) = shards.iter().find(|(id, _)| *id == tid) {
+            return shard.clone();
+        }
+        drop(shards);
+        let _guard = self.register.lock().unwrap();
+        let current = self.shards.load();
+        if let Some((_, shard)) = current.iter().find(|(id, _)| *id == tid) {
+            return shard.clone();
+        }
+        let shard = Arc::new(Mutex::new(State {
+            idle: VecDeque::new(),
+            cleaning: false,
+        }));
+        let mut next = Vec::with_capacity(current.len() + 1);
+        for (id, existing) in current.iter() {
+            if current.len() <= 64
+                || existing
+                    .lock()
+                    .map(|s| !s.idle.is_empty() || s.cleaning)
+                    .unwrap_or(true)
+            {
+                next.push((*id, existing.clone()));
+            }
+        }
+        next.push((tid, shard.clone()));
+        self.shards.store(Arc::new(next));
+        shard
+    }
+
     pub fn take(&self, id: &mut u16) -> Option<Lease<T>> {
-        let mut item = self.state.lock().unwrap().idle.pop_back()?;
+        let tid = std::thread::current().id();
+        let shards = self.shards.load();
+        let (_, shard) = shards.iter().find(|(id, _)| *id == tid)?;
+        let mut item = shard.lock().unwrap().idle.pop_back()?;
         // Newest first. If this expired, the reaper will close the older ones.
         if item.expires <= Instant::now() {
             return None;
@@ -79,10 +124,12 @@ impl<T: Send + 'static> Pool<T> {
         // A late duplicate must not match a later question on this socket.
         match &mut item.lease.ids {
             Ids::Datagram(ids) => {
-                while ids.contains(id) {
+                let count = usize::from(ids.len);
+                while ids.used[..count].contains(id) {
                     *id = rand::random();
                 }
-                ids.push(*id);
+                ids.used[count] = *id;
+                ids.len += 1;
             }
             Ids::Stream { last, remaining } => {
                 *last = last.wrapping_add(1);
@@ -95,12 +142,24 @@ impl<T: Send + 'static> Pool<T> {
 
     pub fn put(&self, lease: Lease<T>) {
         match &lease.ids {
-            Ids::Datagram(ids) if ids.len() >= MAX_DATAGRAMS => return,
+            Ids::Datagram(ids) if usize::from(ids.len) >= MAX_DATAGRAMS => return,
             Ids::Stream { remaining: 0, .. } => return,
             _ => {}
         }
         let Ok(slot) = IDLE.try_acquire() else { return };
-        let mut state = self.state.lock().unwrap();
+        let tid = std::thread::current().id();
+        let shards = self.shards.load();
+        let existing = shards.iter().find(|(id, _)| *id == tid).map(|(_, s)| s);
+        let owned;
+        let shard: &Shard<T> = match existing {
+            Some(shard) => shard,
+            None => {
+                drop(shards);
+                owned = self.shard_for(tid);
+                &owned
+            }
+        };
+        let mut state = shard.lock().unwrap();
         if state.idle.len() >= MAX_IDLE {
             return;
         }
@@ -114,7 +173,7 @@ impl<T: Send + 'static> Pool<T> {
             return;
         }
         state.cleaning = true;
-        let weak = Arc::downgrade(&self.state);
+        let weak = Arc::downgrade(shard);
         tokio::spawn(async move {
             let mut next = expires;
             loop {
@@ -177,5 +236,27 @@ mod tests {
         let pool = Pool::new(Duration::ZERO);
         pool.put(Lease::datagram(2, 42));
         assert!(pool.take(&mut 43).is_none());
+    }
+
+    #[tokio::test]
+    async fn isolates_leases_per_worker_thread() {
+        let pool = Arc::new(Pool::new(Duration::from_secs(10)));
+        pool.put(Lease::datagram(10, 1));
+        let other = pool.clone();
+        let taken = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                assert!(other.take(&mut 2).is_none());
+                other.put(Lease::datagram(20, 2));
+                other.take(&mut 3).unwrap().socket
+            })
+        })
+        .join()
+        .unwrap();
+        assert_eq!(taken, 20);
+        assert_eq!(pool.take(&mut 4).unwrap().socket, 10);
     }
 }

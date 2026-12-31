@@ -154,8 +154,10 @@ fn literal_answers(mut records: &[u8], count: usize, fields: &[u8]) -> Option<()
     records.is_empty().then_some(())
 }
 
-fn opt(out: &mut Vec<u8>, dnssec: bool) {
-    out.extend([
+pub type UpstreamBuf = smallvec::SmallVec<[u8; 320]>;
+
+fn opt_bytes(dnssec: bool) -> [u8; 11] {
+    [
         0,
         0,
         41,
@@ -167,11 +169,38 @@ fn opt(out: &mut Vec<u8>, dnssec: bool) {
         0,
         0,
         0,
-    ]);
+    ]
+}
+
+fn opt(out: &mut Vec<u8>, dnssec: bool) {
+    out.extend_from_slice(&opt_bytes(dnssec));
     out[11] = 1;
 }
 
-fn special(b: u8) -> bool {
+trait PacketBuf {
+    fn push_slice(&mut self, bytes: &[u8]);
+    fn as_mut_bytes(&mut self) -> &mut [u8];
+}
+
+impl PacketBuf for Vec<u8> {
+    fn push_slice(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+    fn as_mut_bytes(&mut self) -> &mut [u8] {
+        self
+    }
+}
+
+impl PacketBuf for UpstreamBuf {
+    fn push_slice(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+    fn as_mut_bytes(&mut self) -> &mut [u8] {
+        self
+    }
+}
+
+pub(crate) fn special(b: u8) -> bool {
     matches!(b, b'.' | b' ' | 39 | b'@' | b';' | b'(' | b')' | b'"' | 92)
 }
 
@@ -738,25 +767,40 @@ impl<'a> Query<'a> {
     pub fn upstream(&self) -> Vec<u8> {
         self.packet(rand::random())
     }
+    pub fn upstream_buf(&self) -> UpstreamBuf {
+        self.upstream_buf_with_id(rand::random())
+    }
+    pub fn upstream_buf_with_id(&self, id: u16) -> UpstreamBuf {
+        let end = self.upstream_end();
+        let mut out =
+            UpstreamBuf::with_capacity(end + 11 + self.outgoing.as_deref().map_or(0, Vec::len));
+        out.extend_from_slice(&self.raw[..end]);
+        self.finish_packet(&mut out, end, id);
+        out
+    }
     fn packet(&self, id: u16) -> Vec<u8> {
         let end = self.upstream_end();
-        let mut out = Vec::with_capacity(end + 11 + self.outgoing.as_ref().map_or(0, |v| v.len()));
+        let mut out = Vec::with_capacity(end + 11 + self.outgoing.as_deref().map_or(0, Vec::len));
         out.extend_from_slice(&self.raw[..end]);
-        out[..2].copy_from_slice(&id.to_be_bytes());
+        self.finish_packet(&mut out, end, id);
+        out
+    }
+    fn finish_packet<B: PacketBuf>(&self, out: &mut B, end: usize, id: u16) {
+        out.as_mut_bytes()[..2].copy_from_slice(&id.to_be_bytes());
         if !self.probe {
-            opt(&mut out, self.dnssec);
-            out[11] += u8::from(end != self.end);
+            out.push_slice(&opt_bytes(self.dnssec));
+            let bytes = out.as_mut_bytes();
+            bytes[11] = 1 + u8::from(end != self.end);
             // Go replaces the client OPT with a version-zero OPT. The high
             // RCODE bits belong to the message, so packing restores them.
             if self.edns {
-                out[end + 5] = self.raw[end + 5];
+                bytes[end + 5] = self.raw[end + 5];
             }
             if let Some(options) = &self.outgoing {
-                out[end + 9..].copy_from_slice(&(options.len() as u16).to_be_bytes());
-                out.extend_from_slice(options);
+                bytes[end + 9..].copy_from_slice(&(options.len() as u16).to_be_bytes());
+                out.push_slice(options);
             }
         }
-        out
     }
     fn header(&self, code: u8) -> Vec<u8> {
         let mut out = Vec::with_capacity(self.end + 40);
@@ -998,21 +1042,28 @@ impl<'a> Query<'a> {
         Ok(out)
     }
     pub fn validate(&self, data: &[u8], sent: &[u8]) -> Option<Reply> {
-        if data.len() < 12 || sent[..2] != data[..2] || word(data, 4) != 1 || data[2] & 128 == 0 {
+        self.validate_id(data, word(sent, 0))
+    }
+
+    pub fn validate_id(&self, data: &[u8], id: u16) -> Option<Reply> {
+        if data.len() < 12
+            || id.to_be_bytes() != data[..2]
+            || word(data, 4) != 1
+            || data[2] & 128 == 0
+        {
             return None;
         }
-        if data[2] & 0x78 != sent[2] & 0x78 {
+        if data[2] & 0x78 != self.raw[2] & 0x78 {
             return None;
         }
-        self.simple_reply(data, sent)
-            .or_else(|| self.decode(data, sent))
+        self.simple_reply(data).or_else(|| self.decode(data, id))
     }
 
     // Common case: an exact echo and an IN RRset pointing to that question.
     // Validate every embedded name before copying it in place.
     // No unexamined records, variable-length options or trailing bytes may
     // reach the cache via this path.
-    fn simple_reply(&self, data: &[u8], sent: &[u8]) -> Option<Reply> {
+    fn simple_reply(&self, data: &[u8]) -> Option<Reply> {
         let width = match self.qtype() {
             1 => 4,
             28 => 16,
@@ -1029,7 +1080,7 @@ impl<'a> Query<'a> {
             || data[3] & 0x0f != 0
             || word(data, 8) != 0
             || word(data, 10) > 1
-            || data.get(12..self.end)? != &sent[12..self.end]
+            || data.get(12..self.end)? != &self.raw[12..self.end]
         {
             return None;
         }
@@ -1045,7 +1096,7 @@ impl<'a> Query<'a> {
         {
             return None;
         }
-        let fields = &sent[self.end - 4..self.end];
+        let fields = &self.raw[self.end - 4..self.end];
         let records = data.get(self.end..end)?;
         if width == 0 {
             literal_answers(records, count, fields)?;
@@ -1074,7 +1125,7 @@ impl<'a> Query<'a> {
         })
     }
 
-    fn decode(&self, data: &[u8], sent: &[u8]) -> Option<Reply> {
+    fn decode(&self, data: &[u8], id: u16) -> Option<Reply> {
         let mut m = crate::edns::decode(data)?;
         if m.message_type() != MessageType::Response
             || m.queries().len() != 1
@@ -1084,8 +1135,8 @@ impl<'a> Query<'a> {
         }
         // Exact echoes have already been decoded above. Keep Hickory's
         // semantic comparison for legal case changes and other encodings.
-        if data.get(12..self.end) != Some(&sent[12..self.end])
-            && m.queries() != crate::edns::decode(sent)?.queries()
+        if data.get(12..self.end) != Some(&self.raw[12..self.end])
+            && m.queries() != crate::edns::decode(&self.upstream_buf_with_id(id))?.queries()
         {
             return None;
         }
@@ -1506,7 +1557,7 @@ mod tests {
             .addresses(&["192.0.2.1".parse().unwrap(); 31], 600)
             .unwrap();
         assert_eq!(data.len(), 513);
-        assert!(q.simple_reply(&data, &raw).is_none());
+        assert!(q.simple_reply(&data).is_none());
         let out = q.finish(q.validate(&data, &raw).unwrap().data);
         assert_eq!(out.len(), 482);
         assert_eq!(word(&out, 6), 31);
@@ -1562,10 +1613,10 @@ mod tests {
             rr[12 + size / 256 * 256] = (size % 256 - 1) as u8;
             let packet = question.records(1, &rr);
             assert_eq!(packet.len(), end);
-            assert_eq!(question.simple_reply(&packet, &raw).unwrap().data, packet);
-            assert_eq!(client.simple_reply(&packet, &raw).is_some(), end <= 65524);
+            assert_eq!(question.simple_reply(&packet).unwrap().data, packet);
+            assert_eq!(client.simple_reply(&packet).is_some(), end <= 65524);
             let accepted = client.validate(&packet, &raw).unwrap();
-            let decoded = client.decode(&packet, &raw).unwrap();
+            let decoded = client.decode(&packet, word(&raw, 0)).unwrap();
             assert_eq!(accepted.data, decoded.data);
             assert!(accepted.data.len() <= u16::MAX as usize);
         }
@@ -1597,16 +1648,16 @@ mod tests {
                 let mut rr = vec![192, 12, 0, kind, 0, 1, 0, 0, 0, 60, 0, body.len() as u8];
                 rr.extend_from_slice(body);
                 let mut data = q.records(3, &rr.repeat(3));
-                let direct = q.simple_reply(&data, &raw).unwrap();
-                assert_eq!(direct.data, q.decode(&data, &raw).unwrap().data);
+                let direct = q.simple_reply(&data).unwrap();
+                assert_eq!(direct.data, q.decode(&data, word(&raw, 0)).unwrap().data);
                 for i in 2..data.len() {
                     for mask in [1, 128, 255] {
                         data[i] ^= mask;
                         if word(&data, 4) == 1
                             && data[2] & 128 != 0
-                            && let Some(direct) = q.simple_reply(&data, &raw)
+                            && let Some(direct) = q.simple_reply(&data)
                         {
-                            let decoded = q.decode(&data, &raw).unwrap();
+                            let decoded = q.decode(&data, word(&raw, 0)).unwrap();
                             assert_eq!(direct.data, decoded.data, "type {kind} at {i} mask {mask}");
                             assert!(decoded.cacheable && decoded.options.is_none());
                             assert_eq!(decoded.rcode, 0);
@@ -1615,10 +1666,10 @@ mod tests {
                     }
                 }
                 for end in 12..data.len() {
-                    assert!(q.simple_reply(&data[..end], &raw).is_none());
+                    assert!(q.simple_reply(&data[..end]).is_none());
                 }
                 data.push(0);
-                assert!(q.simple_reply(&data, &raw).is_none());
+                assert!(q.simple_reply(&data).is_none());
             }
         }
     }
@@ -1642,9 +1693,9 @@ mod tests {
                         data[i] ^= mask;
                         if word(&data, 4) == 1
                             && data[2] & 128 != 0
-                            && let Some(direct) = q.simple_reply(&data, &raw)
+                            && let Some(direct) = q.simple_reply(&data)
                         {
-                            let decoded = q.decode(&data, &raw).unwrap();
+                            let decoded = q.decode(&data, word(&raw, 0)).unwrap();
                             assert_eq!(direct.data, decoded.data, "at {i} mask {mask}");
                             assert!(decoded.cacheable);
                             assert_eq!(decoded.rcode, 0);
@@ -1652,12 +1703,12 @@ mod tests {
                         data[i] ^= mask;
                     }
                 }
-                assert!(q.simple_reply(&data, &raw).is_some());
+                assert!(q.simple_reply(&data).is_some());
                 for end in 12..data.len() {
-                    assert!(q.simple_reply(&data[..end], &raw).is_none());
+                    assert!(q.simple_reply(&data[..end]).is_none());
                 }
                 data.push(0);
-                assert!(q.simple_reply(&data, &raw).is_none());
+                assert!(q.simple_reply(&data).is_none());
             }
         }
     }

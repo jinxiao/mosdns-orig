@@ -234,15 +234,16 @@ impl Dial {
         Ok(socket.into())
     }
 
-    pub async fn udp(&self) -> io::Result<Socket<UdpSocket>> {
+    pub fn udp(&self) -> io::Result<Socket<UdpSocket>> {
         let peer = self
             .0
             .literal
             .as_ref()
             .expect("validated UDP destination")
             .address()?;
-        let socket = UdpSocket::from_std(self.datagram(peer)?)?;
-        socket.connect(peer).await?;
+        let socket = self.datagram(peer)?;
+        socket.connect(peer)?;
+        let socket = UdpSocket::from_std(socket)?;
         Ok(self.connections().track(socket))
     }
 
