@@ -1,0 +1,14 @@
+# Replace these reserved addresses and names with your resolvers.
+plugins:
+  - tag: upstream
+    type: forward
+    args:
+      strategy: round_robin
+      upstreams:
+        - addr: "https://resolver.example/dns-query"
+          dial_addr: ["192.0.2.1:443", "[2001:db8::1]:443"]
+        - addr: "tls://resolver.example"
+          dial_addr: "192.0.2.2:853"
+          enable_pipeline: true
+  - type: udp_server
+    args: {entry: upstream, listen: "127.0.0.1:5353"}

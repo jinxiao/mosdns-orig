@@ -1,0 +1,21 @@
+plugins:
+  - tag: local_clients
+    type: ip_set
+    args:
+      ips: ["127.0.0.0/8", "::1"]
+  - tag: sites
+    type: domain_set
+    args:
+      exps: ["domain:local.test", "full:router.test"]
+  - tag: main
+    type: sequence
+    args:
+      - matches: ["client_ip $local_clients", "qname $sites"]
+        exec: black_hole 192.0.2.1 2001:db8::1
+      - matches: "resp_ip 192.0.2.0/24 2001:db8::/32"
+        exec: accept
+      - exec: reject 3
+  - type: udp_server
+    args: {listen: "127.0.0.1:5353", entry: main}
+  - type: tcp_server
+    args: {listen: "127.0.0.1:5353", entry: main}

@@ -1,0 +1,26 @@
+[log]
+level = 'info'
+
+[[plugins]]
+tag = 'forward_google'
+type = 'forward'
+
+[plugins.args]
+[[plugins.args.upstreams]]
+addr = 'https://8.8.8.8/dns-query'
+
+[[plugins]]
+tag = 'udp_server'
+type = 'udp_server'
+
+[plugins.args]
+entry = 'forward_google'
+listen = '127.0.0.1:53'
+
+[[plugins]]
+tag = 'tcp_server'
+type = 'tcp_server'
+
+[plugins.args]
+entry = 'forward_google'
+listen = '127.0.0.1:53'

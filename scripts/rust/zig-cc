@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -euo pipefail
+# cc-rs appends the Rust triple. Zig expects its own three-part target.
+args=()
+for flag; do
+    if [[ $flag != --target=aarch64-unknown-linux-musl ]]; then
+        args+=("$flag")
+    fi
+done
+exec zig cc -target aarch64-linux-musl "${args[@]}"

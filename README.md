@@ -1,5 +1,7 @@
 # mosdns
 
+本仓库同时提供独立的 [Linux Rust DNS 核心和兼容指南](rust/README.md)。原有 Go 构建和部署入口保持可用。
+
 功能概述、配置方式、教程等，详见: [wiki](https://irine-sistiana.gitbook.io/mosdns-wiki/)
 
 预编译文件和更新日志见[本仓库发布页](https://github.com/jinxiao/mosdns-orig/releases)或[上游发布页](https://github.com/IrineSistiana/mosdns/releases)。

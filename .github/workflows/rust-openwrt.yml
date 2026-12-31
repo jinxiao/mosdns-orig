@@ -1,0 +1,106 @@
+name: Rust OpenWrt pre-release
+
+on:
+  push:
+    tags: ['rust-v*-rc.*']
+  pull_request:
+    paths:
+      - .github/workflows/rust-openwrt.yml
+      - scripts/rust/build-static.sh
+      - scripts/openwrt/**
+
+permissions:
+  contents: read
+
+env:
+  CGO_ENABLED: "0"
+
+jobs:
+  package:
+    name: OpenWrt x86_64 (24.10 IPK, 25.12 APK)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check release tag, branch and notes
+        shell: bash
+        run: |
+          version=v0.0.0-rc.1
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            [[ "$GITHUB_REF_NAME" =~ ^rust-v[0-9]{4}\.([1-9]|1[0-2])\.[1-9][0-9]*-rc\.[1-9][0-9]*$ ]]
+            git merge-base --is-ancestor HEAD origin/main
+            test -s "docs/releases/$GITHUB_REF_NAME.md"
+            version=${GITHUB_REF_NAME#rust-}
+          fi
+          echo "PACKAGE_VERSION=$version" >> "$GITHUB_ENV"
+      - name: Install stable Rust and musl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add x86_64-unknown-linux-musl
+          rustc --version
+      - name: Build static Rust IPK and APK
+        run: scripts/openwrt/build.sh amd64 "$PACKAGE_VERSION" rust
+      - name: Install and check TCP and UDP listeners on OpenWrt
+        run: scripts/openwrt/test-install.sh "$PACKAGE_VERSION" rust
+      - name: Verify x86_64 payloads and test DNS over loopback
+        shell: bash
+        run: |
+          shopt -s nullglob
+          dir=release/openwrt-rust
+          ipk=("$dir"/*_x86_64.ipk)
+          apk=("$dir"/*.x86_64.apk)
+          [[ ${#ipk[@]} == 1 && ${#apk[@]} == 1 ]]
+          bin="$RUNNER_TEMP/mosdns"
+          tar -xOzf "${ipk[0]}" ./data.tar.gz | tar -xOzf - ./usr/bin/mosdns > "$bin"
+          docker run --rm --network none -v "$PWD/$dir:/packages:ro" \
+            alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2 \
+            sh -ec 'cd /tmp; apk extract --allow-untrusted /packages/*.x86_64.apk >&2; cat usr/bin/mosdns' | cmp - "$bin"
+          chmod +x "$bin"
+          test "$("$bin" version)" = "$PACKAGE_VERSION"
+          python3 -B rust/tests/udp.py "$bin" -v -k test_hosts_records \
+            -k test_query_flags_and_extended_rcode_cache_isolation -k test_udp_truncation_then_tcp_same_cache
+          (cd "$dir" && sha256sum *_x86_64.ipk *.x86_64.apk > SHA256SUMS)
+      - uses: actions/upload-artifact@v7
+        with:
+          name: rust-openwrt-x86_64
+          path: |
+            release/openwrt-rust/*_x86_64.ipk
+            release/openwrt-rust/*.x86_64.apk
+            release/openwrt-rust/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  publish:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/rust-v')
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout: docs/releases
+      - uses: actions/download-artifact@v8
+        with:
+          name: rust-openwrt-x86_64
+          path: packages
+      - name: Publish verified packages as a pre-release
+        working-directory: packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum -c SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --prerelease --latest=false \
+            --title "mosdns Rust ${GITHUB_REF_NAME#rust-} · OpenWrt x86_64" \
+            --notes-file "../docs/releases/$GITHUB_REF_NAME.md" \
+            *_x86_64.ipk *.x86_64.apk SHA256SUMS

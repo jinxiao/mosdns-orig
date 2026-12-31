@@ -1,0 +1,92 @@
+[package]
+name = "mosdns-rust"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+
+[dependencies]
+quinn = {version="0.11.12",default-features=false,features=["runtime-tokio","rustls-aws-lc-rs"]}
+h2 = "0.4"
+# Match the explicit GOAWAY signal before retrying an unsent request.
+h3={version="=0.0.9",features=["i-implement-a-third-party-backend-and-opt-into-breaking-changes"]}
+h3-quinn="0.0.12"
+bytes="1"
+hashbrown = { version = "0.17", default-features = false, features = ["inline-more", "default-hasher"] }
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_yaml_ng = "0.10"
+# Resolve plain YAML merge keys before deserializing to the settings tree.
+serde-saphyr = { version = "3.2", default-features = false, features = ["deserialize"] }
+ryu = "1"
+serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
+jiff = { version="1", default-features=false, features=["std","tz-system","tzdb-zoneinfo"] }
+rustix = { version="1", features=["fs", "net", "thread"] }
+smallvec = "1"
+toml = "1"
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
+tokio = {version="1",features=["rt","net","time","sync","macros","io-util","signal","fs"]}
+socket2 = {version="0.6",features=["all"]}
+hickory-proto = {version="0.25.2",default-features=false,features=["std"]}
+domain = { version="0.13", default-features=false, features=["zonefile"] }
+octseq = "0.6"
+lru = "0.19"
+rand = "0.10"
+nix = { version="0.31", features=["socket","uio","net"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
+ipnet = "2"
+indexmap = "2"
+regex = "1"
+regex-automata = { version = "0.4", default-features = false, features = ["meta", "syntax", "std"] }
+regex-syntax = "0.8"
+aho-corasick = "1"
+prost = "0.14"
+arc-swap = "1"
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+tokio-util = { version = "0.7", features = ["io"] }
+tls-parser = "0.12"
+
+base64 = "0.22"
+hyper = { version = "1", features = ["server", "http1", "http2"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "tokio", "http1", "http2"] }
+hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "http2", "aws-lc-rs", "tls12"] }
+http-body-util = "0.1"
+tower-service = "0.3"
+rustls-native-certs = "0.8"
+percent-encoding = "2"
+
+flate2 = "1"
+tempfile = "3"
+prometheus = { version = "0.14", default-features = false, features = ["protobuf"] }
+protobuf = "3.7.2"
+idna = "1"
+quinn-proto = { version = "0.11.19", default-features = false }
+clap = { version = "4.6", default-features = false, features = ["std", "help", "usage", "error-context"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+procfs = { version = "0.18", default-features = false }
+
+[profile.release]
+lto = "thin"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+pprof = { version = "0.15", default-features = false, features = ["prost-codec"] }
+backtrace = "0.3"
+pprof_util = { version = "0.8", optional = true }
+mappings = { version = "0.8", optional = true }
+jemalloc_pprof = { version = "0.10", features = ["symbolize"], optional = true }
+tikv-jemallocator = { version = "0.8", features = ["profiling"], optional = true }
+
+[features]
+lock-profile = []
+heap-profile = ["dep:jemalloc_pprof", "dep:tikv-jemallocator", "dep:pprof_util", "dep:mappings"]
+
+# Tokio exposes dumps only with this explicit, build-wide opt-in.
+[target.'cfg(all(tokio_unstable, target_os = "linux", target_env = "gnu", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+tokio = { version = "1", features = ["taskdump"] }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tokio_unstable)'] }

@@ -1,0 +1,169 @@
+//! The Go YAML decoder resolves four time layouts before Viper decodes
+//! plugin fields. Quoted dates remain strings unless explicitly tagged.
+use anyhow::{Context, Result, ensure};
+use regex::Regex;
+use serde_yaml_ng::{
+    Value,
+    value::{Tag, TaggedValue},
+};
+use std::sync::LazyLock;
+
+pub(super) fn canonical(raw: &str) -> Option<String> {
+    if raw.as_bytes().get(4) != Some(&b'-') {
+        return None;
+    }
+    static DATE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})",
+            r"(?:([Tt]| +)([0-9]{1,2}):([0-9]{1,2}):([0-9]{1,2})",
+            r"(?:[.,]([0-9]+))?(Z|[+-][0-9]{2}:[0-9]{2})?)?$"
+        ))
+        .unwrap()
+    });
+    let parts = DATE.captures(raw)?;
+    let date = jiff::civil::Date::new(
+        parts[1].parse().ok()?,
+        parts[2].parse().ok()?,
+        parts[3].parse().ok()?,
+    )
+    .ok()?;
+    let Some(sep) = parts.get(4) else {
+        return Some(format!("{date}T00:00:00Z"));
+    };
+    let zone = parts.get(9).map(|m| m.as_str());
+    if sep.as_str().starts_with(' ') == zone.is_some() {
+        return None;
+    }
+    let h: u8 = parts[5].parse().ok()?;
+    let m: u8 = parts[6].parse().ok()?;
+    let s: u8 = parts[7].parse().ok()?;
+    if h > 23 || m > 59 || s > 59 {
+        return None;
+    }
+    let mut out = format!("{date}T{h:02}:{m:02}:{s:02}");
+    if let Some(digits) = parts.get(8) {
+        let frac = digits.as_str()[..digits.len().min(9)].trim_end_matches('0');
+        if !frac.is_empty() {
+            out.push('.');
+            out.push_str(frac);
+        }
+    }
+    if let Some(z) = zone.filter(|z| *z != "Z") {
+        let hours: u8 = z[1..3].parse().ok()?;
+        let minutes: u8 = z[4..6].parse().ok()?;
+        if hours > 24 || minutes > 60 {
+            return None;
+        }
+        if hours + minutes == 0 {
+            // Preserve the numeric zone until display. Only a literal Z
+            // is always UTC when Go looks up the local abbreviation.
+            out.push_str("+00:00");
+        } else {
+            out.push_str(&format!(
+                "{}{:02}:{:02}",
+                &z[..1],
+                hours + minutes / 60,
+                minutes % 60
+            ));
+        }
+        return Some(out);
+    }
+    out.push('Z');
+    Some(out)
+}
+
+// time.Parse uses the local zone only if the numeric offset matches
+// at this particular instant. Compute the instant from the supplied
+// offset first so that both occurrences of a repeated hour are distinct.
+fn local_name(text: &str) -> Option<String> {
+    let parts = jiff::fmt::temporal::Pieces::parse(text).ok()?;
+    let offset = parts.to_numeric_offset()?;
+    let stamp = offset
+        .to_timestamp(parts.date().to_datetime(parts.time()?))
+        .ok()?;
+    let zone = crate::local_time::zone();
+    let info = zone.to_offset_info(stamp);
+    (info.offset() == offset && !info.abbreviation().is_empty())
+        .then(|| info.abbreviation().to_owned())
+}
+
+pub(in crate::cli) fn display(text: &str, match_local: bool) -> String {
+    let local = text.replacen('T', " ", 1);
+    if let Some(t) = local.strip_suffix('Z') {
+        return format!("{t} +0000 UTC");
+    }
+    let (time, zone) = local.split_at(local.len() - 6);
+    let offset = zone.replace(':', "");
+    if match_local && let Some(name) = local_name(text) {
+        return format!("{time} {offset} {name}");
+    }
+    format!("{time} {offset} {offset}")
+}
+
+// The second parse changes a byte only in generated time or binary tokens.
+// This keeps alias and merge handling in the YAML parser, without a reserved
+// marker that could collide with ordinary text. Compare before folding keys.
+pub(super) fn resolve(value: &mut Value, mask: &Value, target: &str) -> Result<()> {
+    match (value, mask) {
+        (Value::Mapping(items), Value::Mapping(other)) => {
+            for (key, child) in items {
+                resolve(
+                    child,
+                    other.get(key).context("inconsistent timestamp key")?,
+                    target,
+                )?;
+            }
+        }
+        (Value::Sequence(items), Value::Sequence(other)) => {
+            ensure!(
+                items.len() == other.len(),
+                "inconsistent timestamp sequence"
+            );
+            for (child, check) in items.iter_mut().zip(other) {
+                resolve(child, check, target)?;
+            }
+        }
+        (item @ Value::String(_), Value::String(check)) if item.as_str() != Some(check) => {
+            let text = item.as_str().unwrap();
+            if let Some(encoded) = text.strip_prefix('B')
+                && check.strip_prefix('Y') == Some(encoded)
+            {
+                // Literal blocks can retain their final line break.
+                *item = Value::Tagged(Box::new(TaggedValue {
+                    tag: Tag::new("binary"),
+                    value: encoded.trim_end_matches(['\r', '\n']).into(),
+                }));
+                return Ok(());
+            }
+            ensure!(
+                text.len() >= 20
+                    && text.as_bytes()[0].is_ascii_digit()
+                    && check.strip_prefix('X') == text.get(1..),
+                "invalid timestamp marker"
+            );
+            match target {
+                "" => anyhow::bail!("expected a configuration field, got a YAML timestamp"),
+                "env" | "dotenv" => {
+                    *item = display(text, true).into();
+                    return Ok(());
+                }
+                "json" => ensure!(
+                    text.ends_with('Z') || &text[text.len() - 5..text.len() - 3] < "24",
+                    "timestamp timezone out of range"
+                ),
+                _ => {}
+            }
+            if let Some(utc) = text.strip_suffix("+00:00") {
+                *item = format!("{utc}Z").into();
+            }
+            if target != "json" {
+                *item = Value::Tagged(Box::new(TaggedValue {
+                    tag: Tag::new("timestamp"),
+                    value: std::mem::take(item),
+                }));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}

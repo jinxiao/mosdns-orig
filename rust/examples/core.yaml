@@ -1,0 +1,32 @@
+log:
+  level: warn
+plugins:
+  - tag: local_cache
+    type: cache
+    args:
+      size: 8192
+      nxdomain_ttl: 30
+      servfail_ttl: 0
+  - tag: upstream
+    type: forward
+    args:
+      strategy: round_robin
+      timeout_ms: 1500
+      retries: 1
+      upstreams:
+        - addr: "127.0.0.1:5301"
+        - addr: "127.0.0.1:5302"
+  - tag: resolve
+    type: sequence
+    args:
+      - exec: $local_cache
+      - matches: has_resp
+        exec: accept
+      - matches: qname domain:local.test
+        exec: black_hole 192.0.2.1 2001:db8::1
+      - matches: "!has_resp"
+        exec: $upstream
+  - type: udp_server
+    args:
+      entry: resolve
+      listen: "127.0.0.1:5353"

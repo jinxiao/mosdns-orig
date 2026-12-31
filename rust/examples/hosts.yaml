@@ -1,0 +1,17 @@
+plugins:
+  - tag: local
+    type: hosts
+    args:
+      entries:
+        - "router.test 192.0.2.1 2001:db8::1"
+        - "domain:lab.test 192.0.2.2"
+  - tag: main
+    type: sequence
+    args:
+      - matches: "string_exp $MOSDNS_DEMO_DELAY eq yes"
+        exec: sleep 50
+      - exec: $local
+      - matches: "!has_resp"
+        exec: reject 3
+  - type: udp_server
+    args: {entry: main, listen: "127.0.0.1:5353"}
