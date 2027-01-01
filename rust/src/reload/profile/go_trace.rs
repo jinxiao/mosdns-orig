@@ -2,7 +2,7 @@
 //! blocking sampler has a scheduling lane (P0, G1). Worker task IDs group
 //! observations, never inferred worker scheduling or GC events.
 //! Wire reference: Go src/internal/trace/tracev2/events.go and batch.go.
-use prost::encoding::encode_varint;
+use crate::proto::encode_varint;
 use std::{fmt::Write, time::Instant};
 
 const BATCH: u8 = 1;

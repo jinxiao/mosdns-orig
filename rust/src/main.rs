@@ -55,6 +55,7 @@ mod netfilter;
 mod pipeline;
 mod pool;
 mod probe;
+mod proto;
 mod quic;
 mod records;
 mod redirect;

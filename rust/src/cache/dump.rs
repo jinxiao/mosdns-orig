@@ -2,6 +2,7 @@
 //! blocks. Never publish a partially written file or a partially read dump.
 use super::{Cache, CachedWire, Entry, MAX_WIRE, Partition};
 use crate::contention::Mutex;
+use crate::proto::{self, WireType};
 use crate::{
     records::offsets,
     wire::{push_literal, word},
@@ -10,7 +11,6 @@ use anyhow::{Context, Result, ensure};
 use flate2::{Compression, GzBuilder, GzHeader, bufread::GzDecoder};
 use hickory_proto::op::{MessageType, OpCode};
 use lru::LruCache;
-use prost::Message as Proto;
 use std::{
     fs::File,
     io::{self, BufRead, BufReader, Read, Write},
@@ -134,24 +134,74 @@ fn read_part(reader: &mut impl Read, mut dst: &mut [u8], header: bool) -> Result
     Ok(true)
 }
 
-#[derive(Clone, Proto)]
+#[derive(Clone, Default)]
 struct Cached {
-    #[prost(bytes = "vec", tag = "1")]
     key: Vec<u8>,
-    #[prost(bytes = "vec", tag = "2")]
     msg: Vec<u8>,
-    #[prost(int64, tag = "3")]
     expires: i64,
-    #[prost(int64, tag = "4")]
     fresh: i64,
-    #[prost(int64, tag = "5")]
     saved: i64,
 }
 
-#[derive(Proto)]
+impl Cached {
+    fn encode_into(&self, out: &mut Vec<u8>) {
+        proto::encode_bytes_field(1, &self.key, out);
+        proto::encode_bytes_field(2, &self.msg, out);
+        proto::encode_int64_field(3, self.expires, out);
+        proto::encode_int64_field(4, self.fresh, out);
+        proto::encode_int64_field(5, self.saved, out);
+    }
+
+    fn decode(mut buf: &[u8]) -> Result<Self> {
+        let mut out = Self::default();
+        while !buf.is_empty() {
+            let (tag, ty) = proto::decode_key(&mut buf)?;
+            match (tag, ty) {
+                (1, WireType::LengthDelimited) => out.key = proto::decode_bytes(&mut buf)?.to_vec(),
+                (2, WireType::LengthDelimited) => out.msg = proto::decode_bytes(&mut buf)?.to_vec(),
+                (3, WireType::Varint) => out.expires = proto::decode_varint(&mut buf)? as i64,
+                (4, WireType::Varint) => out.fresh = proto::decode_varint(&mut buf)? as i64,
+                (5, WireType::Varint) => out.saved = proto::decode_varint(&mut buf)? as i64,
+                (1..=5, _) => anyhow::bail!("unexpected wire type for cached field {tag}"),
+                (_, _) => proto::skip_field(ty, tag, &mut buf, 0)?,
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Default)]
 struct Block {
-    #[prost(message, repeated, tag = "1")]
     entries: Vec<Cached>,
+}
+
+impl Block {
+    fn encode_to_vec(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut entry_buf = Vec::new();
+        for entry in &self.entries {
+            entry_buf.clear();
+            entry.encode_into(&mut entry_buf);
+            proto::encode_message_field(1, &entry_buf, &mut out);
+        }
+        out
+    }
+
+    fn decode(mut buf: &[u8]) -> Result<Self> {
+        let mut entries = Vec::new();
+        while !buf.is_empty() {
+            let (tag, ty) = proto::decode_key(&mut buf)?;
+            match (tag, ty) {
+                (1, WireType::LengthDelimited) => {
+                    let raw = proto::decode_bytes(&mut buf)?;
+                    entries.push(Cached::decode(raw)?);
+                }
+                (1, _) => anyhow::bail!("unexpected wire type for block entries"),
+                (_, _) => proto::skip_field(ty, tag, &mut buf, 0)?,
+            }
+        }
+        Ok(Self { entries })
+    }
 }
 
 pub(super) struct FileOptions {
