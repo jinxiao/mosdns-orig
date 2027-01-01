@@ -32,6 +32,10 @@
   <symbol id="copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
   <symbol id="lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></symbol>
   <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+  <symbol id="search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></symbol>
+  <symbol id="trash" viewBox="0 0 24 24"><path d="M4 7h16m-10 4v6m4-6v6M6 7l1 13a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-13M9 7V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v3"/></symbol>
+  <symbol id="download" viewBox="0 0 24 24"><path d="M12 4v11m-4-4 4 4 4-4M4 19h16"/></symbol>
+  <symbol id="upload" viewBox="0 0 24 24"><path d="M12 15V4m-4 4 4-4 4 4M4 19h16"/></symbol>
 </svg>
 <header><div class="wrap bar">
   <svg class="logo"><use href="#logo"/></svg><strong>mosdns</strong><h1>解析路径</h1>
@@ -83,11 +87,98 @@
       <p>自启动起按上游累计，取消的请求不计入统计。平均响应时间仅统计有效应答，失败次数包含超时。无样本时显示「—」。</p>
     </div>
   </details>
+  <details id="caches" hidden>
+    <summary>
+      <svg aria-hidden="true"><use href="#cache"/></svg>缓存管理
+      <span id="cacheSubtitle">缓存统计、查询与清理</span>
+      <svg aria-hidden="true"><use href="#arrow"/></svg>
+    </summary>
+    <div class="cache-body">
+      <div class="cache-top-bar">
+        <span id="cacheStatus" role="status"></span>
+        <span id="cacheToast" class="cache-toast" role="status" hidden></span>
+      </div>
+      <div id="cacheCards" class="cache-cards" aria-label="缓存实例概览"></div>
+      <input id="cacheImportInput" type="file" hidden>
+      <form id="cacheFilterForm" class="cache-filter-bar" aria-label="缓存查询筛选">
+        <select id="cacheSelect" aria-label="选择缓存实例" hidden></select>
+        <div class="cache-search-field">
+          <svg aria-hidden="true"><use href="#search"/></svg>
+          <input id="cacheQuery" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="搜索域名，如 example.com" maxlength="254" aria-label="搜索缓存域名">
+        </div>
+        <select id="cacheMatch" aria-label="匹配方式">
+          <option value="contains">包含</option>
+          <option value="exact">精确</option>
+          <option value="suffix">后缀</option>
+        </select>
+        <select id="cacheQtype" aria-label="记录类型">
+          <option value="">全部类型</option>
+          <option value="A">A</option>
+          <option value="AAAA">AAAA</option>
+          <option value="HTTPS">HTTPS</option>
+          <option value="CNAME">CNAME</option>
+          <option value="NS">NS</option>
+          <option value="MX">MX</option>
+          <option value="TXT">TXT</option>
+          <option value="SOA">SOA</option>
+          <option value="PTR">PTR</option>
+          <option value="SRV">SRV</option>
+        </select>
+        <select id="cacheState" aria-label="缓存状态">
+          <option value="all">全部状态</option>
+          <option value="fresh">仅有效</option>
+          <option value="stale">仅过期缓存</option>
+        </select>
+        <select id="cacheSort" aria-label="排序方式">
+          <option value="hits">按命中次数</option>
+          <option value="domain">按域名</option>
+          <option value="ttl">按剩余 TTL</option>
+        </select>
+        <button id="cacheSearchBtn" type="submit"><svg aria-hidden="true"><use href="#search"/></svg>查询</button>
+        <button id="cacheResetBtn" type="button">重置筛选</button>
+      </form>
+      <div class="cache-purge-bar">
+        <form id="cachePurgeForm" class="cache-purge-form" aria-label="按条件清理缓存">
+          <input id="cachePurgeDomain" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" placeholder="输入清理域名，如 example.com" maxlength="254" aria-label="要清理的域名">
+          <label class="cache-check"><input id="cachePurgeSubdomains" type="checkbox">包含子域名</label>
+          <select id="cachePurgeQtype" aria-label="清理记录类型">
+            <option value="">全部类型</option>
+            <option value="A">A</option>
+            <option value="AAAA">AAAA</option>
+            <option value="HTTPS">HTTPS</option>
+            <option value="CNAME">CNAME</option>
+            <option value="NS">NS</option>
+            <option value="MX">MX</option>
+            <option value="TXT">TXT</option>
+            <option value="SOA">SOA</option>
+            <option value="PTR">PTR</option>
+            <option value="SRV">SRV</option>
+          </select>
+          <button id="cachePurgeBtn" type="submit"><svg aria-hidden="true"><use href="#trash"/></svg>按条件清理</button>
+        </form>
+        <p id="cacheReadOnlyNotice" class="cache-readonly" hidden><svg aria-hidden="true"><use href="#info"/></svg>只读权限，无法执行清理操作</p>
+      </div>
+      <div id="cacheTableWrap" class="cache-table-wrap">
+        <table id="cacheTable" aria-label="缓存条目">
+          <thead><tr>
+            <th>域名</th><th>类型</th><th>应答摘要</th><th>TTL</th><th>命中次数</th><th>状态</th><th id="cacheActionHead">操作</th>
+          </tr></thead>
+          <tbody id="cacheRows"></tbody>
+        </table>
+      </div>
+      <div id="cachePager" class="cache-pager">
+        <button id="cachePrev" type="button" disabled>上一页</button>
+        <span id="cachePageInfo">第 0 / 0 页 (共 0 条匹配)</span>
+        <button id="cacheNext" type="button" disabled>下一页</button>
+      </div>
+    </div>
+  </details>
   <div id="error" role="alert" hidden></div>
   <div id="result" hidden>
     <div class="ribbon">
       <h2><svg aria-hidden="true"><use href="#globe"/></svg><span id="question"></span></h2>
       <span id="code" role="status"></span>
+      <span id="cacheBadge" role="status" hidden></span>
       <span class="time"><svg aria-hidden="true"><use href="#clock"/></svg><span id="elapsed"></span></span>
       <button id="details" aria-controls="timeline" aria-expanded="false">执行记录<svg><use href="#arrow"/></svg></button>
     </div>

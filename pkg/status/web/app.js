@@ -1,7 +1,16 @@
 import { flow } from './flow.js';
 import { initAuth, authFetch, getAuthState } from './auth.js';
+import {
+  hasCachePanel,
+  initCaches,
+  inspectCacheDomain,
+  purgeCacheDomain,
+  refreshCaches,
+  resolveCacheTag,
+} from './cache.js';
 
 const $ = (id) => document.getElementById(id);
+const canWrite = () => Boolean(getAuthState().canWrite);
 const domain = $('domain'),
   entry = $('entry'),
   type = $('type'),
@@ -20,6 +29,7 @@ const labels = {
   hit: '命中缓存',
   lazy_hit: '命中过期缓存',
   miss: '未命中缓存',
+  write: '写入缓存',
 };
 const icons = {
   entry: 'server',
@@ -388,6 +398,39 @@ async function refreshUpstreams() {
 upstreams.ontoggle = refreshUpstreams;
 refresh.onclick = refreshUpstreams;
 
+function showCacheBadge(res) {
+  const badge = $('cacheBadge');
+  if (!badge) return;
+  const source = res?.source;
+  if (!source?.kind) {
+    badge.hidden = true;
+    badge.textContent = '';
+    delete badge.dataset.state;
+    return;
+  }
+  const suffix = source.plugin ? ' · ' + source.plugin : '';
+  let text = '';
+  let state = '';
+  if (source.kind === 'cache') {
+    text = '本地缓存命中' + suffix;
+    state = 'hit';
+  } else if (source.kind === 'lazy_cache') {
+    text = '本地过期缓存' + suffix;
+    state = 'lazy';
+  } else if (source.kind === 'upstream') {
+    const wrote = res.events?.some((e) => e.kind === 'cache' && e.result === 'write');
+    text = wrote ? '未使用本地缓存 · 已写入缓存' : '未使用本地缓存 · 上游解析';
+    state = 'miss';
+  } else if (source.kind === 'local' || source.kind === 'entry') {
+    text = '未使用本地缓存 · 本地规则';
+    state = 'local';
+  }
+  badge.hidden = !text;
+  badge.textContent = text;
+  if (state) badge.dataset.state = state;
+  else delete badge.dataset.state;
+}
+
 function showSource(source) {
   const names = { cache: '缓存命中', lazy_cache: '过期缓存', local: '本地应答', entry: '入口返回' };
   const upstream = source.kind === 'upstream';
@@ -397,6 +440,45 @@ function showSource(source) {
   if (source.plugin && source.plugin !== label)
     summary.append(el('span', 'source-plugin', (upstream ? '转发器 ' : '插件 ') + source.plugin));
   if (source.address) summary.append(el('code', '', source.address));
+
+  if ((source.kind === 'cache' || source.kind === 'lazy_cache') && hasCachePanel()) {
+    const cleanDomain = result.name.replace(/\.$/, '');
+    const actions = el('span', 'trace-cache-actions');
+    const inspectBtn = el('button', 'trace-action');
+    inspectBtn.type = 'button';
+    inspectBtn.append(resultIcon('search'), el('span', '', '在缓存中查看'));
+    inspectBtn.onclick = () => inspectCacheDomain(cleanDomain, source.plugin);
+    actions.append(inspectBtn);
+
+    const targetTag = resolveCacheTag(source.plugin);
+    if (canWrite() && targetTag) {
+      const feedback = el('span', 'trace-cache-feedback');
+      feedback.setAttribute('role', 'status');
+      feedback.hidden = true;
+
+      const purgeBtn = el('button', 'trace-action danger');
+      purgeBtn.type = 'button';
+      purgeBtn.append(resultIcon('trash'), el('span', '', '清理此域名缓存'));
+      purgeBtn.onclick = async () => {
+        purgeBtn.disabled = true;
+        feedback.hidden = false;
+        feedback.className = 'trace-cache-feedback';
+        feedback.textContent = '清理中…';
+        try {
+          const res = await purgeCacheDomain(targetTag, cleanDomain, { subdomains: false });
+          feedback.className = 'trace-cache-feedback good';
+          feedback.textContent = '已清理 ' + res.removed + ' 条缓存';
+        } catch (err) {
+          feedback.className = 'trace-cache-feedback bad';
+          feedback.textContent = '清理失败：' + (err?.message || '请重试');
+        } finally {
+          purgeBtn.disabled = false;
+        }
+      };
+      actions.append(purgeBtn, feedback);
+    }
+    summary.append(actions);
+  }
 }
 
 function showRecords(records) {
@@ -437,6 +519,7 @@ function showResult() {
   $('records').replaceChildren();
   $('code').textContent = result?.rcode || '';
   $('code').className = result?.rcode === 'NOERROR' ? 'good' : 'bad';
+  showCacheBadge(result);
   if (!result) return;
   $('question').textContent = result.name.replace(/\.$/, '') + ' · ' + result.type;
   $('elapsed').textContent = result.elapsedMs.toFixed(3) + ' ms';
@@ -521,6 +604,7 @@ $('query').onsubmit = async (ev) => {
     }
     result = await response.json();
     refreshUpstreams();
+    if (hasCachePanel()) refreshCaches({ silent: true });
     only.disabled = false;
     showResult();
     render();
@@ -574,6 +658,9 @@ async function loadGraph() {
       graph.replaceChildren(el('p', 'empty', '未找到 DNS 服务入口，请在配置中添加服务器插件。'));
     } else render();
     loading(false);
+    initCaches().then((ok) => {
+      if (ok && result) showResult();
+    });
   } catch {
     $('connection').className = 'offline';
     $('connection').textContent = '连接失败';
@@ -589,10 +676,13 @@ async function init() {
       loadGraph();
     },
     onAuthChange: (authState) => {
+      window.dispatchEvent(new CustomEvent('mosdns-auth-changed', { detail: authState }));
       if (authState.enabled && !authState.authenticated) {
         if (inspector.open) inspector.close();
         $('connection').className = '';
         $('connection').textContent = authState.initialized ? '待登录' : '待初始化';
+      } else if (result) {
+        showResult();
       }
     },
   });

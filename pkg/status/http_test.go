@@ -160,12 +160,20 @@ func TestTraceResponseSource(t *testing.T) {
 	require.Equal(t, "SERVFAIL", out.Rcode)
 }
 
-func TestAuthAssetAndStrictCSP(t *testing.T) {
+func TestStatusStaticAssetsAndStrictCSP(t *testing.T) {
 	s := New()
 	router := chi.NewRouter()
 	s.Mount(router)
 
-	for _, path := range []string{"/status/", "/status/auth.js", "/status/app.js", "/status/style.css"} {
+	for _, path := range []string{
+		"/status",
+		"/status/",
+		"/status/app.js",
+		"/status/auth.js",
+		"/status/cache.js",
+		"/status/flow.js",
+		"/status/style.css",
+	} {
 		req := httptest.NewRequest(http.MethodGet, path, nil)
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, req)
@@ -173,16 +181,21 @@ func TestAuthAssetAndStrictCSP(t *testing.T) {
 		require.Equal(t, "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'", w.Header().Get("Content-Security-Policy"), path)
 		require.Equal(t, "nosniff", w.Header().Get("X-Content-Type-Options"), path)
 		require.Equal(t, "no-store", w.Header().Get("Cache-Control"), path)
-		if path == "/status/auth.js" {
-			require.Contains(t, w.Body.String(), "export async function initAuth")
-			require.Contains(t, w.Body.String(), "export async function authFetch")
-		}
-		if path == "/status/" {
-			body := w.Body.String()
+		require.NotEmpty(t, w.Body.Bytes(), path)
+		body := w.Body.String()
+		switch path {
+		case "/status/auth.js":
+			require.Contains(t, body, "export async function initAuth")
+			require.Contains(t, body, "export async function authFetch")
+		case "/status/cache.js":
+			require.Contains(t, body, "export async function initCaches")
+		case "/status/":
 			require.NotContains(t, body, "style=")
 			require.NotContains(t, body, "onclick=")
 			require.NotContains(t, body, "<style")
+			require.Contains(t, body, `id="authGate"`)
+			require.Contains(t, body, `id="cacheBadge"`)
+			require.Contains(t, body, `id="caches"`)
 		}
 	}
 }
-
