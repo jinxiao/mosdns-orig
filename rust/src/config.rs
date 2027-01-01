@@ -743,7 +743,11 @@ fn build(mut cfg: Config, sensitive: &mut bool, check: bool) -> Result<Plan> {
             "cache" => {
                 let mut cache = Cache::new(from_value(args)?)?;
                 if cfg.api.enabled() {
-                    cache.stats = Some(crate::metrics::CacheStats::new(&registry.metrics, &tag)?);
+                    cache.stats = Some(crate::metrics::CacheStats::new(
+                        &registry.metrics,
+                        &tag,
+                        cache.prefetch_enabled(),
+                    )?);
                 }
                 let cache = Arc::new(cache);
                 if let Some(path) = cache.path() {

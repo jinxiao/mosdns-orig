@@ -69,18 +69,54 @@ impl Scope<'_> {
     }
 }
 
+#[derive(Clone)]
+pub struct PrefetchStats {
+    hits: IntCounter,
+    refreshed: IntCounter,
+    errors: IntCounter,
+}
+
+impl PrefetchStats {
+    pub fn record_result(&self, succeeded: bool) {
+        if succeeded {
+            self.refreshed.inc();
+        } else {
+            self.errors.inc();
+        }
+    }
+}
+
 pub struct CacheStats {
     queries: IntCounter,
     hits: IntCounter,
     stale: IntCounter,
     pub size: IntGauge,
+    prefetch: Option<PrefetchStats>,
 }
 impl CacheStats {
-    pub fn new(registry: &Registry, tag: &str) -> Result<Self> {
+    pub fn new(registry: &Registry, tag: &str, prefetch: bool) -> Result<Self> {
         let m = Scope {
             registry,
             prefix: "cache",
             labels: HashMap::from([("tag".into(), tag.into())]),
+        };
+        let prefetch = if prefetch {
+            Some(PrefetchStats {
+                hits: m.counter(
+                    "prefetch_hit_total",
+                    "The total number of cache hits that triggered a background prefetch",
+                )?,
+                refreshed: m.counter(
+                    "prefetch_total",
+                    "The total number of completed background cache prefetches",
+                )?,
+                errors: m.counter(
+                    "prefetch_err_total",
+                    "The total number of failed background cache prefetches",
+                )?,
+            })
+        } else {
+            None
         };
         Ok(Self {
             queries: m.counter("query_total", "The total number of processed queries")?,
@@ -93,7 +129,11 @@ impl CacheStats {
                 "The total number of queries that hit the expired cache",
             )?,
             size: m.gauge("size_current", "Current cache size in records")?,
+            prefetch,
         })
+    }
+    pub fn prefetch(&self) -> Option<PrefetchStats> {
+        self.prefetch.clone()
     }
     pub fn record(&self, hit: Option<&crate::cache::Hit>) {
         self.queries.inc();
@@ -101,6 +141,11 @@ impl CacheStats {
             self.hits.inc();
             if hit.stale {
                 self.stale.inc();
+            }
+            if hit.prefetch
+                && let Some(prefetch) = &self.prefetch
+            {
+                prefetch.hits.inc();
             }
         }
     }

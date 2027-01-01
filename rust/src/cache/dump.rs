@@ -646,6 +646,7 @@ impl Cache {
                 spellings: None,
                 saved,
                 retain_ns,
+                hits: 0,
                 refresh: Weak::new(),
             },
         )))
