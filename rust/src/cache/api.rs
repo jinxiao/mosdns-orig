@@ -111,7 +111,7 @@ async fn handle(
         .ok_or(StatusCode::NOT_FOUND)?;
     // Do not dispatch HEAD to GET, which would flush a live cache.
     match (action, method) {
-        ("flush", Method::GET) => flush(cache, api).await.map(IntoResponse::into_response),
+        ("flush", Method::GET) => flush(cache, api, uri.query()).await,
         ("dump", Method::GET) => export(cache, api).await,
         ("load_dump", Method::POST) => import(cache, api, body).await,
         ("flush" | "dump" | "load_dump", _) => Err(StatusCode::METHOD_NOT_ALLOWED),
@@ -119,8 +119,130 @@ async fn handle(
     }
 }
 
-async fn flush(cache: Arc<Cache>, api: Arc<Api>) -> Result<(), StatusCode> {
+struct PurgeQuery {
+    domain: String,
+    subdomains: bool,
+    qtype: Option<u16>,
+}
+
+fn parse_qtype(raw: &str) -> Result<u16, &'static str> {
+    if let Ok(n) = raw.parse::<u16>() {
+        return Ok(n);
+    }
+    match raw.to_ascii_uppercase().as_str() {
+        "A" => Ok(1),
+        "NS" => Ok(2),
+        "CNAME" => Ok(5),
+        "SOA" => Ok(6),
+        "PTR" => Ok(12),
+        "MX" => Ok(15),
+        "TXT" => Ok(16),
+        "AAAA" => Ok(28),
+        "SRV" => Ok(33),
+        "NAPTR" => Ok(35),
+        "SVCB" => Ok(64),
+        "HTTPS" => Ok(65),
+        "ANY" => Ok(255),
+        _ => Err("invalid qtype parameter"),
+    }
+}
+
+fn decode_query_part(raw: &str) -> Result<String, &'static str> {
+    if !crate::http::valid_encoding(raw) {
+        return Err("invalid percent-encoding");
+    }
+    let replaced;
+    let src = if raw.contains('+') {
+        replaced = raw.replace('+', " ");
+        &replaced
+    } else {
+        raw
+    };
+    percent_encoding::percent_decode_str(src)
+        .decode_utf8()
+        .map(std::borrow::Cow::into_owned)
+        .map_err(|_| "invalid UTF-8 query parameter")
+}
+
+fn parse_purge_query(query: Option<&str>) -> Result<Option<PurgeQuery>, &'static str> {
+    let Some(query) = query else {
+        return Ok(None);
+    };
+    let mut domain = None;
+    let mut subdomains = false;
+    let mut qtype = None;
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (raw_k, raw_v) = pair.split_once('=').unwrap_or((pair, ""));
+        let k = decode_query_part(raw_k)?;
+        let v = decode_query_part(raw_v)?;
+        match k.as_str() {
+            "domain" => domain = Some(v),
+            "subdomains" => {
+                subdomains = match v.to_ascii_lowercase().as_str() {
+                    "" | "1" | "true" | "yes" => true,
+                    "0" | "false" | "no" => false,
+                    _ => return Err("invalid subdomains parameter"),
+                };
+            }
+            "qtype" => qtype = Some(parse_qtype(&v)?),
+            _ => {}
+        }
+    }
+    let Some(domain) = domain else {
+        return Ok(None);
+    };
+    if domain.trim().is_empty() {
+        return Err("empty domain parameter");
+    }
+    Ok(Some(PurgeQuery {
+        domain,
+        subdomains,
+        qtype,
+    }))
+}
+
+async fn flush(
+    cache: Arc<Cache>,
+    api: Arc<Api>,
+    query: Option<&str>,
+) -> Result<Response, StatusCode> {
+    let purge = match parse_purge_query(query) {
+        Ok(purge) => purge,
+        Err(msg) => {
+            return Ok((
+                StatusCode::BAD_REQUEST,
+                [("x-content-type-options", "nosniff")],
+                format!("{msg}\n"),
+            )
+                .into_response());
+        }
+    };
     let permit = api.permit()?;
+    if let Some(purge) = purge {
+        let removed = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            cache.purge(&purge.domain, purge.subdomains, purge.qtype)
+        })
+        .await
+        .map_err(|_| ERROR)?;
+        return match removed {
+            Ok(n) => Ok((
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, "application/json")],
+                format!("{{\"removed\":{n}}}\n"),
+            )
+                .into_response()),
+            Err(e) => Ok((
+                StatusCode::BAD_REQUEST,
+                [("x-content-type-options", "nosniff")],
+                format!("{e}\n"),
+            )
+                .into_response()),
+        };
+    }
     tokio::task::spawn_blocking(move || {
         let _permit = permit;
         for shard in &cache.shards {
@@ -133,7 +255,8 @@ async fn flush(cache: Arc<Cache>, api: Arc<Api>) -> Result<(), StatusCode> {
         }
     })
     .await
-    .map_err(|_| ERROR)
+    .map_err(|_| ERROR)?;
+    Ok(StatusCode::OK.into_response())
 }
 
 async fn export(cache: Arc<Cache>, api: Arc<Api>) -> Result<Response, StatusCode> {

@@ -151,6 +151,13 @@ pub struct Listener {
     pub http: Option<crate::http::Routes>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum CacheMode {
+    ReadWrite,
+    ReadOnly,
+    WriteOnly,
+}
+
 #[derive(Clone)]
 pub enum Action {
     Netfilter(Arc<crate::netfilter::Sets>),
@@ -164,7 +171,8 @@ pub enum Action {
     Redirect(Arc<crate::redirect::Redirect>),
     Reverse(Arc<crate::reverse::Reverse>),
     Arbitrary(Arc<crate::zone::Zone>),
-    Cache(Arc<Cache>),
+    Cache(Arc<Cache>, CacheMode),
+    NoCache,
     Forward(Arc<Forward>),
     Local(Vec<IpAddr>),
     Hosts(Arc<crate::hosts::Hosts>),
@@ -221,7 +229,7 @@ pub fn entry_cache(rules: &[Rule]) -> Option<&Arc<Cache>> {
     let [first, second, ..] = rules else {
         return None;
     };
-    let Action::Cache(cache) = &first.action else {
+    let Action::Cache(cache, CacheMode::ReadWrite) = &first.action else {
         return None;
     };
     (!first.chain_logs && first.tests.is_empty() && second.accepts_hit()).then_some(cache)
@@ -489,6 +497,19 @@ fn step(
         ["accept", ..] => Action::Accept,
         ["return", ..] => Action::Return,
         ["drop_resp", ..] => Action::DropResponse,
+        ["no_cache", ..] => Action::NoCache,
+        [op @ ("cache_read" | "cache_write"), target] => {
+            let name = target.strip_prefix('$').unwrap_or(target).trim();
+            let Some(Action::Cache(cache, _)) = plugins.get(name) else {
+                bail!("unknown cache {name}");
+            };
+            let mode = if *op == "cache_read" {
+                CacheMode::ReadOnly
+            } else {
+                CacheMode::WriteOnly
+            };
+            Action::Cache(cache.clone(), mode)
+        }
         ["mark", v @ ..] => Action::Mark(unsigned_numbers(v)?.into()),
         ["ttl", v] => Action::Ttl(Ttl::parse(v)?),
         [op @ ("jump" | "goto"), tag] => {
@@ -516,7 +537,10 @@ fn step(
                 .map(|v| v.parse::<isize>())
                 .transpose()?
                 .unwrap_or(0) as i64;
-            Action::Cache(Arc::new(Cache::new(cache::Options::with_size(size))?))
+            Action::Cache(
+                Arc::new(Cache::new(cache::Options::with_size(size))?),
+                CacheMode::ReadWrite,
+            )
         }
         ["forward", ups @ ..] => Action::Forward(Arc::new(Forward::inline(ups, check)?)),
         _ => bail!("unsupported sequence action"),
@@ -755,7 +779,7 @@ fn build(mut cfg: Config, sensitive: &mut bool, check: bool) -> Result<Plan> {
                     snapshots.push(cache.clone());
                 }
                 registry.caches.insert(tag.clone(), cache.clone());
-                Action::Cache(cache)
+                Action::Cache(cache, CacheMode::ReadWrite)
             }
             "forward" => Action::Forward(Arc::new(Forward::new(
                 from_value(args)?,
@@ -794,7 +818,7 @@ fn build(mut cfg: Config, sensitive: &mut bool, check: bool) -> Result<Plan> {
                 let chain_logs = rules.iter().any(|rule| rule.action.logs_queries());
                 for rule in &mut rules {
                     rule.chain_logs = chain_logs;
-                    if let Action::Cache(cache) = &rule.action
+                    if let Action::Cache(cache, CacheMode::ReadWrite) = &rule.action
                         && rule.label.exec == "cache"
                     {
                         registry.inline_caches.push(cache.clone());

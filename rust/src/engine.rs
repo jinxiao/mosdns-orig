@@ -315,8 +315,51 @@ impl Request {
                         }
                         continue;
                     }
-                    Action::Cache(cache) => {
+                    Action::NoCache => {
+                        self.cacheable = false;
+                        continue;
+                    }
+                    Action::Cache(cache, mode) => {
                         let partition = self.edns.partition();
+                        if *mode == crate::config::CacheMode::WriteOnly {
+                            let stored = if let Some(partition) = partition {
+                                if let Some(answer) = &self.answer {
+                                    if self.cacheable {
+                                        cache.store(
+                                            q,
+                                            answer,
+                                            None,
+                                            partition,
+                                            self.edns.upstream(),
+                                            self.spellings.as_ref(),
+                                        );
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    self.frame.after.push(After::Cache(Store {
+                                        cache: cache.clone(),
+                                        partition,
+                                        when: 0,
+                                        ticket: None,
+                                    }));
+                                    true
+                                }
+                            } else {
+                                false
+                            };
+                            if let Some(trace) = self.trace() {
+                                trace.event(
+                                    "trace cache",
+                                    json!({
+                                        "cache": rule.label.plugin(),
+                                        "result": if stored { "write" } else { "skip" },
+                                    }),
+                                );
+                            }
+                            continue;
+                        }
                         let hit = read_cache(cache, q, partition);
                         if let Some(trace) = self.trace() {
                             let result = match &hit {
@@ -337,11 +380,11 @@ impl Request {
                         let Some(partition) = partition else {
                             continue;
                         };
-                        // A hit cannot refresh its own expiration. When
-                        // the answer cannot be replaced in this frame,
-                        // avoid allocating a callback and cloning the cache.
-                        // Still run the accept rule for tracing and fuel.
-                        if hit.is_none() || !self.frame.ends_on_hit() {
+                        // ReadOnly never registers deferred writeback. For ReadWrite,
+                        // skip allocating a callback when a hit ends this frame.
+                        if *mode == crate::config::CacheMode::ReadWrite
+                            && (hit.is_none() || !self.frame.ends_on_hit())
+                        {
                             // A miss may already have an answer at entry.
                             let when = if hit.is_some() {
                                 self.generation + 1

@@ -737,3 +737,204 @@ plugins:
     server.abort();
     panic!("background prefetch did not refresh cached record to 192.0.2.2");
 }
+
+#[tokio::test]
+async fn cache_read_write_no_cache_and_hit_continue_isolation() {
+    let make_pkt = |label: &[u8]| {
+        let mut p = vec![0, 42, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, label.len() as u8];
+        p.extend_from_slice(label);
+        p.extend_from_slice(b"\x04test\0\0\x01\0\x01");
+        p
+    };
+    let has_ip = |reply: &[u8], expected: &str| {
+        let want: std::net::IpAddr = expected.parse().unwrap();
+        crate::records::any_ip(reply, |ip| ip == want)
+    };
+
+    // 1. Read-only lookup skips writing FakeIP answers; write-only stores real answers;
+    //    `no_cache` prevents deferred writeback even on regular ReadWrite caches.
+    let yaml = r#"
+plugins:
+  - tag: real_cache
+    type: cache
+    args: {size: 64}
+  - tag: rw_cache
+    type: cache
+    args: {size: 64}
+  - tag: main
+    type: sequence
+    args:
+      - matches: qname full:fake.test
+        exec: cache_read $real_cache
+      - matches:
+          - qname full:fake.test
+          - has_resp
+        exec: accept
+      - matches: qname full:fake.test
+        exec: black_hole 198.18.0.1
+      - matches: qname full:fake.test
+        exec: accept
+      - matches: qname full:real.test
+        exec: cache_read $real_cache
+      - matches:
+          - qname full:real.test
+          - has_resp
+        exec: ttl 42
+      - matches:
+          - qname full:real.test
+          - has_resp
+        exec: accept
+      - matches: qname full:real.test
+        exec: black_hole 192.0.2.10
+      - matches: qname full:real.test
+        exec: cache_write $real_cache
+      - matches: qname full:real.test
+        exec: accept
+      - exec: $rw_cache
+      - matches: has_resp
+        exec: accept
+      - exec: black_hole 198.18.0.2
+      - matches: resp_ip 198.18.0.0/15
+        exec: no_cache
+  - type: udp_server
+    args: {entry: main}
+"#;
+    let plan = config::compile(yaml).unwrap();
+    let listener = plan.servers[0].clone();
+    let real_cache = plan.registry.caches["real_cache"].clone();
+    let run = |pkt: &[u8]| {
+        let listener = listener.clone();
+        let pkt = pkt.to_vec();
+        async move {
+            match engine::resolve(&listener, Query::parse(&pkt).unwrap()) {
+                std::ops::ControlFlow::Break(reply) => reply,
+                std::ops::ControlFlow::Continue(fut) => fut.await,
+            }
+        }
+    };
+
+    // fake.test uses cache_read only -> never written to real_cache.
+    let fake_pkt = make_pkt(b"fake");
+    assert!(has_ip(&run(&fake_pkt).await, "198.18.0.1"));
+    assert!(real_cache.get(&Query::parse(&fake_pkt).unwrap()).is_none());
+
+    // real.test uses cache_read + cache_write, and on hit continues to `ttl 42`.
+    let real_pkt = make_pkt(b"real");
+    let first = run(&real_pkt).await;
+    assert!(has_ip(&first, "192.0.2.10"));
+    assert_eq!(crate::records::ttl(&first, first.len() - 10), 300);
+    // Second query hits real_cache and continues to `ttl 42` before accepting.
+    let second = run(&real_pkt).await;
+    assert!(has_ip(&second, "192.0.2.10"));
+    assert_eq!(crate::records::ttl(&second, second.len() - 10), 42);
+
+    // nocache.test hits ReadWrite rw_cache, generates FakeIP 198.18.0.2, then `no_cache` suppresses store.
+    let nc_pkt = make_pkt(b"nocache");
+    assert!(has_ip(&run(&nc_pkt).await, "198.18.0.2"));
+    for cache in plan.registry.caches.values() {
+        assert!(cache.get(&Query::parse(&nc_pkt).unwrap()).is_none());
+    }
+
+    // Invalid cache_read / cache_write target must fail config compilation.
+    assert!(config::compile(
+        "plugins:\n  - tag: m\n    type: sequence\n    args: [{exec: 'cache_read $missing'}]\n  - type: udp_server\n    args: {entry: m}"
+    ).is_err());
+}
+
+#[tokio::test]
+async fn cache_http_api_selective_domain_flush() {
+    use axum::{body::Body, http::Request};
+    use http_body_util::BodyExt;
+    use tower_service::Service;
+
+    let cache = std::sync::Arc::new(
+        crate::cache::Cache::new(crate::cache::Options::with_size(64)).unwrap(),
+    );
+    let make_q = |name: &str, qtype: u16| {
+        let wire_name = domain::base::Name::<Vec<u8>>::from_chars(name.chars())
+            .unwrap()
+            .into_octets();
+        let mut pkt = vec![0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        pkt.extend_from_slice(&wire_name);
+        pkt.extend_from_slice(&qtype.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        Query::parse(&pkt).unwrap().into_owned()
+    };
+    let a = make_q("keep.test.", 1);
+    let b = make_q("drop.test.", 1);
+    let b_sub = make_q("sub.drop.test.", 1);
+    let ip = "192.0.2.1".parse().unwrap();
+    cache.put(&a, &a.local(&[ip]).unwrap(), None);
+    cache.put(&b, &b.local(&[ip]).unwrap(), None);
+    cache.put(&b_sub, &b_sub.local(&[ip]).unwrap(), None);
+
+    let mut app = crate::cache::api::router(
+        std::collections::HashMap::from([("store".to_owned(), cache.clone())]),
+        Default::default(),
+        Default::default(),
+    );
+
+    // Invalid qtype returns 400.
+    let bad = app
+        .call(
+            Request::builder()
+                .uri("/plugins/store/flush?domain=drop.test&qtype=BOGUS")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad.status(), axum::http::StatusCode::BAD_REQUEST);
+
+    // Selective exact purge removes only drop.test, leaving sub.drop.test and keep.test.
+    let resp = app
+        .call(
+            Request::builder()
+                .uri("/plugins/store/flush?domain=drop.test&qtype=A")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"{\"removed\":1}\n");
+    assert!(cache.get(&b).is_none());
+    assert!(cache.get(&b_sub).is_some());
+    assert!(cache.get(&a).is_some());
+
+    // Subdomain purge removes sub.drop.test without touching keep.test.
+    let resp = app
+        .call(
+            Request::builder()
+                .uri("/plugins/store/flush?domain=drop.test&subdomains=true")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), axum::http::StatusCode::OK);
+    assert!(cache.get(&b_sub).is_none());
+    assert!(cache.get(&a).is_some());
+
+    // Plain /flush without domain still flushes everything with empty body.
+    let full = app
+        .call(
+            Request::builder()
+                .uri("/plugins/store/flush")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(full.status(), axum::http::StatusCode::OK);
+    assert!(
+        full.into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .is_empty()
+    );
+    assert!(cache.get(&a).is_none());
+}
