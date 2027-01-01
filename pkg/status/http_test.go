@@ -159,3 +159,30 @@ func TestTraceResponseSource(t *testing.T) {
 	require.Equal(t, query_context.ResponseSource{Kind: "entry"}, out.Source)
 	require.Equal(t, "SERVFAIL", out.Rcode)
 }
+
+func TestAuthAssetAndStrictCSP(t *testing.T) {
+	s := New()
+	router := chi.NewRouter()
+	s.Mount(router)
+
+	for _, path := range []string{"/status/", "/status/auth.js", "/status/app.js", "/status/style.css"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		w := httptest.NewRecorder()
+		router.ServeHTTP(w, req)
+		require.Equal(t, http.StatusOK, w.Code, path)
+		require.Equal(t, "default-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'", w.Header().Get("Content-Security-Policy"), path)
+		require.Equal(t, "nosniff", w.Header().Get("X-Content-Type-Options"), path)
+		require.Equal(t, "no-store", w.Header().Get("Cache-Control"), path)
+		if path == "/status/auth.js" {
+			require.Contains(t, w.Body.String(), "export async function initAuth")
+			require.Contains(t, w.Body.String(), "export async function authFetch")
+		}
+		if path == "/status/" {
+			body := w.Body.String()
+			require.NotContains(t, body, "style=")
+			require.NotContains(t, body, "onclick=")
+			require.NotContains(t, body, "<style")
+		}
+	}
+}
+
