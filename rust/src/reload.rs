@@ -109,12 +109,30 @@ pub struct Api {
     pub(super) http: String,
     status: Option<bool>,
     status_details: bool,
+    auth: Option<crate::auth::Config>,
+    token: String,
 }
 
 impl Api {
     fn address(&self) -> Result<crate::config::Address> {
         ensure!(!self.http.starts_with('@'), "API requires a TCP address");
         crate::config::Address::parse(&self.http, true)
+    }
+
+    pub(crate) fn auth_config(&self) -> Option<crate::auth::Config> {
+        let mut cfg = self.auth.clone().unwrap_or_default();
+        if !self.token.is_empty() {
+            if cfg.token.is_empty() {
+                cfg.token = self.token.clone();
+            } else {
+                cfg.tokens.push(crate::auth::StaticToken {
+                    name: "config".to_owned(),
+                    token: self.token.clone(),
+                    scope: crate::auth::Scope::Admin,
+                });
+            }
+        }
+        cfg.is_enabled().then_some(cfg)
     }
 
     pub fn status_builder(&self) -> Result<Option<crate::status::Builder>> {
@@ -428,9 +446,18 @@ impl Registry {
                 crate::tcp::bind(addr, false).with_context(|| format!("bind API {addr}"))?;
             Some(listener)
         };
+        let auth = if socket.is_some() {
+            api.auth_config()
+                .map(crate::auth::Auth::new)
+                .transpose()
+                .context("initialize API auth")?
+        } else {
+            None
+        };
         Ok(Background {
             registry: self,
             socket,
+            auth,
         })
     }
 }
@@ -515,6 +542,72 @@ fn plugin_routes(
 pub struct Background {
     registry: Registry,
     socket: Option<TcpListener>,
+    auth: Option<Arc<crate::auth::Auth>>,
+}
+
+fn build_api_router(
+    registry: Registry,
+    workers: crate::metrics::Workers,
+    local: bool,
+    directory: bytes::Bytes,
+    profile: Option<Profile>,
+    auth: Option<Arc<crate::auth::Auth>>,
+) -> Router {
+    let scraper = Arc::new(crate::metrics::Scraper::new(
+        registry.metrics,
+        registry.caches.clone(),
+        workers.clone(),
+    ));
+    let mut router = if auth.is_some() {
+        Router::new().route(
+            "/",
+            axum::routing::get(|| async {
+                (
+                    StatusCode::FOUND,
+                    [(axum::http::header::LOCATION, "/status/")],
+                )
+            }),
+        )
+    } else {
+        help_routes(directory.clone(), local && registry.status.is_none())
+    }
+    .route(
+        "/metrics",
+        axum::routing::get(move |headers| scraper.scrape(headers)),
+    );
+    if let Some(status) = registry.status {
+        router = router.merge(status.build().router());
+    }
+    if auth.is_none() {
+        router = router.merge(crate::auth::disabled_status_router());
+        if local {
+            router = local_method_help(router, directory.clone());
+        }
+    }
+    let router = router.fallback_service(plugin_routes(
+        registry.caches,
+        registry.reverse,
+        registry.manual,
+        (local && auth.is_none()).then_some(directory),
+    ));
+    #[cfg(all(target_os = "linux", target_has_atomic = "64"))]
+    let router = if let Some(profile) = profile {
+        router.merge(profile::router(workers, profile))
+    } else {
+        router
+    };
+    #[cfg(not(all(target_os = "linux", target_has_atomic = "64")))]
+    let _ = profile;
+    if let Some(auth) = auth {
+        router
+            .merge(auth.clone().router())
+            .layer(axum::middleware::from_fn_with_state(
+                auth,
+                crate::auth::enforce,
+            ))
+    } else {
+        router
+    }
 }
 
 impl Background {
@@ -526,7 +619,7 @@ impl Background {
     }
 
     pub fn start(
-        self,
+        mut self,
         tasks: &mut JoinSet<std::io::Result<()>>,
         workers: crate::metrics::Workers,
     ) -> std::io::Result<()> {
@@ -538,21 +631,22 @@ impl Background {
             .socket
             .as_ref()
             .map(|_| self.registry.directory(local, profile));
-        let mut caches = self.registry.inline_caches;
+        let mut caches = std::mem::take(&mut self.registry.inline_caches);
         caches.extend(self.registry.caches.values().cloned());
         if !caches.is_empty() {
             tasks.spawn(crate::cache::cleanup(caches));
         }
-        if !self.registry.selectors.is_empty() {
-            tasks.spawn(crate::selector::cleanup(self.registry.selectors));
+        let selectors = std::mem::take(&mut self.registry.selectors);
+        if !selectors.is_empty() {
+            tasks.spawn(crate::selector::cleanup(selectors));
         }
         for reverse in self.registry.reverse.values() {
             tasks.spawn(reverse.clone().cleanup());
         }
-        for limiter in self.registry.limiters.into_values() {
+        for limiter in std::mem::take(&mut self.registry.limiters).into_values() {
             tasks.spawn(limiter.cleanup());
         }
-        for (tag, period, job) in self.registry.timers {
+        for (tag, period, job) in std::mem::take(&mut self.registry.timers) {
             tasks.spawn(async move {
                 let mut ticks = tokio::time::interval(period);
                 ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -567,34 +661,8 @@ impl Background {
         }
         if let (Some(socket), Some(directory)) = (self.socket, directory) {
             let listener = tokio::net::TcpListener::from_std(socket)?;
-            let scraper = Arc::new(crate::metrics::Scraper::new(
-                self.registry.metrics,
-                self.registry.caches.clone(),
-                workers.clone(),
-            ));
-            let mut router =
-                help_routes(directory.clone(), local && self.registry.status.is_none()).route(
-                    "/metrics",
-                    axum::routing::get(move |headers| scraper.scrape(headers)),
-                );
-            if let Some(status) = self.registry.status {
-                router = router.merge(status.build().router());
-            }
-            if local {
-                router = local_method_help(router, directory.clone());
-            }
-            let router = router.fallback_service(plugin_routes(
-                self.registry.caches,
-                self.registry.reverse,
-                self.registry.manual,
-                local.then_some(directory),
-            ));
-            #[cfg(all(target_os = "linux", target_has_atomic = "64"))]
-            let router = if let Some(profile) = profile {
-                router.merge(profile::router(workers, profile))
-            } else {
-                router
-            };
+            let router =
+                build_api_router(self.registry, workers, local, directory, profile, self.auth);
             tasks.spawn(async move {
                 axum::serve(
                     listener,
@@ -826,5 +894,182 @@ mod tests {
                 .is_err()
             );
         }
+    }
+
+    #[tokio::test]
+    async fn disabled_auth_preserves_directory_and_exposes_disabled_status() {
+        use axum::{
+            body::{Body, to_bytes},
+            http::Request,
+        };
+        use tower_service::Service;
+
+        let api = Api {
+            http: "127.0.0.1:0".into(),
+            ..Default::default()
+        };
+        let mut registry = Registry::new(&api).unwrap();
+        registry
+            .manual
+            .insert("set".into(), Arc::new(Mutex::new(Box::new(|_| Ok(())))));
+        let bg = registry.bind(api).unwrap();
+        assert!(bg.auth.is_none());
+        let dir = bg.registry.directory(true, None);
+        let dir_str = std::str::from_utf8(&dir).unwrap();
+        assert!(!dir_str.contains("/api/auth"));
+
+        let mut router = build_api_router(bg.registry, Arc::from([]), true, dir, None, bg.auth);
+
+        let root = router
+            .call(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(root.status(), StatusCode::OK);
+        let root_body = to_bytes(root.into_body(), 64 * 1024).await.unwrap();
+        let root_text = std::str::from_utf8(&root_body).unwrap();
+        assert!(root_text.starts_with("Invalid request GET /\n\nAvailable api urls:\n"));
+        assert!(!root_text.contains("/api/auth"));
+
+        let auth_status = router
+            .call(
+                Request::builder()
+                    .uri("/api/auth/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auth_status.status(), StatusCode::OK);
+        let status_body = to_bytes(auth_status.into_body(), 64 * 1024).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&status_body).unwrap();
+        assert_eq!(v["enabled"], false);
+        assert_eq!(v["authenticated"], true);
+
+        let graph = router
+            .call(
+                Request::builder()
+                    .uri("/status/graph")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(graph.status(), StatusCode::OK);
+
+        let reload = router
+            .call(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/plugins/set/reload")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reload.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn enabled_auth_protects_full_router_and_redirects_root() {
+        use axum::{
+            body::Body,
+            http::{Request, header},
+        };
+        use tower_service::Service;
+
+        let dir = tempfile::tempdir().unwrap();
+        let auth_path = dir.path().join("auth.json");
+        let yaml = format!(
+            "http: 127.0.0.1:0\ntoken: top-admin-token\nauth:\n  enabled: true\n  file: {}\n  tokens:\n    - name: readonly\n      token: reader-token\n      scope: read\n",
+            auth_path.display()
+        );
+        let api: Api = serde_yaml_ng::from_str(&yaml).unwrap();
+        let mut registry = Registry::new(&api).unwrap();
+        registry
+            .manual
+            .insert("set".into(), Arc::new(Mutex::new(Box::new(|_| Ok(())))));
+        let bg = registry.bind(api).unwrap();
+        assert!(bg.auth.is_some());
+        let directory = bg.registry.directory(true, None);
+        let mut router =
+            build_api_router(bg.registry, Arc::from([]), true, directory, None, bg.auth);
+
+        let root = router
+            .call(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(root.status(), StatusCode::FOUND);
+        assert_eq!(root.headers().get(header::LOCATION).unwrap(), "/status/");
+
+        let status_page = router
+            .call(
+                Request::builder()
+                    .uri("/status/")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(status_page.status(), StatusCode::OK);
+
+        let metrics = router
+            .call(
+                Request::builder()
+                    .uri("/metrics")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(metrics.status(), StatusCode::OK);
+
+        let graph_unauth = router
+            .call(
+                Request::builder()
+                    .uri("/status/graph")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(graph_unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let graph_reader = router
+            .call(
+                Request::builder()
+                    .uri("/status/graph")
+                    .header(header::AUTHORIZATION, "Bearer reader-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(graph_reader.status(), StatusCode::OK);
+
+        let reload_reader = router
+            .call(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/plugins/set/reload")
+                    .header("x-api-token", "reader-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reload_reader.status(), StatusCode::FORBIDDEN);
+
+        let reload_admin = router
+            .call(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/plugins/set/reload")
+                    .header(header::AUTHORIZATION, "Bearer top-admin-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reload_admin.status(), StatusCode::NO_CONTENT);
     }
 }
