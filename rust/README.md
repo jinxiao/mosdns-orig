@@ -249,7 +249,7 @@ TCP 和 DoT 配置 enable_pipeline 为 true，或使用 tcp+pipeline:// 和 tls+
 
 启用 API 后访问 `GET /`，可查看当前可用的请求方法和接口路径。回环监听列出已配置的插件标签，其他地址显示 `{tag}` 占位符。
 
-用 `GET /metrics` 抓取指标。命名缓存按 tag 统计，forward 为插件统计整体失败次数，并为有标签的上游按 tag 和 upstream 统计连接、请求、超时、取消、健康状态与延迟。把 `metrics_collector incoming` 放在序列开头，可按 name 统计后续规则的请求量、处理中的请求数、失败数和有应答请求的毫秒延迟分布。Linux 还提供进程指标。CPU 时间和进程启动时间保留时钟节拍精度。虚拟内存和文件描述符上限取软限制。与 Go 版相同，两个 `process_network_*` 字节计数来自 `/proc/self/net/netstat`，覆盖进程所在的整个网络命名空间。Tokio 运行时按 worker 暴露 tokio_alive_tasks 和 tokio_global_queue_depth，支持 64 位原子操作的平台还提供 tokio_worker_busy_seconds_total 和 tokio_worker_parks_total。
+用 `GET /metrics` 抓取指标。默认暴露 `mosdns_build_info{version="..."} 1`（与 `mosdns version` 一致，便于确认运行中的二进制版本）。命名缓存按 tag 统计，forward 为插件统计整体失败次数，并为有标签的上游按 tag 和 upstream 统计连接、请求、超时、取消、健康状态与延迟。把 `metrics_collector incoming` 放在序列开头，可按 name 统计后续规则的请求量、处理中的请求数、失败数和有应答请求的毫秒延迟分布。Linux 还提供进程指标。CPU 时间和进程启动时间保留时钟节拍精度。虚拟内存和文件描述符上限取软限制。与 Go 版相同，两个 `process_network_*` 字节计数来自 `/proc/self/net/netstat`，覆盖进程所在的整个网络命名空间。Tokio 运行时按 worker 暴露 tokio_alive_tasks 和 tokio_global_queue_depth，支持 64 位原子操作的平台还提供 tokio_worker_busy_seconds_total 和 tokio_worker_parks_total。
 
 `/metrics` 默认返回 Prometheus 0.0.4 文本。通过 `Accept` 也可以请求 1.0.0 文本或 `application/vnd.google.protobuf; proto=io.prometheus.client.MetricFamily; encoding=delimited`。Protobuf 还支持 `encoding=text` 和 `encoding=compact-text`。需要压缩时发送 `Accept-Encoding: gzip`。同时请求多种格式时，建议显式指定版本和权重。通配符与权重发生冲突时，按 Go 1.27.5 和 goautoneg 的比较顺序选择。已对照包含最多 90 项的 HTTP 请求。排序代码改编自 Go 标准库，分发时请保留 [Go 许可声明](GO-SORT-LICENSE)。
 
