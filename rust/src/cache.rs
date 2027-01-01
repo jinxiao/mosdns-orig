@@ -8,7 +8,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use lru::LruCache;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     hash::{BuildHasher, RandomState},
@@ -182,9 +182,83 @@ pub async fn cleanup(mut caches: Vec<Arc<Cache>>) -> std::io::Result<()> {
 
 type Shard = Mutex<LruCache<Box<[u8]>, Entry>>;
 
+#[derive(Serialize)]
+pub struct Overview {
+    pub size: usize,
+    pub capacity: usize,
+    pub lazy_cache_ttl: u64,
+    pub prefetch_enabled: bool,
+    pub dump_configured: bool,
+    pub hits: u64,
+    pub lazy_hits: u64,
+    pub misses: u64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MatchMode {
+    #[default]
+    Contains,
+    Exact,
+    Suffix,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EntryState {
+    #[default]
+    All,
+    Fresh,
+    Stale,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SortBy {
+    #[default]
+    Hits,
+    Domain,
+    Ttl,
+}
+
+#[derive(Default)]
+pub struct InspectQuery {
+    pub q: String,
+    pub match_mode: MatchMode,
+    pub qtype: Option<u16>,
+    pub state: EntryState,
+    pub sort: SortBy,
+    pub offset: usize,
+    pub limit: usize,
+}
+
+#[derive(Serialize)]
+pub struct InspectEntry {
+    pub domain: String,
+    pub qtype: String,
+    pub qtype_code: u16,
+    pub qclass: String,
+    pub rcode: String,
+    pub ttl: u32,
+    pub original_ttl: u32,
+    pub stale: bool,
+    pub retain_remaining: u64,
+    pub hits: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ecs: Option<String>,
+    pub answers: Vec<String>,
+}
+
+#[derive(Serialize)]
+pub struct InspectPage {
+    pub total: usize,
+    pub matched: usize,
+    pub offset: usize,
+    pub limit: usize,
+    pub entries: Vec<InspectEntry>,
+}
+
 pub struct Cache {
     pub stats: Option<crate::metrics::CacheStats>,
     shards: Vec<Shard>,
+    capacity: usize,
     hash: RandomState,
     nx: u32,
     fail: u32,
@@ -237,6 +311,7 @@ impl Cache {
             .collect();
         Ok(Self {
             shards,
+            capacity: size,
             stats: None,
             hash: RandomState::new(),
             nx,
@@ -249,6 +324,30 @@ impl Cache {
             file: dump::FileOptions::new(o.dump_file, o.dump_interval)?,
             updating: RefreshKeys::default(),
         })
+    }
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+    pub fn overview(&self) -> Overview {
+        let size = self
+            .shards
+            .iter()
+            .map(|shard| shard.lock().unwrap().len())
+            .sum();
+        let (hits, lazy_hits, misses) = self
+            .stats
+            .as_ref()
+            .map_or((0, 0, 0), crate::metrics::CacheStats::counters);
+        Overview {
+            size,
+            capacity: self.capacity(),
+            lazy_cache_ttl: self.lazy_ns.map_or(0, |ns| ns / 1_000_000_000),
+            prefetch_enabled: self.prefetch_enabled(),
+            dump_configured: self.file.is_some(),
+            hits,
+            lazy_hits,
+            misses,
+        }
     }
     pub fn prefetch_enabled(&self) -> bool {
         self.prefetch.is_some()
@@ -521,6 +620,317 @@ impl Cache {
             file.changed();
         }
         Ok(removed_total)
+    }
+
+    pub fn flush_all(&self) -> usize {
+        let mut removed = 0usize;
+        for shard in &self.shards {
+            let mut old = LruCache::unbounded();
+            {
+                let mut locked = shard.lock().unwrap();
+                removed += locked.len();
+                old.resize(locked.cap());
+                std::mem::swap(&mut old, &mut locked);
+            }
+            drop(old);
+        }
+        if removed > 0
+            && let Some(file) = &self.file
+        {
+            file.changed();
+        }
+        removed
+    }
+
+    pub fn inspect(&self, query: &InspectQuery) -> Result<InspectPage> {
+        struct Snapshot {
+            key: Box<[u8]>,
+            wire: CachedWire,
+            ttl: u32,
+            original_ttl: u32,
+            stale: bool,
+            retain_remaining: u64,
+            hits: u32,
+        }
+        struct Candidate {
+            domain: String,
+            qtype_code: u16,
+            qclass_code: u16,
+            ecs: Option<String>,
+            wire: CachedWire,
+            ttl: u32,
+            original_ttl: u32,
+            stale: bool,
+            retain_remaining: u64,
+            hits: u32,
+        }
+
+        let now = Instant::now();
+        let mut snapshots = Vec::new();
+        for shard in &self.shards {
+            let guard = shard.lock().unwrap();
+            snapshots.reserve(guard.len());
+            for (key, entry) in guard.iter() {
+                let elapsed = now.saturating_duration_since(entry.saved);
+                let retain = Duration::from_nanos(entry.retain_ns);
+                if elapsed >= retain {
+                    continue;
+                }
+                let age_secs = elapsed.as_secs();
+                let original_ttl = entry.wire.lifetime;
+                let stale = age_secs >= u64::from(original_ttl);
+                let ttl = if stale {
+                    0
+                } else {
+                    original_ttl.saturating_sub(age_secs.min(u64::from(u32::MAX)) as u32)
+                };
+                let rem = retain.saturating_sub(elapsed);
+                let retain_remaining = rem.as_secs() + u64::from(rem.subsec_nanos() > 0);
+                snapshots.push(Snapshot {
+                    key: key.clone(),
+                    wire: entry.wire.clone(),
+                    ttl,
+                    original_ttl,
+                    stale,
+                    retain_remaining,
+                    hits: entry.hits,
+                });
+            }
+        }
+
+        let needle = normalize_query(&query.q);
+        let mut total = 0usize;
+        let mut candidates = Vec::new();
+        for snap in snapshots {
+            if snap.key.len() < 6 {
+                continue;
+            }
+            let Some(partition) = Partition::from_key(&snap.key) else {
+                continue;
+            };
+            let start = 5 + partition.bytes().len();
+            let Some(raw_name) = snap.key.get(start..) else {
+                continue;
+            };
+            let Some(domain) = decode_key_domain(raw_name) else {
+                continue;
+            };
+            total += 1;
+
+            let state_ok = match query.state {
+                EntryState::All => true,
+                EntryState::Fresh => !snap.stale,
+                EntryState::Stale => snap.stale,
+            };
+            if !state_ok {
+                continue;
+            }
+            let qtype_code = word(&snap.key, 1);
+            if query.qtype.is_some_and(|want| qtype_code != want) {
+                continue;
+            }
+            if needle
+                .as_deref()
+                .is_some_and(|n| !domain_matches(&domain, n, query.match_mode))
+            {
+                continue;
+            }
+            let qclass_code = word(&snap.key, 3);
+            let ecs = partition.display_subnet();
+            candidates.push(Candidate {
+                domain,
+                qtype_code,
+                qclass_code,
+                ecs,
+                wire: snap.wire,
+                ttl: snap.ttl,
+                original_ttl: snap.original_ttl,
+                stale: snap.stale,
+                retain_remaining: snap.retain_remaining,
+                hits: snap.hits,
+            });
+        }
+
+        let matched = candidates.len();
+        candidates.sort_by(|a, b| match query.sort {
+            SortBy::Hits => b
+                .hits
+                .cmp(&a.hits)
+                .then_with(|| a.domain.cmp(&b.domain))
+                .then_with(|| a.qtype_code.cmp(&b.qtype_code))
+                .then_with(|| a.qclass_code.cmp(&b.qclass_code))
+                .then_with(|| a.ecs.cmp(&b.ecs)),
+            SortBy::Domain => a
+                .domain
+                .cmp(&b.domain)
+                .then_with(|| a.qtype_code.cmp(&b.qtype_code))
+                .then_with(|| a.qclass_code.cmp(&b.qclass_code))
+                .then_with(|| a.ecs.cmp(&b.ecs)),
+            SortBy::Ttl => a
+                .ttl
+                .cmp(&b.ttl)
+                .then_with(|| a.domain.cmp(&b.domain))
+                .then_with(|| a.qtype_code.cmp(&b.qtype_code))
+                .then_with(|| a.qclass_code.cmp(&b.qclass_code))
+                .then_with(|| a.ecs.cmp(&b.ecs)),
+        });
+
+        let limit = if query.limit == 0 {
+            50
+        } else {
+            query.limit.clamp(1, 200)
+        };
+        let offset = query.offset;
+        let page = if offset >= candidates.len() {
+            &[][..]
+        } else {
+            let end = offset.saturating_add(limit).min(candidates.len());
+            &candidates[offset..end]
+        };
+
+        let entries = page
+            .iter()
+            .map(|c| {
+                let msg = c.wire.message();
+                let rcode = crate::records::rcode_text(crate::records::rcode(msg)).into_owned();
+                let answers = crate::wire::decode_message(msg)
+                    .map(|decoded| {
+                        decoded
+                            .answers()
+                            .iter()
+                            .take(16)
+                            .map(format_answer)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let qtype = crate::wire::type_mnemonic(c.qtype_code)
+                    .map_or_else(|| format!("TYPE{}", c.qtype_code), str::to_owned);
+                InspectEntry {
+                    domain: c.domain.clone(),
+                    qtype,
+                    qtype_code: c.qtype_code,
+                    qclass: class_text(c.qclass_code),
+                    rcode,
+                    ttl: c.ttl,
+                    original_ttl: c.original_ttl,
+                    stale: c.stale,
+                    retain_remaining: c.retain_remaining,
+                    hits: c.hits,
+                    ecs: c.ecs.clone(),
+                    answers,
+                }
+            })
+            .collect();
+
+        Ok(InspectPage {
+            total,
+            matched,
+            offset,
+            limit,
+            entries,
+        })
+    }
+}
+
+fn normalize_query(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_dot = trimmed.trim_end_matches('.');
+    if without_dot.is_empty() {
+        Some(".".to_owned())
+    } else {
+        Some(without_dot.to_ascii_lowercase())
+    }
+}
+
+fn decode_key_domain(mut labels: &[u8]) -> Option<String> {
+    let mut name = String::new();
+    loop {
+        let len = usize::from(*labels.first()?);
+        if len == 0 {
+            if labels.len() != 1 {
+                return None;
+            }
+            break;
+        }
+        if len > 63 || 1 + len > labels.len() {
+            return None;
+        }
+        crate::wire::push_label(&mut name, &labels[1..1 + len]);
+        labels = &labels[1 + len..];
+    }
+    if name.is_empty() {
+        name.push('.');
+    }
+    Some(name)
+}
+
+fn domain_matches(domain: &str, needle: &str, mode: MatchMode) -> bool {
+    match mode {
+        MatchMode::Contains => domain.contains(needle),
+        MatchMode::Exact => domain == needle,
+        MatchMode::Suffix => {
+            if needle == "." {
+                return true;
+            }
+            domain == needle
+                || (domain.len() > needle.len()
+                    && domain.ends_with(needle)
+                    && domain.as_bytes()[domain.len() - needle.len() - 1] == b'.')
+        }
+    }
+}
+
+fn class_text(code: u16) -> String {
+    match code {
+        1 => "IN".to_owned(),
+        2 => "CS".to_owned(),
+        3 => "CH".to_owned(),
+        4 => "HS".to_owned(),
+        254 => "NONE".to_owned(),
+        255 => "ANY".to_owned(),
+        n => format!("CLASS{n}"),
+    }
+}
+
+fn format_hickory_name(name: &hickory_proto::rr::Name) -> String {
+    let mut text = String::new();
+    for label in name.iter() {
+        crate::wire::push_literal(&mut text, label);
+    }
+    if text.is_empty() {
+        text.push('.');
+    }
+    text
+}
+
+fn format_answer(rr: &hickory_proto::rr::Record) -> String {
+    use hickory_proto::rr::RData;
+    match rr.data() {
+        RData::A(ip) => format!("A {}", ip.0),
+        RData::AAAA(ip) => format!("AAAA {}", ip.0),
+        RData::CNAME(target) => format!("CNAME {}", format_hickory_name(target)),
+        RData::NS(target) => format!("NS {}", format_hickory_name(target)),
+        RData::PTR(target) => format!("PTR {}", format_hickory_name(target)),
+        RData::MX(mx) => format!(
+            "MX {} {}",
+            mx.preference(),
+            format_hickory_name(mx.exchange())
+        ),
+        RData::TXT(txt) => format!("TXT {txt}"),
+        RData::SRV(srv) => format!(
+            "SRV {} {} {} {}",
+            srv.priority(),
+            srv.weight(),
+            srv.port(),
+            format_hickory_name(srv.target())
+        ),
+        RData::SOA(soa) => format!("SOA {soa}"),
+        RData::HTTPS(https) => format!("HTTPS {https}"),
+        RData::SVCB(svcb) => format!("SVCB {svcb}"),
+        _ => format!("TYPE{}", u16::from(rr.record_type())),
     }
 }
 
@@ -1016,5 +1426,416 @@ mod tests {
         assert_eq!(cache.purge("alias.other.test", false, None).unwrap(), 1);
         assert!(cache.get(&alias_a).is_none());
         assert!(cache.get(&sibling_a).is_some());
+    }
+
+    fn test_query(name: &str, qtype: u16) -> Query<'static> {
+        let wire_name = domain::base::Name::<Vec<u8>>::from_chars(name.chars())
+            .unwrap()
+            .into_octets();
+        let mut pkt = vec![0, 11, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        pkt.extend_from_slice(&wire_name);
+        pkt.extend_from_slice(&qtype.to_be_bytes());
+        pkt.extend_from_slice(&1u16.to_be_bytes());
+        Query::parse(&pkt).unwrap().into_owned()
+    }
+
+    #[test]
+    fn overview_and_flush_all_report_capacity_stats_and_removed_count() {
+        let reg = prometheus::Registry::new();
+        let dump_path = std::env::temp_dir().join(format!(
+            "mosdns-overview-test-{}.dump",
+            rand::random::<u64>()
+        ));
+        let mut cache = Cache::new(Options {
+            size: 64,
+            lazy_cache_ttl: 120,
+            prefetch_threshold: 2,
+            dump_file: dump_path.to_str().unwrap().to_owned(),
+            ..Options::default()
+        })
+        .unwrap();
+        cache.stats = Some(crate::metrics::CacheStats::new(&reg, "main", true).unwrap());
+        assert_eq!(cache.capacity(), 64);
+
+        let q1 = test_query("alpha.example.com.", 1);
+        let q2 = test_query("beta.example.com.", 1);
+        let miss_q = test_query("miss.example.com.", 1);
+        let v4 = "192.0.2.1".parse().unwrap();
+        cache.put(&q1, &q1.addresses(&[v4], 60).unwrap(), None);
+        cache.put(&q2, &q2.addresses(&[v4], 10).unwrap(), None);
+
+        // Record a fresh hit, a stale (lazy) hit, and a miss.
+        let hit1 = cache.get(&q1).unwrap();
+        cache.stats.as_ref().unwrap().record(Some(&hit1));
+
+        let mut buf = [0; 278];
+        let key2 = q2.cache_key(&mut buf, Partition::default()).unwrap();
+        cache
+            .shard(key2)
+            .lock()
+            .unwrap()
+            .get_mut(key2)
+            .unwrap()
+            .saved = Instant::now() - Duration::from_secs(20);
+        let hit2 = cache.get(&q2).unwrap();
+        assert!(hit2.stale);
+        cache.stats.as_ref().unwrap().record(Some(&hit2));
+
+        assert!(cache.get(&miss_q).is_none());
+        cache.stats.as_ref().unwrap().record(None);
+
+        let ov = cache.overview();
+        assert_eq!(ov.size, 2);
+        assert_eq!(ov.capacity, 64);
+        assert_eq!(ov.lazy_cache_ttl, 120);
+        assert!(ov.prefetch_enabled);
+        assert!(ov.dump_configured);
+        assert_eq!(ov.hits, 2);
+        assert_eq!(ov.lazy_hits, 1);
+        assert_eq!(ov.misses, 1);
+
+        assert_eq!(cache.flush_all(), 2);
+        assert_eq!(cache.overview().size, 0);
+        assert_eq!(cache.flush_all(), 0);
+    }
+
+    #[test]
+    fn inspect_supports_filters_match_modes_states_sorting_pagination_ecs_and_answers() {
+        use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+        use hickory_proto::rr::rdata::{
+            A, AAAA, CNAME, HTTPS, MX, NS, NULL, PTR, SOA, SRV, SVCB, TXT,
+        };
+        use hickory_proto::rr::{Name, RData, Record, RecordType};
+
+        let cache = Cache::new(Options {
+            size: 128,
+            lazy_cache_ttl: 120,
+            ..Options::default()
+        })
+        .unwrap();
+
+        let apex_a = test_query("Example.COM.", 1);
+        let sub_aaaa = test_query("sub.example.com.", 28);
+        let sibling_a = test_query("notexample.com.", 1);
+        let expired_a = test_query("expired.example.com.", 1);
+        let nx_q = test_query("nx.test.", 1);
+        let root_ns = test_query(".", 2);
+
+        let v4 = "192.0.2.1".parse().unwrap();
+        let v6 = "2001:db8::1".parse().unwrap();
+
+        cache.put(&apex_a, &apex_a.addresses(&[v4], 60).unwrap(), None);
+        for _ in 0..5 {
+            assert!(cache.get(&apex_a).is_some());
+        }
+
+        cache.put(&sub_aaaa, &sub_aaaa.addresses(&[v6], 30).unwrap(), None);
+        for _ in 0..2 {
+            assert!(cache.get(&sub_aaaa).is_some());
+        }
+
+        // Stale entry (age 20s > ttl 10s, still within lazy_cache_ttl 120s).
+        cache.put(&sibling_a, &sibling_a.addresses(&[v4], 10).unwrap(), None);
+        {
+            let mut buf = [0; 278];
+            let k = sibling_a.cache_key(&mut buf, Partition::default()).unwrap();
+            cache.shard(k).lock().unwrap().get_mut(k).unwrap().saved =
+                Instant::now() - Duration::from_secs(20);
+        }
+
+        // Fully retain-expired entry (age 130s > retain 120s) should be skipped completely.
+        cache.put(&expired_a, &expired_a.addresses(&[v4], 10).unwrap(), None);
+        {
+            let mut buf = [0; 278];
+            let k = expired_a.cache_key(&mut buf, Partition::default()).unwrap();
+            cache.shard(k).lock().unwrap().get_mut(k).unwrap().saved =
+                Instant::now() - Duration::from_secs(130);
+        }
+
+        // NXDOMAIN entry.
+        cache.put(&nx_q, &nx_q.error(3), None);
+
+        // Root `.` NS entry.
+        let mut root_msg = Message::new();
+        root_msg
+            .set_id(11)
+            .set_message_type(MessageType::Response)
+            .set_op_code(OpCode::Query)
+            .set_recursion_desired(true)
+            .set_response_code(ResponseCode::NoError)
+            .add_query(hickory_proto::op::Query::query(
+                Name::root(),
+                RecordType::NS,
+            ))
+            .add_answer(Record::from_rdata(
+                Name::root(),
+                100,
+                RData::NS(NS(Name::from_ascii("a.root-servers.net.").unwrap())),
+            ));
+        cache.put(&root_ns, &root_msg.to_vec().unwrap(), None);
+
+        // ECS partitioned entries (IPv4 /24 and IPv6 /48).
+        let ecs_q = test_query("ecs.example.com.", 1);
+        let ecs_reply = ecs_q.addresses(&[v4], 45).unwrap();
+        let part_v4 = Partition::from_key(&[16, 0, 1, 0, 1, 1, 24, 1, 2, 3, 0]).unwrap();
+        let part_v6 =
+            Partition::from_key(&[16, 0, 1, 0, 1, 2, 48, 0x20, 0x01, 0x0d, 0xb8, 0x00, 0x00, 0])
+                .unwrap();
+        cache.store(&ecs_q, &ecs_reply, None, part_v4, &[], None);
+        cache.store(&ecs_q, &ecs_reply, None, part_v6, &[], None);
+
+        // Multi-record rich answer entry covering all formatted types + >16 answer cap.
+        let rich_q = test_query("rich.test.", 16);
+        let owner = Name::from_ascii("rich.test.").unwrap();
+        let mut rich_msg = Message::new();
+        rich_msg
+            .set_id(11)
+            .set_message_type(MessageType::Response)
+            .set_op_code(OpCode::Query)
+            .set_recursion_desired(true)
+            .set_response_code(ResponseCode::NoError)
+            .add_query(hickory_proto::op::Query::query(
+                owner.clone(),
+                RecordType::TXT,
+            ));
+        let sample_records = vec![
+            RData::A(A::new(192, 0, 2, 9)),
+            RData::AAAA(AAAA("2001:db8::9".parse().unwrap())),
+            RData::CNAME(CNAME(Name::from_ascii("target.test.").unwrap())),
+            RData::NS(NS(Name::from_ascii("ns1.test.").unwrap())),
+            RData::PTR(PTR(Name::from_ascii("ptr.test.").unwrap())),
+            RData::MX(MX::new(10, Name::from_ascii("mail.test.").unwrap())),
+            RData::TXT(TXT::new(vec!["hello".into()])),
+            RData::SRV(SRV::new(
+                10,
+                20,
+                443,
+                Name::from_ascii("srv.test.").unwrap(),
+            )),
+            RData::SOA(SOA::new(
+                Name::from_ascii("ns1.test.").unwrap(),
+                Name::from_ascii("admin.test.").unwrap(),
+                1,
+                3600,
+                600,
+                86400,
+                60,
+            )),
+            RData::HTTPS(HTTPS(SVCB::new(
+                1,
+                Name::from_ascii("cdn.test.").unwrap(),
+                vec![],
+            ))),
+            RData::SVCB(SVCB::new(2, Name::from_ascii("svc.test.").unwrap(), vec![])),
+            RData::Unknown {
+                code: RecordType::Unknown(65001),
+                rdata: NULL::with(vec![1, 2, 3]),
+            },
+        ];
+        for rdata in sample_records {
+            rich_msg.add_answer(Record::from_rdata(owner.clone(), 90, rdata));
+        }
+        // Add 6 more A records so total answers = 18, verifying cap at 16.
+        for i in 10..16u8 {
+            rich_msg.add_answer(Record::from_rdata(
+                owner.clone(),
+                90,
+                RData::A(A::new(192, 0, 2, i)),
+            ));
+        }
+        cache.put(&rich_q, &rich_msg.to_vec().unwrap(), None);
+
+        // Total live entries: apex_a, sub_aaaa, sibling_a, nx_q, root_ns, ecs_v4, ecs_v6, rich_q = 8
+        // (expired_a is excluded).
+        let all = cache.inspect(&InspectQuery::default()).unwrap();
+        assert_eq!(all.total, 8);
+        assert_eq!(all.matched, 8);
+        assert_eq!(all.limit, 50);
+        assert_eq!(all.offset, 0);
+        assert_eq!(all.entries.len(), 8);
+        // Default sort is Hits DESC -> apex_a (5 hits) first, sub_aaaa (2 hits) second.
+        assert_eq!(all.entries[0].domain, "example.com");
+        assert_eq!(all.entries[0].hits, 5);
+        assert_eq!(all.entries[0].qtype, "A");
+        assert_eq!(all.entries[0].qtype_code, 1);
+        assert_eq!(all.entries[0].qclass, "IN");
+        assert_eq!(all.entries[0].rcode, "NOERROR");
+        assert!(!all.entries[0].stale);
+        assert_eq!(all.entries[0].original_ttl, 60);
+        assert!(all.entries[0].ecs.is_none());
+        assert_eq!(all.entries[0].answers, vec!["A 192.0.2.1"]);
+        assert_eq!(all.entries[1].domain, "sub.example.com");
+        assert_eq!(all.entries[1].hits, 2);
+
+        // Verify ECS display on both IPv4 and IPv6 partitions.
+        let ecs_page = cache
+            .inspect(&InspectQuery {
+                q: "ecs.example.com.".into(),
+                match_mode: MatchMode::Exact,
+                sort: SortBy::Domain,
+                ..InspectQuery::default()
+            })
+            .unwrap();
+        assert_eq!(ecs_page.matched, 2);
+        let ecs_values: Vec<_> = ecs_page
+            .entries
+            .iter()
+            .map(|e| e.ecs.as_deref().unwrap())
+            .collect();
+        assert_eq!(ecs_values, vec!["1.2.3.0/24", "2001:db8::/48"]);
+
+        // Verify rich answers formatting & 16-entry cap.
+        let rich_page = cache
+            .inspect(&InspectQuery {
+                q: "rich.test".into(),
+                match_mode: MatchMode::Exact,
+                ..InspectQuery::default()
+            })
+            .unwrap();
+        assert_eq!(rich_page.entries.len(), 1);
+        let ans = &rich_page.entries[0].answers;
+        assert_eq!(ans.len(), 16);
+        assert_eq!(ans[0], "A 192.0.2.9");
+        assert_eq!(ans[1], "AAAA 2001:db8::9");
+        assert_eq!(ans[2], "CNAME target.test");
+        assert_eq!(ans[3], "NS ns1.test");
+        assert_eq!(ans[4], "PTR ptr.test");
+        assert_eq!(ans[5], "MX 10 mail.test");
+        assert!(ans[6].starts_with("TXT "));
+        assert_eq!(ans[7], "SRV 10 20 443 srv.test");
+        assert!(ans[8].starts_with("SOA "));
+        assert!(ans[9].starts_with("HTTPS "));
+        assert!(ans[10].starts_with("SVCB "));
+        assert_eq!(ans[11], "TYPE65001");
+
+        // Verify NXDOMAIN entry & root `.` exact match.
+        let nx_page = cache
+            .inspect(&InspectQuery {
+                q: "NX.TEST.".into(),
+                match_mode: MatchMode::Exact,
+                ..InspectQuery::default()
+            })
+            .unwrap();
+        assert_eq!(nx_page.entries.len(), 1);
+        assert_eq!(nx_page.entries[0].rcode, "NXDOMAIN");
+        assert!(nx_page.entries[0].answers.is_empty());
+
+        let root_page = cache
+            .inspect(&InspectQuery {
+                q: ".".into(),
+                match_mode: MatchMode::Exact,
+                ..InspectQuery::default()
+            })
+            .unwrap();
+        assert_eq!(root_page.entries.len(), 1);
+        assert_eq!(root_page.entries[0].domain, ".");
+        assert_eq!(root_page.entries[0].answers, vec!["NS a.root-servers.net"]);
+
+        // MatchMode::Suffix matches example.com, sub.example.com, ecs.example.com (x2), NOT notexample.com.
+        let suffix_page = cache
+            .inspect(&InspectQuery {
+                q: "EXAMPLE.COM.".into(),
+                match_mode: MatchMode::Suffix,
+                sort: SortBy::Domain,
+                ..InspectQuery::default()
+            })
+            .unwrap();
+        assert_eq!(suffix_page.matched, 4);
+        assert!(
+            suffix_page
+                .entries
+                .iter()
+                .all(|e| e.domain != "notexample.com")
+        );
+
+        // MatchMode::Contains matches notexample.com too!
+        let contains_page = cache
+            .inspect(&InspectQuery {
+                q: "example.com".into(),
+                match_mode: MatchMode::Contains,
+                ..InspectQuery::default()
+            })
+            .unwrap();
+        assert_eq!(contains_page.matched, 5);
+
+        // Filter by qtype (AAAA = 28).
+        let aaaa_page = cache
+            .inspect(&InspectQuery {
+                qtype: Some(28),
+                ..InspectQuery::default()
+            })
+            .unwrap();
+        assert_eq!(aaaa_page.matched, 1);
+        assert_eq!(aaaa_page.entries[0].domain, "sub.example.com");
+
+        // Filter by state (Stale vs Fresh).
+        let stale_page = cache
+            .inspect(&InspectQuery {
+                state: EntryState::Stale,
+                ..InspectQuery::default()
+            })
+            .unwrap();
+        assert_eq!(stale_page.matched, 1);
+        assert_eq!(stale_page.entries[0].domain, "notexample.com");
+        assert!(stale_page.entries[0].stale);
+        assert_eq!(stale_page.entries[0].ttl, 0);
+        assert_eq!(stale_page.entries[0].original_ttl, 10);
+        assert!(stale_page.entries[0].retain_remaining > 0);
+
+        let fresh_page = cache
+            .inspect(&InspectQuery {
+                state: EntryState::Fresh,
+                ..InspectQuery::default()
+            })
+            .unwrap();
+        assert_eq!(fresh_page.matched, 7);
+        assert!(fresh_page.entries.iter().all(|e| !e.stale));
+
+        // SortBy::Ttl places stale (ttl=0) first, then ascending TTL.
+        let by_ttl = cache
+            .inspect(&InspectQuery {
+                sort: SortBy::Ttl,
+                ..InspectQuery::default()
+            })
+            .unwrap();
+        assert_eq!(by_ttl.entries[0].domain, "notexample.com");
+        assert_eq!(by_ttl.entries[0].ttl, 0);
+        for pair in by_ttl.entries.windows(2) {
+            assert!(pair[0].ttl <= pair[1].ttl);
+        }
+
+        // Pagination: offset + limit, limit clamping to 200, and offset beyond end.
+        let page1 = cache
+            .inspect(&InspectQuery {
+                sort: SortBy::Domain,
+                offset: 1,
+                limit: 2,
+                ..InspectQuery::default()
+            })
+            .unwrap();
+        assert_eq!(page1.total, 8);
+        assert_eq!(page1.matched, 8);
+        assert_eq!(page1.offset, 1);
+        assert_eq!(page1.limit, 2);
+        assert_eq!(page1.entries.len(), 2);
+
+        let clamped = cache
+            .inspect(&InspectQuery {
+                limit: 999,
+                ..InspectQuery::default()
+            })
+            .unwrap();
+        assert_eq!(clamped.limit, 200);
+
+        let past_end = cache
+            .inspect(&InspectQuery {
+                offset: 100,
+                limit: 10,
+                ..InspectQuery::default()
+            })
+            .unwrap();
+        assert_eq!(past_end.total, 8);
+        assert_eq!(past_end.matched, 8);
+        assert!(past_end.entries.is_empty());
     }
 }
