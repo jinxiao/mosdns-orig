@@ -340,9 +340,11 @@ MOSDNS_PPROF=1 _RJEM_MALLOC_CONF=prof:true,prof_active:true,lg_prof_sample:19 \
 
 验证堆采样可执行 `MOSDNS_TEST_HEAP=1 python3 tests/parity.py ../mosdns-go target/heap/release/mosdns-rust -k native_heap_profile`。
 
-### 过期缓存
+### 过期缓存与热门预取
 
 在命名 cache 的 args 里设置 lazy_cache_ttl（秒），控制非空成功应答自写入起的总保留时间。省略、零或负值时关闭。原 TTL 用尽但仍在保留期内时，立即返回 TTL 为 5 秒的记录，后台从缓存后的规则继续刷新。相同键一次只运行一个刷新任务，全进程同时最多运行 256 个，独立于监听器的前台并发上限。刷新失败后下次命中可重试。空应答、NXDOMAIN 和 SERVFAIL 不延长保留时间。
+
+若希望在热门域名过期前提前后台刷新，可在命名 cache 的 args 中设置 `prefetch_threshold`（正整数，默认 `0` 关闭）、`prefetch_window`（过期前固定秒数，默认 `0`）和 `prefetch_ratio`（剩余 TTL 占原 TTL 的比例，范围 `[0, 1)`；开启 `prefetch_threshold` 且二者均为 0 时默认 `0.1`）。仅对非空成功应答生效：当未过期命中次数达到 `prefetch_threshold` 且剩余 TTL 落入刷新窗口时，直接返回当前有效应答（保留真实剩余 TTL），同时复用上述去重刷新队列在后台执行缓存后的规则。同一键同时只会触发一次后台刷新，与 `lazy_cache_ttl` 共享在途任务去重；后台刷新失败时保留原有效缓存，下次命中可重试。开启预取的命名缓存会在 `/metrics` 额外暴露 `mosdns_cache_prefetch_hit_total`、`mosdns_cache_prefetch_total` 和 `mosdns_cache_prefetch_err_total`。
 
 ### 缓存文件
 

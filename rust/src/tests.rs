@@ -625,3 +625,115 @@ plugins:
     };
     assert_eq!(resumed.await[3] & 15, 0);
 }
+
+#[tokio::test]
+async fn hot_domain_prefetch_refreshes_in_background_and_preserves_valid_entry_on_failure() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = upstream.local_addr().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_bg = calls.clone();
+    let server = tokio::spawn(async move {
+        let mut buf = [0u8; 512];
+        loop {
+            let Ok((n, peer)) = upstream.recv_from(&mut buf).await else {
+                break;
+            };
+            let q = Query::parse(&buf[..n]).unwrap();
+            let step = calls_bg.fetch_add(1, Ordering::SeqCst);
+            match step {
+                // Initial miss: return 192.0.2.1 with 2s TTL.
+                0 => {
+                    let reply = q.addresses(&["192.0.2.1".parse().unwrap()], 2).unwrap();
+                    let _ = upstream.send_to(&reply, peer).await;
+                }
+                // First prefetch attempt: simulate upstream failure (no reply / SERVFAIL).
+                1 => {
+                    let reply = q.error(2);
+                    let _ = upstream.send_to(&reply, peer).await;
+                }
+                // Second prefetch attempt: return refreshed 192.0.2.2 with 60s TTL.
+                _ => {
+                    let reply = q.addresses(&["192.0.2.2".parse().unwrap()], 60).unwrap();
+                    let _ = upstream.send_to(&reply, peer).await;
+                }
+            }
+        }
+    });
+
+    let yaml = format!(
+        r#"
+plugins:
+  - tag: store
+    type: cache
+    args:
+      size: 64
+      servfail_ttl: 0
+      prefetch_threshold: 2
+      prefetch_window: 2
+  - tag: up
+    type: forward
+    args:
+      timeout_ms: 500
+      upstreams:
+        - addr: "udp://{addr}"
+  - tag: main
+    type: sequence
+    args:
+      - exec: $store
+      - matches: has_resp
+        exec: accept
+      - exec: $up
+  - type: udp_server
+    args: {{entry: main}}
+"#
+    );
+    let listener = config::compile(&yaml).unwrap().servers.remove(0);
+    let pkt = packet();
+    let run = || async {
+        match engine::resolve(&listener, Query::parse(&pkt).unwrap()) {
+            std::ops::ControlFlow::Break(reply) => reply,
+            std::ops::ControlFlow::Continue(fut) => fut.await,
+        }
+    };
+
+    let has_ip = |reply: &[u8], expected: &str| {
+        let want: std::net::IpAddr = expected.parse().unwrap();
+        crate::records::any_ip(reply, |ip| ip == want)
+    };
+
+    // Initial miss fetches 192.0.2.1.
+    assert!(has_ip(&run().await, "192.0.2.1"));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Hit #1 (below threshold=2): no prefetch.
+    assert!(has_ip(&run().await, "192.0.2.1"));
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    // Hit #2 (meets threshold=2 inside 2s window): triggers background prefetch #1 (returns SERVFAIL, not cached).
+    assert!(has_ip(&run().await, "192.0.2.1"));
+    for _ in 0..30 {
+        if calls.load(Ordering::SeqCst) >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+    // Still-valid cached entry 192.0.2.1 is preserved; Hit #3 triggers prefetch #2 -> 192.0.2.2!
+    assert!(has_ip(&run().await, "192.0.2.1"));
+    for _ in 0..50 {
+        if has_ip(&run().await, "192.0.2.2") {
+            server.abort();
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+    server.abort();
+    panic!("background prefetch did not refresh cached record to 192.0.2.2");
+}

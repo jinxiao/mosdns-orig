@@ -141,11 +141,12 @@ fn coerce(field: &str, value: &mut Value) -> Result<()> {
         },
         "size" | "max_size" | "max_backups" | "max_age" | "initial" | "thereafter" | "duration"
         | "threshold" | "ttl" | "mask4" | "mask6" | "burst" | "reload_interval"
-        | "nxdomain_ttl" | "servfail_ttl" | "lazy_cache_ttl" | "dump_interval" | "timeout_ms"
+        | "nxdomain_ttl" | "servfail_ttl" | "lazy_cache_ttl" | "prefetch_threshold"
+        | "prefetch_window" | "prefetch_ratio" | "dump_interval" | "timeout_ms"
         | "idle_timeout" | "retries" | "concurrent" | "max_conns" | "bootstrap_version"
         | "so_mark" | "failure_threshold" | "interval_ms" | "max_concurrent" | "qps" => match value
         {
-            Value::String(s) if field == "qps" => {
+            Value::String(s) if matches!(field, "qps" | "prefetch_ratio") => {
                 *value = Value::from(qps(s)?);
             }
             Value::String(s) => {
@@ -159,13 +160,13 @@ fn coerce(field: &str, value: &mut Value) -> Result<()> {
                 *value = 0.into()
             }
             Value::Bool(b) => *value = Value::from(u8::from(*b)),
-            Value::Number(n) if field != "qps" && n.is_f64() => {
+            Value::Number(n) if !matches!(field, "qps" | "prefetch_ratio") && n.is_f64() => {
                 *value = float_integer(field, n.as_f64().unwrap())?;
             }
             // YAML can supply the upper half of uint64 as a number. Go
             // converts it directly to int64, unlike a quoted decimal
             // which must pass ParseInt. Keep sleep's uint and QPS intact.
-            Value::Number(n) if !matches!(field, "duration" | "qps") => {
+            Value::Number(n) if !matches!(field, "duration" | "qps" | "prefetch_ratio") => {
                 if let Some(bits) = n.as_u64().filter(|&v| v > i64::MAX as u64) {
                     *value = Value::from(bits as i64);
                 }

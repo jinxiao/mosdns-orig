@@ -13,7 +13,10 @@ use std::{
     collections::HashSet,
     hash::{BuildHasher, RandomState},
     num::NonZeroUsize,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -32,8 +35,33 @@ pub struct Options {
     nxdomain_ttl: Option<u32>,
     servfail_ttl: Option<u32>,
     lazy_cache_ttl: i64,
+    prefetch_threshold: u32,
+    prefetch_window: u32,
+    prefetch_ratio: f64,
     dump_file: String,
     dump_interval: i64,
+}
+
+#[derive(Clone, Copy)]
+struct PrefetchConfig {
+    threshold: u32,
+    window_secs: u32,
+    ratio: f64,
+}
+
+impl PrefetchConfig {
+    fn in_window(self, age: Duration, lifetime: u32) -> bool {
+        if lifetime == 0 {
+            return false;
+        }
+        let life = Duration::from_secs(u64::from(lifetime));
+        let remaining = life.saturating_sub(age);
+        let ratio_window =
+            Duration::from_secs_f64((f64::from(lifetime) * self.ratio).min(f64::from(lifetime)));
+        let fixed_window = Duration::from_secs(u64::from(self.window_secs));
+        let window = ratio_window.max(fixed_window);
+        !window.is_zero() && remaining <= window
+    }
 }
 
 type RefreshKeys = Arc<Mutex<HashSet<Arc<[u8]>>>>;
@@ -41,16 +69,34 @@ type RefreshKeys = Arc<Mutex<HashSet<Arc<[u8]>>>>;
 pub struct Ticket {
     key: Arc<[u8]>,
     updating: RefreshKeys,
+    prefetch: Option<crate::metrics::PrefetchStats>,
+    stored: AtomicBool,
+}
+
+impl Ticket {
+    fn mark_stored(&self) {
+        if !self.stored.swap(true, Ordering::Relaxed)
+            && let Some(stats) = &self.prefetch
+        {
+            stats.record_result(true);
+        }
+    }
 }
 
 impl Drop for Ticket {
     fn drop(&mut self) {
         self.updating.lock().unwrap().remove(&self.key);
+        if !self.stored.load(Ordering::Relaxed)
+            && let Some(stats) = &self.prefetch
+        {
+            stats.record_result(false);
+        }
     }
 }
 
 pub struct Hit {
     pub stale: bool,
+    pub prefetch: bool,
     pub scope: Option<Arc<[u8]>>,
     pub data: Vec<u8>,
     pub spellings: Option<Arc<crate::zone::Spellings>>,
@@ -93,6 +139,11 @@ impl CachedWire {
         &self.bytes[..usize::from(self.len)]
     }
 
+    fn is_positive_answer(&self) -> bool {
+        let msg = self.message();
+        msg[3] & 15 == 0 && word(msg, 6) != 0
+    }
+
     fn positions(&self) -> impl Iterator<Item = usize> + '_ {
         self.bytes[usize::from(self.len)..]
             .as_chunks::<2>()
@@ -106,6 +157,7 @@ struct Entry {
     scope: Option<Arc<[u8]>>,
     saved: Instant,
     retain_ns: u64,
+    hits: u32,
     refresh: Weak<Ticket>,
     wire: CachedWire,
     spellings: Option<Arc<crate::zone::Spellings>>,
@@ -137,6 +189,7 @@ pub struct Cache {
     nx: u32,
     fail: u32,
     lazy_ns: Option<u64>,
+    prefetch: Option<PrefetchConfig>,
     explicit_nx: bool,
     explicit_fail: bool,
     file: Option<dump::FileOptions>,
@@ -157,6 +210,23 @@ impl Cache {
             "invalid negative cache TTL"
         );
         ensure!(size <= 10_000_000, "cache too large");
+        ensure!(
+            o.prefetch_ratio.is_finite() && (0.0..1.0).contains(&o.prefetch_ratio),
+            "invalid prefetch_ratio"
+        );
+        ensure!(
+            o.prefetch_window <= i32::MAX as u32,
+            "invalid prefetch_window"
+        );
+        let prefetch = (o.prefetch_threshold > 0).then_some(PrefetchConfig {
+            threshold: o.prefetch_threshold,
+            window_secs: o.prefetch_window,
+            ratio: if o.prefetch_window == 0 && o.prefetch_ratio == 0.0 {
+                0.1
+            } else {
+                o.prefetch_ratio
+            },
+        });
         // Bound a maintenance pass under any individual shard lock.
         let count = (size / 256).clamp(1, 32).max(size.div_ceil(4096));
         let shards = (0..count)
@@ -173,11 +243,15 @@ impl Cache {
             fail,
             lazy_ns: (o.lazy_cache_ttl > 0)
                 .then(|| crate::config::seconds_ns(o.lazy_cache_ttl).max(0) as u64),
+            prefetch,
             explicit_nx: o.nxdomain_ttl.is_some(),
             explicit_fail: o.servfail_ttl.is_some(),
             file: dump::FileOptions::new(o.dump_file, o.dump_interval)?,
             updating: RefreshKeys::default(),
         })
+    }
+    pub fn prefetch_enabled(&self) -> bool {
+        self.prefetch.is_some()
     }
     fn expire(&self, now: Instant) {
         for shard in &self.shards {
@@ -239,19 +313,28 @@ impl Cache {
     pub fn lookup(&self, q: &Query, partition: Partition) -> Option<Hit> {
         let mut buf = [0; 278];
         let key = q.cache_key(&mut buf, partition)?;
-        let (wire, age, stale, refresh, scope, spellings) = {
+        let (wire, age, stale, prefetch, refresh, scope, spellings) = {
             let mut shard = self.shard(key).lock().unwrap();
             let entry = shard.get_mut(key)?;
-            let age = entry.saved.elapsed();
-            if age >= Duration::from_nanos(entry.retain_ns) {
+            let elapsed = entry.saved.elapsed();
+            if elapsed >= Duration::from_nanos(entry.retain_ns) {
                 shard.pop(key);
                 return None;
             }
-            let age = age.as_secs();
+            let age = elapsed.as_secs();
             let stale = age >= u64::from(entry.wire.lifetime);
-            // Only the first stale reader claims a refresh. Dropping the ticket
-            // (including on failure or cancellation) allows another attempt.
-            let refresh = if stale && entry.refresh.strong_count() == 0 {
+            if !stale {
+                entry.hits = entry.hits.saturating_add(1);
+            }
+            let want_prefetch = !stale
+                && self.prefetch.is_some_and(|cfg| {
+                    entry.hits >= cfg.threshold
+                        && entry.wire.is_positive_answer()
+                        && cfg.in_window(elapsed, entry.wire.lifetime)
+                });
+            // Only the first stale or prefetch-eligible reader claims a refresh.
+            // Dropping the ticket (including on failure or cancellation) allows another attempt.
+            let refresh = if (stale || want_prefetch) && entry.refresh.strong_count() == 0 {
                 let mut keys = self.updating.lock().unwrap();
                 if keys.contains(key) {
                     None
@@ -261,6 +344,14 @@ impl Cache {
                     let ticket = Arc::new(Ticket {
                         key,
                         updating: self.updating.clone(),
+                        prefetch: want_prefetch
+                            .then(|| {
+                                self.stats
+                                    .as_ref()
+                                    .and_then(crate::metrics::CacheStats::prefetch)
+                            })
+                            .flatten(),
+                        stored: AtomicBool::new(false),
                     });
                     entry.refresh = Arc::downgrade(&ticket);
                     Some(ticket)
@@ -268,10 +359,12 @@ impl Cache {
             } else {
                 None
             };
+            let prefetch = want_prefetch && refresh.is_some();
             (
                 entry.wire.clone(),
                 age,
                 stale,
+                prefetch,
                 refresh,
                 entry.scope.clone(),
                 entry.spellings.clone(),
@@ -295,6 +388,7 @@ impl Cache {
         }
         Some(Hit {
             stale,
+            prefetch,
             data: out,
             refresh,
             scope,
@@ -361,19 +455,22 @@ impl Cache {
         let entry = Entry {
             scope,
             retain_ns,
+            hits: 0,
             refresh: Weak::new(),
             wire: CachedWire::new(&wire[..len], &ttls, lifetime, opt),
             spellings: spellings.cloned(),
             saved: Instant::now(),
         };
         let mut shard = self.shard(key).lock().unwrap();
-        if let Some(ticket) = ticket
-            && !shard
+        if let Some(ticket) = ticket {
+            if !shard
                 .peek(key)
                 .is_some_and(|old| old.refresh.ptr_eq(&Arc::downgrade(ticket)))
-        {
-            // An eviction or a foreground update won the race.
-            return;
+            {
+                // An eviction or a foreground update won the race.
+                return;
+            }
+            ticket.mark_stored();
         }
         shard.put(key.into(), entry);
         if let Some(file) = &self.file {
@@ -609,5 +706,178 @@ mod tests {
         assert!(cache.get(&q).unwrap().refresh.is_none());
         age(300);
         assert!(cache.get(&q).is_none());
+    }
+
+    #[test]
+    fn prefetch_threshold_window_coalescing_lazy_interaction_and_metrics() {
+        let packet = [
+            0, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 3, b'h', b'o', b't', 0, 0, 1, 0, 1,
+        ];
+        let q = Query::parse(&packet).unwrap();
+        let mut scratch = [0; 278];
+        let key = q.cache_key(&mut scratch, Partition::default()).unwrap();
+
+        // Invalid prefetch options are rejected.
+        for bad in [
+            Options {
+                prefetch_threshold: 2,
+                prefetch_ratio: -0.1,
+                ..Options::default()
+            },
+            Options {
+                prefetch_threshold: 2,
+                prefetch_ratio: 1.0,
+                ..Options::default()
+            },
+            Options {
+                prefetch_threshold: 2,
+                prefetch_ratio: f64::NAN,
+                ..Options::default()
+            },
+            Options {
+                prefetch_threshold: 2,
+                prefetch_window: u32::MAX,
+                ..Options::default()
+            },
+        ] {
+            assert!(Cache::new(bad).is_err());
+        }
+
+        // Default off: never prefetches and registers no prefetch metrics.
+        let reg_off = prometheus::Registry::new();
+        let mut off = Cache::new(Options::default()).unwrap();
+        assert!(!off.prefetch_enabled());
+        off.stats = Some(crate::metrics::CacheStats::new(&reg_off, "off", false).unwrap());
+        assert!(
+            reg_off
+                .gather()
+                .iter()
+                .all(|mf| !mf.name().contains("prefetch"))
+        );
+        let old = q.addresses(&["192.0.2.1".parse().unwrap()], 60).unwrap();
+        let fresh = q.addresses(&["192.0.2.2".parse().unwrap()], 60).unwrap();
+        off.put(&q, &old, None);
+        off.shard(key).lock().unwrap().get_mut(key).unwrap().saved =
+            Instant::now() - Duration::from_secs(58);
+        for _ in 0..5 {
+            let hit = off.get(&q).unwrap();
+            assert!(!hit.prefetch);
+            assert!(hit.refresh.is_none());
+        }
+
+        // Enabled with threshold=3, window=10s, lazy_cache_ttl=120s.
+        let reg = prometheus::Registry::new();
+        let mut cache = Cache::new(Options {
+            lazy_cache_ttl: 120,
+            prefetch_threshold: 3,
+            prefetch_window: 10,
+            ..Options::default()
+        })
+        .unwrap();
+        assert!(cache.prefetch_enabled());
+        cache.stats = Some(crate::metrics::CacheStats::new(&reg, "hot", true).unwrap());
+        let metric = |name: &str| -> u64 {
+            reg.gather()
+                .into_iter()
+                .find(|mf| mf.name() == name)
+                .map(|mf| mf.get_metric()[0].get_counter().value() as u64)
+                .unwrap_or(0)
+        };
+        let age = |seconds| {
+            cache.shard(key).lock().unwrap().get_mut(key).unwrap().saved =
+                Instant::now() - Duration::from_secs(seconds)
+        };
+
+        cache.put(&q, &old, None);
+        // Hits 1 & 2 outside window (remaining 50s > 10s): no prefetch.
+        age(10);
+        for _ in 0..2 {
+            let hit = cache.get(&q).unwrap();
+            cache.stats.as_ref().unwrap().record(Some(&hit));
+            assert!(!hit.stale && !hit.prefetch && hit.refresh.is_none());
+        }
+        // Still below threshold inside window? No, next hit is #3, which meets threshold!
+        // First test a cold entry (1 hit inside window) does NOT trigger prefetch.
+        let cold_pkt = [
+            0, 8, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 4, b'c', b'o', b'l', b'd', 0, 0, 1, 0, 1,
+        ];
+        let cold_q = Query::parse(&cold_pkt).unwrap();
+        let mut cold_buf = [0; 278];
+        let cold_key = cold_q
+            .cache_key(&mut cold_buf, Partition::default())
+            .unwrap();
+        cache.put(
+            &cold_q,
+            &cold_q
+                .addresses(&["192.0.2.9".parse().unwrap()], 60)
+                .unwrap(),
+            None,
+        );
+        cache
+            .shard(cold_key)
+            .lock()
+            .unwrap()
+            .get_mut(cold_key)
+            .unwrap()
+            .saved = Instant::now() - Duration::from_secs(55);
+        for _ in 0..2 {
+            let hit = cache.get(&cold_q).unwrap();
+            assert!(!hit.prefetch && hit.refresh.is_none());
+        }
+
+        // Now move hot entry into the 10s pre-expiry window (age=52s, remaining=8s).
+        age(52);
+        let hit = cache.get(&q).unwrap();
+        cache.stats.as_ref().unwrap().record(Some(&hit));
+        assert!(!hit.stale);
+        assert!(hit.prefetch);
+        // Real remaining TTL (8s), not synthetic lazy TTL (5s).
+        assert_eq!(ttl(&hit.data, hit.data.len() - 10), 8);
+        let ticket = hit.refresh.unwrap();
+        assert_eq!(metric("mosdns_cache_prefetch_hit_total"), 1);
+
+        // Concurrent hits coalesce onto the single in-flight ticket.
+        let second = cache.get(&q).unwrap();
+        cache.stats.as_ref().unwrap().record(Some(&second));
+        assert!(!second.stale && !second.prefetch && second.refresh.is_none());
+        assert_eq!(metric("mosdns_cache_prefetch_hit_total"), 1);
+
+        // Simulated refresh failure: drop ticket without storing.
+        drop(ticket);
+        assert_eq!(metric("mosdns_cache_prefetch_err_total"), 1);
+        assert_eq!(metric("mosdns_cache_prefetch_total"), 0);
+        // Still-valid cached record remains usable and triggers a retry.
+        let retry = cache.get(&q).unwrap();
+        cache.stats.as_ref().unwrap().record(Some(&retry));
+        assert!(!retry.stale && retry.prefetch);
+        assert!(retry.data.ends_with(&[192, 0, 2, 1]));
+        let ticket = retry.refresh.unwrap();
+
+        // Interaction with lazy_cache_ttl: entry crosses TTL=60s while prefetch is in flight.
+        age(65);
+        let stale_hit = cache.get(&q).unwrap();
+        cache.stats.as_ref().unwrap().record(Some(&stale_hit));
+        assert!(stale_hit.stale);
+        assert!(!stale_hit.prefetch);
+        assert!(stale_hit.refresh.is_none()); // Coalesced with in-flight prefetch!
+        assert_eq!(ttl(&stale_hit.data, stale_hit.data.len() - 10), 5);
+
+        // In-flight prefetch finishes and replaces the stale entry with fresh data.
+        cache.put(&q, &fresh, Some(&ticket));
+        drop(ticket);
+        assert_eq!(metric("mosdns_cache_prefetch_total"), 1);
+        assert_eq!(metric("mosdns_cache_prefetch_err_total"), 1);
+        let after = cache.get(&q).unwrap();
+        assert!(!after.stale && !after.prefetch);
+        assert!(after.data.ends_with(&[192, 0, 2, 2]));
+        assert_eq!(ttl(&after.data, after.data.len() - 10), 60);
+
+        // Negative / empty responses are never prefetched.
+        cache.put(&q, &q.error(3), None);
+        age(28);
+        for _ in 0..4 {
+            let neg = cache.get(&q).unwrap();
+            assert!(!neg.prefetch && neg.refresh.is_none());
+        }
     }
 }
