@@ -231,10 +231,12 @@ fn local_method_help(mut router: Router, directory: bytes::Bytes) -> Router {
 
 impl Registry {
     pub fn new(api: &Api) -> Result<Self> {
-        Ok(Self {
+        let reg = Self {
             status: api.status_builder()?,
             ..Self::default()
-        })
+        };
+        crate::metrics::register_build_info(&reg.metrics)?;
+        Ok(reg)
     }
 
     // Like Go's CheckConfig, validate plugins without building the API

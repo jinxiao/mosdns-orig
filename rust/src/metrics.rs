@@ -69,6 +69,17 @@ impl Scope<'_> {
     }
 }
 
+pub fn register_build_info(registry: &Registry) -> Result<()> {
+    let gauge = IntGauge::with_opts(
+        Opts::new("mosdns_build_info", "Build version information for mosdns").const_labels(
+            HashMap::from([("version".into(), crate::cli::build_version().into())]),
+        ),
+    )?;
+    gauge.set(1);
+    registry.register(Box::new(gauge))?;
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct PrefetchStats {
     hits: IntCounter,
@@ -517,5 +528,31 @@ impl AsyncWrite for Socket<TcpStream> {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_info_metric_exposes_version() {
+        let reg = Registry::new();
+        register_build_info(&reg).unwrap();
+        let families = reg.gather();
+        let family = families
+            .iter()
+            .find(|f| f.name() == "mosdns_build_info")
+            .expect("mosdns_build_info missing");
+        assert_eq!(family.get_field_type(), MetricType::GAUGE);
+        assert_eq!(family.metric.len(), 1);
+        let metric = &family.metric[0];
+        assert_eq!(metric.get_gauge().value(), 1.0);
+        let version = metric
+            .label
+            .iter()
+            .find(|l| l.name() == "version")
+            .map(|l| l.value());
+        assert_eq!(version, Some(crate::cli::build_version()));
     }
 }

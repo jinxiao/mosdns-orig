@@ -17,6 +17,10 @@ mod toml_time;
 mod yaml;
 use clap::{Arg, ArgMatches, Command, ValueHint};
 
+pub fn build_version() -> &'static str {
+    option_env!("MOSDNS_BUILD_VERSION").unwrap_or("dev/unknown")
+}
+
 // Viper checks input suffixes case-sensitively, including a leading
 // dot in a filename such as .toml. For writes it treats a single
 // leading dot as part of the filename and requires a separate suffix.
@@ -369,10 +373,7 @@ pub fn parse(args: &[String]) -> Result<Option<Options>> {
         }
         // Like Go's -X main.version, this identifies the build, not the
         // Cargo package. Runtime environment variables must not change it.
-        ["version"] => println!(
-            "{}",
-            option_env!("MOSDNS_BUILD_VERSION").unwrap_or("dev/unknown")
-        ),
+        ["version"] => println!("{}", build_version()),
         ["config", "check"] => {
             options.check = true;
             options.file = value(opts, "config").into();

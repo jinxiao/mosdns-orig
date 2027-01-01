@@ -198,10 +198,26 @@ func (m *Mosdns) RegPluginAPI(tag string, mux *chi.Mux) {
 	m.httpMux.Mount("/plugins/"+tag, mux)
 }
 
+var buildVersion = "dev/unknown"
+
+// SetBuildVersion records the build version exposed in Prometheus metrics.
+func SetBuildVersion(v string) {
+	if v != "" {
+		buildVersion = v
+	}
+}
+
 func newMetricsReg() *prometheus.Registry {
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	reg.MustRegister(collectors.NewGoCollector())
+	buildInfo := prometheus.NewGauge(prometheus.GaugeOpts{
+		Name:        "mosdns_build_info",
+		Help:        "Build version information for mosdns",
+		ConstLabels: prometheus.Labels{"version": buildVersion},
+	})
+	buildInfo.Set(1)
+	reg.MustRegister(buildInfo)
 	return reg
 }
 
