@@ -62,12 +62,14 @@ CAA 值默认按收到的字节返回。需要复现 Go 对含反斜线的值再
 | sleep | 可用 duration 配置毫秒数，或在序列中使用 sleep 50 和 $_sleep_500ms。 |
 | string_exp | 支持 $环境变量、server_name 和 url_path。可用 zl、eq、prefix、suffix、contains、regexp。DoT 提供 TLS SNI，UDP 和普通 TCP 的 server_name 为空。 |
 | domain_set | exps、files、sets、geosite。匹配普通 ASCII 域名、domain:、full:、keyword: 和 regexp:。正则在加载时转换 Go 的 `\Q…\E` 字面量、八进制转义、字符范围、ASCII 字符类和分组标志，并检查计数重复上限。规则只用匹配结果，因此允许 Go 的数字和重复捕获名。后缀规则与 Go 一样按文本中的点分段，包含单个 DNS 标签内经转义的点。例如两个标签 `a.example`、`test` 也能命中 `domain:example.test`。限定单个主机时请使用 `full:` 精确匹配。 |
-| ipset、nftset | Linux 内联动作，例如 `ipset dns4,inet,24 dns6,inet6,48` 或 `nftset inet,filter,dns4,ipv4_addr,24`。仅把当前应答区匹配的地址写入已有集合。需要对应的网络管理权限。 |
+| ipset、nftset | Linux 内联动作，例如 `ipset dns4,inet,24[,refresh\|300] dns6,inet6,48[,timeout=600]` 或 `nftset inet,filter,dns4,ipv4_addr,24[,refresh\|300]`。仅把当前应答区匹配的地址写入已有集合，支持可选刷新已有元素超时。需要对应的网络管理权限。 |
 | ip_set | ips、files、sets、geoip，支持 IPv4 和 IPv6 单地址与 CIDR。 |
 | cache | size、lazy_cache_ttl、nxdomain_ttl、servfail_ttl、dump_file、dump_interval。命中后用 has_resp 和 accept 提前结束。 |
 | forward | udp://、tcp://、tls://、https://、doq://、quic:// 和 h3://，upstreams 下的 addr、tag、dial_addr、enable_pipeline、enable_http3 和 idle_timeout（秒），strategy、concurrent、timeout_ms、retries、health_check。默认 race 每轮一个，显式并发上限 3，round_robin 每轮一个。UDP 收到有效 TC 应答时向同一上游改用 TCP。 |
 
-Linux 集合写入直接使用 netfilter netlink，无需调用外部命令。掩码为 0 时，ipset 的 IPv4、IPv6 默认前缀分别是 24 和 32，nftset 分别是 24 和 48。ipset 的空集合名会禁用对应地址族，越界掩码会省略 CIDR 属性，hash:net 集合会写入单个地址。超过 32 字节的 ipset 名称在实际写入时出错。nftset 仍拒绝越界掩码。普通 nftables 集合写入单个地址，interval 集合使用前缀范围。ipset 请求发送成功后，即使内核拒绝写入，仍继续执行后续 DNS 规则。Rust 会校验内核回执，并在进程首次收到明确拒绝时输出警告。请单独检查集合内容，DNS 应答成功不能证明写入成功。发送失败、回执异常或 nftset 操作失败仍返回 SERVFAIL。
+Linux 集合写入直接使用 netfilter netlink，无需调用外部命令，非 Linux 平台在配置解析阶段显式报错拒绝。支持的集合类型：`ipset` 支持 `inet`/`inet6` 族的 `hash:ip` 与 `hash:net`（有无 `timeout` 均可）；`nftset` 支持 `ip`/`ip6`/`inet` 表中键类型为 `ipv4_addr`/`ipv6_addr` 的普通集合与 `interval` 集合（有无 `timeout` 均可），显式拒绝匿名集合、只读 `constant` 集合和拼接键 `concat` 集合。掩码为 0 时，ipset 的 IPv4、IPv6 默认前缀分别是 24 和 32，nftset 分别是 24 和 48。ipset 的空集合名会禁用对应地址族，越界掩码会省略 CIDR 属性，hash:net 集合会写入单个地址。超过 32 字节的 ipset 名称在实际写入时出错。nftset 仍拒绝越界掩码。同一应答内的重复地址和重复前缀会在提交内核前自动去重。
+
+重复写入与超时刷新行为：内核返回“元素已存在”（`ipset` 的 `-IPSET_ERR_EXIST`/`-EEXIST` 与 `nftset` 的 `-EEXIST`）被视为幂等成功，不会在 `ipset` 输出误报警告，也不会导致 `nftset` 应答变成 `SERVFAIL`。实际写入失败（如集合不存在 `-ENOENT`、权限不足 `-EPERM`、参数错误等）保持明确区分：`ipset` 在进程首次收到真实内核拒绝时输出警告并沿用 Go 行为继续 DNS 流程，发送失败、回执异常或 `nftset` 真实内核失败仍返回 `SERVFAIL`。如需在重复命中时刷新已有元素的过期时间，可在规则末尾追加第 4 段（`ipset`）或第 6 段（`nftset`）：`refresh` 使用集合默认超时刷新；`<秒数>` 或 `timeout=<秒数>` 按指定正整数秒刷新；`no_refresh` 或省略则保持默认仅插入不刷新。`ipset` 刷新使用 `IPSET_FLAG_EXIST`，若目标集合未开启 `timeout` 且返回 `-IPSET_ERR_TIMEOUT` 会自动回退为无超时写入；`nftset` 通过 `NFT_GETSET` 读取 `NFT_SET_TIMEOUT` 标志，仅在带超时的集合上发送元素超时并刷新（优先单事务 `DESTROYSETELEM` + `NEWSETELEM`，旧内核自动回退到逐条 `DELSETELEM` + `NEWSETELEM`），无超时集合自动忽略超时与刷新选项保持兼容。需要权限的真实内核集合测试隔离在独立的网络命名空间脚本 `rust/tests/netfilter_refresh.py` 与 `rust/tests/testdata/netfilter` 中运行。
 
 摘要、调试和追踪使用 info 级别。调试输出采用分节的 DNS 报文文本，包含当时的查询、已有应答和显式透传的 EDNS 选项。可能包含客户端子网和 COOKIE，请限制使用范围及日志访问权限。调试时看到的是当前规则处的 RA 标志，入口在最终应答里统一设置 RA。追踪会记录域名、可用的客户端 IP、规则动作名、标签、编号和处理结果，不包含规则参数或上游 URL。为保留每次上游选择，已开启追踪的查询独立转发。没有查询日志规则的入口不会为普通同步本地应答分配日志上下文。
 

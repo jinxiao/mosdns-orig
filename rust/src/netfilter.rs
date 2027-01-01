@@ -6,12 +6,48 @@ use std::{net::IpAddr, sync::Arc};
 #[cfg(target_os = "linux")]
 mod linux;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct RefreshPolicy {
+    pub refresh: bool,
+    pub timeout_secs: Option<u32>,
+}
+
+fn parse_policy(raw: &str) -> Result<RefreshPolicy> {
+    if raw == "refresh" {
+        return Ok(RefreshPolicy {
+            refresh: true,
+            timeout_secs: None,
+        });
+    }
+    if raw == "no_refresh" {
+        return Ok(RefreshPolicy {
+            refresh: false,
+            timeout_secs: None,
+        });
+    }
+    let secs_str = raw
+        .strip_prefix("timeout=")
+        .or_else(|| raw.strip_prefix("refresh="))
+        .unwrap_or(raw);
+    ensure!(
+        !secs_str.is_empty() && secs_str.bytes().all(|b| b.is_ascii_digit()),
+        "invalid netfilter refresh/timeout option: {raw}"
+    );
+    let secs: u32 = secs_str.parse()?;
+    ensure!(secs > 0, "netfilter timeout must be positive");
+    Ok(RefreshPolicy {
+        refresh: true,
+        timeout_secs: Some(secs),
+    })
+}
+
 #[derive(Debug)]
 struct Destination {
     family: u8,
     table: String,
     set: String,
     mask: u8,
+    policy: RefreshPolicy,
 }
 
 pub struct Sets {
@@ -23,7 +59,11 @@ pub struct Sets {
 
 impl Sets {
     pub fn parse(kind: &str, args: &[&str]) -> Result<Self> {
-        ensure!(cfg!(target_os = "linux"), "netfilter actions require Linux");
+        Self::parse_for(kind, args, cfg!(target_os = "linux"))
+    }
+
+    fn parse_for(kind: &str, args: &[&str], linux_platform: bool) -> Result<Self> {
+        ensure!(linux_platform, "netfilter actions require Linux");
         ensure!(
             args.len() <= 2 && (kind == "ipset" || !args.is_empty()),
             "invalid number of sets"
@@ -36,30 +76,42 @@ impl Sets {
         };
         for arg in args {
             let fields: Vec<_> = arg.split(',').collect();
-            let (family, table, set, v6, mask) = match (kind, fields.as_slice()) {
+            let (family, table, set, v6, mask, policy) = match (kind, fields.as_slice()) {
                 ("ipset", [name, family, mask]) => {
                     ensure!(
                         matches!(*family, "inet" | "inet6"),
                         "expected inet or inet6"
                     );
-                    (0, "", *name, *family == "inet6", *mask)
+                    (
+                        0,
+                        "",
+                        *name,
+                        *family == "inet6",
+                        *mask,
+                        RefreshPolicy::default(),
+                    )
+                }
+                ("ipset", [name, family, mask, option]) => {
+                    ensure!(
+                        matches!(*family, "inet" | "inet6"),
+                        "expected inet or inet6"
+                    );
+                    (
+                        0,
+                        "",
+                        *name,
+                        *family == "inet6",
+                        *mask,
+                        parse_policy(option)?,
+                    )
                 }
                 ("nftset", [family, table, set, ty, mask]) => {
-                    ensure!(
-                        matches!(*ty, "ipv4_addr" | "ipv6_addr"),
-                        "expected ipv4_addr or ipv6_addr"
-                    );
-                    let family = match *family {
-                        "ip" => 2,
-                        "ip6" => 10,
-                        "inet" => 1,
-                        _ => bail!("unsupported nftables family"),
-                    };
-                    ensure!(
-                        !table.is_empty() && table.len() < 256 && !table.contains('\0'),
-                        "invalid nftables table name"
-                    );
-                    (family, *table, *set, *ty == "ipv6_addr", *mask)
+                    let (family, v6) = parse_nft_head(family, table, ty)?;
+                    (family, *table, *set, v6, *mask, RefreshPolicy::default())
+                }
+                ("nftset", [family, table, set, ty, mask, option]) => {
+                    let (family, v6) = parse_nft_head(family, table, ty)?;
+                    (family, *table, *set, v6, *mask, parse_policy(option)?)
                 }
                 _ => bail!("invalid {kind} arguments"),
             };
@@ -98,6 +150,7 @@ impl Sets {
                 table: table.into(),
                 set: set.into(),
                 mask,
+                policy,
             });
         }
         Ok(result)
@@ -114,7 +167,7 @@ impl Sets {
     pub fn prepare(self: &Arc<Self>, answer: &[u8]) -> Option<Update> {
         let mut ips = Vec::new();
         crate::records::any_ip(answer, |ip| {
-            if self.target(ip).is_some() {
+            if self.target(ip).is_some() && !ips.contains(&ip) {
                 ips.push(ip);
             }
             false
@@ -125,6 +178,25 @@ impl Sets {
         })
     }
 }
+
+fn parse_nft_head(family: &str, table: &str, ty: &str) -> Result<(u8, bool)> {
+    ensure!(
+        matches!(ty, "ipv4_addr" | "ipv6_addr"),
+        "expected ipv4_addr or ipv6_addr"
+    );
+    let family = match family {
+        "ip" => 2,
+        "ip6" => 10,
+        "inet" => 1,
+        _ => bail!("unsupported nftables family"),
+    };
+    ensure!(
+        !table.is_empty() && table.len() < 256 && !table.contains('\0'),
+        "invalid nftables table name"
+    );
+    Ok((family, ty == "ipv6_addr"))
+}
+
 pub struct Update {
     sets: Arc<Sets>,
     ips: Vec<IpAddr>,
@@ -196,5 +268,89 @@ mod tests {
         ] {
             assert!(Sets::parse("nftset", &[args]).is_err());
         }
+    }
+
+    #[test]
+    fn refresh_timeout_options_dedup_dual_stack_and_unsupported_platform() {
+        // Non-Linux platforms fail explicitly during configuration parsing.
+        assert!(Sets::parse_for("ipset", &["a,inet,24"], false).is_err());
+        assert!(Sets::parse_for("nftset", &["inet,t,s,ipv4_addr,24"], false).is_err());
+
+        // Optional refresh and explicit timeout syntax for both ipset and nftset.
+        let ips = Arc::new(
+            Sets::parse("ipset", &["a,inet,24,refresh", "b,inet6,64,timeout=300"]).unwrap(),
+        );
+        assert_eq!(
+            ips.v4.as_ref().unwrap().policy,
+            RefreshPolicy {
+                refresh: true,
+                timeout_secs: None
+            }
+        );
+        assert_eq!(
+            ips.v6.as_ref().unwrap().policy,
+            RefreshPolicy {
+                refresh: true,
+                timeout_secs: Some(300)
+            }
+        );
+
+        let nft = Arc::new(
+            Sets::parse(
+                "nftset",
+                &[
+                    "inet,t,s4,ipv4_addr,24,600",
+                    "inet,t,s6,ipv6_addr,64,no_refresh",
+                ],
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            nft.v4.as_ref().unwrap().policy,
+            RefreshPolicy {
+                refresh: true,
+                timeout_secs: Some(600)
+            }
+        );
+        assert_eq!(
+            nft.v6.as_ref().unwrap().policy,
+            RefreshPolicy {
+                refresh: false,
+                timeout_secs: None
+            }
+        );
+
+        for bad in [
+            "a,inet,24,0",
+            "a,inet,24,-10",
+            "a,inet,24,+10",
+            "a,inet,24,bogus",
+            "a,inet,24,timeout=0",
+            "a,inet,24,refresh,extra",
+        ] {
+            assert!(Sets::parse("ipset", &[bad]).is_err(), "{bad}");
+        }
+        for bad in [
+            "inet,t,s,ipv4_addr,24,0",
+            "inet,t,s,ipv4_addr,24,bad",
+            "inet,t,s,ipv4_addr,24,refresh,extra",
+        ] {
+            assert!(Sets::parse("nftset", &[bad]).is_err(), "{bad}");
+        }
+
+        // Duplicate IPs in one DNS answer are deduplicated before kernel submission,
+        // and dual-stack answers are split cleanly across v4/v6 destinations.
+        let q4 = crate::wire::Query::parse(&[0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1])
+            .unwrap();
+        let ip4a: IpAddr = "192.0.2.10".parse().unwrap();
+        let ip4b: IpAddr = "192.0.2.11".parse().unwrap();
+        let ans4 = q4.local(&[ip4a, ip4a, ip4b]).unwrap();
+        assert_eq!(ips.prepare(&ans4).unwrap().ips, [ip4a, ip4b]);
+
+        let q6 = crate::wire::Query::parse(&[0, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 28, 0, 1])
+            .unwrap();
+        let ip6: IpAddr = "2001:db8::42".parse().unwrap();
+        let ans6 = q6.local(&[ip6, ip6]).unwrap();
+        assert_eq!(ips.prepare(&ans6).unwrap().ips, [ip6]);
     }
 }
