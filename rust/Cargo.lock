@@ -1211,6 +1211,7 @@ dependencies = [
  "aho-corasick",
  "anyhow",
  "arc-swap",
+ "aws-lc-rs",
  "axum",
  "backtrace",
  "base64",

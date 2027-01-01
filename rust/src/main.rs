@@ -17,6 +17,7 @@ macro_rules! diagnostic {
     }};
 }
 
+mod auth;
 mod cache;
 mod case;
 mod cli;

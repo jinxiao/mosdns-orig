@@ -56,7 +56,6 @@ fn json_response(value: Value) -> Response {
     )
         .into_response()
 }
-#[cfg(all(target_os = "linux", target_has_atomic = "64"))]
 pub(crate) fn same_origin(h: &HeaderMap) -> bool {
     if let Some(site) = h.get("sec-fetch-site") {
         return site == "same-origin" || site == "none";
