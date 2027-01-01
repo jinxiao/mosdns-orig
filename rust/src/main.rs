@@ -20,6 +20,7 @@ macro_rules! diagnostic {
 mod cache;
 mod case;
 mod cli;
+mod cname;
 mod config;
 #[cfg(all(
     feature = "lock-profile",

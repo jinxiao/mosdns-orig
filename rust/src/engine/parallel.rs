@@ -27,6 +27,18 @@ impl Request {
         frame: Frame,
         fallback: Option<(Arc<super::Label>, &'static str)>,
     ) -> Option<Branch> {
+        self.spawn_branch_with(listener, q, deadline, frame, fallback, false)
+    }
+
+    fn spawn_branch_with(
+        &mut self,
+        listener: &Arc<Listener>,
+        q: &Arc<Query<'static>>,
+        deadline: Instant,
+        frame: Frame,
+        fallback: Option<(Arc<super::Label>, &'static str)>,
+        clear_answer: bool,
+    ) -> Option<Branch> {
         // The parent already owns its listener permit. Bound both simultaneous
         // tasks and total work from nested fan-out, without waiting for a slot.
         static TASKS: Semaphore = Semaphore::const_new(4096);
@@ -42,14 +54,26 @@ impl Request {
             failure: self.failure,
             edns: self.edns.clone(),
             forks: Some(forks.clone()),
-            aliases: self.aliases.clone(),
+            aliases: if clear_answer {
+                Default::default()
+            } else {
+                self.aliases.clone()
+            },
             current: None,
             frame,
             callers: Vec::new(),
             fuel: self.fuel,
-            answer: self.answer.clone(),
-            spellings: self.spellings.clone(),
-            cacheable: self.cacheable,
+            answer: if clear_answer {
+                None
+            } else {
+                self.answer.clone()
+            },
+            spellings: if clear_answer {
+                None
+            } else {
+                self.spellings.clone()
+            },
+            cacheable: if clear_answer { true } else { self.cacheable },
             generation: self.generation,
             marks: self.marks.clone(),
         };
@@ -164,6 +188,196 @@ impl Request {
         self.cacheable = self.edns.adopt(winner.edns) && winner.cacheable;
         self.generation += 1;
         Ok(())
+    }
+
+    pub(super) async fn cname_follow(
+        &mut self,
+        listener: &Arc<Listener>,
+        q: &Arc<Query<'static>>,
+        deadline: Instant,
+        follow: &crate::cname::Follow,
+    ) -> Result<(), ()> {
+        use crate::cname::{
+            ChainStep, Mode, assemble, extract_chain, original_name, should_follow_initial,
+            wire_lower,
+        };
+        let Some(initial) = self.answer.as_deref() else {
+            return Ok(());
+        };
+        let Some(orig_name) = original_name(q) else {
+            return Ok(());
+        };
+        let Some(orig_wire) = wire_lower(&orig_name) else {
+            return Ok(());
+        };
+        let trace = self.log.as_ref().and_then(|l| l.trace.clone());
+        let label = self.frame.rules[self.frame.next - 1].label.clone();
+        let emit = |result: &str, target: &str, depth: usize| {
+            if let Some(trace) = &trace {
+                trace.event(
+                    "trace cname_follow",
+                    serde_json::json!({
+                        "plugin": label.plugin(),
+                        "result": result,
+                        "target": target,
+                        "depth": depth,
+                    }),
+                );
+            }
+        };
+
+        let mut visited = std::collections::HashSet::from([orig_wire]);
+        let mut accumulated = Vec::new();
+        let mut dnssec_seen = false;
+        let (mut current_target, mut current_target_wire) =
+            match extract_chain(q, initial, &orig_name, &mut visited, 0, follow.max_depth) {
+                Some(ChainStep::Chain(info)) => {
+                    dnssec_seen |= info.dnssec_protected;
+                    if !should_follow_initial(follow.mode, &info) {
+                        emit("skipped", &info.terminal.to_utf8(), info.cnames.len());
+                        return Ok(());
+                    }
+                    accumulated.extend(info.cnames);
+                    (info.terminal, info.terminal_wire)
+                }
+                Some(ChainStep::Loop) => {
+                    emit("loop", &orig_name.to_utf8(), 0);
+                    return Ok(());
+                }
+                Some(ChainStep::DepthExceeded) => {
+                    emit("max_depth", &orig_name.to_utf8(), follow.max_depth);
+                    return Ok(());
+                }
+                Some(ChainStep::NoCname) | None => return Ok(()),
+            };
+
+        loop {
+            if Instant::now() >= deadline {
+                return Err(());
+            }
+            let Some(next_q) = q.renamed(&current_target_wire) else {
+                emit(
+                    "fallback_original",
+                    &current_target.to_utf8(),
+                    accumulated.len(),
+                );
+                return Ok(());
+            };
+            let next_q = Arc::new(next_q);
+            let Some(task) = self.spawn_branch_with(
+                listener,
+                &next_q,
+                deadline,
+                Frame::new(&follow.exec),
+                None,
+                true,
+            ) else {
+                emit(
+                    "fallback_original",
+                    &current_target.to_utf8(),
+                    accumulated.len(),
+                );
+                return Ok(());
+            };
+            let Ok((branch, ok)) = task.await else {
+                emit(
+                    "fallback_original",
+                    &current_target.to_utf8(),
+                    accumulated.len(),
+                );
+                return Ok(());
+            };
+            if Instant::now() >= deadline {
+                return Err(());
+            }
+            let Some(branch_answer) = branch.answer.filter(|_| ok) else {
+                emit(
+                    "fallback_original",
+                    &current_target.to_utf8(),
+                    accumulated.len(),
+                );
+                return Ok(());
+            };
+            let rcode = crate::records::rcode(&branch_answer);
+            if matches!(rcode, 2 | 5) {
+                emit(
+                    "fallback_original",
+                    &current_target.to_utf8(),
+                    accumulated.len(),
+                );
+                return Ok(());
+            }
+
+            match extract_chain(
+                q,
+                &branch_answer,
+                &current_target,
+                &mut visited,
+                accumulated.len(),
+                follow.max_depth,
+            ) {
+                Some(ChainStep::Loop) => {
+                    emit("loop", &current_target.to_utf8(), accumulated.len());
+                    return Ok(());
+                }
+                Some(ChainStep::DepthExceeded) => {
+                    emit("max_depth", &current_target.to_utf8(), accumulated.len());
+                    return Ok(());
+                }
+                Some(ChainStep::Chain(next_info))
+                    if !(follow.mode == Mode::OnlyCname && next_info.has_terminal_non_cname) =>
+                {
+                    dnssec_seen |= next_info.dnssec_protected;
+                    accumulated.extend(next_info.cnames);
+                    current_target = next_info.terminal;
+                    current_target_wire = next_info.terminal_wire;
+                }
+                Some(ChainStep::NoCname) | Some(ChainStep::Chain(_)) => {
+                    let Some(assembled) = assemble(
+                        q,
+                        &orig_name,
+                        &accumulated,
+                        &branch_answer,
+                        &current_target,
+                        follow.flatten,
+                        dnssec_seen,
+                    ) else {
+                        emit(
+                            "fallback_original",
+                            &current_target.to_utf8(),
+                            accumulated.len(),
+                        );
+                        return Ok(());
+                    };
+                    emit(
+                        if assembled.flattened {
+                            "flattened"
+                        } else {
+                            "followed"
+                        },
+                        &current_target.to_utf8(),
+                        accumulated.len(),
+                    );
+                    if let (Some(log), Some(branch_log)) = (&mut self.log, branch.log) {
+                        log.source = branch_log.source;
+                    }
+                    self.answer = Some(assembled.wire);
+                    self.spellings = None;
+                    self.aliases = Default::default();
+                    self.cacheable = self.edns.adopt(branch.edns) && branch.cacheable;
+                    self.generation += 1;
+                    return Ok(());
+                }
+                None => {
+                    emit(
+                        "fallback_original",
+                        &current_target.to_utf8(),
+                        accumulated.len(),
+                    );
+                    return Ok(());
+                }
+            }
+        }
     }
 }
 

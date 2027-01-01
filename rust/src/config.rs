@@ -168,6 +168,7 @@ pub enum Action {
     Edns(Arc<crate::edns::Rule>),
     Prefer(Arc<crate::selector::Selector>),
     Fallback(Arc<Fallback>),
+    CnameFollow(Arc<crate::cname::Follow>),
     Redirect(Arc<crate::redirect::Redirect>),
     Reverse(Arc<crate::reverse::Reverse>),
     Arbitrary(Arc<crate::zone::Zone>),
@@ -214,6 +215,7 @@ impl Action {
             Self::Trace | Self::Summary(_) | Self::Debug(_) => true,
             Self::Call(rules) | Self::Jump(rules) | Self::Goto(rules) => logs_queries(rules),
             Self::Fallback(f) => logs_queries(&f.primary) || logs_queries(&f.secondary),
+            Self::CnameFollow(f) => logs_queries(&f.exec),
             _ => false,
         }
     }
@@ -806,6 +808,11 @@ fn build(mut cfg: Config, sensitive: &mut bool, check: bool) -> Result<Plan> {
                     status.fallback(&tag, &f.primary, &f.secondary, &fallback);
                 }
                 Action::Fallback(Arc::new(fallback))
+            }
+            "cname_follow" => {
+                let opts: crate::cname::Options = from_value(args)?;
+                let exec = resolve(&opts.exec)?;
+                Action::CnameFollow(Arc::new(crate::cname::Follow::new(opts, exec)?))
             }
             "sequence" => {
                 let steps: Vec<Step> = from_value(args)?;

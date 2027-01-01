@@ -124,7 +124,8 @@ fn coerce(field: &str, value: &mut Value) -> Result<()> {
         | "enable_http3"
         | "insecure_skip_verify"
         | "handle_ptr"
-        | "always_standby" => match value {
+        | "always_standby"
+        | "flatten" => match value {
             Value::String(s) => {
                 *value = Value::Bool(if s.is_empty() {
                     false
@@ -144,8 +145,8 @@ fn coerce(field: &str, value: &mut Value) -> Result<()> {
         | "nxdomain_ttl" | "servfail_ttl" | "lazy_cache_ttl" | "prefetch_threshold"
         | "prefetch_window" | "prefetch_ratio" | "dump_interval" | "timeout_ms"
         | "idle_timeout" | "retries" | "concurrent" | "max_conns" | "bootstrap_version"
-        | "so_mark" | "failure_threshold" | "interval_ms" | "max_concurrent" | "qps" => match value
-        {
+        | "so_mark" | "failure_threshold" | "interval_ms" | "max_concurrent" | "max_depth"
+        | "qps" => match value {
             Value::String(s) if matches!(field, "qps" | "prefetch_ratio") => {
                 *value = Value::from(qps(s)?);
             }
@@ -156,7 +157,12 @@ fn coerce(field: &str, value: &mut Value) -> Result<()> {
                 );
                 *value = integer(s).with_context(|| format!("invalid integer for {field}"))?
             }
-            Value::Null if !matches!(field, "nxdomain_ttl" | "servfail_ttl" | "idle_timeout") => {
+            Value::Null
+                if !matches!(
+                    field,
+                    "nxdomain_ttl" | "servfail_ttl" | "idle_timeout" | "max_depth"
+                ) =>
+            {
                 *value = 0.into()
             }
             Value::Bool(b) => *value = Value::from(u8::from(*b)),

@@ -616,6 +616,9 @@ impl<'a> Query<'a> {
     pub fn edns(&self) -> bool {
         self.edns
     }
+    pub fn dnssec(&self) -> bool {
+        self.dnssec
+    }
     pub fn client_options(&self) -> &[u8] {
         if self.edns {
             &self.raw[self.end + 11..]
