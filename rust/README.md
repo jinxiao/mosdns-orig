@@ -377,6 +377,24 @@ MOSDNS_PPROF=1 _RJEM_MALLOC_CONF=prof:true,prof_active:true,lg_prof_sample:19 \
 
 按域名清理缓存可通过 `GET /plugins/标签/flush?domain=example.com` 执行，返回 `{"removed":N}`（不带 `domain` 参数时仍清空整库并返回空正文）。支持可选参数 `subdomains=true`（同时清理 `*.example.com`，严格按标签边界匹配，不会误删 `notexample.com`）和 `qtype=A|AAAA|65|...`（仅清理指定记录类型）。缓存按客户端**查询问题名（QNAME）**索引：清理某域名不会扫描并删除 CNAME 指向该域名的其他别名条目，如需清理别名应直接传入该别名本身。
 
+### 沿 CNAME 链重新匹配分流规则
+
+默认不改写或追查应答中的 CNAME，完整保留原始应答。需要按别名目标重新走分流序列时，可显式声明命名插件 `cname_follow` 并在序列中调用 `$标签`（可配合 `matches: cname $集合` 限定触发条件）：
+
+```yaml
+- tag: follow_cname
+  type: cname_follow
+  args:
+    exec: dispatch     # 用于按别名目标重新匹配的序列或可执行插件（必填）
+    max_depth: 8       # 最大跟踪 CNAME 跳数，默认 8，允许 1–32
+    mode: any          # any（默认）| only_cname | with_address
+    flatten: false     # 默认 false 保留完整 CNAME 链；true 时在安全条件下扁平化
+```
+
+- **模式区分**：`only_cname` 仅在当前应答只含 CNAME 链且缺少终点记录时触发追查；`with_address` 仅在应答同时含 CNAME 链与终点 A/AAAA 地址时触发；`any` 对两者均生效。显式查询 `CNAME`（qtype 5）或 `ANY`（qtype 255）不会触发改写。
+- **环路与深度保护**：同时检测报文内多跳与跨跳环路，并在超过 `max_depth`、下游执行失败或返回 `SERVFAIL`/`REFUSED` 时安全中止并保留原应答。若终点返回无地址应答（NODATA / NXDOMAIN），仍保留完整 CNAME 链，避免使纯别名应答失效。
+- **可选扁平化对 TTL 与 DNSSEC 的影响**：启用 `flatten: true` 时，会将终点记录的属主名改写为原问题名，并将其 TTL 钳制为整条 CNAME 链与终点记录 TTL 的最小值（`min(cname_ttls, record_ttl)`），防止缓存超过任一别名 TTL。若客户端开启 `DO=1`，或任一参与应答带 `AD` 标志或含 `RRSIG`/`SIG`/`NSEC`/`NSEC3`/`TKEY`/`TSIG` 记录，会自动跳过扁平化并保留原 CNAME 链，避免破坏 DNSSEC 签名校验。
+
 ### 现有完整配置
 
 原生检查会拒绝未实现的字段或插件，以及要求关闭证书验证的配置。不会跳过不认识的策略继续解析。需要这些能力时可保留现有 Go 启动方式，或显式提供原版程序的绝对路径。

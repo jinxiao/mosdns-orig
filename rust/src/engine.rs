@@ -81,6 +81,7 @@ enum Pending {
     Netfilter(crate::netfilter::Update),
     Prefer(Arc<crate::selector::Selector>),
     Fallback(Arc<crate::config::Fallback>),
+    CnameFollow(Arc<crate::cname::Follow>),
     Forward(Arc<Forward>),
     Sleep(Duration),
 }
@@ -451,6 +452,18 @@ impl Request {
                         self.set_answer(q.blocked());
                     }
                     Action::Fallback(f) => return Continue(Pending::Fallback(f.clone())),
+                    Action::CnameFollow(f) => {
+                        if q.uses_address_state()
+                            && !matches!(q.qtype(), 5 | 255)
+                            && self
+                                .answer
+                                .as_deref()
+                                .is_some_and(|a| crate::records::has_type(a, 5))
+                        {
+                            return Continue(Pending::CnameFollow(f.clone()));
+                        }
+                        continue;
+                    }
                     Action::Sleep(Duration::ZERO) => continue,
                     Action::Sleep(delay) => return Continue(Pending::Sleep(*delay)),
                     Action::Forward(up) => return Continue(Pending::Forward(up.clone())),
@@ -768,6 +781,7 @@ impl Request {
                     Action::Call(_)
                         | Action::Forward(_)
                         | Action::Fallback(_)
+                        | Action::CnameFollow(_)
                         | Action::Sleep(_)
                         | Action::Netfilter(_)
                 )
@@ -913,6 +927,13 @@ impl Request {
                         self.failure = "no valid response from both primary and secondary";
                         return Err(());
                     }
+                }
+                Pending::CnameFollow(f) => {
+                    let question = self.current.as_ref().unwrap_or(q).clone();
+                    let follow = Box::pin(self.cname_follow(listener, &question, deadline, &f));
+                    tokio::time::timeout_at(deadline, follow)
+                        .await
+                        .map_err(|_| ())??;
                 }
                 Pending::Forward(up) => {
                     let question = self.current.as_ref().unwrap_or(q);

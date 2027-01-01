@@ -938,3 +938,410 @@ async fn cache_http_api_selective_domain_flush() {
     );
     assert!(cache.get(&a).is_none());
 }
+
+#[tokio::test]
+async fn cname_follow_multihop_modes_loops_depth_flatten_and_dnssec() {
+    use hickory_proto::{
+        op::{Edns, Message, MessageType, OpCode, Query as HickoryQuery, ResponseCode},
+        rr::{
+            Name, RData, Record, RecordType,
+            rdata::{A, AAAA, CNAME},
+        },
+    };
+    use std::ops::ControlFlow::{Break, Continue};
+
+    fn cname_rr(owner: &str, target: &str, ttl: u32) -> Record {
+        Record::from_rdata(
+            Name::from_ascii(owner).unwrap(),
+            ttl,
+            RData::CNAME(CNAME(Name::from_ascii(target).unwrap())),
+        )
+    }
+    fn a_rr(owner: &str, ip: &str, ttl: u32) -> Record {
+        Record::from_rdata(
+            Name::from_ascii(owner).unwrap(),
+            ttl,
+            RData::A(A(ip.parse().unwrap())),
+        )
+    }
+    fn aaaa_rr(owner: &str, ip: &str, ttl: u32) -> Record {
+        Record::from_rdata(
+            Name::from_ascii(owner).unwrap(),
+            ttl,
+            RData::AAAA(AAAA(ip.parse().unwrap())),
+        )
+    }
+
+    async fn spawn_mock_dns(
+        handler: impl Fn(&str, RecordType) -> (ResponseCode, Vec<Record>) + Send + Sync + 'static,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+        let sock = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = sock.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, peer)) = sock.recv_from(&mut buf).await {
+                let req = Message::from_vec(&buf[..n]).unwrap();
+                let q = &req.queries()[0];
+                let qname = q.name().to_lowercase().to_utf8();
+                let qtype = q.query_type();
+                let (rcode, answers) = handler(&qname, qtype);
+                let mut resp = Message::new();
+                resp.set_id(req.id());
+                resp.set_message_type(MessageType::Response);
+                resp.set_op_code(OpCode::Query);
+                resp.set_recursion_desired(req.recursion_desired());
+                resp.set_recursion_available(true);
+                resp.set_response_code(rcode);
+                resp.add_query(q.clone());
+                for rr in answers {
+                    resp.add_answer(rr);
+                }
+                let wire = resp.to_vec().unwrap();
+                let _ = sock.send_to(&wire, peer).await;
+            }
+        });
+        (addr, handle)
+    }
+
+    async fn run_query(
+        listener: &std::sync::Arc<crate::config::Listener>,
+        name: &str,
+        qtype: u16,
+        dnssec: bool,
+    ) -> Message {
+        let mut msg = Message::new();
+        msg.set_id(0x4242);
+        msg.set_recursion_desired(true);
+        msg.add_query(HickoryQuery::query(
+            Name::from_ascii(name).unwrap(),
+            RecordType::from(qtype),
+        ));
+        if dnssec {
+            let mut edns = Edns::new();
+            edns.set_max_payload(1232);
+            edns.set_dnssec_ok(true);
+            msg.set_edns(edns);
+        }
+        let wire = msg.to_vec().unwrap();
+        let q = Query::parse(&wire).unwrap().into_owned();
+        let reply = match crate::engine::resolve(listener, q) {
+            Break(data) => data,
+            Continue(fut) => fut.await,
+        };
+        Message::from_vec(&reply).unwrap()
+    }
+
+    // Invalid max_depth values are rejected during config compilation.
+    for bad in [0, 33] {
+        let yaml = format!(
+            "plugins:
+  - tag: target
+    type: sequence
+    args: [{{exec: reject 3}}]
+  - tag: follow
+    type: cname_follow
+    args:
+      exec: target
+      max_depth: {bad}
+"
+        );
+        assert!(crate::config::compile(&yaml).is_err(), "max_depth={bad}");
+    }
+
+    let (initial_addr, initial_task) = spawn_mock_dns(|qname, qtype| match (qname, qtype) {
+        ("app.cn.", _) => (
+            ResponseCode::NoError,
+            vec![cname_rr("app.cn.", "hop1.cdn.test.", 60)],
+        ),
+        ("withaddr.cn.", RecordType::A) => (
+            ResponseCode::NoError,
+            vec![
+                cname_rr("withaddr.cn.", "hop1.cdn.test.", 60),
+                a_rr("hop1.cdn.test.", "192.0.2.1", 120),
+            ],
+        ),
+        ("withaddr.cn.", RecordType::AAAA) => (
+            ResponseCode::NoError,
+            vec![
+                cname_rr("withaddr.cn.", "hop1.cdn.test.", 60),
+                aaaa_rr("hop1.cdn.test.", "2001:db8::1", 120),
+            ],
+        ),
+        ("only.cn.", _) => (
+            ResponseCode::NoError,
+            vec![cname_rr("only.cn.", "hop1.cdn.test.", 50)],
+        ),
+        ("nodata.cn.", _) => (
+            ResponseCode::NoError,
+            vec![cname_rr("nodata.cn.", "empty.edge.test.", 40)],
+        ),
+        ("loop.cn.", _) => (
+            ResponseCode::NoError,
+            vec![cname_rr("loop.cn.", "loop2.test.", 60)],
+        ),
+        ("deep.cn.", _) => (
+            ResponseCode::NoError,
+            vec![cname_rr("deep.cn.", "d1.test.", 60)],
+        ),
+        _ => (ResponseCode::NXDomain, vec![]),
+    })
+    .await;
+
+    let (target_addr, target_task) = spawn_mock_dns(|qname, qtype| match (qname, qtype) {
+        ("hop1.cdn.test.", _) => (
+            ResponseCode::NoError,
+            vec![cname_rr("hop1.cdn.test.", "hop2.edge.test.", 30)],
+        ),
+        ("hop2.edge.test.", RecordType::A) => (
+            ResponseCode::NoError,
+            vec![a_rr("hop2.edge.test.", "203.0.113.5", 300)],
+        ),
+        ("hop2.edge.test.", RecordType::AAAA) => (
+            ResponseCode::NoError,
+            vec![aaaa_rr("hop2.edge.test.", "2001:db8:2::5", 300)],
+        ),
+        ("empty.edge.test.", _) => (ResponseCode::NoError, vec![]),
+        ("loop2.test.", _) => (
+            ResponseCode::NoError,
+            vec![cname_rr("loop2.test.", "loop.cn.", 60)],
+        ),
+        ("d1.test.", _) => (
+            ResponseCode::NoError,
+            vec![cname_rr("d1.test.", "d2.test.", 60)],
+        ),
+        ("d2.test.", RecordType::A) => (
+            ResponseCode::NoError,
+            vec![a_rr("d2.test.", "203.0.113.9", 300)],
+        ),
+        _ => (ResponseCode::NXDomain, vec![]),
+    })
+    .await;
+
+    let yaml = format!(
+        r#"
+plugins:
+  - tag: initial_up
+    type: forward
+    args:
+      upstreams:
+        - addr: "udp://{initial_addr}"
+
+  - tag: target_up
+    type: forward
+    args:
+      upstreams:
+        - addr: "udp://{target_addr}"
+
+  - tag: dispatch
+    type: sequence
+    args:
+      - exec: $target_up
+
+  - tag: follow_any
+    type: cname_follow
+    args:
+      exec: dispatch
+      max_depth: 8
+      mode: any
+      flatten: false
+
+  - tag: follow_flat
+    type: cname_follow
+    args:
+      exec: dispatch
+      max_depth: 8
+      mode: any
+      flatten: true
+
+  - tag: follow_only_cname
+    type: cname_follow
+    args:
+      exec: dispatch
+      mode: only_cname
+
+  - tag: follow_with_addr
+    type: cname_follow
+    args:
+      exec: dispatch
+      mode: with_address
+
+  - tag: follow_shallow
+    type: cname_follow
+    args:
+      exec: dispatch
+      max_depth: 1
+
+  - tag: entry_default
+    type: sequence
+    args:
+      - exec: $initial_up
+
+  - tag: entry_any
+    type: sequence
+    args:
+      - exec: $initial_up
+      - exec: $follow_any
+
+  - tag: entry_flat
+    type: sequence
+    args:
+      - exec: $initial_up
+      - exec: $follow_flat
+
+  - tag: entry_only_cname
+    type: sequence
+    args:
+      - exec: $initial_up
+      - exec: $follow_only_cname
+
+  - tag: entry_with_addr
+    type: sequence
+    args:
+      - exec: $initial_up
+      - exec: $follow_with_addr
+
+  - tag: entry_shallow
+    type: sequence
+    args:
+      - exec: $initial_up
+      - exec: $follow_shallow
+
+  - tag: s_default
+    type: udp_server
+    args: {{listen: "127.0.0.1:0", entry: entry_default}}
+  - tag: s_any
+    type: udp_server
+    args: {{listen: "127.0.0.1:0", entry: entry_any}}
+  - tag: s_flat
+    type: udp_server
+    args: {{listen: "127.0.0.1:0", entry: entry_flat}}
+  - tag: s_only
+    type: udp_server
+    args: {{listen: "127.0.0.1:0", entry: entry_only_cname}}
+  - tag: s_with
+    type: udp_server
+    args: {{listen: "127.0.0.1:0", entry: entry_with_addr}}
+  - tag: s_shallow
+    type: udp_server
+    args: {{listen: "127.0.0.1:0", entry: entry_shallow}}
+"#
+    );
+    let plan = crate::config::compile(&yaml).unwrap();
+    let by_tag = |tag: &str| plan.servers.iter().find(|s| s.tag == tag).unwrap().clone();
+    let s_default = by_tag("s_default");
+    let s_any = by_tag("s_any");
+    let s_flat = by_tag("s_flat");
+    let s_only = by_tag("s_only");
+    let s_with = by_tag("s_with");
+    let s_shallow = by_tag("s_shallow");
+
+    // 0. Default without cname_follow keeps original upstream response untouched.
+    let orig = run_query(&s_default, "withaddr.cn.", 1, false).await;
+    assert_eq!(orig.answers().len(), 2);
+    assert_eq!(
+        orig.answers()[1].data(),
+        &RData::A("192.0.2.1".parse().unwrap())
+    );
+
+    // 1. Multi-hop A and AAAA with default flatten=false preserve full CNAME chain.
+    let a = run_query(&s_any, "app.cn.", 1, false).await;
+    assert_eq!(a.response_code(), ResponseCode::NoError);
+    assert_eq!(a.answers().len(), 3);
+    assert_eq!(a.answers()[0].record_type(), RecordType::CNAME);
+    assert_eq!(a.answers()[1].record_type(), RecordType::CNAME);
+    assert_eq!(
+        a.answers()[2].data(),
+        &RData::A("203.0.113.5".parse().unwrap())
+    );
+    assert_eq!(a.answers()[2].ttl(), 300);
+
+    let aaaa = run_query(&s_any, "app.cn.", 28, false).await;
+    assert_eq!(aaaa.answers().len(), 3);
+    assert_eq!(
+        aaaa.answers()[2].data(),
+        &RData::AAAA("2001:db8:2::5".parse().unwrap())
+    );
+
+    // Explicit CNAME query (qtype=5) is never replaced.
+    let cname_q = run_query(&s_any, "app.cn.", 5, false).await;
+    assert_eq!(cname_q.answers().len(), 1);
+    assert_eq!(cname_q.answers()[0].record_type(), RecordType::CNAME);
+
+    // 2. Flatten=true clamps TTL to min(60, 30, 300) = 30 for both A and AAAA.
+    let flat_a = run_query(&s_flat, "app.cn.", 1, false).await;
+    assert_eq!(flat_a.answers().len(), 1);
+    assert_eq!(
+        flat_a.answers()[0].name(),
+        &Name::from_ascii("app.cn.").unwrap()
+    );
+    assert_eq!(
+        flat_a.answers()[0].data(),
+        &RData::A("203.0.113.5".parse().unwrap())
+    );
+    assert_eq!(flat_a.answers()[0].ttl(), 30);
+
+    let flat_aaaa = run_query(&s_flat, "app.cn.", 28, false).await;
+    assert_eq!(flat_aaaa.answers().len(), 1);
+    assert_eq!(flat_aaaa.answers()[0].ttl(), 30);
+    assert_eq!(
+        flat_aaaa.answers()[0].data(),
+        &RData::AAAA("2001:db8:2::5".parse().unwrap())
+    );
+
+    // DNSSEC DO=1 disables flattening and keeps full CNAME chain.
+    let do_a = run_query(&s_flat, "app.cn.", 1, true).await;
+    assert_eq!(do_a.answers().len(), 3);
+
+    // 3. No terminal address (NODATA) keeps the CNAME chain even with flatten=true.
+    let nodata = run_query(&s_flat, "nodata.cn.", 28, false).await;
+    assert_eq!(nodata.response_code(), ResponseCode::NoError);
+    assert_eq!(nodata.answers().len(), 1);
+    assert_eq!(nodata.answers()[0].record_type(), RecordType::CNAME);
+
+    // 4. Mode distinction:
+    // only_cname follows CNAME-only, skips CNAME+address (keeps 192.0.2.1).
+    let only_followed = run_query(&s_only, "only.cn.", 1, false).await;
+    assert_eq!(only_followed.answers().len(), 3);
+    assert_eq!(
+        only_followed.answers()[2].data(),
+        &RData::A("203.0.113.5".parse().unwrap())
+    );
+    let only_skipped = run_query(&s_only, "withaddr.cn.", 1, false).await;
+    assert_eq!(only_skipped.answers().len(), 2);
+    assert_eq!(
+        only_skipped.answers()[1].data(),
+        &RData::A("192.0.2.1".parse().unwrap())
+    );
+
+    // with_address skips CNAME-only, follows CNAME+address for both A and AAAA.
+    let with_skipped = run_query(&s_with, "only.cn.", 1, false).await;
+    assert_eq!(with_skipped.answers().len(), 1);
+    assert_eq!(with_skipped.answers()[0].record_type(), RecordType::CNAME);
+
+    let with_followed_a = run_query(&s_with, "withaddr.cn.", 1, false).await;
+    assert_eq!(with_followed_a.answers().len(), 3);
+    assert_eq!(
+        with_followed_a.answers()[2].data(),
+        &RData::A("203.0.113.5".parse().unwrap())
+    );
+    let with_followed_aaaa = run_query(&s_with, "withaddr.cn.", 28, false).await;
+    assert_eq!(with_followed_aaaa.answers().len(), 3);
+    assert_eq!(
+        with_followed_aaaa.answers()[2].data(),
+        &RData::AAAA("2001:db8:2::5".parse().unwrap())
+    );
+
+    // 5. Cross-hop loop (loop.cn -> loop2.test -> loop.cn) safely preserves original answer.
+    let looped = run_query(&s_any, "loop.cn.", 1, false).await;
+    assert_eq!(looped.response_code(), ResponseCode::NoError);
+    assert_eq!(looped.answers().len(), 1);
+    assert_eq!(looped.answers()[0].record_type(), RecordType::CNAME);
+
+    // 6. Depth limit (max_depth=1 with 2-hop chain deep.cn -> d1.test -> d2.test) preserves original.
+    let shallow = run_query(&s_shallow, "deep.cn.", 1, false).await;
+    assert_eq!(shallow.answers().len(), 1);
+    assert_eq!(shallow.answers()[0].record_type(), RecordType::CNAME);
+
+    initial_task.abort();
+    target_task.abort();
+}
