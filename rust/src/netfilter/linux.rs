@@ -552,7 +552,6 @@ impl Session {
                         self.ipset_no_timeout[idx] = Some(Instant::now());
                         include_timeout = false;
                         retried = true;
-                        continue;
                     }
                     AckStatus::KernelError(_) | AckStatus::TimeoutUnsupported => {
                         let errno = match status {
