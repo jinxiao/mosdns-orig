@@ -1,8 +1,8 @@
-name: Rust OpenWrt pre-release
+name: Rust OpenWrt release
 
 on:
   push:
-    tags: ['rust-v*-rc.*']
+    tags: ['rust-v*']
   pull_request:
     paths:
       - .github/workflows/rust-openwrt.yml
@@ -30,7 +30,7 @@ jobs:
         run: |
           version=v0.0.0-rc.1
           if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            [[ "$GITHUB_REF_NAME" =~ ^rust-v[0-9]{4}\.([1-9]|1[0-2])\.[1-9][0-9]*-rc\.[1-9][0-9]*$ ]]
+            [[ "$GITHUB_REF_NAME" =~ ^rust-v[0-9]{4}\.([1-9]|1[0-2])\.[1-9][0-9]*(-rc\.[1-9][0-9]*)?$ ]]
             git merge-base --is-ancestor HEAD origin/main
             test -s "docs/releases/$GITHUB_REF_NAME.md"
             version=${GITHUB_REF_NAME#rust-}
@@ -93,14 +93,18 @@ jobs:
         with:
           name: rust-openwrt-x86_64
           path: packages
-      - name: Publish verified packages as a pre-release
+      - name: Publish verified packages as a release
         working-directory: packages
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           sha256sum -c SHA256SUMS
+          flags=(--verify-tag --latest=false)
+          if [[ "$GITHUB_REF_NAME" == *-rc.* ]]; then
+            flags+=(--prerelease)
+          fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --prerelease --latest=false \
+            "${flags[@]}" \
             --title "mosdns Rust ${GITHUB_REF_NAME#rust-} · OpenWrt x86_64" \
             --notes-file "../docs/releases/$GITHUB_REF_NAME.md" \
             *_x86_64.ipk *.x86_64.apk SHA256SUMS
