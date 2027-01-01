@@ -42,6 +42,7 @@ func (s *Service) Mount(mux *chi.Mux) {
 			"/status":           "index.html",
 			"/status/":          "index.html",
 			"/status/app.js":    "app.js",
+			"/status/auth.js":   "auth.js",
 			"/status/flow.js":   "flow.js",
 			"/status/style.css": "style.css",
 		} {

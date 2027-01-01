@@ -185,6 +185,7 @@ const STATUS_GET: &[&str] = &[
     "/status",
     "/status/",
     "/status/app.js",
+    "/status/auth.js",
     "/status/style.css",
     "/status/flow.js",
     "/status/graph",
@@ -1011,6 +1012,21 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(status_page.status(), StatusCode::OK);
+
+        let auth_js = router
+            .call(
+                Request::builder()
+                    .uri("/status/auth.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auth_js.status(), StatusCode::OK);
+        assert_eq!(
+            auth_js.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/javascript; charset=utf-8"
+        );
 
         let metrics = router
             .call(

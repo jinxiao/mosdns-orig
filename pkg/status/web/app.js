@@ -1,4 +1,5 @@
 import { flow } from './flow.js';
+import { initAuth, authFetch, getAuthState } from './auth.js';
 
 const $ = (id) => document.getElementById(id);
 const domain = $('domain'),
@@ -363,7 +364,12 @@ async function refreshUpstreams() {
   status.className = '';
   status.textContent = '正在读取上游状态…';
   try {
-    const response = await fetch('/status/upstreams', { signal: AbortSignal.timeout(8000) });
+    const response = await authFetch('/status/upstreams', { signal: AbortSignal.timeout(8000) });
+    if (response.status === 401) {
+      $('upstreamStats').hidden = true;
+      status.textContent = '需要登录后查看上游状态';
+      return;
+    }
     if (!response.ok) throw Error();
     const rows = await response.json();
     $('upstreamRows').replaceChildren(...rows.map(upstreamRow));
@@ -499,12 +505,16 @@ $('query').onsubmit = async (ev) => {
   loading(true);
   clearResult();
   try {
-    const response = await fetch('/status/trace', {
+    const response = await authFetch('/status/trace', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body,
       signal: AbortSignal.timeout(12000),
     });
+    if (response.status === 401) {
+      error();
+      return;
+    }
     if (!response.ok) {
       error([400, 429].includes(response.status) ? await response.text() : '无法完成追踪，请检查服务状态');
       return;
@@ -530,15 +540,27 @@ domain.oninput = () => {
   if (result || !$('error').hidden) clearResult();
 };
 only.onchange = render;
-async function init() {
+
+async function loadGraph() {
+  error();
+  result = null;
+  only.checked = false;
+  only.disabled = true;
   showResult();
-  loading(false);
+  $('connection').className = '';
+  $('connection').textContent = '连接中';
   try {
-    const response = await fetch('/status/graph');
+    const response = await authFetch('/status/graph');
+    if (response.status === 401) {
+      $('connection').className = '';
+      $('connection').textContent = getAuthState().initialized ? '待登录' : '待初始化';
+      return;
+    }
     if (!response.ok) throw Error();
     config = await response.json();
     upstreams.hidden = !Object.values(config.plugins).some((p) => p.type === 'forward');
     $('inspectHint').hidden = !config.details;
+    entry.replaceChildren();
     const seen = new Set();
     for (const [i, e] of config.entries.entries()) {
       const label = protocol(e) + ' · ' + e.server + ' → ' + e.target;
@@ -549,13 +571,33 @@ async function init() {
     $('connection').className = 'online';
     $('connection').textContent = '配置已加载';
     if (!config.entries.length) {
-      graph.append(el('p', 'empty', '未找到 DNS 服务入口，请在配置中添加服务器插件。'));
+      graph.replaceChildren(el('p', 'empty', '未找到 DNS 服务入口，请在配置中添加服务器插件。'));
     } else render();
     loading(false);
   } catch {
     $('connection').className = 'offline';
     $('connection').textContent = '连接失败';
     error('无法读取解析路径，请确认管理 API 可用并刷新页面。');
+  }
+}
+
+async function init() {
+  showResult();
+  loading(false);
+  const auth = await initAuth({
+    onAuthenticated: () => {
+      loadGraph();
+    },
+    onAuthChange: (authState) => {
+      if (authState.enabled && !authState.authenticated) {
+        if (inspector.open) inspector.close();
+        $('connection').className = '';
+        $('connection').textContent = authState.initialized ? '待登录' : '待初始化';
+      }
+    },
+  });
+  if (!auth.enabled || auth.authenticated) {
+    await loadGraph();
   }
 }
 init();

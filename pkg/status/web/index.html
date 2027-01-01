@@ -25,10 +25,30 @@
   <symbol id="arrow" viewBox="0 0 24 24"><path d="M4 12h16m-6-6 6 6-6 6"/></symbol>
   <symbol id="fit" viewBox="0 0 24 24"><path d="M4 9V4h5m6 0h5v5m0 6v5h-5m-6 0H4v-5"/></symbol>
   <symbol id="back" viewBox="0 0 24 24"><path d="M4 10h10a6 6 0 0 1 0 12M9 5l-5 5 5 5"/></symbol>
+  <symbol id="shield" viewBox="0 0 24 24"><path d="M12 3 5 6v6c0 4.5 3 7.8 7 9 4-1.2 7-4.5 7-9V6l-7-3Z"/><path d="m9 12 2 2 4-4"/></symbol>
+  <symbol id="key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="m11 12 8-8m-3 3 2 2m-4-1 2 2"/></symbol>
+  <symbol id="user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 20a8 8 0 0 1 16 0"/></symbol>
+  <symbol id="logout" viewBox="0 0 24 24"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4m7 14 5-5-5-5m5 5H9"/></symbol>
+  <symbol id="copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+  <symbol id="lock" viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></symbol>
+  <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
 </svg>
 <header><div class="wrap bar">
   <svg class="logo"><use href="#logo"/></svg><strong>mosdns</strong><h1>解析路径</h1>
   <span id="connection">连接中</span>
+  <div id="authBar" class="auth-bar" hidden>
+    <span class="auth-chip" id="authChip">
+      <svg aria-hidden="true"><use href="#user"/></svg>
+      <span id="authUser"></span>
+      <span id="authRole" class="role-badge"></span>
+    </span>
+    <button id="openAuthModal" type="button" class="auth-btn" hidden>
+      <svg aria-hidden="true"><use href="#shield"/></svg><span>权限与 Token</span>
+    </button>
+    <button id="logoutBtn" type="button" class="auth-btn auth-btn-ghost" title="退出登录" aria-label="退出登录">
+      <svg aria-hidden="true"><use href="#logout"/></svg><span>退出登录</span>
+    </button>
+  </div>
 </div></header>
 <main class="wrap">
   <form id="query">
@@ -101,6 +121,310 @@
   <div class="inspector-body">
     <dl id="nodeFields"></dl>
     <div id="domainRules" hidden></div>
+  </div>
+</dialog>
+<div id="authGate" class="auth-gate" role="dialog" aria-modal="true" aria-labelledby="authGateTitle" hidden>
+  <div class="auth-card">
+    <div class="auth-brand">
+      <svg class="logo" aria-hidden="true"><use href="#logo"/></svg>
+      <div>
+        <div class="auth-brand-name">mosdns 管理控制台</div>
+        <h2 id="authGateTitle">安全认证</h2>
+      </div>
+    </div>
+
+    <div id="setupView" hidden>
+      <ol class="wizard-steps" aria-label="初始化步骤">
+        <li id="wizardStep1" class="wizard-step" data-step="1"><span class="step-num">1</span><span>创建管理员</span></li>
+        <li id="wizardStep2" class="wizard-step" data-step="2"><span class="step-num">2</span><span>统一权限与 Token</span></li>
+        <li id="wizardStep3" class="wizard-step" data-step="3"><span class="step-num">3</span><span>完成配置</span></li>
+      </ol>
+
+      <div id="setupError" class="auth-alert auth-alert-error" role="alert" hidden></div>
+
+      <form id="setupFormStep1" class="auth-form" novalidate>
+        <p class="auth-lead">首次使用请设置管理员账号，用于保护管理控制台与 API 接口。</p>
+        <div class="form-group">
+          <label for="setupUsername">管理员用户名</label>
+          <div class="field"><svg aria-hidden="true"><use href="#user"/></svg>
+            <input id="setupUsername" type="text" value="admin" maxlength="64" autocomplete="username" placeholder="例如：admin" required>
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="setupPassword">管理员密码</label>
+          <div class="field"><svg aria-hidden="true"><use href="#lock"/></svg>
+            <input id="setupPassword" type="password" minlength="8" maxlength="128" autocomplete="new-password" placeholder="至少 8 位字符" required>
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="setupPasswordConfirm">确认密码</label>
+          <div class="field"><svg aria-hidden="true"><use href="#lock"/></svg>
+            <input id="setupPasswordConfirm" type="password" minlength="8" maxlength="128" autocomplete="new-password" placeholder="再次输入密码" required>
+          </div>
+        </div>
+        <ul class="validation-list" aria-live="polite">
+          <li id="valUser">用户名长度 1–64 个可见字符</li>
+          <li id="valPassLen">密码长度不少于 8 位</li>
+          <li id="valPassMatch">两次输入的密码一致</li>
+        </ul>
+        <div class="auth-actions">
+          <button id="setupSwitchLogin" type="button" class="auth-btn-secondary" hidden>使用已有 Token 登录</button>
+          <button id="setupNextBtn" type="submit" class="auth-btn-primary">下一步</button>
+        </div>
+      </form>
+
+      <form id="setupFormStep2" class="auth-form" hidden novalidate>
+        <p class="auth-lead">配置各管理端点的访问保护策略，并可选择生成首个管理员 API Token。</p>
+        <div class="perm-list">
+          <label class="perm-item">
+            <span class="perm-text">
+              <strong>保护状态与追踪接口</strong>
+              <small><code>/status/*</code>（解析路径图、上游统计与追踪诊断）</small>
+            </span>
+            <input id="setupProtectStatus" type="checkbox" class="switch" checked>
+          </label>
+          <label class="perm-item">
+            <span class="perm-text">
+              <strong>保护插件与缓存管理</strong>
+              <small><code>/plugins/*</code> 与 <code>/api/caches/*</code>（读取需只读权限，写操作需管理员权限）</small>
+            </span>
+            <input id="setupProtectPlugins" type="checkbox" class="switch" checked>
+          </label>
+          <label class="perm-item">
+            <span class="perm-text">
+              <strong>保护监控指标</strong>
+              <small><code>/metrics</code>（开启后 Prometheus 抓取需携带只读或管理员 Token）</small>
+            </span>
+            <input id="setupProtectMetrics" type="checkbox" class="switch">
+          </label>
+        </div>
+        <div class="token-opt-box">
+          <label class="check-row">
+            <input id="setupCreateToken" type="checkbox" checked>
+            <span>生成首个管理 API Token（推荐用于 CLI / 自动化脚本）</span>
+          </label>
+          <div id="setupTokenNameGroup" class="form-group">
+            <label for="setupTokenName">Token 名称（可选）</label>
+            <div class="field"><svg aria-hidden="true"><use href="#key"/></svg>
+              <input id="setupTokenName" type="text" value="默认管理 Token" maxlength="64" placeholder="默认管理 Token">
+            </div>
+          </div>
+        </div>
+        <div class="auth-actions">
+          <button id="setupBackBtn" type="button" class="auth-btn-secondary">上一步</button>
+          <button id="setupSubmitBtn" type="submit" class="auth-btn-primary">完成初始化</button>
+        </div>
+      </form>
+
+      <div id="setupStep3" class="auth-form" hidden>
+        <div class="auth-alert auth-alert-success">
+          <svg aria-hidden="true"><use href="#check"/></svg>
+          <div>
+            <strong>初始化配置已完成</strong>
+            <p id="setupDoneSummary"></p>
+          </div>
+        </div>
+        <div id="setupTokenResult" class="token-reveal" hidden>
+          <div class="token-reveal-head">
+            <strong>首个管理 API Token</strong>
+            <span class="token-once-warn">仅显示一次，请立即保存</span>
+          </div>
+          <div class="code-copy-row">
+            <code id="setupTokenValue" class="token-code"></code>
+            <button id="copySetupToken" type="button" class="auth-btn-copy"><svg aria-hidden="true"><use href="#copy"/></svg><span>复制 Token</span></button>
+          </div>
+          <div class="curl-snippet">
+            <div class="curl-head">
+              <span>API 调用示例</span>
+              <button id="copySetupCurl" type="button" class="link-btn">复制命令</button>
+            </div>
+            <pre><code id="setupCurlValue"></code></pre>
+          </div>
+        </div>
+        <p id="setupNoTokenNote" class="auth-hint" hidden>后续可随时在顶栏「权限与 Token」中创建和管理 API Token。</p>
+        <div class="auth-actions auth-actions-end">
+          <button id="enterConsoleBtn" type="button" class="auth-btn-primary">进入控制台</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="loginView" hidden>
+      <div class="auth-tabs" role="tablist" aria-label="登录方式">
+        <button id="loginTabPassword" type="button" role="tab" aria-selected="true" aria-controls="loginPanelPassword" class="auth-tab">管理员账号登录</button>
+        <button id="loginTabToken" type="button" role="tab" aria-selected="false" aria-controls="loginPanelToken" class="auth-tab">API Token 登录</button>
+      </div>
+
+      <div id="loginError" class="auth-alert auth-alert-error" role="alert" hidden></div>
+
+      <form id="loginPanelPassword" class="auth-form" role="tabpanel" aria-labelledby="loginTabPassword">
+        <div class="form-group">
+          <label for="loginUsername">用户名</label>
+          <div class="field"><svg aria-hidden="true"><use href="#user"/></svg>
+            <input id="loginUsername" type="text" autocomplete="username" placeholder="请输入管理员用户名" required>
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="loginPassword">密码</label>
+          <div class="field"><svg aria-hidden="true"><use href="#lock"/></svg>
+            <input id="loginPassword" type="password" autocomplete="current-password" placeholder="请输入管理员密码" required>
+          </div>
+        </div>
+        <div class="auth-actions auth-actions-end">
+          <button id="loginBackToSetup" type="button" class="auth-btn-secondary" hidden>返回初始化向导</button>
+          <button id="loginPasswordBtn" type="submit" class="auth-btn-primary">登录</button>
+        </div>
+      </form>
+
+      <form id="loginPanelToken" class="auth-form" role="tabpanel" aria-labelledby="loginTabToken" hidden>
+        <div class="form-group">
+          <label for="loginToken">API Token</label>
+          <div class="field"><svg aria-hidden="true"><use href="#key"/></svg>
+            <input id="loginToken" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴 mosdns_... 或配置文件中的静态 Token" required>
+          </div>
+          <p class="auth-hint">支持管理员权限 Token 或只读权限 Token（只读 Token 不可修改设置与缓存）。</p>
+        </div>
+        <div class="auth-actions auth-actions-end">
+          <button id="loginTokenBackToSetup" type="button" class="auth-btn-secondary" hidden>返回初始化向导</button>
+          <button id="loginTokenBtn" type="submit" class="auth-btn-primary">使用 Token 登录</button>
+        </div>
+      </form>
+    </div>
+  </div>
+</div>
+<dialog id="authModal" aria-labelledby="authModalTitle">
+  <div class="inspector-head">
+    <div>
+      <div class="modal-kicker">安全与访问控制</div>
+      <h2 id="authModalTitle">权限与 API Token 管理</h2>
+    </div>
+    <button id="closeAuthModal" type="button" class="icon-close-btn" aria-label="关闭权限与 Token 管理">
+      <svg aria-hidden="true"><use href="#close"/></svg>
+    </button>
+  </div>
+  <div class="auth-modal-tabs" role="tablist" aria-label="安全管理选项">
+    <button id="modalTabTokens" type="button" role="tab" aria-selected="true" aria-controls="modalPanelTokens" class="auth-tab">
+      <svg aria-hidden="true"><use href="#key"/></svg><span>API Token 管理</span>
+    </button>
+    <button id="modalTabPerms" type="button" role="tab" aria-selected="false" aria-controls="modalPanelPerms" class="auth-tab">
+      <svg aria-hidden="true"><use href="#shield"/></svg><span>统一权限策略</span>
+    </button>
+    <button id="modalTabPassword" type="button" role="tab" aria-selected="false" aria-controls="modalPanelPassword" class="auth-tab">
+      <svg aria-hidden="true"><use href="#lock"/></svg><span>管理员密码</span>
+    </button>
+  </div>
+  <div class="auth-modal-body">
+    <div id="modalPanelTokens" role="tabpanel" aria-labelledby="modalTabTokens">
+      <form id="createTokenForm" class="token-create-form">
+        <div class="field"><svg aria-hidden="true"><use href="#key"/></svg>
+          <input id="newTokenName" type="text" maxlength="64" placeholder="输入 Token 名称，如：监控脚本" aria-label="Token 名称" required>
+        </div>
+        <select id="newTokenScope" class="token-scope-select" aria-label="Token 权限范围">
+          <option value="admin">完整管理权限 (admin)</option>
+          <option value="read">只读权限 (read)</option>
+        </select>
+        <button id="createTokenBtn" type="submit" class="auth-btn-primary">生成 Token</button>
+      </form>
+
+      <div id="tokenFeedback" class="auth-alert" role="status" hidden></div>
+
+      <div id="createdTokenBanner" class="token-reveal" hidden>
+        <div class="token-reveal-head">
+          <strong id="createdTokenTitle">新 API Token 已生成</strong>
+          <span class="token-once-warn">仅显示一次，关闭后无法再次查看</span>
+        </div>
+        <div class="code-copy-row">
+          <code id="createdTokenValue" class="token-code"></code>
+          <button id="copyCreatedToken" type="button" class="auth-btn-copy"><svg aria-hidden="true"><use href="#copy"/></svg><span>复制 Token</span></button>
+        </div>
+        <div class="curl-snippet">
+          <div class="curl-head">
+            <span>API 调用示例</span>
+            <button id="copyCreatedCurl" type="button" class="link-btn">复制命令</button>
+          </div>
+          <pre><code id="createdCurlValue"></code></pre>
+        </div>
+        <div class="token-reveal-foot">
+          <button id="dismissCreatedToken" type="button" class="auth-btn-secondary">我已保存，关闭提示</button>
+        </div>
+      </div>
+
+      <div class="token-section">
+        <div class="token-section-head">
+          <h3>持久化 API Token</h3>
+          <span id="tokenCount" class="token-count"></span>
+        </div>
+        <div id="tokenList" class="token-list"></div>
+      </div>
+
+      <div id="staticTokenSection" class="token-section" hidden>
+        <div class="token-section-head">
+          <h3>配置文件静态 Token</h3>
+          <span class="role-badge role-static">配置文件只读</span>
+        </div>
+        <div id="staticTokenList" class="token-list"></div>
+      </div>
+    </div>
+
+    <div id="modalPanelPerms" role="tabpanel" aria-labelledby="modalTabPerms" hidden>
+      <p class="auth-lead">以下策略会持久化保存并实时生效。所有认证管理接口（<code>/api/auth/*</code>）始终需要管理员权限。</p>
+      <div id="permsFeedback" class="auth-alert" role="status" hidden></div>
+      <form id="permsForm" class="auth-form">
+        <div class="perm-list">
+          <label class="perm-item">
+            <span class="perm-text">
+              <strong>保护状态与追踪接口</strong>
+              <small>控制 <code>/status/graph</code>、<code>/status/upstreams</code> 与 <code>/status/trace</code> 的访问，开启后需只读或管理员权限</small>
+            </span>
+            <input id="permProtectStatus" type="checkbox" class="switch">
+          </label>
+          <label class="perm-item">
+            <span class="perm-text">
+              <strong>保护插件与缓存管理</strong>
+              <small>控制 <code>/plugins/*</code> 与 <code>/api/caches/*</code>，开启后查询需只读权限，刷新/清空/重载等写操作需管理员权限</small>
+            </span>
+            <input id="permProtectPlugins" type="checkbox" class="switch">
+          </label>
+          <label class="perm-item">
+            <span class="perm-text">
+              <strong>保护监控指标</strong>
+              <small>控制 <code>/metrics</code> Prometheus 指标导出，开启后抓取需携带只读或管理员 Token</small>
+            </span>
+            <input id="permProtectMetrics" type="checkbox" class="switch">
+          </label>
+        </div>
+        <div class="auth-actions auth-actions-end">
+          <button id="savePermsBtn" type="submit" class="auth-btn-primary">保存权限设置</button>
+        </div>
+      </form>
+    </div>
+
+    <div id="modalPanelPassword" role="tabpanel" aria-labelledby="modalTabPassword" hidden>
+      <p class="auth-lead">修改管理员登录密码。修改成功后，除当前会话外其他设备的登录会话将被自动注销。</p>
+      <div id="passwordFeedback" class="auth-alert" role="status" hidden></div>
+      <form id="passwordForm" class="auth-form" novalidate>
+        <div class="form-group">
+          <label for="currentPassword">当前密码</label>
+          <div class="field"><svg aria-hidden="true"><use href="#lock"/></svg>
+            <input id="currentPassword" type="password" autocomplete="current-password" placeholder="请输入当前密码" required>
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="newPassword">新密码</label>
+          <div class="field"><svg aria-hidden="true"><use href="#lock"/></svg>
+            <input id="newPassword" type="password" minlength="8" maxlength="128" autocomplete="new-password" placeholder="至少 8 位字符" required>
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="confirmNewPassword">确认新密码</label>
+          <div class="field"><svg aria-hidden="true"><use href="#lock"/></svg>
+            <input id="confirmNewPassword" type="password" minlength="8" maxlength="128" autocomplete="new-password" placeholder="再次输入新密码" required>
+          </div>
+        </div>
+        <div class="auth-actions auth-actions-end">
+          <button id="changePasswordBtn" type="submit" class="auth-btn-primary">更新密码</button>
+        </div>
+      </form>
+    </div>
   </div>
 </dialog>
 </body></html>
