@@ -477,6 +477,81 @@ impl Cache {
             file.changed();
         }
     }
+
+    // Remove entries matching `domain` (by queried QNAME, case-insensitive).
+    // When `subdomains` is false, only the exact QNAME is removed; when true,
+    // `domain` and all `*.domain` labels are removed without touching sibling
+    // names sharing a string suffix (e.g. `notexample.com`).
+    pub fn purge(&self, domain: &str, subdomains: bool, qtype: Option<u16>) -> Result<usize> {
+        let trimmed = domain.trim();
+        ensure!(!trimmed.is_empty(), "empty domain");
+        let fqdn = if trimmed.ends_with('.') {
+            trimmed.to_owned()
+        } else {
+            format!("{trimmed}.")
+        };
+        let target = domain::base::Name::<Vec<u8>>::from_chars(fqdn.chars())
+            .map_err(|_| anyhow::anyhow!("invalid domain name"))?
+            .into_octets();
+        let mut removed_total = 0usize;
+        for shard in &self.shards {
+            let mut guard = shard.lock().unwrap();
+            let victims: Vec<_> = guard
+                .iter()
+                .filter(|(key, _)| key_matches_domain(key, &target, subdomains, qtype))
+                .map(|(key, _)| key.clone())
+                .collect();
+            drop(guard);
+            for chunk in victims.chunks(128) {
+                let mut dropped = Vec::with_capacity(chunk.len());
+                guard = shard.lock().unwrap();
+                for key in chunk {
+                    if let Some(entry) = guard.pop_entry(key) {
+                        dropped.push(entry);
+                        removed_total += 1;
+                    }
+                }
+                drop(guard);
+                drop(dropped);
+            }
+        }
+        if removed_total > 0
+            && let Some(file) = &self.file
+        {
+            file.changed();
+        }
+        Ok(removed_total)
+    }
+}
+
+fn key_matches_domain(key: &[u8], target: &[u8], subdomains: bool, qtype: Option<u16>) -> bool {
+    if key.len() < 6 {
+        return false;
+    }
+    if qtype.is_some_and(|want| word(key, 1) != want) {
+        return false;
+    }
+    let Some(partition) = Partition::from_key(key) else {
+        return false;
+    };
+    let start = 5 + partition.bytes().len();
+    let Some(mut cur) = key.get(start..) else {
+        return false;
+    };
+    if !subdomains {
+        return cur.eq_ignore_ascii_case(target);
+    }
+    while cur.len() >= target.len() {
+        if cur.len() == target.len() && cur.eq_ignore_ascii_case(target) {
+            return true;
+        }
+        let len = usize::from(cur[0]);
+        if len == 0 || 1 + len > cur.len() {
+            break;
+        }
+        cur = &cur[1 + len..];
+    }
+    false
 }
 impl Options {
     pub fn with_size(size: i64) -> Self {
@@ -879,5 +954,67 @@ mod tests {
             let neg = cache.get(&q).unwrap();
             assert!(!neg.prefetch && neg.refresh.is_none());
         }
+    }
+
+    #[test]
+    fn purge_respects_exact_subdomain_qtype_and_alias_boundaries() {
+        let make_q = |name: &str, qtype: u16| {
+            let wire_name = domain::base::Name::<Vec<u8>>::from_chars(name.chars())
+                .unwrap()
+                .into_octets();
+            let mut pkt = vec![0, 9, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+            pkt.extend_from_slice(&wire_name);
+            pkt.extend_from_slice(&qtype.to_be_bytes());
+            pkt.extend_from_slice(&1u16.to_be_bytes());
+            Query::parse(&pkt).unwrap().into_owned()
+        };
+        let cache = Cache::new(Options::with_size(64)).unwrap();
+        let apex_a = make_q("Example.COM.", 1);
+        let apex_aaaa = make_q("example.com.", 28);
+        let sub_a = make_q("sub.example.com.", 1);
+        let sibling_a = make_q("notexample.com.", 1);
+        let alias_a = make_q("alias.other.test.", 1);
+
+        let v4 = "192.0.2.1".parse().unwrap();
+        let v6 = "2001:db8::1".parse().unwrap();
+        cache.put(&apex_a, &apex_a.local(&[v4]).unwrap(), None);
+        cache.put(&apex_aaaa, &apex_aaaa.local(&[v6]).unwrap(), None);
+        cache.put(&sub_a, &sub_a.local(&[v4]).unwrap(), None);
+        cache.put(&sibling_a, &sibling_a.local(&[v4]).unwrap(), None);
+        // Alias entry whose answer contains a CNAME pointing to example.com.
+        let mut cname_resp = alias_a.error(0);
+        cname_resp[7] = 1; // ANCOUNT=1
+        cname_resp.extend_from_slice(&[
+            0xc0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 13, 7, b'e', b'x', b'a', b'm', b'p', b'l', b'e',
+            3, b'c', b'o', b'm', 0,
+        ]);
+        cache.put(&alias_a, &cname_resp, None);
+
+        // Invalid domain names fail cleanly.
+        assert!(cache.purge("", false, None).is_err());
+        assert!(cache.purge("bad..name", false, None).is_err());
+
+        // Exact purge with qtype=A removes only apex A, leaving AAAA, sub, sibling, and alias untouched.
+        assert_eq!(cache.purge("example.com", false, Some(1)).unwrap(), 1);
+        assert!(cache.get(&apex_a).is_none());
+        assert!(cache.get(&apex_aaaa).is_some());
+        assert!(cache.get(&sub_a).is_some());
+        assert!(cache.get(&sibling_a).is_some());
+        assert!(cache.get(&alias_a).is_some());
+
+        // Re-add apex A, then subdomain purge removes apex A, apex AAAA, and sub.example.com,
+        // without touching sibling `notexample.com.` or alias `alias.other.test.`.
+        cache.put(&apex_a, &apex_a.local(&[v4]).unwrap(), None);
+        assert_eq!(cache.purge("EXAMPLE.COM.", true, None).unwrap(), 3);
+        assert!(cache.get(&apex_a).is_none());
+        assert!(cache.get(&apex_aaaa).is_none());
+        assert!(cache.get(&sub_a).is_none());
+        assert!(cache.get(&sibling_a).is_some());
+        assert!(cache.get(&alias_a).is_some());
+
+        // Purging the alias QNAME directly removes it without touching sibling.
+        assert_eq!(cache.purge("alias.other.test", false, None).unwrap(), 1);
+        assert!(cache.get(&alias_a).is_none());
+        assert!(cache.get(&sibling_a).is_some());
     }
 }

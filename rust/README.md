@@ -354,6 +354,29 @@ MOSDNS_PPROF=1 _RJEM_MALLOC_CONF=prof:true,prof_active:true,lg_prof_sample:19 \
 
 启用上面的 api 配置后，命名缓存可通过 `GET /plugins/标签/dump` 导出、`POST /plugins/标签/load_dump` 导入二进制快照，或用 `GET /plugins/标签/flush` 清空。导入会合并记录，解析失败时返回 400 和纯文本诊断，不修改缓存。每个 gzip 数据流的文件名和注释各限 511 字节，首个数据流的文件名须为 `mosdns_cache_v3`。请仅向受信任的客户端开放接口，任何能访问的人都能查看、注入或清空缓存。传输使用系统临时目录，每次最多同时处理两个缓存管理请求。上传和下载传输各限 120 秒，快照限制为压缩后 512 MiB、解压后 4 GiB。管理接口也支持多段标签，例如 `/plugins/team/store/dump`。
 
+### 按规则控制缓存读写与按域名清理
+
+除默认读写一体的 `$缓存标签` 外，序列中支持三个精细控制动作：
+
+- `cache_read $缓存标签`：只读取缓存（命中时仍按配置触发惰性刷新或热门预取），未命中时不注册写回，避免将后续 FakeIP 或临时结果写入缓存。
+- `cache_write $缓存标签`：跳过查缓存；若当前已有可缓存应答则立即写入，否则在当前序列退出时写回。
+- `no_cache`：将当前请求分支标记为不可缓存，跳过已挂起的延后写回（例如在匹配到 FakeIP 网段 `matches: resp_ip 198.18.0.0/15` 后执行 `no_cache`）。
+
+如需按上游或客户端隔离缓存，只需声明多个独立的命名 `cache` 插件（例如 `cn_cache`、`overseas_cache` 或按 `client_ip` 分流到不同缓存实例），无需额外分区字段。命中缓存后若不立即执行 `accept`，可继续执行后续规则（例如改写 TTL、写入 `ipset`/`nftset` 或打标）：
+
+```yaml
+- exec: cache_read $real_cache
+- matches: has_resp
+  exec: ttl 60-300
+- matches: has_resp
+  exec: accept
+- exec: $upstream
+- matches: "!resp_ip 198.18.0.0/15"
+  exec: cache_write $real_cache
+```
+
+按域名清理缓存可通过 `GET /plugins/标签/flush?domain=example.com` 执行，返回 `{"removed":N}`（不带 `domain` 参数时仍清空整库并返回空正文）。支持可选参数 `subdomains=true`（同时清理 `*.example.com`，严格按标签边界匹配，不会误删 `notexample.com`）和 `qtype=A|AAAA|65|...`（仅清理指定记录类型）。缓存按客户端**查询问题名（QNAME）**索引：清理某域名不会扫描并删除 CNAME 指向该域名的其他别名条目，如需清理别名应直接传入该别名本身。
+
 ### 现有完整配置
 
 原生检查会拒绝未实现的字段或插件，以及要求关闭证书验证的配置。不会跳过不认识的策略继续解析。需要这些能力时可保留现有 Go 启动方式，或显式提供原版程序的绝对路径。
