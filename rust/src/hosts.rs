@@ -6,7 +6,6 @@ use crate::{
 };
 use aho_corasick::AhoCorasick;
 use anyhow::{Result, bail};
-use indexmap::IndexMap;
 use serde::Deserialize;
 use std::{collections::HashMap, net::IpAddr};
 
@@ -38,7 +37,9 @@ impl<T> Table<T> {
         let mut domains = HashMap::new();
         // Keep compilation and shard boundaries stable across check, start
         // and reload. Repeated keys replace the value at the first index.
-        let mut regex = IndexMap::new();
+        let mut regex_index: HashMap<String, usize> = HashMap::new();
+        let mut exprs = Vec::new();
+        let mut values = Vec::new();
         let mut keywords = HashMap::new();
         let mut add = |line: &str| {
             let words: Vec<_> = line.split_whitespace().collect();
@@ -48,19 +49,33 @@ impl<T> Table<T> {
             let (kind, text) = expression(expr, "full");
             let value = parse(args)?;
             match kind {
-                "full" => full.insert(normalized(text), value),
-                "domain" => domains.insert(domain_key(text), value),
-                "keyword" => keywords.insert(normalized(text), value),
-                "regexp" => regex.insert(text.to_owned(), value),
+                "full" => {
+                    full.insert(normalized(text), value);
+                }
+                "domain" => {
+                    domains.insert(domain_key(text), value);
+                }
+                "keyword" => {
+                    keywords.insert(normalized(text), value);
+                }
+                "regexp" => {
+                    if let Some(&idx) = regex_index.get(text) {
+                        values[idx] = value;
+                    } else {
+                        let idx = exprs.len();
+                        regex_index.insert(text.to_owned(), idx);
+                        exprs.push(text.to_owned());
+                        values.push(value);
+                    }
+                }
                 _ => bail!("invalid matcher {kind}"),
-            };
+            }
             Ok(())
         };
         for entry in entries {
             add(entry)?;
         }
         lines(files, add)?;
-        let (exprs, values): (Vec<_>, Vec<_>) = regex.into_iter().unzip();
         let (words, keyword_values): (Vec<_>, Vec<_>) = keywords.into_iter().unzip();
         Ok(Self {
             full,

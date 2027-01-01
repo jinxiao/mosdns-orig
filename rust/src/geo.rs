@@ -1,10 +1,10 @@
 //! Load selected V2Ray/Xray GeoSiteList and GeoIPList groups. Decode the
 //! country code first so unselected groups never allocate rule collections.
 use crate::case::{lower, lower_into};
+use crate::proto::{WireType, decode_key, decode_length_delimiter, decode_varint, skip_field};
 use anyhow::{Context, Result, bail, ensure};
 use hashbrown::HashMap;
 use ipnet::IpNet;
-use prost::encoding::{DecodeContext, WireType, decode_key, skip_field};
 use serde::Deserialize;
 use smallvec::SmallVec;
 use std::{
@@ -114,14 +114,14 @@ fn fields<'a>(
         let (tag, ty) = decode_key(&mut data)?;
         let field = match ty {
             WireType::LengthDelimited => {
-                let n = prost::decode_length_delimiter(&mut data)?;
+                let n = decode_length_delimiter(&mut data)?;
                 let (value, rest) = data.split_at_checked(n).context("truncated field")?;
                 data = rest;
                 Field::Bytes(value)
             }
-            WireType::Varint => Field::Number(prost::encoding::decode_varint(&mut data)?),
+            WireType::Varint => Field::Number(decode_varint(&mut data)?),
             _ => {
-                skip_field(ty, tag, &mut data, DecodeContext::default())?;
+                skip_field(ty, tag, &mut data, 0)?;
                 Field::Other
             }
         };
@@ -166,7 +166,7 @@ fn selected(selectors: &mut [Selector], attrs: &[Cow<'_, str>]) -> bool {
 
 fn leading_code<'a>(head: &'a [u8], buf: &'a mut [u8; 64]) -> Option<Cow<'a, str>> {
     let mut bytes = head.strip_prefix(&[10])?;
-    let n = prost::decode_length_delimiter(&mut bytes).ok()?;
+    let n = decode_length_delimiter(&mut bytes).ok()?;
     let code = std::str::from_utf8(bytes.get(..n)?).ok()?;
     (!code.is_empty()).then(|| lower_into(code, buf))
 }
@@ -277,11 +277,8 @@ impl Source {
                     window = &buf[..n];
                 }
                 let before = window.len();
-                ensure!(
-                    prost::encoding::decode_varint(&mut window)? == 10,
-                    "invalid list field"
-                );
-                let len = prost::decode_length_delimiter(&mut window)?;
+                ensure!(decode_varint(&mut window)? == 10, "invalid list field");
+                let len = decode_length_delimiter(&mut window)?;
                 offset += (before - window.len()) as u64;
                 ensure!(
                     len <= i32::MAX as usize && len as u64 <= size - offset,

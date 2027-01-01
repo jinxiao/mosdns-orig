@@ -102,7 +102,7 @@ fn scalar(out: &mut String, value: &Value) -> Result<()> {
         Value::Tagged(t) if t.tag == "timestamp" => {
             // Preserve local fractional zeros while validating the entire token.
             let text = t.value.as_str().context("invalid timestamp")?;
-            text.parse::<toml::value::Datetime>()?;
+            text.parse::<toml_edit::Datetime>()?;
             out.push_str(text);
         }
         Value::Tagged(t) if t.tag == "binary" => {
