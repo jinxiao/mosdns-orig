@@ -146,6 +146,13 @@ impl CacheStats {
     pub fn prefetch(&self) -> Option<PrefetchStats> {
         self.prefetch.clone()
     }
+    pub fn counters(&self) -> (u64, u64, u64) {
+        let queries = self.queries.get();
+        let hits = self.hits.get();
+        let lazy_hits = self.stale.get();
+        let misses = queries.saturating_sub(hits);
+        (hits, lazy_hits, misses)
+    }
     pub fn record(&self, hit: Option<&crate::cache::Hit>) {
         self.queries.inc();
         if let Some(hit) = hit {

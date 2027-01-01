@@ -291,6 +291,21 @@ impl Partition {
         }
     }
 
+    pub fn display_subnet(&self) -> Option<String> {
+        match self.0[0] {
+            1 => {
+                let ip = std::net::Ipv4Addr::from([self.0[2], self.0[3], self.0[4], self.0[5]]);
+                Some(format!("{ip}/{}", self.0[1]))
+            }
+            2 => {
+                let octets: [u8; 16] = self.0[2..18].try_into().unwrap();
+                let ip = std::net::Ipv6Addr::from(octets);
+                Some(format!("{ip}/{}", self.0[1]))
+            }
+            _ => None,
+        }
+    }
+
     fn parse(raw: &[u8], query: bool) -> Option<Self> {
         let mut part = Self::default();
         for ecs in items(raw).filter(|p| word(p, 0) == ECS) {

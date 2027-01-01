@@ -584,12 +584,14 @@ fn build_api_router(
             router = local_method_help(router, directory.clone());
         }
     }
-    let router = router.fallback_service(plugin_routes(
-        registry.caches,
-        registry.reverse,
-        registry.manual,
-        (local && auth.is_none()).then_some(directory),
-    ));
+    let router = router
+        .merge(crate::cache::api::admin_router(registry.caches.clone()))
+        .fallback_service(plugin_routes(
+            registry.caches,
+            registry.reverse,
+            registry.manual,
+            (local && auth.is_none()).then_some(directory),
+        ));
     #[cfg(all(target_os = "linux", target_has_atomic = "64"))]
     let router = if let Some(profile) = profile {
         router.merge(profile::router(workers, profile))
