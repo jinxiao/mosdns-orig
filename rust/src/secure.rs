@@ -10,20 +10,25 @@ use anyhow::{Result, ensure};
 use axum::http::{Request, Uri};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use http_body_util::{BodyExt, Empty, Limited};
-use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::{
-    client::legacy::Client,
+    client::legacy::{
+        Client,
+        connect::{Connected, Connection},
+    },
     rt::{TokioExecutor, TokioIo, TokioTimer},
 };
 use percent_encoding::percent_decode_str;
 use std::{
-    io,
+    io::{self, IoSlice},
     pin::Pin,
     sync::{Arc, OnceLock},
     task::{Context, Poll},
     time::Duration,
 };
-use tokio::net::TcpStream;
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::TcpStream,
+};
 use tokio_rustls::{
     TlsConnector,
     client::TlsStream,
@@ -45,19 +50,6 @@ pub fn config() -> Result<ClientConfig> {
     .with_safe_default_protocol_versions()?
     .with_root_certificates(roots.clone())
     .with_no_client_auth())
-}
-
-impl Service<Uri> for Dial {
-    type Response = TokioIo<Socket<TcpStream>>;
-    type Error = io::Error;
-    type Future = Pin<Box<dyn Future<Output = io::Result<Self::Response>> + Send>>;
-    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
-    }
-    fn call(&mut self, _: Uri) -> Self::Future {
-        let dial = self.clone();
-        Box::pin(async move { Ok(TokioIo::new(dial.connect().await?)) })
-    }
 }
 
 pub struct Dot {
@@ -94,31 +86,94 @@ impl Dot {
     }
 }
 
+struct HttpsStream(TlsStream<Socket<TcpStream>>);
+
+impl Connection for HttpsStream {
+    fn connected(&self) -> Connected {
+        let (socket, session) = self.0.get_ref();
+        let connected = socket.inner.connected();
+        if session.alpn_protocol() == Some(b"h2") {
+            connected.negotiated_h2()
+        } else {
+            connected
+        }
+    }
+}
+
+impl AsyncRead for HttpsStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for HttpsStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write(cx, buf)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
+    }
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.0).poll_write_vectored(cx, bufs)
+    }
+}
+
 #[derive(Clone)]
-struct ConnectHttps(HttpsConnector<Dial>, Dial);
+struct ConnectHttps(TlsConnector, Dial);
 
 impl Service<Uri> for ConnectHttps {
-    type Response = <HttpsConnector<Dial> as Service<Uri>>::Response;
-    type Error = <HttpsConnector<Dial> as Service<Uri>>::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.0.poll_ready(cx)
+    type Response = TokioIo<HttpsStream>;
+    type Error = io::Error;
+    type Future = Pin<Box<dyn Future<Output = io::Result<Self::Response>> + Send>>;
+    fn poll_ready(&mut self, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
     }
     fn call(&mut self, uri: Uri) -> Self::Future {
-        if !uri.host().is_some_and(|host| {
-            ServerName::try_from(host.trim_start_matches('[').trim_end_matches(']')).is_ok()
-        }) {
+        let name = uri
+            .host()
+            .map(|host| host.trim_start_matches('[').trim_end_matches(']'))
+            .and_then(|host| ServerName::try_from(host.to_owned()).ok());
+        let Some(name) = name else {
             return Box::pin(async {
-                Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid HTTPS name").into())
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid HTTPS name",
+                ))
             });
-        }
-        let connect = self.0.call(uri);
+        };
+        let tls = self.0.clone();
         let dial = self.1.clone();
         Box::pin(async move {
             // A speculative Hyper connection may outlive the caller.
             // Bound the initial lookup separately from the TLS handshake.
-            tokio::time::timeout(Duration::from_secs(5), dial.wait_bootstrap()).await??;
-            tokio::time::timeout(Duration::from_secs(3), connect).await?
+            tokio::time::timeout(Duration::from_secs(5), dial.wait_bootstrap())
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "bootstrap timed out"))??;
+            tokio::time::timeout(Duration::from_secs(3), async {
+                let stream = dial.connect().await?;
+                let stream = tls.connect(name, stream).await?;
+                Ok(TokioIo::new(HttpsStream(stream)))
+            })
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HTTPS connect timed out"))?
         })
     }
 }
@@ -160,12 +215,9 @@ pub struct Doh {
 impl Doh {
     pub fn new(addr: &str, dial: Dial, idle: Duration) -> Result<Self> {
         let prefix = doh_prefix(addr)?;
-        let connector = HttpsConnectorBuilder::new()
-            .with_tls_config(config()?)
-            .https_only()
-            .enable_http1()
-            .enable_http2()
-            .wrap_connector(dial.clone());
+        let mut tls_config = config()?;
+        tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let tls = TlsConnector::from(Arc::new(tls_config));
         let client = Client::builder(TokioExecutor::new())
             .timer(TokioTimer::new())
             .http2_max_header_list_size(4096)
@@ -177,7 +229,7 @@ impl Doh {
             .pool_max_idle_per_host(8)
             // Hyper may finish a speculative connection after pool checkout.
             // Bound its complete TCP and TLS handshake independently.
-            .build(ConnectHttps(connector, dial));
+            .build(ConnectHttps(tls, dial));
         Ok(Self { prefix, client })
     }
 

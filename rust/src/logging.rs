@@ -171,27 +171,34 @@ fn duration(text: &str) -> Result<Duration> {
         return Ok(Duration::ZERO);
     }
     ensure!(!rest.is_empty(), "missing duration");
-    let part = regex::Regex::new(r"^([0-9]*)(?:\.([0-9]*))?(ms|us|µs|μs|ns|s|m|h)")?;
     const LIMIT: u64 = 1 << 63;
     let mut nanos = 0u64;
     while !rest.is_empty() {
-        let c = part
-            .captures(rest)
-            .ok_or_else(|| anyhow::anyhow!("invalid duration"))?;
-        let whole = &c[1];
-        let fraction = c.get(2).map_or("", |m| m.as_str());
+        let whole_len = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let (whole, after_whole) = rest.split_at(whole_len);
+        let (fraction, after_digits) = if let Some(after_dot) = after_whole.strip_prefix('.') {
+            let frac_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+            after_dot.split_at(frac_len)
+        } else {
+            ("", after_whole)
+        };
         ensure!(
             !whole.is_empty() || !fraction.is_empty(),
             "missing duration digits"
         );
-        let unit: u64 = match &c[3] {
-            "h" => 3_600_000_000_000,
-            "m" => 60_000_000_000,
-            "s" => 1_000_000_000,
-            "ms" => 1_000_000,
-            "ns" => 1,
-            _ => 1_000,
-        };
+        let (unit, tail) = [
+            ("ms", 1_000_000u64),
+            ("us", 1_000),
+            ("µs", 1_000),
+            ("μs", 1_000),
+            ("ns", 1),
+            ("s", 1_000_000_000),
+            ("m", 60_000_000_000),
+            ("h", 3_600_000_000_000),
+        ]
+        .into_iter()
+        .find_map(|(suffix, scale)| after_digits.strip_prefix(suffix).map(|tail| (scale, tail)))
+        .ok_or_else(|| anyhow::anyhow!("invalid duration"))?;
         let count = if whole.is_empty() {
             0
         } else {
@@ -220,7 +227,7 @@ fn duration(text: &str) -> Result<Duration> {
         // The Go accumulator is unsigned. Two exact 2^63 segments sum to zero.
         nanos = nanos.wrapping_add(segment);
         ensure!(nanos <= LIMIT, "duration overflow");
-        rest = &rest[c[0].len()..];
+        rest = tail;
     }
     ensure!(!negative || nanos == 0, "negative log flush interval");
     ensure!(nanos < LIMIT, "duration overflow");
@@ -587,5 +594,21 @@ mod tests {
         assert_eq!(data, vec![b'b'; 700000]);
         assert_eq!(fs::read(&path).unwrap(), vec![b'c'; 700000]);
         assert_eq!(fs::read_to_string(&other).unwrap(), "keep");
+    }
+
+    #[test]
+    fn parse_go_durations() {
+        assert_eq!(duration("0").unwrap(), Duration::ZERO);
+        assert_eq!(duration("-0").unwrap(), Duration::ZERO);
+        assert_eq!(duration("+0s").unwrap(), Duration::ZERO);
+        assert_eq!(duration(".5s").unwrap(), Duration::from_millis(500));
+        assert_eq!(duration("1.s").unwrap(), Duration::from_secs(1));
+        assert_eq!(
+            duration("1h2m3s4ms5us6µs7μs8ns").unwrap(),
+            Duration::from_nanos(3_723_004_018_008)
+        );
+        for bad in ["", ".", ".s", "10", "10x", "-1ms", "1.5.2s"] {
+            assert!(duration(bad).is_err(), "expected error for {bad:?}");
+        }
     }
 }

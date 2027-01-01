@@ -44,8 +44,10 @@ impl FileKey {
     }
 }
 
+type GroupSpans = HashMap<Box<str>, Vec<(u64, usize)>>;
+
 struct FileIndex {
-    groups: HashMap<Box<str>, Vec<(u64, usize)>>,
+    groups: GroupSpans,
 }
 
 #[derive(Default)]
@@ -186,6 +188,59 @@ enum VisitItem<'a> {
     Rule(&'a [u8]),
 }
 
+fn record_span(groups: &mut Option<GroupSpans>, code: &str, span: (u64, usize)) {
+    let Some(index) = groups else {
+        return;
+    };
+    if let Some(spans) = index.get_mut(code) {
+        spans.push(span);
+    } else {
+        index.insert(Box::from(code), vec![span]);
+    }
+}
+
+fn visit_group(
+    raw: &[u8],
+    code: &str,
+    sites: bool,
+    selectors: &mut [Selector],
+    add: &mut impl FnMut(VisitItem<'_>, &mut [Selector]) -> Result<()>,
+) -> Result<()> {
+    // Visit each rule in place. Avoid a Vec per record and an
+    // additional copy of the entire selected group.
+    fields(raw, |tag, field| {
+        match tag {
+            2 => add(VisitItem::Rule(field.bytes()?), selectors)
+                .with_context(|| format!("group {code}"))?,
+            3 if !sites => {
+                ensure!(field.number()? == 0, "unsupported inverse_match in {code}")
+            }
+            _ => {}
+        }
+        Ok(())
+    })
+}
+
+fn emit_site<'a>(
+    selectors: &mut [Selector],
+    needs_attrs: bool,
+    attrs: &[Cow<'_, str>],
+    kind: &'a str,
+    value: &'a str,
+    add: &mut impl FnMut(SiteItem<'_>) -> Result<()>,
+) -> Result<()> {
+    if !needs_attrs {
+        for s in selectors {
+            s.matched = true;
+        }
+        add(SiteItem::Rule(kind, value))
+    } else if selected(selectors, attrs) {
+        add(SiteItem::Rule(kind, value))
+    } else {
+        Ok(())
+    }
+}
+
 impl Source {
     fn parse_selectors(&self, sites: bool) -> Result<HashMap<String, Vec<Selector>>> {
         ensure!(
@@ -246,17 +301,7 @@ impl Source {
                 for &(start, len) in spans {
                     entry.resize(len, 0);
                     file.read_exact_at(&mut entry, start)?;
-                    fields(&entry, |tag, field| {
-                        match tag {
-                            2 => add(VisitItem::Rule(field.bytes()?), selectors)
-                                .with_context(|| format!("group {code}"))?,
-                            3 if !sites => {
-                                ensure!(field.number()? == 0, "unsupported inverse_match in {code}")
-                            }
-                            _ => {}
-                        }
-                        Ok(())
-                    })?;
+                    visit_group(&entry, code, sites, selectors, &mut add)?;
                 }
             }
         } else {
@@ -266,9 +311,7 @@ impl Source {
             let mut window: &[u8] = &[];
             let mut entry = Vec::new();
             let mut code_buf = [0u8; 64];
-            let mut groups = cache
-                .is_some()
-                .then(HashMap::<Box<str>, Vec<(u64, usize)>>::new);
+            let mut groups = cache.is_some().then(GroupSpans::new);
             let mut group_count = 0usize;
             while offset < size {
                 if window.len() < 128 {
@@ -291,13 +334,7 @@ impl Source {
                 group_count += 1;
                 let leading = leading_code(head, &mut code_buf);
                 if let Some(code) = leading.as_deref() {
-                    if let Some(index) = &mut groups {
-                        if let Some(spans) = index.get_mut(code) {
-                            spans.push((start, len));
-                        } else {
-                            index.insert(Box::from(code), vec![(start, len)]);
-                        }
-                    }
+                    record_span(&mut groups, code, (start, len));
                     if !wanted.contains_key(code) {
                         continue;
                     }
@@ -315,13 +352,7 @@ impl Source {
                     None => {
                         let code = lower_into(name(raw)?, &mut code_buf);
                         ensure!(!code.is_empty(), "missing country code");
-                        if let Some(index) = &mut groups {
-                            if let Some(spans) = index.get_mut(code.as_ref()) {
-                                spans.push((start, len));
-                            } else {
-                                index.insert(Box::from(code.as_ref()), vec![(start, len)]);
-                            }
-                        }
+                        record_span(&mut groups, code.as_ref(), (start, len));
                         code
                     }
                 };
@@ -329,19 +360,7 @@ impl Source {
                     continue;
                 };
                 add(VisitItem::Hint(raw.len()), selectors)?;
-                // Visit each rule in place. Avoid a Vec per record and an
-                // additional copy of the entire selected group.
-                fields(raw, |tag, field| {
-                    match tag {
-                        2 => add(VisitItem::Rule(field.bytes()?), selectors)
-                            .with_context(|| format!("group {code}"))?,
-                        3 if !sites => {
-                            ensure!(field.number()? == 0, "unsupported inverse_match in {code}")
-                        }
-                        _ => {}
-                    }
-                    Ok(())
-                })?;
+                visit_group(raw, code.as_ref(), sites, selectors, &mut add)?;
             }
             if let (Some(cache), Some(groups)) = (cache, groups)
                 && group_count > 1
@@ -383,15 +402,14 @@ impl Source {
                     *kind == 1 || bytes.iter().any(|b| *b != b'.'),
                     "empty domain"
                 );
-                if !needs_attrs {
-                    for s in selectors {
-                        s.matched = true;
-                    }
-                    add(SiteItem::Rule(KINDS[usize::from(*kind)], value))?;
-                } else if selected(selectors, &[]) {
-                    add(SiteItem::Rule(KINDS[usize::from(*kind)], value))?;
-                }
-                return Ok(());
+                return emit_site(
+                    selectors,
+                    needs_attrs,
+                    &[],
+                    KINDS[usize::from(*kind)],
+                    value,
+                    &mut add,
+                );
             }
             let mut kind = KINDS[0];
             let mut value = "";
@@ -417,15 +435,7 @@ impl Source {
                 !value.is_empty() && (kind == "regexp" || !value.trim_matches('.').is_empty()),
                 "empty domain"
             );
-            if !needs_attrs {
-                for s in selectors {
-                    s.matched = true;
-                }
-                add(SiteItem::Rule(kind, value))?;
-            } else if selected(selectors, &attrs) {
-                add(SiteItem::Rule(kind, value))?;
-            }
-            Ok(())
+            emit_site(selectors, needs_attrs, &attrs, kind, value, &mut add)
         })
     }
 

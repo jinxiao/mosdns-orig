@@ -491,11 +491,6 @@ impl Connections {
         }
     }
 }
-impl hyper_util::client::legacy::connect::Connection for Socket<TcpStream> {
-    fn connected(&self) -> hyper_util::client::legacy::connect::Connected {
-        self.inner.connected()
-    }
-}
 impl AsyncRead for Socket<TcpStream> {
     fn poll_read(
         mut self: Pin<&mut Self>,
