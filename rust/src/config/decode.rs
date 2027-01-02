@@ -66,7 +66,7 @@ fn singleton(value: &mut Value) {
 // minimum on overflow. For uint64 it subtracts 2^63 and sets the high
 // bit in the upper half of the range. Arm64 uses saturating conversions.
 fn float_integer(field: &str, f: f64) -> Result<Value> {
-    let unsigned = field == "duration";
+    let unsigned = matches!(field, "duration" | "session_ttl_hours");
     if !f.is_finite() {
         // Both amd64 conversion paths yield the same bits for NaN and
         // either infinity. Keep integer strings on the strict parser.
@@ -98,24 +98,27 @@ fn coerce(field: &str, value: &mut Value) -> Result<()> {
         // Only default string fields. Keep null on optional destinations
         // distinct from an explicitly supplied empty string.
         "tag" | "socks5" | "bind_to_device" | "bootstrap" | "strategy" | "domain" | "dump_file"
-        | "listen" | "http" | "level" | "format" | "file"
+        | "listen" | "http" | "level" | "format" | "file" | "token" | "name"
             if value.is_null() =>
         {
             *value = Value::String(String::new())
         }
-        "args" | "health_check" | "log" | "api" | "buffer" | "rotation" | "sampling"
+        "args" | "health_check" | "log" | "api" | "auth" | "buffer" | "rotation" | "sampling"
             if value.is_null() =>
         {
             *value = super::default_args()
         }
 
         "plugins" | "upstreams" | "geoip" | "geosite" | "entries" | "exps" | "ips" | "sets"
-        | "files" | "tags" | "rules" | "matches" | "dial_addr" => singleton(value),
+        | "files" | "tags" | "rules" | "matches" | "dial_addr" | "tokens" => singleton(value),
         "production"
         | "enabled"
         | "compress"
         | "status"
         | "status_details"
+        | "protect_metrics"
+        | "protect_plugins"
+        | "protect_status"
         | "auto_reload"
         | "manual_reload"
         | "forward"
@@ -134,26 +137,37 @@ fn coerce(field: &str, value: &mut Value) -> Result<()> {
                         .with_context(|| format!("invalid boolean for {field}"))?
                 })
             }
-            Value::Null if !matches!(field, "status" | "production" | "enabled") => {
+            Value::Null
+                if !matches!(
+                    field,
+                    "status"
+                        | "production"
+                        | "enabled"
+                        | "protect_metrics"
+                        | "protect_plugins"
+                        | "protect_status"
+                ) =>
+            {
                 *value = Value::Bool(false)
             }
             Value::Number(n) => *value = Value::Bool(n.as_f64() != Some(0.0)),
             _ => {}
         },
         "size" | "max_size" | "max_backups" | "max_age" | "initial" | "thereafter" | "duration"
-        | "threshold" | "ttl" | "mask4" | "mask6" | "burst" | "reload_interval"
-        | "nxdomain_ttl" | "servfail_ttl" | "lazy_cache_ttl" | "prefetch_threshold"
-        | "prefetch_window" | "prefetch_ratio" | "dump_interval" | "timeout_ms"
-        | "idle_timeout" | "retries" | "concurrent" | "max_conns" | "bootstrap_version"
-        | "so_mark" | "failure_threshold" | "interval_ms" | "max_concurrent" | "max_depth"
-        | "qps" => match value {
+        | "session_ttl_hours" | "threshold" | "ttl" | "mask4" | "mask6" | "burst"
+        | "reload_interval" | "nxdomain_ttl" | "servfail_ttl" | "lazy_cache_ttl"
+        | "prefetch_threshold" | "prefetch_window" | "prefetch_ratio" | "dump_interval"
+        | "timeout_ms" | "idle_timeout" | "retries" | "concurrent" | "max_conns"
+        | "bootstrap_version" | "so_mark" | "failure_threshold" | "interval_ms"
+        | "max_concurrent" | "max_depth" | "qps" => match value {
             Value::String(s) if matches!(field, "qps" | "prefetch_ratio") => {
                 *value = Value::from(qps(s)?);
             }
             Value::String(s) => {
                 ensure!(
-                    field != "duration" || !s.starts_with(['+', '-']),
-                    "invalid unsigned duration"
+                    !matches!(field, "duration" | "session_ttl_hours")
+                        || !s.starts_with(['+', '-']),
+                    "invalid unsigned {field}"
                 );
                 *value = integer(s).with_context(|| format!("invalid integer for {field}"))?
             }
@@ -172,7 +186,12 @@ fn coerce(field: &str, value: &mut Value) -> Result<()> {
             // YAML can supply the upper half of uint64 as a number. Go
             // converts it directly to int64, unlike a quoted decimal
             // which must pass ParseInt. Keep sleep's uint and QPS intact.
-            Value::Number(n) if !matches!(field, "duration" | "qps" | "prefetch_ratio") => {
+            Value::Number(n)
+                if !matches!(
+                    field,
+                    "duration" | "session_ttl_hours" | "qps" | "prefetch_ratio"
+                ) =>
+            {
                 if let Some(bits) = n.as_u64().filter(|&v| v > i64::MAX as u64) {
                     *value = Value::from(bits as i64);
                 }
@@ -225,8 +244,10 @@ fn normalize(field: &str, value: &mut Value, depth: usize, in_list: bool) -> Res
             }
             // Let serde supply struct-specific defaults for null. In
             // particular, sampling defaults to enabled, health checks do not.
-            if matches!(field, "health_check" | "sampling" | "rotation" | "buffer")
-                && fields.get("enabled").is_some_and(Value::is_null)
+            if matches!(
+                field,
+                "health_check" | "sampling" | "rotation" | "buffer" | "auth"
+            ) && fields.get("enabled").is_some_and(Value::is_null)
             {
                 fields.remove("enabled");
             }
@@ -403,5 +424,90 @@ mod tests {
         ] {
             assert!(qps(s).is_err(), "{s}");
         }
+    }
+
+    #[test]
+    fn api_auth_fields_decode_with_weak_typing() {
+        let yaml = |s| serde_yaml_ng::from_str::<Value>(s).unwrap();
+        let cfg = decode(yaml(
+            r#"
+api:
+  http: "127.0.0.1:9091"
+  status: true
+  status_details: true
+  auth:
+    enabled: true
+    file: "/etc/mosdns/mosdns-auth.json"
+    session_ttl_hours: 168
+    protect_status: true
+    protect_plugins: true
+    protect_metrics: false
+    tokens:
+      - name: "grafana-readonly"
+        token: "secret-reader"
+        scope: read
+      - name: "ops-admin"
+        token: "secret-admin"
+        scope: admin
+"#,
+        ))
+        .unwrap();
+        let auth = cfg.api.auth_config().expect("auth should be enabled");
+        assert!(auth.enabled);
+        assert_eq!(auth.file, "/etc/mosdns/mosdns-auth.json");
+        assert_eq!(auth.session_ttl_hours, 168);
+        assert_eq!(auth.protect_status, Some(true));
+        assert_eq!(auth.protect_plugins, Some(true));
+        assert_eq!(auth.protect_metrics, Some(false));
+        assert_eq!(auth.tokens.len(), 2);
+        assert_eq!(auth.tokens[0].name, "grafana-readonly");
+        assert_eq!(auth.tokens[0].scope, crate::auth::Scope::Read);
+        assert_eq!(auth.tokens[1].name, "ops-admin");
+        assert_eq!(auth.tokens[1].scope, crate::auth::Scope::Admin);
+
+        // Weak-typed scalars, singleton tokens map, and null optional booleans.
+        let weak = decode(yaml(
+            r#"
+api:
+  http: "127.0.0.1:9091"
+  auth:
+    enabled: "true"
+    session_ttl_hours: "24"
+    protect_status: 1
+    protect_plugins: "false"
+    protect_metrics: null
+    tokens:
+      name: "single"
+      token: "single-secret"
+"#,
+        ))
+        .unwrap();
+        let auth = weak.api.auth_config().expect("weak auth should be enabled");
+        assert!(auth.enabled);
+        assert_eq!(auth.session_ttl_hours, 24);
+        assert_eq!(auth.protect_status, Some(true));
+        assert_eq!(auth.protect_plugins, Some(false));
+        assert_eq!(auth.protect_metrics, None);
+        assert_eq!(auth.tokens.len(), 1);
+        assert_eq!(auth.tokens[0].name, "single");
+        assert_eq!(auth.tokens[0].scope, crate::auth::Scope::Admin);
+
+        // Empty/null auth map remains valid and disabled.
+        let empty = decode(yaml("api:\n  http: '127.0.0.1:9091'\n  auth: null\n")).unwrap();
+        assert!(empty.api.auth_config().is_none());
+
+        // Negative session_ttl_hours (integer or quoted) must be rejected.
+        assert!(
+            decode(yaml(
+                "api:\n  auth:\n    enabled: true\n    session_ttl_hours: -1\n"
+            ))
+            .is_err()
+        );
+        assert!(
+            decode(yaml(
+                "api:\n  auth:\n    enabled: true\n    session_ttl_hours: '-1'\n"
+            ))
+            .is_err()
+        );
     }
 }
