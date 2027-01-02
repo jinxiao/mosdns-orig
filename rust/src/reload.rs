@@ -186,6 +186,7 @@ const STATUS_GET: &[&str] = &[
     "/status/",
     "/status/app.js",
     "/status/auth.js",
+    "/status/cache.js",
     "/status/style.css",
     "/status/flow.js",
     "/status/graph",

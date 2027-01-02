@@ -171,6 +171,11 @@ impl Service {
                 include_str!("../../pkg/status/web/auth.js"),
             ),
             (
+                "/status/cache.js",
+                "text/javascript; charset=utf-8",
+                include_str!("../../pkg/status/web/cache.js"),
+            ),
+            (
                 "/status/flow.js",
                 "text/javascript; charset=utf-8",
                 include_str!("../../pkg/status/web/flow.js"),
